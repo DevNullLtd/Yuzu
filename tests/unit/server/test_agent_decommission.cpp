@@ -44,6 +44,7 @@
 
 #include <libpq-fe.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -360,6 +361,19 @@ long long child_rows(yuzu::server::pg::PgPool& pool, const std::string& table,
         "SELECT count(*) FROM device_inventory_store." + table + " WHERE agent_id = $1";
     auto res = yuzu::server::pg::exec_params(lease.get(), sql.c_str(),
                                              std::vector<std::string>{agent_id});
+    if (res.status() != PGRES_TUPLES_OK || PQntuples(res.get()) != 1)
+        return -1;
+    return std::atoll(PQgetvalue(res.get(), 0, 0));
+}
+
+// Removal-feed tombstones one agent has (direct COUNT; -1 on any failure).
+long long removal_rows(yuzu::server::pg::PgPool& pool, const std::string& agent_id) {
+    auto lease = pool.acquire();
+    if (!lease)
+        return -1;
+    auto res = yuzu::server::pg::exec_params(
+        lease.get(), "SELECT count(*) FROM device_inventory_store.device_removal WHERE agent_id = $1",
+        std::vector<std::string>{agent_id});
     if (res.status() != PGRES_TUPLES_OK || PQntuples(res.get()) != 1)
         return -1;
     return std::atoll(PQgetvalue(res.get(), 0, 0));
@@ -704,6 +718,12 @@ TEST_CASE("AgentDecommission erases an agent from every real store; a bystander 
     REQUIRE(lic_hash.has_value());
     CHECK_FALSE(lic_hash->has_value()); // state row gone
 
+    // The removal feed: the cascade left exactly one tombstone for the target (the device store's
+    // delete is the writer, so the store count and kCascadeStoreCount do not move) and none for the
+    // bystander.
+    CHECK(removal_rows(pool, "agent-del") == 1);
+    CHECK(removal_rows(pool, "agent-bystander") == 0);
+
     // The bystander is untouched in EVERY store (agent-scoped deletes).
     auto inv_by = inventory.get_agent_inventory("agent-bystander");
     REQUIRE(inv_by.has_value());
@@ -843,6 +863,9 @@ TEST_CASE("AgentDecommission reports a failing Guardian census delete as Failed,
     }
     // The failed erasure left the census row in place.
     CHECK(guaranteed_state.agent_rule_statuses_for_agent("agent-del").value().size() == 1);
+    // A failing OTHER store does not undo the device store's tombstone: the removal signal stands
+    // while the cascade is incomplete.
+    CHECK(removal_rows(pool, "agent-del") == 1);
 
     // Operator fixes the cause and re-issues: idempotent, completes the erasure.
     exec_ddl(db.dsn(), "DROP TRIGGER yuzu_test_decom_fail ON "
@@ -851,6 +874,9 @@ TEST_CASE("AgentDecommission reports a failing Guardian census delete as Failed,
     CHECK(retry.ok());
     CHECK(retry.deleted == 10);
     CHECK(guaranteed_state.agent_rule_statuses_for_agent("agent-del").value().empty());
+    // The retry re-ran the device store's delete, which appended a second tombstone for the same
+    // agent_id (harmless: the feed's consumers erase idempotently).
+    CHECK(removal_rows(pool, "agent-del") == 2);
 }
 
 // #6352: a membership store whose DELETE fails is reported Failed (never Deleted), the other nine
@@ -1209,4 +1235,89 @@ TEST_CASE("decommission cascade: store list is pinned to the DELETE route's docu
     CHECK(result.skipped == kCascadeStoreCount);
     CHECK(result.deleted == 0);
     CHECK(result.failed == 0);
+}
+
+// ── The tombstone follows software erasure (device removals feed, PR 2) ──────────────────────
+
+// Kills: reordering the cascade so `device_inventory` (which appends the removal tombstone) runs
+// BEFORE `software_inventory`. A consumer that acts on a tombstone erases what it holds, then
+// re-walks the software inventory to reconcile; if the tombstone were visible while the software
+// rows were still in the store, that walk would resurrect them. The tombstone must therefore follow
+// software erasure, and the only thing that guarantees it is this registration order.
+TEST_CASE("decommission cascade: software_inventory is registered BEFORE device_inventory (the tombstone "
+          "follows software erasure)",
+          "[decommission][removals]") {
+    AgentDecommission cascade{AgentDecommissionStores{}};
+    const auto result = cascade.decommission("agent-x");
+    std::ptrdiff_t software = -1;
+    std::ptrdiff_t device = -1;
+    for (std::size_t i = 0; i < result.stores.size(); ++i) {
+        if (result.stores[i].store == "software_inventory")
+            software = static_cast<std::ptrdiff_t>(i);
+        if (result.stores[i].store == "device_inventory")
+            device = static_cast<std::ptrdiff_t>(i);
+    }
+    REQUIRE(software >= 0);
+    REQUIRE(device >= 0);
+    CHECK(software < device);
+}
+
+// Kills: a paused device store that still appends a tombstone (it would announce a removal whose
+// device_ci row was never deleted), and a cascade that reports the paused store as anything but
+// Failed. The software rows are already gone at that point (the order above), which is the recorded
+// partial-cascade residual: no tombstone until a retry after the repair.
+TEST_CASE("AgentDecommission: a paused device store writes no tombstone and reports Failed, write_paused",
+          "[pg][decommission][removals]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, decommission_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 8}};
+    REQUIRE(pool.valid());
+    // Declared BEFORE the store that borrows it, so it is destroyed AFTER it.
+    std::atomic<yuzu::server::pg::CollationGate> gate{yuzu::server::pg::CollationGate::Mismatch};
+    yuzu::server::InventoryStore inventory{pool};
+    yuzu::server::SoftwareInventoryStore software_inventory{pool};
+    yuzu::server::AppPerfDailyStore app_perf_daily{pool};
+    yuzu::server::DeviceInventoryStore device_inventory{pool};
+    yuzu::server::SoftwareLicensingStore software_licensing{pool};
+    yuzu::server::AppUsageStore app_usage{pool};
+    yuzu::server::OfflineEndpointStore offline_endpoint{pool};
+    REQUIRE(inventory.is_open());
+    REQUIRE(software_inventory.is_open());
+    REQUIRE(app_perf_daily.is_open());
+    REQUIRE(device_inventory.is_open());
+    REQUIRE(software_licensing.is_open());
+    REQUIRE(app_usage.is_open());
+    REQUIRE(offline_endpoint.is_open());
+    seed_agent("agent-del", inventory, software_inventory, app_perf_daily, device_inventory,
+               software_licensing, app_usage, offline_endpoint);
+
+    device_inventory.set_write_gate(&gate);
+    REQUIRE(device_inventory.writes_deferred());
+
+    AgentDecommission cascade{AgentDecommissionStores{
+        .inventory = &inventory,
+        .software_inventory = &software_inventory,
+        .app_perf_daily = &app_perf_daily,
+        .device_inventory = &device_inventory,
+        .software_licensing = &software_licensing,
+        .app_usage = &app_usage,
+        .offline_endpoint = &offline_endpoint,
+    }};
+    const auto result = cascade.decommission("agent-del");
+
+    const auto* sw = find_store(result, "software_inventory");
+    const auto* dev = find_store(result, "device_inventory");
+    REQUIRE(sw != nullptr);
+    REQUIRE(dev != nullptr);
+    CHECK(sw->outcome == DecommissionOutcome::Deleted); // the software rows are already gone
+    CHECK(dev->outcome == DecommissionOutcome::Failed);
+    CHECK(dev->write_paused);
+    CHECK(removal_rows(pool, "agent-del") == 0);                  // no tombstone
+    CHECK(child_rows(pool, "device_ci", "agent-del") == 1);       // the CI row was not deleted
+
+    // After the repair a retry deletes the CI row and appends exactly one tombstone.
+    gate.store(yuzu::server::pg::CollationGate::Trusted);
+    const auto retry = cascade.decommission("agent-del");
+    CHECK(find_store(retry, "device_inventory")->outcome == DecommissionOutcome::Deleted);
+    CHECK(removal_rows(pool, "agent-del") == 1);
+    CHECK(child_rows(pool, "device_ci", "agent-del") == 0);
 }

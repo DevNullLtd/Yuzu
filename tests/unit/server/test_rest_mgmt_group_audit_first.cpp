@@ -853,7 +853,38 @@ TEST_CASE("DELETE /management-groups/{id}/members/{agent}: success writes attemp
     CHECK(h.audits[1].action == kRemove);
     CHECK(h.audits[1].result == "success");
     CHECK(h.audits[1].target_id == gid);
-    CHECK(h.audits[1].detail == "agent-1");
+    CHECK(h.audits[1].detail == "agent-1 removed=true");
+}
+
+TEST_CASE("DELETE /management-groups/{id}/members/{agent}: removing an agent that is not a "
+          "member answers 200 with removed:false and says so in the success row (#6969)",
+          "[pg][rest][mgmt_group][mgmt-audit-first][6969]") {
+    AuditFirstHarness h;
+    const std::string gid = make_group(h, "remove-noop");
+    REQUIRE(h.mgmt_bundle->add_member(gid, "agent-1").has_value());
+
+    // A mistyped id: still a success (idempotent), but nothing was removed and the member stays.
+    auto res = h.remove_member(gid, "agent-typo");
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    CHECK(res->body.find("\"removed\":false") != std::string::npos);
+    CHECK(res->body.find("\"removed\":true") == std::string::npos);
+    CHECK(h.member_count(gid) == 1);
+    REQUIRE(h.audits.size() == 2);
+    CHECK(h.audits[0].result == "attempted");
+    CHECK(h.audits[0].detail == "agent-typo");
+    CHECK(h.audits[1].result == "success");
+    CHECK(h.audits[1].detail == "agent-typo removed=false");
+
+    // A group that does not exist: the same.
+    h.audits.clear();
+    auto none = h.remove_member("deadbeefdead", "agent-1");
+    REQUIRE(none);
+    CHECK(none->status == 200);
+    CHECK(none->body.find("\"removed\":false") != std::string::npos);
+    REQUIRE(h.audits.size() == 2);
+    CHECK(h.audits[1].detail == "agent-1 removed=false");
+    CHECK(h.member_count(gid) == 1);
 }
 
 TEST_CASE("DELETE /management-groups/{id}/members/{agent}: a lost outcome row keeps the success "

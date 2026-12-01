@@ -333,21 +333,22 @@ public:
     /// attempt) or displaced a capture (a retarget that replaced a still-unpersisted capture;
     /// GuardianSparkRuntime::staged_baseline_drops), and passes that found a capture staged
     /// with no KV store to write it to (defence in depth: production cannot reach it, because
-    /// an engine without a store arms no rule, so nothing is staged). A stop-time loss that is
-    /// not a failed write (the stop flush ran out of wall budget, or was skipped because it
-    /// started late AND this stop had shown a slow store) is logged, NOT counted here. A
-    /// capture that could not be staged again at stop IS counted (per failed attempt, like any
-    /// staging failure) and logged, but the count dies with the exiting process, so the log
-    /// line is the evidence; the same holds for a flush cut short by a firewalled throw
-    /// (counted in the persister's firewalled-exception count, and logged). A stop cut off by
-    /// the shutdown watchdog leaves not even a log line (exit code 4). Zero while
+    /// an engine without a store arms no rule, so nothing is staged). A stop-time shortfall
+    /// that is not a failed write (a stop flush ran out of wall budget, which a later stop()
+    /// call may make up, or was skipped because it started late AND there was evidence of a
+    /// slow store) is logged, NOT counted here. A capture that could not be staged again at stop IS
+    /// counted (per failed attempt, like any staging failure) and logged, but the count dies
+    /// with the exiting process, so the log line is the evidence; the same holds for a flush cut
+    /// short by a firewalled throw (counted in the persister's firewalled-exception count, and
+    /// logged). A stop cut off by the shutdown watchdog leaves not even a log line (exit
+    /// code 4). Zero while
     /// healthy, quiescent, or inert (prefer_spark off). Surfaced SPARSELY as
     /// `yuzu.guardian_baseline_persist_failures` via emit_guardian_baseline_persist_heartbeat_tags.
     /// Spark path ONLY: a legacy FileGuard persist failure is logged, not counted. Because it
     /// is cumulative, a non-zero value says a failure or loss HAPPENED in this process, not
     /// that one is still open; a failed capture stays staged and is retried (a crash, a
-    /// displaced capture and the stop-time losses above lose one), and the rule keeps
-    /// enforcing on its in-memory baseline meanwhile.
+    /// displaced capture, and a stop-time failure or skip that no later stop() call makes up
+    /// lose one), and the rule keeps enforcing on its in-memory baseline meanwhile.
     /// This accessor takes no lock (atomics only, never mtx_). The heartbeat thread's other
     /// GuardianEngine getters (policy_generation(), journal_stats(), ...) DO take mtx_, so the
     /// tick as a whole can still wait behind apply_rules; only this read cannot.
@@ -362,10 +363,11 @@ public:
     /// or a wiring that failed before the persister was published, or failed after it and was
     /// rolled back (rollback_spark_wiring_locked unpublishes it). A present 0 means "no capture
     /// waiting at this persister", NOT "Spark is healthy". After stop() the persister stays
-    /// published, so a heartbeat tick before the thread joins reads the residual the Stop pass
-    /// could not write (captures this process will lose). A capture that could not even be staged
-    /// is not counted here (see baseline_persist_failures()), and a legacy FileGuard persist
-    /// failure is counted nowhere. Lock-free (never mtx_), like baseline_persist_failures().
+    /// published, so a heartbeat tick before the thread joins reads what the Stop passes have
+    /// not written yet (lost to this process unless a later stop() call saves it). A capture
+    /// that could not even be staged is not counted here (see baseline_persist_failures()), and
+    /// a legacy FileGuard persist failure is counted nowhere. Lock-free (never mtx_), like
+    /// baseline_persist_failures().
     [[nodiscard]] std::optional<std::uint64_t> baseline_unpersisted() const;
     /// #5605: the number of `file-hash-equals` rules with no authored expected_hash whose boot
     /// re-arm seed lookup (start_local's walk over the cached rules) found NO persisted baseline
@@ -419,19 +421,24 @@ public:
     /// intact), and a benign duplicate (an erase threw after a successful write, so the next
     /// pass re-wrote the same capture and the guard refused it). Lock-free.
     [[nodiscard]] std::uint64_t baseline_persist_refusals() const;
-    /// TEST-ONLY: how many times stop() logged that its final Spark baseline flush was
-    /// incomplete (the ERROR line docs/user-manual/metrics.md names). No production caller.
+    /// How many times stop() logged that its final Spark baseline flush was incomplete (the
+    /// ERROR line docs/user-manual/metrics.md names), 0 or 1. The counter is that line's
+    /// once-only latch (stop() reads the member itself); tests read it here to count the line.
+    /// No production caller.
     [[nodiscard]] std::uint64_t baseline_stop_incomplete_logs_for_test() const noexcept {
         return baseline_stop_incomplete_logs_.load(std::memory_order_relaxed);
     }
-    /// TEST-ONLY: how many times stop() logged that committed captures could not be staged again
-    /// at stop (the ERROR line docs/user-manual/metrics.md names). No production caller.
+    /// How many times stop() logged that committed captures could not be staged again at stop
+    /// (the ERROR line docs/user-manual/metrics.md names), 0 or 1. The counter is that line's
+    /// once-only latch (stop() reads the member itself); tests read it here to count the line.
+    /// No production caller.
     [[nodiscard]] std::uint64_t baseline_stop_unstaged_logs_for_test() const noexcept {
         return baseline_stop_unstaged_logs_.load(std::memory_order_relaxed);
     }
-    /// TEST-ONLY: how many times stop() logged that its Stop pass threw before writing, or that
-    /// its staging sweep threw (the firewalled catches docs/user-manual/metrics.md names). No
-    /// production caller.
+    /// How many times stop() logged that its Stop pass threw, or that its staging sweep threw
+    /// (the firewalled catches docs/user-manual/metrics.md names), each 0 or 1. Each counter is
+    /// its line's once-only latch (stop() reads the members themselves); tests read them here to
+    /// count the lines. No production caller.
     [[nodiscard]] std::uint64_t baseline_stop_flush_threw_logs_for_test() const noexcept {
         return baseline_stop_flush_threw_logs_.load(std::memory_order_relaxed);
     }
@@ -439,8 +446,8 @@ public:
         return baseline_stop_sweep_threw_logs_.load(std::memory_order_relaxed);
     }
     /// How many times stop() logged that lifecycle-journal records were still unpersisted after
-    /// its final journal flush (0 or 1). stop() reads it as the once-only latch for that line;
-    /// tests read it to count the line. No other production caller.
+    /// its final journal flush (0 or 1). The counter is that line's once-only latch (stop()
+    /// reads the member itself); tests read it here to count the line. No production caller.
     [[nodiscard]] std::uint64_t journal_stop_pending_logs_for_test() const noexcept {
         return journal_stop_pending_logs_.load(std::memory_order_relaxed);
     }
@@ -1280,11 +1287,12 @@ private:
     /// prefer_spark_=false. FIREWALLED (noexcept): reached from stop(), which the
     /// destructor calls; a throw is counted by the persister (note_firewalled_exception).
     /// Called ONLY from apply_rules (before any teardown/re-arm, so the new generation's seed
-    /// read observes the prior capture; `at_stop` false, Trigger::Forced) and stop() (after the
-    /// worker join; `at_stop` true, Trigger::Stop: tighter budget, skipped only when it starts
-    /// late AND this stop has shown a slow store); the third persister caller is the drain
-    /// worker (Trigger::Worker). NOT from journal_maintenance_tick: it runs only on a live
-    /// connection and could not cover a pre-network boot re-arm.
+    /// read observes the prior capture; `at_stop` false, Trigger::Forced) and stop() (on every
+    /// call, after the worker join; `at_stop` true: the staging sweep, then Trigger::Stop with
+    /// its tighter budget, skipped only when it starts late AND there is evidence of a slow
+    /// store; each stop-time loss line is logged at most once); the third persister caller is
+    /// the drain worker (Trigger::Worker). NOT from journal_maintenance_tick: it runs only on a
+    /// live connection and could not cover a pre-network boot re-arm.
     void persist_staged_baselines_locked(bool at_stop) noexcept;
 
     /// Step 4: arm (or re-arm) the on-box guard for a rule. Reads the rule's
@@ -1689,18 +1697,16 @@ private:
     /// no longer load-bearing.
     std::shared_ptr<GuardianLifecycleJournal> lifecycle_journal_;
     std::shared_ptr<GuardianBaselinePersister> baseline_persister_; ///< #4045; borrows kv_
-    /// #4045: stop()'s final baseline flush has run once (mtx_-guarded): the destructor's second
-    /// stop() must not flush, or log the skip, again.
-    bool baseline_stop_flush_done_{false};
-    /// TEST-ONLY: "final flush incomplete" ERROR lines emitted by stop() (the log has no
-    /// cross-image capture), see baseline_stop_incomplete_logs_for_test().
+    /// The "final flush incomplete" ERROR line of stop(), see
+    /// baseline_stop_incomplete_logs_for_test(). This counter and the three below are each the
+    /// once-only latch for one line (mtx_-guarded), so each reads 0 or 1. Atomic so a test may
+    /// read them without mtx_.
     std::atomic<std::uint64_t> baseline_stop_incomplete_logs_{0};
-    /// TEST-ONLY: "could not be staged at stop" ERROR lines, see
-    /// baseline_stop_unstaged_logs_for_test().
+    /// The "could not be staged at stop" ERROR line, see baseline_stop_unstaged_logs_for_test().
     std::atomic<std::uint64_t> baseline_stop_unstaged_logs_{0};
-    /// TEST-ONLY: the two firewalled-throw ERROR lines of stop() (the Stop pass threw before
-    /// its first write; the staging sweep threw from its lock), see
-    /// baseline_stop_flush_threw_logs_for_test() / baseline_stop_sweep_threw_logs_for_test().
+    /// The two firewalled-throw ERROR lines of stop() (the Stop pass threw; the staging sweep
+    /// threw from its lock), see baseline_stop_flush_threw_logs_for_test() /
+    /// baseline_stop_sweep_threw_logs_for_test().
     std::atomic<std::uint64_t> baseline_stop_flush_threw_logs_{0};
     std::atomic<std::uint64_t> baseline_stop_sweep_threw_logs_{0};
     /// The "journal records pending after the stop flush" ERROR line, see

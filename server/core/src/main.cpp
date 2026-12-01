@@ -353,8 +353,9 @@ int main(int argc, char* argv[]) {
         ->check(CLI::PositiveNumber)
         ->envname("YUZU_POSTGRES_POOL_SIZE");
     app.add_option("--hardware-ci-read-concurrency", cfg.hardware_ci_read_concurrency,
-                   "Max bulk device-CI reads (GET /api/v1/hardware-ci and the MCP "
-                   "list_hardware_ci_records tool) that may hold a PostgreSQL connection at once on "
+                   "Max bulk device-CI reads (GET /api/v1/hardware-ci, GET /api/v1/inventory/removals "
+                   "and the MCP list_hardware_ci_records and list_device_removals tools) that may "
+                   "hold a PostgreSQL connection at once on "
                    "this server (1-8). Default: min(2, max(1, pool/4)) for the effective "
                    "--postgres-pool-size, logged at boot. Capped at half the pool "
                    "(rounded down, minimum 1; a higher explicit value refuses boot). A read "
@@ -573,7 +574,7 @@ int main(int argc, char* argv[]) {
     app.add_option("--mfa-step-up-window-secs", cfg.mfa_step_up_window_secs,
                    "Seconds after a TOTP proof that high-risk endpoints accept the session as "
                    "stepped-up (default: 300). A value <= 0 disables the stale-proof "
-                   "requirement on the 39 ordinary step-up routes only: a stale or absent proof "
+                   "requirement on the 40 ordinary step-up routes only: a stale or absent proof "
                    "is neither refused nor recorded, SAML sessions pass, and the auth store is "
                    "not read; engine denials and unwired-store refusals still apply and are "
                    "recorded. Two route classes are NOT switched off by <= 0: approval "
@@ -1345,9 +1346,9 @@ int main(int argc, char* argv[]) {
     // disabled state at all (see approver_step_up_window in mfa_factor_state.hpp).
     if (cfg.mfa_step_up_window_secs <= 0) {
         spdlog::warn(
-            "--mfa-step-up-window-secs={} disables the stale-proof requirement on the 39 ordinary "
+            "--mfa-step-up-window-secs={} disables the stale-proof requirement on the 40 ordinary "
             "step-up routes only (REST, dashboard and Settings routes; the three JIT-elevation "
-            "routes keep their own 300 s window). On those 39 a stale or absent proof is neither "
+            "routes keep their own 300 s window). On those 40 a stale or absent proof is neither "
             "refused nor recorded (no SOC 2 CC6.6 `mfa.step_up.required` evidence row), they will "
             "NOT re-prompt for MFA proof, SAML sessions pass, and the auth "
             "store is not read. Engine-principal denials and unwired-auth-store refusals still "

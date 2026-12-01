@@ -188,8 +188,10 @@ struct Position {
 
 // ── One page ─────────────────────────────────────────────────────────────────
 
+/// Reads one keyset page. The error says only whether the page's SELECT was cancelled by its
+/// statement timeout (`CiReadError::kStatementTimeout`) or failed some other way (`kDegraded`).
 using Reader =
-    std::function<std::optional<std::vector<DeviceCiRecord>>(const DeviceCiKeysetQuery&)>;
+    std::function<std::expected<std::vector<DeviceCiRecord>, CiReadError>(const DeviceCiKeysetQuery&)>;
 
 struct Page {
     std::vector<DeviceCiRecord> rows;
@@ -221,7 +223,14 @@ struct Page {
 };
 
 /// Why a page could not be produced.
-///  - `kDegraded`: a store read returned nullopt (a 503 with a retry hint, never an empty page).
+///  - `kDegraded`: a store read failed for any cause but a statement timeout (a 503 with a retry
+///    hint, never an empty page).
+///  - `kStatementTimeout`: the page's SELECT was cancelled by its `statement_timeout`
+///    (`CiReadError::kStatementTimeout`, SQLSTATE 57014). A 503 with NO `retry_after_ms` and no
+///    `Retry-After`: repeating the same request reads the same way, so no wait is advised, and the
+///    remediation (`kStatementTimeoutRemediation`) says what to change instead. Audited as an
+///    `inventory.devices.ci` failure row with `state=statement timeout`. The watermark read's
+///    failure stays `kDegraded`.
 ///  - `kCursorMalformed`, `kCursorFilterMismatch`: the cursor was refused (a 400 / -32602).
 ///  - `kScopeTooWide`: TERMINAL (a 400 / -32602, no retry hint). The caller's scope exceeds
 ///    `kMaxPushdownScopeIds` ids and the request names no `agent_id`. Decided from the scope size
@@ -256,6 +265,7 @@ enum class ReadError {
     kOrderingUnverified,
     kBusy,
     kDeltaNeedsGlobalRead,
+    kStatementTimeout,
     kCount
 };
 
@@ -297,6 +307,14 @@ inline constexpr std::string_view kOrderingUnverifiedRemediation =
     "wait retry_after_ms and call once more, then restart the walk from the first page (do not "
     "resume the old cursor); if it persists, ask an administrator to check the database collation "
     "state (see PostgreSQL collation version in server-admin.md)";
+
+/// The A4 `remediation` hint for a `kStatementTimeout` failure, the same text on REST and MCP. It
+/// carries no retry-after language: the failure is deterministic for the request.
+inline constexpr std::string_view kStatementTimeoutRemediation =
+    "do not repeat the identical request (the same page is read the same way); if the request "
+    "carried changed_since, drop it and run ONE full walk (once per walk); if a full-walk page "
+    "also fails this way, stop and ask an administrator to check the device CI table indexes and "
+    "size";
 
 /// Which transport is answering: it picks the wording of the audit detail and the audit rows the
 /// transport writes (`REST` / `MCP` in the text), nothing else.
@@ -428,7 +446,9 @@ void apply_scope_disclosure(nlohmann::json& body, bool confined);
 [[nodiscard]] std::string audit_target_type(const Request& rq);
 [[nodiscard]] std::string audit_target_id(const Request& rq);
 
-/// `hardware CI records (<surface>): rows=<n>[ page=continuation] scope=<fleet|authority_scoped>[ byte_capped=1]`
+/// `hardware CI records (<surface>): rows=<n>[ page=continuation] scope=<fleet|authority_scoped>[ byte_capped=1][ delta=1]`
+/// (` delta=1` marks a page served for a request that carried `changed_since`, `0` included; a full
+/// page never carries it, and it is the last token, after ` byte_capped=1`)
 /// (the requested device, when there is one, is the row's target, not repeated here). `surface` is
 /// "REST" or "MCP". `confined` is whether the gate's VisibleSet was a present set. The detail
 /// never lists device ids and never carries a count of devices outside the caller's scope.

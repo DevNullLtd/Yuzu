@@ -121,7 +121,7 @@ bool is_rerecord(const AttestationHistoryRow& prev, const AttestationHistoryRow&
            cur.justification == prev.justification && cur.previous_decision == cur.decision;
 }
 
-// "" is a decision backfilled from before the history table: not recorded, never pending.
+// An empty value reads "not recorded", never pending.
 std::string previous_label(const std::string& p) {
     return p.empty() ? std::string("not recorded") : esc(p);
 }
@@ -272,7 +272,13 @@ std::string grant_row(const AccessReviewRow& r) {
                       "</b>";
     if (!r.owner_or_email.empty())
         out += "<span class=\"sub\">" + esc(r.owner_or_email) + "</span>";
-    out += "</td><td>";
+    // The Scope cell (#6969): "Fleet-wide", or "Group: <name>" with the id as the tooltip, or
+    // "Group: name unavailable (<id>)"; never an empty cell and never "not found".
+    const auto cell = scope_cell(r.scope_group_id, r.scope_group_name);
+    out += "</td><td";
+    if (!cell.title.empty())
+        out += " title=\"" + esc(cell.title) + "\"";
+    out += ">" + esc(cell.text) + "</td><td>";
     for (const auto& role : r.roles)
         out += "<span class=\"pill tag\">" + esc(role) + "</span> ";
     out += "</td><td class=\"r\">" + std::to_string(r.effective_permission_count) + "</td><td>";
@@ -377,21 +383,21 @@ std::string render_grants(const std::variant<GrantsView, access::Unavailable>& s
     if (g->rows.size() > kGrantRenderCap)
         out += "<div class=\"pb\"><div class=\"note warn\">Showing the first " +
                std::to_string(kGrantRenderCap) + " of " + std::to_string(g->rows.size()) +
-               " principals. Download CSV for the complete population.</div></div>";
+               " grant rows. Download CSV for the complete population.</div></div>";
     if (g->rows.empty()) {
-        out += "<div class=\"empty\"><b>No grants</b>The grant table was read and holds none.</div>";
+        out += "<div class=\"empty\"><b>No grants</b>The grant tables were read and hold none.</div>";
     } else {
-        out += "<div class=\"tw\"><table class=\"dense\"><thead><tr><th>Principal</th><th>Roles</th>"
-               "<th class=\"r\">Perms</th><th>Last activity</th><th>Classification</th>"
-               "<th>Lifecycle</th><th>Source</th></tr></thead><tbody>";
+        out += "<div class=\"tw\"><table class=\"dense\"><thead><tr><th>Principal</th><th>Scope</th>"
+               "<th>Roles</th><th class=\"r\">Perms</th><th>Last activity</th>"
+               "<th>Classification</th><th>Lifecycle</th><th>Source</th></tr></thead><tbody>";
         const std::size_t shown = std::min(g->rows.size(), kGrantRenderCap);
         for (std::size_t i = 0; i < shown; ++i)
             out += grant_row(g->rows[i]);
         out += "</tbody></table></div>";
     }
     return out + "<div class=\"pb\"><p class=\"hint\">RBAC enforcement when read: " +
-           esc(g->rbac_enforcement) + ". Direct role grants only; reading this list is recorded in "
-           "the audit log.</p></div>";
+           esc(g->rbac_enforcement) + ". Direct role grants only, fleet-wide and on management groups, one row per principal per "
+           "scope; reading this list is recorded in the audit log.</p></div>";
 }
 
 } // namespace yuzu::server::access_reviews

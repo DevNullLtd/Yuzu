@@ -39,6 +39,7 @@
 #include "guardian_api_local.hpp" // ADR-0031 WS-A4 (ninth family): wire the real GuardianApi seam
 #include "mcp_retry.hpp" // kGuardianCensusDeviceTimeoutMessage/Remedy: the 57014 response wording (#7217)
 #include "live_outcome.hpp" // the closed outcome vocabulary the pre-seeding walks
+#include "live_model.hpp" // kMaxLiveRows: the parser bound the cap-hit test crosses
 #include "rest_api_v1.hpp"
 #include "test_dex_perf_api_double.hpp"
 #include "test_events_table_lock.hpp"
@@ -5696,6 +5697,387 @@ TEST_CASE("REST dex/devices/{id}/live processes: parses proc|pid|name|sha256|pat
     CHECK(audited);
 }
 
+// The nine kinds added after uptime and processes: each dispatches its own pair, audits its own
+// per-kind verb and answers its own shape (generic columns/rows, or disk's filesystems), notes
+// always present.
+namespace {
+// The nine kinds C1 added to the REST surface: the dispatched pair, one well-formed data row and a
+// cell of it, and an answer that is a status line only (what the plugin writes when it read nothing)
+// with the per-kind rule for it: a 200 with count 0 and the line as a note, or a 502 device_error.
+struct LiveKindCase {
+    const char* kind;
+    const char* plugin;
+    const char* action;
+    const char* normal;
+    const char* cell_pointer; // JSON pointer into `data` of a cell of the first data row
+    const char* cell_value;
+    const char* status_only;
+    bool empty_is_normal;
+};
+const LiveKindCase kLiveKindCases[] = {
+    {"disk", "disk_space", "free", "disk|/|500107862016|123456789|75", "/filesystems/0/path", "/",
+     "warning|disk unreadable", false},
+    {"hw_disks", "hardware", "disks", "disk|0|Samsung SSD 980|931|nvme|nvme", "/rows/0/1",
+     "Samsung SSD 980", "disk|0|unknown|0|unknown|unknown", false},
+    {"hw_memory", "hardware", "memory", "dimm|DIMM0|16384|DDR4|3200|-|-|-", "/rows/0/0", "DIMM0",
+     "dimm|unknown|0|unknown|0|-|-|-", false},
+    {"hw_processors", "hardware", "processors", "cpu|0|Intel i7|8|16|3600|-|-", "/rows/0/1",
+     "Intel i7", "cpu|0|unknown|0|0|0|-|-", false},
+    {"hw_drivers", "hardware", "drivers", "driver|0|nvme|1.0|2024-01-01|MS|SCSIAdapter",
+     "/rows/0/1", "nvme", "driver|0|unknown", true},
+    {"battery", "power_health", "battery", "battery|1|charging|83|-1|312|91", "/rows/0/1",
+     "charging", "battery|0|unknown|-1|-1|-1|-1", true},
+    {"thermal", "power_health", "thermal", "thermal|ok|acpitz|41.0", "/rows/0/1", "acpitz",
+     "thermal|constrained|no_thermal_zones_exposed", true},
+    {"smart", "disk_actions", "smart", "smart|PhysicalDrive0|Samsung|nvme|ssd|ok|5|100|-",
+     "/rows/0/1", "Samsung",
+     "smart|-|-|unknown|unknown|unsupported|-|-|drive health is not implemented", true},
+    {"volumes", "disk_actions", "volumes", "volume|C:|C:/|PhysicalDrive0|NTFS|248158093312|-",
+     "/rows/0/0", "C:", "volume|-|-|-|-|-|not implemented", true},
+};
+
+// One answered read: the chunk rows (status 0) and the terminal row (status 1) for the command id
+// the harness stub mints (`<plugin>-live`). A fresh harness (and, because a test case re-runs per
+// DYNAMIC_SECTION, a fresh database) per call keeps one case from reading another's rows.
+void store_live_answer(RestGsHarness& h, const std::string& plugin, const std::vector<std::string>& chunks,
+                       int terminal_wire_status = 0) {
+    for (const auto& c : chunks) {
+        StoredResponse r;
+        r.instruction_id = plugin + "-live";
+        r.agent_id = "WS-1";
+        r.status = 0;
+        r.output = c;
+        h.resp_store->store(r);
+    }
+    StoredResponse t;
+    t.instruction_id = plugin + "-live";
+    t.agent_id = "WS-1";
+    t.status = 1;
+    t.plugin_result_status = terminal_wire_status;
+    h.resp_store->store(t);
+}
+} // namespace
+
+TEST_CASE("REST dex/devices/{id}/live: the nine hardware and disk kinds dispatch their own pair, audit "
+          "their own verb and answer their own shape",
+          "[pg][rest][dex][device][live][kinds]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    for (const auto& c : kLiveKindCases) {
+        DYNAMIC_SECTION(c.kind) {
+            PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+            RestGsHarness h(true, true, true, true, &pool);
+            store_live_answer(h, c.plugin, {c.normal});
+            auto res = h.sink.Post(std::string("/api/v1/dex/devices/WS-1/live?kind=") + c.kind, "");
+            REQUIRE(res);
+            CHECK(res->status == 200);
+            CHECK(h.last_live_plugin == c.plugin);
+            CHECK(h.last_live_action == c.action);
+            const auto j = nlohmann::json::parse(res->body);
+            const auto& d = j["data"];
+            CHECK(d["kind"] == c.kind);
+            CHECK(d["count"] == 1);
+            REQUIRE(d["notes"].is_array());
+            CHECK(d["notes"].empty()); // a data row is not a note
+            CHECK(d.at(nlohmann::json::json_pointer(c.cell_pointer)) == c.cell_value);
+            if (std::string_view(c.kind) == "disk") {
+                CHECK(d["filesystems"][0]["percent_used"] == 75);
+            } else {
+                CHECK(d["columns"].is_array());
+                CHECK(d["rows"].size() == 1);
+                CHECK(d["raw_rows"].empty());
+            }
+            bool audited = false;
+            for (const auto& a : h.audit_log)
+                if (a.action == std::string("device.live.") + c.kind && a.result == "requested" &&
+                    a.target_id == "WS-1")
+                    audited = true;
+            CHECK(audited);
+            CHECK(rest_live_count(h, c.kind, "ok") == 1.0);
+        }
+    }
+}
+
+TEST_CASE("REST dex/devices/{id}/live: an answer of a status line only is a 200 with the line as a note where "
+          "no data row is normal, and a 502 device_error elsewhere",
+          "[pg][rest][dex][device][live][kinds]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    for (const auto& c : kLiveKindCases) {
+        DYNAMIC_SECTION(c.kind << (c.empty_is_normal ? " 200 count 0" : " 502 device_error")) {
+            PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+            RestGsHarness h(true, true, true, true, &pool);
+            // The expected rule is the table's own flag, so a flipped flag fails here.
+            CHECK(yuzu::server::live::resolve_rest_kind(c.kind)->empty_is_normal == c.empty_is_normal);
+            store_live_answer(h, c.plugin, {std::string(c.status_only) + "\n"});
+            auto res = h.sink.Post(std::string("/api/v1/dex/devices/WS-1/live?kind=") + c.kind, "");
+            REQUIRE(res);
+            const auto j = nlohmann::json::parse(res->body);
+            if (c.empty_is_normal) {
+                CHECK(res->status == 200);
+                CHECK(j["data"]["count"] == 0);
+                CHECK(j["data"]["rows"].empty());
+                CHECK(j["data"]["notes"] == nlohmann::json::array({c.status_only}));
+                CHECK(rest_live_count(h, c.kind, "ok") == 1.0);
+            } else {
+                CHECK(res->status == 502);
+                CHECK(j["error"]["reason"] == "device_error");
+                CHECK(j.contains("data") == false);
+                CHECK(rest_live_count(h, c.kind, "device_error") == 1.0);
+                CHECK(rest_live_count(h, c.kind, "ok") == 0.0);
+            }
+        }
+    }
+}
+
+TEST_CASE("REST dex/devices/{id}/live: the driver list's own truncation marker is a note, and the list keeps "
+          "its rows",
+          "[pg][rest][dex][device][live][kinds]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    RestGsHarness h(true, true, true, true, &pool);
+    store_live_answer(h, "hardware",
+                      {"driver|0|nvme|1.0|2024-01-01|MS|SCSIAdapter\ndriver|1|__truncated__||||\n"});
+    auto res = h.sink.Post("/api/v1/dex/devices/WS-1/live?kind=hw_drivers", "");
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    const auto d = nlohmann::json::parse(res->body)["data"];
+    CHECK(d["count"] == 1);
+    CHECK(d["rows"][0][1] == "nvme");
+    CHECK(d["notes"] == nlohmann::json::array({"driver|1|__truncated__"}));
+    // The marker means the list is incomplete; the REST body does not carry a `truncated` field, so
+    // the note is how a caller learns it.
+    CHECK_FALSE(d.contains("truncated"));
+}
+
+TEST_CASE("REST dex/devices/{id}/live: a generic answer of CRLF lines and invalid bytes renders valid JSON with "
+          "no carriage return in any cell",
+          "[pg][rest][dex][device][live][kinds]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    RestGsHarness h(true, true, true, true, &pool);
+    store_live_answer(h, "hardware",
+                      {"disk|0|Bad\xff\xfe Name|10|ssd|nvme\r\ndisk|1|Second|20|hdd|sata\r\n"});
+    auto res = h.sink.Post("/api/v1/dex/devices/WS-1/live?kind=hw_disks", "");
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    nlohmann::json j;
+    REQUIRE_NOTHROW(j = nlohmann::json::parse(res->body));
+    const auto& d = j["data"];
+    CHECK(d["count"] == 2);
+    CHECK(d["rows"][1][1] == "Second");
+    CHECK(d["rows"][1][4] == "sata"); // the CRLF terminator is not part of the last cell
+    for (const auto& row : d["rows"])
+        for (const auto& cell : row)
+            CHECK(cell.get<std::string>().find('\r') == std::string::npos);
+}
+
+TEST_CASE("REST dex/devices/{id}/live: a generic answer spread over several stored rows is read whole and in order",
+          "[pg][rest][dex][device][live][kinds]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    RestGsHarness h(true, true, true, true, &pool);
+    store_live_answer(h, "hardware",
+                      {"disk|0|First|10|ssd|nvme\n", "disk|1|Second|20|ssd|sata\n",
+                       "disk|2|Third|30|hdd|sata"});
+    auto res = h.sink.Post("/api/v1/dex/devices/WS-1/live?kind=hw_disks", "");
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    const auto d = nlohmann::json::parse(res->body)["data"];
+    CHECK(d["count"] == 3);
+    CHECK(d["rows"][0][1] == "First");
+    CHECK(d["rows"][1][1] == "Second");
+    CHECK(d["rows"][2][1] == "Third");
+    CHECK(d["notes"].empty());
+}
+
+TEST_CASE("REST dex/devices/{id}/live: the 400 for an unknown kind lists exactly the served kinds",
+          "[pg][rest][dex][device][live][kinds]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    RestGsHarness h(true, true, true, true, &pool);
+    auto res = h.sink.Post("/api/v1/dex/devices/WS-1/live?kind=services", "");
+    REQUIRE(res);
+    CHECK(res->status == 400);
+    CHECK(nlohmann::json::parse(res->body)["error"]["message"].get<std::string>() ==
+          "unknown kind (expected " + yuzu::server::live::rest_kind_list("|") + ")");
+    CHECK(nlohmann::json::parse(res->body)["error"]["message"].get<std::string>() ==
+          "unknown kind (expected uptime|processes|disk|hw_disks|hw_memory|hw_processors|hw_drivers|"
+          "battery|thermal|smart|volumes)");
+    CHECK(h.last_live_plugin.empty());
+}
+
+TEST_CASE("REST dex/devices/{id}/live: a status line is a note, an empty-is-normal kind answers 200 count 0, "
+          "any other kind with no data row is 502 device_error",
+          "[pg][rest][dex][device][live][kinds]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    RestGsHarness h(true, true, true, true, &pool);
+    StoredResponse r;
+    r.instruction_id = "power_health-live";
+    r.agent_id = "WS-1";
+    r.status = 1;
+    r.output = "thermal|unavailable|pdh_open_failed";
+    h.resp_store->store(r);
+    auto ok = h.sink.Post("/api/v1/dex/devices/WS-1/live?kind=thermal", "");
+    REQUIRE(ok);
+    CHECK(ok->status == 200);
+    const auto j = nlohmann::json::parse(ok->body);
+    CHECK(j["data"]["count"] == 0);
+    CHECK(j["data"]["rows"].empty());
+    CHECK(j["data"]["notes"] == nlohmann::json::array({"thermal|unavailable|pdh_open_failed"}));
+
+    StoredResponse h2;
+    h2.instruction_id = "hardware-live";
+    h2.agent_id = "WS-1";
+    h2.status = 1;
+    h2.output = "cpu|0|unknown|0|0|0|-|-";
+    h.resp_store->store(h2);
+    auto bad = h.sink.Post("/api/v1/dex/devices/WS-1/live?kind=hw_processors", "");
+    REQUIRE(bad);
+    CHECK(bad->status == 502);
+    CHECK(nlohmann::json::parse(bad->body)["error"]["reason"] == "device_error");
+    CHECK(rest_live_count(h, "hw_processors", "device_error") == 1.0);
+}
+
+TEST_CASE("REST dex/devices/{id}/live: every answer carries the plugin's typed result_status, the worst over the rows read",
+          "[pg][rest][dex][device][live][kinds][status]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    struct Case {
+        const char* kind;
+        const char* plugin;
+        const char* output;
+        int wire;
+        const char* expected;
+    };
+    // The wire values are agent.proto PluginResultStatus: 1 ok, 2 unavailable, 3 permission_denied,
+    // 4 constrained.
+    const Case cases[] = {
+        {"uptime", "os_info", "uptime_seconds|5", 1, "ok"},
+        {"processes", "processes", "proc|1|init", 4, "constrained"},
+        {"disk", "disk_space", "disk|/|10|5|50", 0, "undeclared"},
+        {"battery", "power_health", "battery|0|unknown|-1|-1|-1|-1", 2, "unavailable"},
+        {"thermal", "power_health", "thermal|unavailable|pdh_open_failed", 3, "permission_denied"},
+        {"hw_drivers", "hardware", "driver|0|unknown||||", 2, "unavailable"},
+        {"smart", "disk_actions", "smart|-|-|unknown|unknown|unsupported|-|-|x", 4, "constrained"},
+        {"volumes", "disk_actions", "volume|C:|C:/|PhysicalDrive0|NTFS|1|-", 1, "ok"},
+        {"hw_disks", "hardware", "disk|0|Samsung SSD 980|931|nvme|nvme", 0, "undeclared"},
+    };
+    for (const auto& c : cases) {
+        // A fresh harness and database per case: the dispatch stub mints `<plugin>-live`, so cases
+        // that share a plugin would otherwise read each other's rows.
+        DYNAMIC_SECTION(c.kind << " " << c.expected) {
+            PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+            RestGsHarness h(true, true, true, true, &pool);
+            StoredResponse chunk;
+            chunk.instruction_id = std::string(c.plugin) + "-live";
+            chunk.agent_id = "WS-1";
+            chunk.status = 0; // an untyped chunk row, then the typed terminal row
+            chunk.output = c.output;
+            h.resp_store->store(chunk);
+            StoredResponse term;
+            term.instruction_id = chunk.instruction_id;
+            term.agent_id = "WS-1";
+            term.status = 1;
+            term.plugin_result_status = c.wire;
+            h.resp_store->store(term);
+            auto res = h.sink.Post(std::string("/api/v1/dex/devices/WS-1/live?kind=") + c.kind, "");
+            REQUIRE(res);
+            CHECK(res->status == 200);
+            const auto d = nlohmann::json::parse(res->body)["data"];
+            CHECK(d["kind"] == c.kind);
+            CHECK(d["result_status"] == c.expected);
+            // Position: second key of the body, straight after `kind`.
+            CHECK(res->body.find(std::string(R"("data":{"kind":")") + c.kind + R"(","result_status":")") !=
+                  std::string::npos);
+            CHECK(rest_live_count(h, c.kind, "ok") == 1.0);
+        }
+    }
+}
+
+TEST_CASE("REST dex/devices/{id}/live: a kind where no data row is normal still answers 502 device_error "
+          "when the device wrote no line at all",
+          "[pg][rest][dex][device][live][kinds][status]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    struct Case {
+        const char* kind;
+        const char* plugin;
+    };
+    const Case cases[] = {{"hw_drivers", "hardware"}, {"battery", "power_health"},
+                          {"thermal", "power_health"}, {"smart", "disk_actions"},
+                          {"volumes", "disk_actions"}};
+    for (const auto& c : cases) {
+        DYNAMIC_SECTION(c.kind) {
+            PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+            RestGsHarness h(true, true, true, true, &pool);
+            StoredResponse term;
+            term.instruction_id = std::string(c.plugin) + "-live";
+            term.agent_id = "WS-1";
+            term.status = 1; // a terminal success with no output rows
+            term.plugin_result_status = 1;
+            h.resp_store->store(term);
+            auto res = h.sink.Post(std::string("/api/v1/dex/devices/WS-1/live?kind=") + c.kind, "");
+            REQUIRE(res);
+            CHECK(res->status == 502);
+            const auto j = nlohmann::json::parse(res->body);
+            CHECK(j["error"]["reason"] == "device_error");
+            CHECK(j["error"]["message"].get<std::string>() == "the device returned no usable live data");
+            CHECK(j.contains("data") == false);
+            CHECK(rest_live_count(h, c.kind, "device_error") == 1.0);
+            CHECK(rest_live_count(h, c.kind, "ok") == 0.0);
+        }
+    }
+}
+
+TEST_CASE("REST dex/devices/{id}/live: a generic answer past the parser bound is refused 502 output_too_large, never a 200 cut short",
+          "[pg][rest][dex][device][live][kinds]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    RestGsHarness h(true, true, true, true, &pool);
+    StoredResponse r;
+    r.instruction_id = "power_health-live";
+    r.agent_id = "WS-1";
+    r.status = 1;
+    for (std::size_t i = 0; i < yuzu::server::live::kMaxLiveRows + 1; ++i)
+        r.output += "battery|1|ok|1|-1|-1|-1\n";
+    h.resp_store->store(r);
+    auto res = h.sink.Post("/api/v1/dex/devices/WS-1/live?kind=battery", "");
+    REQUIRE(res);
+    CHECK(res->status == 502);
+    CHECK(nlohmann::json::parse(res->body)["error"]["reason"] == "output_too_large");
+}
+
+TEST_CASE("REST dex/devices/{id}/live: a flood of non-data lines past the parser bound is 502 output_too_large, for the bespoke kinds and a generic kind",
+          "[pg][rest][dex][device][live][kinds]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    const struct {
+        const char* kind;
+        const char* instruction;
+        const char* valid; // one valid data row
+        const char* body_key; // a key the 200 body would carry
+    } cases[] = {{"processes", "processes-live", "proc|1|p\n", "\"processes\""},
+                 {"uptime", "os_info-live", "uptime_display|1d\n", "\"uptime_display\""},
+                 {"disk", "disk_space-live", "disk|/|10|5|50\n", "\"filesystems\""},
+                 {"battery", "power_health-live", "battery|1|ok|50|-1|-1|-1\n", "\"columns\""}};
+    for (const auto& c : cases) {
+        DYNAMIC_SECTION(c.kind) {
+            RestGsHarness h(true, true, true, true, &pool);
+            StoredResponse r;
+            r.instruction_id = c.instruction;
+            r.agent_id = "WS-1";
+            r.status = 1;
+            for (std::size_t i = 0; i < yuzu::server::live::kMaxLiveRows + 3; ++i)
+                r.output += "z\n";
+            r.output += c.valid;
+            h.resp_store->store(r);
+            auto res = h.sink.Post(std::string("/api/v1/dex/devices/WS-1/live?kind=") + c.kind, "");
+            REQUIRE(res);
+            CHECK(res->status == 502);
+            CHECK(nlohmann::json::parse(res->body)["error"]["reason"] == "output_too_large");
+            CHECK(res->body.find(c.body_key) == std::string::npos);
+        }
+    }
+}
+
 TEST_CASE("REST dex/devices/{id}/live: offline device (sent=0) → 503, audited requested",
           "[pg][rest][dex][device][live]") {
     YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
@@ -5749,7 +6131,7 @@ TEST_CASE("REST dex/devices/{id}/live: an unsafe device id is counted bad_device
     auto res2 = h.sink.Post("/api/v1/dex/devices/dev\nA/live?kind=bogus", "");
     REQUIRE(res2);
     CHECK(res2->status == 400);
-    CHECK(rest_live_count(h, "unknown", "bad_device_id") == 1.0); // an unserved kind is `unknown`
+    CHECK(rest_live_count(h, "unknown", "bad_device_id") == 1.0); // a text that is none of the 22 kind names is `unknown`
     // The over-long arm (257 bytes) is counted the same way, and the scoped gate was never asked.
     auto res3 = h.sink.Post("/api/v1/dex/devices/" + std::string(257, 'a') + "/live?kind=processes", "");
     REQUIRE(res3);
@@ -5760,25 +6142,32 @@ TEST_CASE("REST dex/devices/{id}/live: an unsafe device id is counted bad_device
 }
 
 // QE-1: a dashboard-only kind (a REAL row of the live kind table that the REST view does not
-// admit) must be refused exactly like an unknown token: 400, no dispatch, metric label
-// `unknown`. This is what fails if the route's resolver is ever swapped from resolve_rest_kind
+// admit) must be refused exactly like an unknown token: 400, no dispatch, counted `bad_kind`
+// under its own kind label. This is what fails if the route's resolver is ever swapped from resolve_rest_kind
 // to resolve_dashboard_kind. The route is POST only (it dispatches a command).
-TEST_CASE("REST dex/devices/{id}/live: dashboard-only kind → 400, no dispatch, label unknown",
+TEST_CASE("REST dex/devices/{id}/live: dashboard-only kind → 400, no dispatch, counted under its own kind label",
           "[pg][rest][dex][device][live]") {
     YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     RestGsHarness h(true, true, true, true, &pool);
-    const std::vector<std::string> dashboard_only = {"process_tree", "services", "hw_disks"};
+    const std::vector<std::string> dashboard_only = {"process_tree", "services", "adapters", "wifi"};
     for (const auto& kind : dashboard_only) {
         CAPTURE(kind);
         auto res = h.sink.Post("/api/v1/dex/devices/WS-1/live?kind=" + kind, "");
         REQUIRE(res);
         CHECK(res->status == 400);
         CHECK(h.last_live_plugin.empty()); // never dispatched
-        // Not counted under its own name: the label set is {uptime, processes, unknown}.
-        CHECK(rest_live_count(h, kind, "bad_kind") == 0.0);
+        // Counted under its own name (one of the 22 kind labels), never under the raw text.
+        CHECK(rest_live_count(h, kind, "bad_kind") == 1.0);
     }
-    CHECK(rest_live_count(h, "unknown", "bad_kind") == static_cast<double>(dashboard_only.size()));
+    CHECK(rest_live_count(h, "unknown", "bad_kind") == 0.0);
+    // A text that is none of the 22 names is `unknown`.
+    {
+        auto res = h.sink.Post("/api/v1/dex/devices/WS-1/live?kind=bogus", "");
+        REQUIRE(res);
+        CHECK(res->status == 400);
+        CHECK(rest_live_count(h, "unknown", "bad_kind") == 1.0);
+    }
     // Nothing was audited for a refused kind (no audit row without a dispatchable kind).
     for (const auto& a : h.audit_log)
         CHECK(a.action.rfind("device.live.", 0) != 0);
@@ -5976,7 +6365,7 @@ TEST_CASE("REST dex/devices/{id}/live: emits the {surface, kind, outcome} counte
     CHECK(h.live_budget.active() == 0);
 }
 
-// SRE-1: the counter's closed label set (2 surfaces x 3 kinds x every outcome) is pre-seeded at 0
+// SRE-1: the counter's closed label set (2 surfaces x 23 kind labels x every outcome) is pre-seeded at 0
 // when the routes register, and the gauge exists at 0, so an `increase()` or `absent()` rule sees
 // the series before the first read. Nothing has been requested here.
 TEST_CASE("REST dex/devices/{id}/live: every {surface, kind, outcome} series and the in-flight gauge "
@@ -5991,7 +6380,7 @@ TEST_CASE("REST dex/devices/{id}/live: every {surface, kind, outcome} series and
     constexpr std::size_t kExpected = yuzu::server::live::kAllLiveSurfaces.size() *
                                       yuzu::server::live::kAllKindLabels.size() *
                                       yuzu::server::live::kAllLiveOutcomes.size();
-    static_assert(kExpected == 2 * 3 * 34, "the closed set the docs state");
+    static_assert(kExpected == 2 * 23 * 34, "the closed set the docs state");
     CHECK(series == kExpected);
     // Every outcome token, both surfaces, every kind label, each at exactly 0.
     for (const auto surface : yuzu::server::live::kAllLiveSurfaces)
@@ -7359,6 +7748,10 @@ TEST_CASE("REST dex/devices/{id}/live: a zero-reach cause is named in the answer
          [](auto& o) { o.route_unreadable = true; }, 503, "route_unreadable", true},
         {"os_gate_unreadable is a retryable 503",
          [](auto& o) { o.os_gate_unreadable = true; }, 503, "os_gate_unreadable", true},
+        {"no_targets is a permanent 422 (#2673)",
+         [](auto& o) { o.intended_count = 0; }, 422, "no_targets", false},
+        {"target_resolution_failed is a retryable 503 (#2673)",
+         [](auto& o) { o.resolution_failed = true; }, 503, "target_resolution_failed", true},
         {"nothing reached and no cause: the device is offline, a retryable 503",
          [](auto&) {}, 503, "no_agents_reached", true},
     };
@@ -7375,8 +7768,10 @@ TEST_CASE("REST dex/devices/{id}/live: a zero-reach cause is named in the answer
             CHECK(j["error"]["reason"].get<std::string>() == c.token);
             if (c.retryable)
                 CHECK(j["error"]["retry_after_ms"].get<int>() == 5000);
-            else
+            else {
+                CHECK(j["error"].contains("retry_after_ms")); // present, null when permanent (A5)
                 CHECK(j["error"]["retry_after_ms"].is_null());
+            }
             CHECK(h.live_dispatches == 1);
             REQUIRE(h.audit_log.size() == 2);
             CHECK(h.audit_log[0].result == "requested");
@@ -7601,6 +7996,23 @@ TEST_CASE("REST dex/devices/{id}/live: a timeout and a device error are counted 
     CHECK(nlohmann::json::parse(proc_timed_out->body)["error"]["retry_after_ms"].get<int>() ==
           yuzu::server::mcp::kLiveReadProcessesTimeoutRetryMs);
     CHECK(rest_live_count(h, "processes", "timeout") == 1.0);
+
+    // The eight hardware and disk kinds are priced as slow kinds too (owner decision 2026-11-28,
+    // a conservative price, not a measured budget); disk stays quick.
+    for (const char* slow_kind : {"hw_disks", "hw_memory", "hw_processors", "hw_drivers", "battery",
+                                  "thermal", "smart", "volumes"}) {
+        CAPTURE(slow_kind);
+        auto slow_timed_out =
+            h.sink.Post(std::string("/api/v1/dex/devices/WS-1/live?kind=") + slow_kind, "");
+        REQUIRE(slow_timed_out);
+        CHECK(slow_timed_out->status == 504);
+        CHECK(nlohmann::json::parse(slow_timed_out->body)["error"]["retry_after_ms"].get<int>() ==
+              yuzu::server::mcp::kLiveReadProcessesTimeoutRetryMs);
+    }
+    auto disk_timed_out = h.sink.Post("/api/v1/dex/devices/WS-1/live?kind=disk", "");
+    REQUIRE(disk_timed_out);
+    CHECK(disk_timed_out->status == 504);
+    CHECK(nlohmann::json::parse(disk_timed_out->body)["error"]["retry_after_ms"].get<int>() == 3000);
 
     StoredResponse r;
     r.instruction_id = "processes-live";

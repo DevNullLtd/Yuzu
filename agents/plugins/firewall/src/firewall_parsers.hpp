@@ -1822,7 +1822,7 @@ iptables_direct_answer(const std::vector<IptablesTableRead>& reads, NftSource nf
 
 // ── Linux: the root snapshot broker (docs/adr/3007-os-activated-read-helpers.md) ─────────────
 //
-// The packaged agent (NoNewPrivileges, one capability) can read neither the nft ruleset nor
+// The packaged agent (NoNewPrivileges, no CAP_NET_ADMIN) can read neither the nft ruleset nor
 // iptables, and sudo cannot elevate under it. A root-owned systemd socket unit
 // (yuzu-fw-snapshot.socket) runs one fixed read-only script per connection
 // (yuzu-fw-snapshot.sh, the same text as the root helper's `snapshot` word) and writes it to the

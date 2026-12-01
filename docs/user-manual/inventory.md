@@ -1062,8 +1062,8 @@ migration lock and then refuses to start. Avoid long-running
 starting that one: a replica still running the old version queues its
 `installed_software` reads and writes behind the lock, holding a pooled
 connection for up to 10 s each before erroring, and a custom `options` in the
-database connection string turns off the pool's timeouts, so they then wait for
-the whole migration. If you are unsure of the row count, stop every replica
+database connection string that names its own `lock_timeout`, such as 0, replaces the pool's,
+so they then wait for the whole migration, up to the 30 second statement timeout. If you are unsure of the row count, stop every replica
 first.
 
 The migration is one transaction and logs nothing until `migrated to v7`; watch
@@ -2388,6 +2388,64 @@ sync, defeating the hash-skip protocol.
   at a time and off-peak; do not fan pages out in parallel. Every page leases one connection from
   the server's shared PostgreSQL pool (`--postgres-pool-size`), which also serves RBAC checks and
   audit writes. Rows are ordered by the byte value of `agent_id`, not by the database's collation, and every `agent_id` comparison it makes (the single-device `?agent_id=` read included) is byte-ordered, so a change to the operating system's collation rules cannot make this READ skip or miss a device; an index on that byte order makes an index scan available for each page (the planner decides, and the representative plans measured use it). Writes, decommission and the per-device reads (`GET /api/v1/hardware/{id}`, `get_hardware_ci`) still go through the primary key, which follows the database collation. If the collation changes and the indexes are not rebuilt, an emulation (20,000 devices, one run; an upper bound, not a prediction for a real upgrade) showed about 6 in 10 existing devices not found by those per-device reads, every report inserting a new row instead of updating the record (about 38,000 rows after four rounds), some reports refused, duplicate and divergent records for one device served by this walk (and for some devices not the newest copy), and a decommission reporting success while removing only about 4 records in 10, so decommissioned devices stayed stored and kept being served. Once a replica has detected the mismatch, it pauses device-CI writes (ingest is answered `need_full` and not stored, decommission removal is not attempted) and refuses this read with a retryable `503` (`retry_after_ms` 60000); the per-device reads then answer in their degraded state. After such a refusal restart the walk from the first page rather than resuming the old cursor, and compare with your copy. A gate that is Unproven because the check cannot conclude (the database records a collation version while the host reports none, the catalog read is refused, or the versions are equal while an invalid index exists in the schema `device_inventory_store`, a `REINDEX ... CONCURRENTLY` still running included) does not clear on its own and has no override flag: the read stays refused, while writes are not paused. The invalid-index case clears when the index is dropped or rebuilt. The pause does not repair rows duplicated before it began, detection can take up to an hour, and every other keyset read still follows the database collation and is not gated: see "PostgreSQL collation version" in [Server administration](server-admin.md#postgresql-collation-version). A complete walk is not a snapshot: confirm a device with `?agent_id=<id>` (byte-exact; refused too while the collation gate is not Trusted, so retire nothing while you cannot confirm) before acting on its absence, and treat an empty confirm page as "not found" (no stored record, or outside the credential's scope), not as "deleted". `GET /api/v1/devices/{id}` is no substitute: it answers only for a device with a live session, so a long-offline device is `404` although its record exists. Retire a configuration item only through your own decommission process, never from absence in a walk or a `404` there. **Delta pulls.** `changed_since` (epoch seconds) returns only the rows whose `changed_at` is at or after it, and each row carries `changed_at`. The first response of a walk (the one with no `cursor` and no `agent_id`) carries `next_changed_since`, the database clock minus 300 seconds; cursor pages and `?agent_id=` reads omit it. Keep only that first value for the next pull, never one derived from `max(changed_at)`, a later page or your own clock, and restart a failed walk from the first page rather than resuming a saved cursor. Delivery is at-least-once (upsert by `agent_id`), a delta carries no removal signal, and `last_seen` goes stale on an unchanged device under a delta, so run a periodic full walk as the backstop. A delta needs a credential with a fleet-wide `Inventory:Read` grant: a scope-confined caller is refused. Do not send `changed_since` on a `?agent_id=` confirm read: an empty page there means nothing changed, not that the device is not found. See [REST API](rest-api.md#get-apiv1hardware-ci) "Delta sync".
+- **Delta pulls and the removals feed.** A scheduled pull into an external CMDB reads only what
+  changed: `GET /api/v1/hardware-ci?changed_since=<value>` returns the records whose content
+  changed at or after the value (each row carries `changed_at`), and the first response of a walk
+  carries `next_changed_since` to keep for the next run. A delta never says that a device is gone.
+  That signal is the device removals feed, `GET /api/v1/inventory/removals?removed_since=<value>`
+  (MCP: `list_device_removals`): one tombstone per decommissioned device, holding the `agent_id` and
+  `removed_at` only (no serial, MAC address or system UUID), kept for 90 days, with `complete_since`
+  naming how far back it is complete, `epoch` (every page: the database's identity token) and `next_removed_since` (first response of a walk only);
+  keep the last two together, as a pair, for the next run, and send the epoch back as `epoch` on every pull. One feed covers the hardware CI AND the installed software, because a
+  decommission removes both. The consumer recipe: for each `agent_id`, erase the hardware CI and the
+  installed software the CMDB holds for the device, unless the device registered again after
+  `removed_at` (the hardware record's `changed_at`, or the software's `last_seen`, is at or after it:
+  the test is `>=`, so a same-second re-registration keeps the row); a
+  tombstone does not block re-ingest, so a decommission of a device whose agent is still running is
+  undone by that agent's next report. A tombstone means the device store deleted its rows, not that
+  all ten cascade stores did: apply the re-registration test to EVERY row of any later walk for a
+  tombstoned `agent_id`, because a partial cascade can leave software rows that a walk made before
+  the operator retries the decommission returns again. `removed_at` is the database clock and the
+  software `last_seen` is the server receipt time on a replica, so a gap under 300 seconds is "keep
+  it and verify on the next full walk". Delivery is at-least-once (a repeat tombstone is harmless, the
+  erase must be idempotent), and the periodic full walk of the hardware CI and of the installed
+  software is the backstop: the 300 second margin on both watermarks is an estimate, and the feed
+  says nothing about a device that stopped reporting without being decommissioned. A pull whose
+  `removed_since` is older than `complete_since` receives the terminal `400`; `complete_since` is never
+  later than about 90 days back (except on a store younger than about 90 days, where it is the
+  seed, the creation time minus 300 s, and after a repair, where it is the database clock of the repair
+  until the 90 day cutoff overtakes it, about 90 days), so a consumer that pulls within 90 days is not refused, except that a repair of the claim refuses every consumer whose kept watermark predates it (a longer gap
+  may be served or refused: always act on the refusal). To start
+  (and to recover from that refusal), in this order: call the feed with `removed_since` set to the
+  current time of an NTP-synchronised host (a consumer clock more than 60 s ahead of the server is
+  refused as a future value), without `epoch`, and keep the `next_removed_since` and the `epoch` of that first page (right after a repair of the
+  completeness claim that first page can be a retryable error for up to 300 seconds: wait the `Retry-After` hint and send the same request again); then run the full walks of the
+  hardware CI and of the installed software and reconcile; then continue pulling from the kept values.
+  The watermark comes first so that a removal landing during the walks is still delivered. A database
+  restore or failover changes the epoch: a pull that sends `epoch` (or carries a cursor issued under the
+  old one) is then refused with a terminal `400` (`database epoch changed (restore or failover): request a first page with removed_since set to the current time and no epoch parameter, keep its next_removed_since and epoch, then run the full walks of GET /api/v1/hardware-ci and of the installed-software inventory, reconcile, and continue from the kept values`), and the
+  consumer discards its kept pair and saved cursor and repeats the start sequence, sending the first page
+  without the stale `epoch` (a first page that carries it is refused again). The epoch detects a point-in-time or base-backup restore promoted onto a new
+  timeline, a dump restored into a new cluster or as a new table, a failover (also when nothing was lost,
+  which costs each consumer one re-baseline) and the promotion of a logical replica. It does not detect on its own a
+  reverted file-system or virtual-machine snapshot of a stopped primary, a base backup restored without a
+  recovery signal file, a data-only restore into the same table, two promotions that land on the same
+  timeline number from the same base backup, or `TRUNCATE ... RESTART IDENTITY` on the removal table: the
+  an administrator closes those by calling the epoch bump after the restore (`POST
+  /api/v1/inventory/removals/epoch-bump`, MCP `bump_device_removals_epoch`: it stores a fresh random nonce,
+  which becomes part of the epoch, so every consumer that sends `epoch` is refused on its next pull; see
+  [Device removals feed: operator epoch bump after a
+  restore](server-admin.md#device-removals-feed-operator-epoch-bump-after-a-restore)). The bump is manual and
+  helps only if it is called; if it was not, the administrator must tell every consumer to repeat the start
+  sequence (the periodic full walk is the only other cover). A consumer that sends no `epoch` is not protected
+  against a restore at all (its cursors still are). Yuzu gives no per-consumer acknowledgement; a consumer past the 90
+  day horizon keeps its copy until its own full walk, and erasing the CMDB copy is the consumer's duty
+  as controller. A tombstone holds the `agent_id`, which is operator-set and can embed a hostname, so
+  it is personal data on the same footing as the device identity and leaves the table only through the
+  90 day prune. Both routes need a fleet-wide
+  `Inventory:Read` credential and share the per-replica bulk-read slots (see [Server
+  administration](server-admin.md#bulk-device-ci-read-concurrency)). Details and the client loop:
+  [REST API](rest-api.md#get-apiv1inventoryremovals).
 - **What the agent sends.** An agent that carries this change always sends the versioned
   record; there is no flag to fall back to the earlier format, and `--inventory-disable`
   still stops the collection. Each section reports one of four levels:
@@ -2412,7 +2470,7 @@ sync, defeating the hash-skip protocol.
   independently: one section being unavailable never stops the others, or the base device
   fields, from being reported.
 
-On Windows the `chassis`, `baseboard`, `swap` and `machine_id` sections now report data (and the `cpu` and `dimm` rows carry the socket, stepping and DIMM identity columns); Linux and macOS still report `<os>:planned` for the four. A Windows section that could not be read reports `constrained`, `permission_denied` or `unavailable` with a reason token such as `smbios:win32_5`, `windows:machine_guid:absent` or `wmi:<class>:<cause>` (where `<class>` is `processors`, `memory`, `pagefile_usage` or `pagefile_setting`); the full token list is in the Result status table of the hardware plugin README (`agents/plugins/hardware/README.md`). On Windows the `cpu` and `dimm` sections also carry a non-`ok` status (with the reason token) when their WMI query fails, instead of reading as an empty `ok` section. Those values are stored in the device record and returned by `GET /api/v1/hardware/{id}` (the chassis, baseboard and machine-id values in `ci`, and every section's status, reason, source and rows in `ci.sections`; a `constrained` section reads as incomplete, and an `unavailable` or `permission_denied` one shows its reason and no rows). The MCP `get_hardware_ci` tool returns the same body and its output schema declares the new keys. They are not yet shown on the Hardware pages. The Hardware list search (`q`) also matches the chassis asset tag, chassis serial and board serial.
+On Windows the `chassis`, `baseboard`, `swap` and `machine_id` sections now report data (and the `cpu` and `dimm` rows carry the socket, stepping and DIMM identity columns); Linux and macOS still report `<os>:planned` for the four. A Windows section that could not be read reports `constrained`, `permission_denied` or `unavailable` with a reason token such as `smbios:win32_5`, `windows:machine_guid:absent` or `wmi:<class>:<cause>` (where `<class>` is `processors`, `memory`, `disks`, `pagefile_usage` or `pagefile_setting`); the full token list is in the Result status table of the hardware plugin README (`agents/plugins/hardware/README.md`). On Windows the `cpu`, `dimm` and `disk` sections also carry a non-`ok` status (with the reason token) when their WMI query fails, instead of reading as an empty `ok` section. The Windows `disk` section reads `constrained` (reason `windows:disks:call_in_progress`, `windows:disks:abandoned_call_pending`, `windows:disks:deadline_exceeded` or `windows:disks:probe_unverified`) when the read of the drives' bus and media does not complete or cannot be re-checked: its rows keep index, model and size, the interface reads `unknown`, the media type reads `unknown` or `Removable`, and the disk summary shows that until a later read completes (a drive that answers late keeps this until its call returns, and one that never answers keeps it until the agent restarts). All section values are stored in the device record and returned by `GET /api/v1/hardware/{id}` (the chassis, baseboard and machine-id values in `ci`, and every section's status, reason, source and rows in `ci.sections`; a `constrained` section reads as incomplete, and an `unavailable` or `permission_denied` one shows its reason and no rows). The MCP `get_hardware_ci` tool returns the same body and its output schema declares the new keys. They are not yet shown on the Hardware pages. The Hardware list search (`q`) also matches the chassis asset tag, chassis serial and board serial.
 
 The operator-facing read surface — the **Hardware** list's CI columns and the CI
 record's **Overview** lens — is live; see the **`/hardware`** bullet above for its

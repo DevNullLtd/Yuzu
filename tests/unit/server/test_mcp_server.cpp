@@ -74,6 +74,7 @@
 #include "rbac_store.hpp"
 #include "response_store.hpp"
 #include "live_model.hpp" // resolve_rest_kind: the get_device_live kind pin
+#include "live_result_json.hpp" // kLiveMaxNotes / kLiveNoteMaxBytes: the schema bounds the tool pins
 #include "result_set_members.hpp" // kSourceNotSupportedMessage (Forensics-tier source refusal)
 #include "rest_api_v1.hpp"      // M.9 PR-2b: cross-transport cursor walk (REST + MCP)
 #include "software_collection_settings_routes.hpp" // SAM-35: REST parity for the settings tools
@@ -2704,6 +2705,9 @@ TEST_CASE("MCP 2g PR2: every tool advertises all four spec hints, coherent with 
         // Converges every agent behind the new generation to the current rule set,
         // replacing what that agent holds.
         {"raise_guardian_policy_generation", true},
+        // Refuses every removals consumer holding the old epoch; each call yields a further new
+        // epoch, so it is not idempotent.
+        {"bump_device_removals_epoch", true},
         {"open_access_review", false}, // additive
         {"record_attestation", true},      {"close_access_review", true}, // was false-safe
     };
@@ -2805,7 +2809,7 @@ TEST_CASE("MCP 4752: record_attestation keeps destructiveHint and states the app
     CHECK(hist["items"]["properties"]["justification_truncated"]["type"] == "boolean");
     CHECK(hist["items"]["properties"]["seq"]["type"] == "integer");
     CHECK(hist["items"]["properties"]["previous_decision"]["enum"] ==
-          nlohmann::json::array({"", "pending", "attested", "flagged_revoke"}));
+          nlohmann::json::array({"pending", "attested", "flagged_revoke"}));
     const auto required = items["required"];
     CHECK(std::find(required.begin(), required.end(), "decision_seq") != required.end());
     CHECK(std::find(required.begin(), required.end(), "history") != required.end());
@@ -13629,7 +13633,8 @@ struct LiveMcpFixture {
     }
 
     void put_row(const std::string& command_id, const std::string& agent, int status,
-                 const std::string& output, const std::string& error_detail = {}, int64_t ts_s = 0) {
+                 const std::string& output, const std::string& error_detail = {}, int64_t ts_s = 0,
+                 int plugin_result_status = 0) {
         yuzu::server::StoredResponse r;
         r.instruction_id = command_id;
         r.agent_id = agent;
@@ -13637,6 +13642,7 @@ struct LiveMcpFixture {
         r.output = output;
         r.error_detail = error_detail;
         r.timestamp = ts_s;
+        r.plugin_result_status = plugin_result_status; // agent.proto PluginResultStatus
         store.store(r);
     }
 
@@ -13746,6 +13752,355 @@ TEST_CASE("MCP get_device_live processes: dispatches processes/list_hashed, pars
     CHECK(live_domain_rows(f.ts)[0] == "device.live.processes|requested");
     CHECK(f.ts.audit_log.back() == "mcp.get_device_live|success");
     CHECK(mcp_live_count(f.metrics, "processes", "ok") == 1.0);
+}
+
+// The nine kinds added after uptime and processes: each dispatches its own (plugin, action) as the
+// caller, audits its own per-kind verb, and answers the generic or disk shape with notes.
+namespace {
+// The nine kinds C1 added to the MCP tool: the dispatched pair, one well-formed data row and a cell
+// of it, and an answer that is a status line only with the per-kind rule for it (a count 0 answer
+// carrying the line as a note, or a device_error). The same table is in test_rest_guaranteed_state.cpp.
+struct McpLiveKindCase {
+    const char* kind;
+    const char* plugin;
+    const char* action;
+    const char* normal;
+    const char* cell_pointer;
+    const char* cell_value;
+    const char* status_only;
+    bool empty_is_normal;
+};
+const McpLiveKindCase kMcpLiveKindCases[] = {
+    {"disk", "disk_space", "free", "disk|/|500107862016|123456789|75", "/filesystems/0/path", "/",
+     "warning|disk unreadable", false},
+    {"hw_disks", "hardware", "disks", "disk|0|Samsung SSD 980|931|nvme|nvme", "/rows/0/1",
+     "Samsung SSD 980", "disk|0|unknown|0|unknown|unknown", false},
+    {"hw_memory", "hardware", "memory", "dimm|DIMM0|16384|DDR4|3200|-|-|-", "/rows/0/0", "DIMM0",
+     "dimm|unknown|0|unknown|0|-|-|-", false},
+    {"hw_processors", "hardware", "processors", "cpu|0|Intel i7|8|16|3600|-|-", "/rows/0/1",
+     "Intel i7", "cpu|0|unknown|0|0|0|-|-", false},
+    {"hw_drivers", "hardware", "drivers", "driver|0|nvme|1.0|2024-01-01|MS|SCSIAdapter",
+     "/rows/0/1", "nvme", "driver|0|unknown", true},
+    {"battery", "power_health", "battery", "battery|1|charging|83|-1|312|91", "/rows/0/1",
+     "charging", "battery|0|unknown|-1|-1|-1|-1", true},
+    {"thermal", "power_health", "thermal", "thermal|ok|acpitz|41.0", "/rows/0/1", "acpitz",
+     "thermal|constrained|no_thermal_zones_exposed", true},
+    {"smart", "disk_actions", "smart", "smart|PhysicalDrive0|Samsung|nvme|ssd|ok|5|100|-",
+     "/rows/0/1", "Samsung",
+     "smart|-|-|unknown|unknown|unsupported|-|-|drive health is not implemented", true},
+    {"volumes", "disk_actions", "volumes", "volume|C:|C:/|PhysicalDrive0|NTFS|248158093312|-",
+     "/rows/0/0", "C:", "volume|-|-|-|-|-|not implemented", true},
+};
+} // namespace
+
+TEST_CASE("MCP get_device_live: each of the nine hardware and disk kinds dispatches its own pair, audits its own "
+          "verb and answers its own shape",
+          "[pg][mcp][integration][live][2146][kinds]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    for (const auto& c : kMcpLiveKindCases) {
+        DYNAMIC_SECTION(c.kind) {
+            LiveMcpFixture f{db.dsn()};
+            const std::string cid = std::string("live-cmd-kind-") + c.kind;
+            f.probe.result.command_id = cid;
+            f.put_row(cid, "WS-1", 1, c.normal);
+            f.start();
+            const auto res = f.call("WS-1", c.kind);
+            const auto p = live_payload(res);
+            CHECK(f.probe.plugin == c.plugin);
+            CHECK(f.probe.action == c.action);
+            CHECK(f.probe.agent_ids == std::vector<std::string>{"WS-1"});
+            CHECK(f.probe.params.empty());
+            CHECK(f.probe.caller.approval_provenance == yuzu::server::ApprovalProvenance::None);
+            CHECK(p["kind"] == c.kind);
+            CHECK(p["count"] == 1);
+            CHECK(p["truncated"] == false);
+            REQUIRE(p["notes"].is_array());
+            CHECK(p["notes"].empty()); // a data row is not a note
+            CHECK(p.at(nlohmann::json::json_pointer(c.cell_pointer)) == c.cell_value);
+            if (std::string_view(c.kind) == "disk") {
+                CHECK(p["filesystems"].size() == 1);
+                CHECK(p["filesystems"][0]["total_bytes"] == 500107862016LL);
+            } else {
+                CHECK(p["rows"].size() == 1);
+                CHECK(p["columns"].is_array());
+                CHECK(p["raw_rows"].empty());
+            }
+            // The per-kind audit verb, exactly as the dashboard path names it.
+            REQUIRE(live_domain_rows(f.ts).size() == 1);
+            CHECK(live_domain_rows(f.ts)[0] == std::string("device.live.") + c.kind + "|requested");
+            CHECK(f.ts.audit_log.back() == "mcp.get_device_live|success");
+            CHECK(mcp_live_count(f.metrics, c.kind, "ok") == 1.0);
+            // structuredContent mirrors the text.
+            CHECK(nlohmann::json::parse(res->body)["result"]["structuredContent"] == p);
+        }
+    }
+}
+
+TEST_CASE("MCP get_device_live: an answer of a status line only is count 0 with the line as a note where no data "
+          "row is normal, and a device_error elsewhere",
+          "[pg][mcp][integration][live][2146][kinds]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    for (const auto& c : kMcpLiveKindCases) {
+        DYNAMIC_SECTION(c.kind << (c.empty_is_normal ? " count 0" : " device_error")) {
+            LiveMcpFixture f{db.dsn()};
+            // The expected rule is the table's own flag, so a flipped flag fails here.
+            CHECK(yuzu::server::live::resolve_rest_kind(c.kind)->empty_is_normal == c.empty_is_normal);
+            const std::string cid = std::string("live-cmd-status-only-") + c.kind;
+            f.probe.result.command_id = cid;
+            f.put_row(cid, "WS-1", 1, std::string(c.status_only) + "\n");
+            f.start();
+            if (c.empty_is_normal) {
+                const auto p = live_payload(f.call("WS-1", c.kind));
+                CHECK(p["count"] == 0);
+                CHECK(p["rows"].empty());
+                CHECK(p["notes"] == nlohmann::json::array({c.status_only}));
+                CHECK(p["truncated"] == false);
+                CHECK(mcp_live_count(f.metrics, c.kind, "ok") == 1.0);
+            } else {
+                const auto err = live_error(f.call("WS-1", c.kind));
+                CHECK(err["message"].get<std::string>().find("no usable live data") != std::string::npos);
+                CHECK(err["data"]["reason"] == "device_error");
+                CHECK(mcp_live_count(f.metrics, c.kind, "device_error") == 1.0);
+                CHECK(mcp_live_count(f.metrics, c.kind, "ok") == 0.0);
+                CHECK(f.ts.audit_log.back() != "mcp.get_device_live|success");
+            }
+        }
+    }
+}
+
+TEST_CASE("MCP get_device_live: each kind's row cap is its table value; more rows are cut and flagged truncated",
+          "[pg][mcp][integration][live][2146][kinds]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    for (const auto& c : kMcpLiveKindCases) {
+        DYNAMIC_SECTION(c.kind) {
+            LiveMcpFixture f{db.dsn()};
+            const auto lk = yuzu::server::live::resolve_rest_kind(c.kind);
+            REQUIRE(lk);
+            const std::size_t cap = lk->mcp_max_rows;
+            // The schema's maxItems is the same number (pinned in the schema test); here the handler
+            // is shown to cut at it. cap + 1 well-formed data rows of the kind.
+            std::string out;
+            for (std::size_t i = 0; i < cap + 1; ++i)
+                out += std::string(c.normal) + "\n";
+            const std::string cid = std::string("live-cmd-cap-") + c.kind;
+            f.probe.result.command_id = cid;
+            f.put_row(cid, "WS-1", 1, out);
+            f.start();
+            const auto p = live_payload(f.call("WS-1", c.kind));
+            const char* array = std::string_view(c.kind) == "disk" ? "filesystems" : "rows";
+            CHECK(p[array].size() == cap);
+            CHECK(p["count"] == cap);
+            CHECK(p["truncated"] == true);
+            CHECK(f.ts.audit_details.back().find("truncated=true") != std::string::npos);
+        }
+    }
+}
+
+TEST_CASE("MCP get_device_live: a flood of non-data lines past the parser bound sets truncated and notes_omitted is the true total",
+          "[pg][mcp][integration][live][2146][kinds]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    constexpr std::size_t kExtra = 5;
+    const struct {
+        const char* kind;
+        const char* valid; // one valid data row
+    } cases[] = {{"processes", "proc|1|a|h|p\n"},
+                 {"uptime", "uptime_display|1d\n"},
+                 {"disk", "disk|/|10|5|50\n"},
+                 {"battery", "battery|1|ok|50|-1|-1|-1\n"}};
+    for (const auto& c : cases) {
+        DYNAMIC_SECTION(c.kind) {
+            LiveMcpFixture f{db.dsn()};
+            const std::string cid = std::string("live-cmd-notes-flood-") + c.kind;
+            f.probe.result.command_id = cid;
+            std::string out;
+            for (std::size_t i = 0; i < yuzu::server::live::kMaxLiveRows + kExtra; ++i)
+                out += "z\n";
+            out += c.valid;
+            f.put_row(cid, "WS-1", 1, out);
+            f.start();
+            const auto p = live_payload(f.call("WS-1", c.kind));
+            CHECK(p["truncated"] == true);
+            CHECK(p["notes"].size() == yuzu::server::live::kLiveMaxNotes);
+            CHECK(p["notes_omitted"] ==
+                  yuzu::server::live::kMaxLiveRows + kExtra - yuzu::server::live::kLiveMaxNotes);
+        }
+    }
+}
+
+TEST_CASE("MCP get_device_live: the driver list's own truncation marker is a note and does not set truncated",
+          "[pg][mcp][integration][live][2146][kinds]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    LiveMcpFixture f{db.dsn()};
+    f.probe.result.command_id = "live-cmd-marker";
+    f.put_row("live-cmd-marker", "WS-1", 1,
+              "driver|0|nvme|1.0|2024-01-01|MS|SCSIAdapter\ndriver|1|__truncated__||||\n");
+    f.start();
+    const auto p = live_payload(f.call("WS-1", "hw_drivers"));
+    CHECK(p["count"] == 1);
+    CHECK(p["rows"][0][1] == "nvme");
+    CHECK(p["notes"] == nlohmann::json::array({"driver|1|__truncated__"}));
+    // Owner decision: the marker is the plugin's own cap (Windows, 512 rows), reported as a note; the
+    // server's `truncated` flag is for the server's own cuts.
+    CHECK(p["truncated"] == false);
+}
+
+TEST_CASE("MCP get_device_live: a generic answer of CRLF lines and invalid bytes renders valid JSON with no "
+          "carriage return in any cell",
+          "[pg][mcp][integration][live][2146][kinds]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    LiveMcpFixture f{db.dsn()};
+    f.probe.result.command_id = "live-cmd-crlf";
+    f.put_row("live-cmd-crlf", "WS-1", 1,
+              "disk|0|Bad\xff\xfe Name|10|ssd|nvme\r\ndisk|1|Second|20|hdd|sata\r\n");
+    f.start();
+    const auto p = live_payload(f.call("WS-1", "hw_disks"));
+    CHECK(p["count"] == 2);
+    CHECK(p["rows"][1][1] == "Second");
+    CHECK(p["rows"][1][4] == "sata"); // the CRLF terminator is not part of the last cell
+    for (const auto& row : p["rows"])
+        for (const auto& cell : row)
+            CHECK(cell.get<std::string>().find('\r') == std::string::npos);
+}
+
+TEST_CASE("MCP get_device_live: a generic answer spread over several stored rows is read whole and in order",
+          "[pg][mcp][integration][live][2146][kinds]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    LiveMcpFixture f{db.dsn()};
+    f.probe.result.command_id = "live-cmd-chunks";
+    f.put_row("live-cmd-chunks", "WS-1", 0, "disk|0|First|10|ssd|nvme\n");
+    f.put_row("live-cmd-chunks", "WS-1", 0, "disk|1|Second|20|ssd|sata\n");
+    f.put_row("live-cmd-chunks", "WS-1", 0, "disk|2|Third|30|hdd|sata");
+    f.put_row("live-cmd-chunks", "WS-1", 1, "");
+    f.start();
+    const auto p = live_payload(f.call("WS-1", "hw_disks"));
+    CHECK(p["count"] == 3);
+    CHECK(p["rows"][0][1] == "First");
+    CHECK(p["rows"][1][1] == "Second");
+    CHECK(p["rows"][2][1] == "Third");
+    CHECK(p["notes"].empty());
+}
+
+TEST_CASE("MCP get_device_live: a status line is a note and a kind where no data row is normal answers count 0; "
+          "a kind where it is not answers device_error",
+          "[pg][mcp][integration][live][2146][kinds]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    {
+        LiveMcpFixture f{db.dsn()};
+        f.probe.result.command_id = "live-cmd-note-1";
+        f.put_row("live-cmd-note-1", "WS-1", 1, "thermal|unavailable|pdh_open_failed");
+        f.start();
+        const auto p = live_payload(f.call("WS-1", "thermal"));
+        CHECK(p["count"] == 0);
+        CHECK(p["rows"].empty());
+        CHECK(p["notes"] == nlohmann::json::array({"thermal|unavailable|pdh_open_failed"}));
+        CHECK(mcp_live_count(f.metrics, "thermal", "ok") == 1.0);
+    }
+    {
+        LiveMcpFixture f{db.dsn()};
+        f.probe.result.command_id = "live-cmd-note-2";
+        f.put_row("live-cmd-note-2", "WS-1", 1, "driver|0|unknown||||");
+        f.start();
+        const auto p = live_payload(f.call("WS-1", "hw_drivers"));
+        CHECK(p["count"] == 0);
+        CHECK(p["notes"].size() == 1);
+    }
+    {
+        // hw_processors: only the failed-read sentinel is "no usable data".
+        LiveMcpFixture f{db.dsn()};
+        f.probe.result.command_id = "live-cmd-note-3";
+        f.put_row("live-cmd-note-3", "WS-1", 1, "cpu|0|unknown|0|0|0|-|-");
+        f.start();
+        const auto err = live_error(f.call("WS-1", "hw_processors"));
+        CHECK(err["message"].get<std::string>().find("no usable live data") != std::string::npos);
+        CHECK(mcp_live_count(f.metrics, "hw_processors", "device_error") == 1.0);
+        // The success row is not written for a refused answer.
+        CHECK(f.ts.audit_log.back() != "mcp.get_device_live|success");
+    }
+}
+
+TEST_CASE("MCP get_device_live: every answer carries the plugin's typed result_status, the worst over the rows read",
+          "[pg][mcp][integration][live][2146][kinds][status]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    struct Case {
+        const char* kind;
+        const char* output;
+        int wire;
+        const char* expected;
+    };
+    // The wire values are agent.proto PluginResultStatus: 1 ok, 2 unavailable, 3 permission_denied,
+    // 4 constrained. A kind where no data row is normal still answers 200 count 0, and the status is
+    // what tells "the read failed" from "nothing there".
+    const Case cases[] = {
+        {"uptime", "uptime_seconds|5", 1, "ok"},
+        {"processes", "proc|1|init", 4, "constrained"},
+        {"disk", "disk|/|10|5|50", 0, "undeclared"},
+        {"battery", "battery|0|unknown|-1|-1|-1|-1", 2, "unavailable"},
+        {"thermal", "thermal|unavailable|pdh_open_failed", 3, "permission_denied"},
+        {"hw_drivers", "driver|0|unknown||||", 2, "unavailable"},
+        {"smart", "smart|-|-|unknown|unknown|unsupported|-|-|x", 4, "constrained"},
+        {"volumes", "volume|C:|C:/|PhysicalDrive0|NTFS|1|-", 1, "ok"},
+        {"hw_disks", "disk|0|Samsung SSD 980|931|nvme|nvme", 0, "undeclared"},
+    };
+    for (const auto& c : cases) {
+        DYNAMIC_SECTION(c.kind << " " << c.expected) {
+            LiveMcpFixture f{db.dsn()};
+            const std::string cid = std::string("live-cmd-status-") + c.kind;
+            f.probe.result.command_id = cid;
+            // An untyped chunk row, then the typed terminal row: the status is not hidden by the chunk.
+            f.put_row(cid, "WS-1", 0, c.output);
+            f.put_row(cid, "WS-1", 1, "", {}, 0, c.wire);
+            f.start();
+            const auto p = live_payload(f.call("WS-1", c.kind));
+            CHECK(p["result_status"] == c.expected);
+            CHECK(p["kind"] == c.kind);
+            CHECK(mcp_live_count(f.metrics, c.kind, "ok") == 1.0);
+        }
+    }
+    SECTION("the worst of several typed rows wins") {
+        LiveMcpFixture f{db.dsn()};
+        f.probe.result.command_id = "live-cmd-status-worst";
+        f.put_row("live-cmd-status-worst", "WS-1", 0, "battery|1|ok|50|-1|-1|-1", {}, 0, 4);
+        f.put_row("live-cmd-status-worst", "WS-1", 1, "", {}, 0, 3);
+        f.start();
+        CHECK(live_payload(f.call("WS-1", "battery"))["result_status"] == "permission_denied");
+    }
+}
+
+TEST_CASE("MCP get_device_live: a kind where no data row is normal still refuses an answer with no line at all",
+          "[pg][mcp][integration][live][2146][kinds][status]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    for (const char* kind : {"hw_drivers", "battery", "thermal", "smart", "volumes"}) {
+        DYNAMIC_SECTION(kind) {
+            LiveMcpFixture f{db.dsn()};
+            f.probe.result.command_id = std::string("live-cmd-noline-") + kind;
+            f.put_row(f.probe.result.command_id, "WS-1", 1, "", {}, 0, 1);
+            f.start();
+            const auto err = live_error(f.call("WS-1", kind));
+            CHECK(err["message"].get<std::string>().find("no usable live data") != std::string::npos);
+            CHECK(err["data"]["reason"] == "device_error");
+            CHECK(mcp_live_count(f.metrics, kind, "device_error") == 1.0);
+            CHECK(mcp_live_count(f.metrics, kind, "ok") == 0.0);
+            CHECK(f.ts.audit_log.back() != "mcp.get_device_live|success");
+        }
+    }
+}
+
+TEST_CASE("MCP get_device_live: the per-kind row cap cuts the rows and flags truncated, and the answer stays under the schema bound",
+          "[pg][mcp][integration][live][2146][kinds]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    LiveMcpFixture f{db.dsn()};
+    f.probe.result.command_id = "live-cmd-cap-1";
+    std::string out;
+    for (int i = 0; i < 70; ++i)
+        out += "battery|1|ok|" + std::to_string(i) + "|-1|-1|-1\n";
+    f.put_row("live-cmd-cap-1", "WS-1", 1, out);
+    f.start();
+    const auto p = live_payload(f.call("WS-1", "battery"));
+    CHECK(yuzu::server::live::resolve_rest_kind("battery")->mcp_max_rows == 64);
+    CHECK(p["rows"].size() == 64);
+    CHECK(p["count"] == 64);
+    CHECK(p["truncated"] == true);
+    CHECK(f.ts.audit_details.back().find("truncated=true") != std::string::npos);
 }
 
 TEST_CASE("MCP get_device_live: strict arguments (object, agent_id 1..256 and never __all__, kind a "
@@ -13865,15 +14220,92 @@ TEST_CASE("MCP get_device_live: the served description states the lease limits t
     CHECK(description.find("never returned, except that an answer already over the size cap is "
                            "cut and flagged truncated at once") != std::string::npos);
     CHECK(description.find("flagged truncated at once") != std::string::npos);
-    CHECK(description.find("count 0 with truncated true means the size cap cut everything") !=
+    // CA-3: "count 0 with truncated true means the size cap cut everything" was false when only the
+    // raw lines (or the parser's own bound) were cut, so the sentence says only what is always true:
+    // no data row survived the cut.
+    CHECK(description.find("count 0 with truncated true means the size cap cut everything") ==
+          std::string::npos);
+    CHECK(description.find("truncated true with count 0 means no data row survived the cut") !=
           std::string::npos);
     CHECK(description.find("a retry returns the same") != std::string::npos);
+    // The third grant, which is not a scoped gate: the pair's own global grant, decided by the dispatch
+    // chokepoint. All eleven served pairs are Inventory:Read (test_engine_aware_visibility.cpp runs the
+    // real chokepoint over them). The description no longer says the two scoped gates are the whole
+    // requirement.
+    CHECK(description.find("and a global Inventory:Read, decided by the dispatch chokepoint") !=
+          std::string::npos);
+    CHECK(description.find("Needs BOTH") == std::string::npos);
+    // The kinds the dashboard offers and this tool does not serve.
+    CHECK(description.find("the other " +
+                           std::to_string(yuzu::server::live::dashboard_kind_tokens().size() -
+                                          yuzu::server::live::rest_kind_tokens().size()) +
+                           " dashboard kinds are not served") != std::string::npos);
+    // The typed result status is described, with its closed vocabulary in severity order.
+    CHECK(description.find("'result_status' grades the plugin's answer (undeclared, ok, constrained, "
+                           "unavailable, permission_denied, least to most severe)") !=
+          std::string::npos);
+    // The "empty rows mean the read failed" sentence names EVERY status that says so, in the order of
+    // the closed vocabulary (undeclared and ok are the two that do not): permission_denied included.
+    {
+        namespace live = yuzu::server::live;
+        std::string failed;
+        std::vector<std::string> names;
+        for (const auto st : live::kAllLiveResultStatuses)
+            if (st != live::LiveResultStatus::kUndeclared && st != live::LiveResultStatus::kOk)
+                names.emplace_back(live::to_token(st));
+        REQUIRE(names.size() >= 2);
+        for (std::size_t i = 0; i < names.size(); ++i)
+            failed += (i == 0 ? "" : (i + 1 == names.size() ? " or " : ", ")) + names[i];
+        CHECK(description.find("with empty rows, " + failed +
+                               " means the read failed, not that nothing is there") !=
+              std::string::npos);
+    }
+    // truncated is set by the two cuts AND by the parser's own non-data-line bound (kMaxLiveRows).
+    CHECK(description.find("'truncated' set by either cut or by over " +
+                           std::to_string(yuzu::server::live::kMaxLiveRows) + " non-data lines") !=
+          std::string::npos);
+    CHECK(description.find("when either cut applies") == std::string::npos); // the old wording
     CHECK(description.find("are the start of what was read") != std::string::npos);
     CHECK(description.find("already the newest stored output") != std::string::npos);
     CHECK(description.find("may not be a prefix of the full answer") != std::string::npos);
     CHECK(description.find("they come from the newest stored output") == std::string::npos); // the old wording
     CHECK(description.find("they are the newest ones") == std::string::npos); // the ambiguous wording
+    // The permanent zero-reach refusal is in the never-retry list (the code answers -32602 with no
+    // retry_after_ms), so an agentic worker is never told to retry it.
+    CHECK(description.find("Never retry quarantined, plugin_not_found, kill_switched_os, no_targets, ") !=
+          std::string::npos);
     CHECK(description.size() < 4096);
+    // A2/CA-5: the sentence that names the kinds where no data row is a normal answer is exactly the
+    // table's `empty_is_normal` set, in table order, and the number of reads is the table's.
+    {
+        const std::string lead = "No data row is count 0 for ";
+        const std::string tail = " (device_error if no line at all)";
+        const auto start = description.find(lead);
+        const auto end = description.find(tail);
+        REQUIRE(start != std::string::npos);
+        REQUIRE(end != std::string::npos);
+        std::string list = description.substr(start + lead.size(), end - start - lead.size());
+        std::vector<std::string> named;
+        for (std::size_t pos = 0; pos < list.size();) {
+            const auto comma = list.find(", ", pos);
+            const auto and_ = list.find(" and ", pos);
+            const auto cut = std::min(comma, and_);
+            if (cut == std::string::npos) {
+                named.push_back(list.substr(pos));
+                break;
+            }
+            named.push_back(list.substr(pos, cut - pos));
+            pos = cut + (cut == comma ? 2 : 5);
+        }
+        std::vector<std::string> expected_named;
+        for (const auto& k : yuzu::server::live::rest_kind_tokens())
+            if (yuzu::server::live::resolve_rest_kind(k)->empty_is_normal)
+                expected_named.push_back(k);
+        CHECK(named == expected_named);
+        CHECK(description.find("kind picks one of " +
+                               std::to_string(yuzu::server::live::rest_kind_tokens().size()) +
+                               " reads") != std::string::npos);
+    }
     // F2: the reason and retry statements are the ones the handler makes. MCP stamps the denial
     // TOKEN, never `dispatch_denied`, and says which refusals carry no reason; a quick kind's
     // `incomplete` waits the poll deadline (25 s) rather than the timeout's 3 s (processes: 120 s).
@@ -13890,7 +14322,7 @@ TEST_CASE("MCP get_device_live: the served description states the lease limits t
     CHECK(description.find("threads have no executable link even for a privileged agent") != std::string::npos);
 }
 
-TEST_CASE("MCP get_device_live: a kind outside the REST pair (a dashboard-only kind, an unknown name, "
+TEST_CASE("MCP get_device_live: a kind that is not served (a dashboard-only kind, an unknown name, "
           "another case) is -32602, counted bad_kind, with no row and no dispatch",
           "[mcp][integration][live][2146]") {
     yuzu::MetricsRegistry metrics;
@@ -13900,7 +14332,7 @@ TEST_CASE("MCP get_device_live: a kind outside the REST pair (a dashboard-only k
     ts.scoped_perm_fn_for_test = [](const httplib::Request&, httplib::Response&, const std::string&,
                                     const std::string&, const std::string&) { return true; };
     ts.start_with_dispatch(probe.fn(), "operator");
-    for (const char* kind : {"services", "hw_memory", "process_tree", "bogus", "Uptime", "uptime ", ""}) {
+    for (const char* kind : {"services", "adapters", "process_tree", "bogus", "Uptime", "uptime ", ""}) {
         INFO(kind);
         auto res = ts.call(live_req(live_args("WS-1", kind)));
         const auto err = live_error(res);
@@ -13912,10 +14344,15 @@ TEST_CASE("MCP get_device_live: a kind outside the REST pair (a dashboard-only k
     }
     CHECK(probe.calls == 0);
     CHECK(ts.audit_log.empty());
-    CHECK(mcp_live_count(metrics, "unknown", "bad_kind") == 7.0);
+    // A text that is one of the 22 kind names but not served yet is counted under its own name
+    // (never under the raw text); any other text is `unknown`.
+    CHECK(mcp_live_count(metrics, "services", "bad_kind") == 1.0);
+    CHECK(mcp_live_count(metrics, "adapters", "bad_kind") == 1.0);
+    CHECK(mcp_live_count(metrics, "process_tree", "bad_kind") == 1.0);
+    CHECK(mcp_live_count(metrics, "unknown", "bad_kind") == 4.0);
 }
 
-TEST_CASE("MCP get_device_live: the served schemas pin the kind enum to the REST pair and bound the input",
+TEST_CASE("MCP get_device_live: the served schemas pin the kind enum to the REST subset and bound the input",
           "[mcp][integration][live][2146]") {
     McpTestServer ts;
     ts.start("operator");
@@ -13934,19 +14371,75 @@ TEST_CASE("MCP get_device_live: the served schemas pin the kind enum to the REST
     std::set<std::string> served;
     for (const auto& k : in["properties"]["kind"]["enum"])
         served.insert(k.get<std::string>());
-    CHECK(served == std::set<std::string>{"uptime", "processes"});
-    // The served enum is exactly what the REST route serves: each name resolves, and the
-    // dashboard-only neighbours do not.
+    // The served enum is exactly the rest_v1 subset of the one kind table, in both directions,
+    // and in table order.
+    std::vector<std::string> enum_in_order;
+    for (const auto& k : in["properties"]["kind"]["enum"])
+        enum_in_order.push_back(k.get<std::string>());
+    CHECK(enum_in_order == yuzu::server::live::rest_kind_tokens());
+    // The output schema's `kind` enum is the same table list (it was typed a second time).
+    std::vector<std::string> out_enum;
+    for (const auto& k : (*tool)["outputSchema"]["properties"]["kind"]["enum"])
+        out_enum.push_back(k.get<std::string>());
+    CHECK(out_enum == yuzu::server::live::rest_kind_tokens());
+    CHECK(served.size() == 11);
     for (const auto& k : served)
         CHECK(yuzu::server::live::resolve_rest_kind(k).has_value());
-    for (const char* k : {"services", "hw_memory", "process_tree", "disks"})
+    for (const char* k : {"services", "process_tree", "adapters", "wifi", "disks"})
         CHECK_FALSE(yuzu::server::live::resolve_rest_kind(k).has_value());
     CHECK(in["required"] == nlohmann::json::array({"agent_id", "kind"}));
     // Typed output, bounded.
     const auto& out = (*tool)["outputSchema"];
     CHECK(out["properties"]["processes"]["maxItems"] == 1000);
     CHECK(out["properties"]["truncated"]["type"] == "boolean");
-    CHECK(out["required"] == nlohmann::json::array({"agent_id", "kind", "count", "truncated"}));
+    // Every served kind's row cap in the schema is the kind table's `mcp_max_rows`: the typed
+    // arrays carry their own maxItems, and the generic kinds get `rows` / `raw_rows` maxItems from
+    // the default or from the allOf entry that names the kind.
+    CHECK(out["properties"]["processes"]["maxItems"] == yuzu::server::live::resolve_rest_kind("processes")->mcp_max_rows);
+    CHECK(out["properties"]["filesystems"]["maxItems"] == yuzu::server::live::resolve_rest_kind("disk")->mcp_max_rows);
+    CHECK(out["properties"]["notes"]["maxItems"] == yuzu::server::live::kLiveMaxNotes);
+    CHECK(out["properties"]["notes"]["items"]["maxLength"] == yuzu::server::live::kLiveNoteMaxBytes);
+    for (const auto& k : yuzu::server::live::rest_kind_tokens()) {
+        const auto lk = yuzu::server::live::resolve_rest_kind(k);
+        REQUIRE(lk);
+        if (lk->columns.empty())
+            continue;
+        CAPTURE(k);
+        std::size_t rows_cap = out["properties"]["rows"]["maxItems"].get<std::size_t>();
+        std::size_t raw_cap = out["properties"]["raw_rows"]["maxItems"].get<std::size_t>();
+        for (const auto& clause : out["allOf"]) {
+            const auto& kindschema = clause["if"]["properties"]["kind"];
+            bool named = false;
+            if (kindschema.contains("const"))
+                named = kindschema["const"] == k;
+            else
+                for (const auto& e : kindschema["enum"])
+                    named = named || e == k;
+            if (named) {
+                rows_cap = clause["then"]["properties"]["rows"]["maxItems"].get<std::size_t>();
+                raw_cap = clause["then"]["properties"]["raw_rows"]["maxItems"].get<std::size_t>();
+            }
+        }
+        CHECK(rows_cap == lk->mcp_max_rows);
+        CHECK(raw_cap == lk->mcp_max_rows);
+        CHECK(out["properties"]["columns"]["maxItems"].get<std::size_t>() >= lk->columns.size());
+    }
+    CHECK(out["required"] == nlohmann::json::array({"agent_id", "kind", "result_status", "count", "truncated"}));
+    // result_status: a bounded enum that is exactly the closed vocabulary, in severity order.
+    std::vector<std::string> status_enum;
+    for (const auto& v : out["properties"]["result_status"]["enum"])
+        status_enum.push_back(v.get<std::string>());
+    std::vector<std::string> status_tokens;
+    for (const auto v : yuzu::server::live::kAllLiveResultStatuses)
+        status_tokens.emplace_back(yuzu::server::live::to_token(v));
+    CHECK(status_enum == status_tokens);
+    CHECK(out["properties"]["result_status"]["type"] == "string");
+    // Its description names every status that says "the read failed" (all but undeclared and ok).
+    {
+        const auto d = out["properties"]["result_status"]["description"].get<std::string>();
+        CHECK(d.find("constrained, unavailable or permission_denied with empty rows means the read failed") !=
+              std::string::npos);
+    }
     // Annotations: honest labels. The call dispatches a command to the device and stores the
     // result, so it is neither read-only nor idempotent; it only adds rows (not destructive); the
     // target is a managed device (not open-world, like execute_instruction).
@@ -13997,7 +14490,7 @@ TEST_CASE("MCP get_device_live: a readonly token is refused by the Execute tier 
     // H2: counted under the kind the call asked for, as the REST route labels it at entry.
     CHECK(mcp_live_count(metrics, "processes", "tier_refused") == 1.0);
     CHECK(mcp_live_count(metrics, "unknown", "tier_refused") == 0.0);
-    // A kind this tool does not serve is never a label value: it collapses to `unknown`.
+    // A text that is none of the 22 kind names is never a label value: it collapses to `unknown`.
     auto bogus = ts.call(live_req(live_args("WS-1", "not-a-kind-and-not-a-label")));
     CHECK(live_error(bogus)["code"] == yuzu::server::mcp::kTierDenied);
     CHECK(mcp_live_count(metrics, "unknown", "tier_refused") == 1.0);
@@ -14021,6 +14514,42 @@ TEST_CASE("MCP get_device_live: refused under --mcp-read-only, with a denied row
     CHECK(probe.calls == 0);
     CHECK(ts.audit_log == std::vector<std::string>{"mcp.get_device_live|denied"});
     CHECK(mcp_live_count(metrics, "uptime", "read_only_refused") == 1.0);
+}
+
+TEST_CASE("MCP get_device_live: every served kind is refused for a supervised or readonly token and in "
+          "read-only mode, counted under its own kind, with nothing sent and no domain row",
+          "[mcp][integration][live][2146][kinds]") {
+    struct Mode {
+        const char* name;
+        const char* tier;
+        bool read_only_mode;
+        const char* outcome;
+    };
+    const Mode modes[] = {{"supervised", "supervised", false, "approval_refused"},
+                          {"readonly", "readonly", false, "tier_refused"},
+                          {"read-only server", "operator", true, "read_only_refused"}};
+    for (const auto& mode : modes) {
+        for (const auto& kind : yuzu::server::live::rest_kind_tokens()) {
+            DYNAMIC_SECTION(mode.name << " " << kind) {
+                yuzu::MetricsRegistry metrics;
+                LiveDispatchProbe probe;
+                McpTestServer ts;
+                ts.metrics_for_test = &metrics;
+                ts.read_only_mode_ = mode.read_only_mode;
+                ts.scoped_perm_fn_for_test = [](const httplib::Request&, httplib::Response&,
+                                                const std::string&, const std::string&,
+                                                const std::string&) { return true; };
+                ts.start_with_dispatch(probe.fn(), mode.tier);
+                const auto err = live_error(ts.call(live_req(live_args("WS-1", kind))));
+                CHECK(err["code"] == yuzu::server::mcp::kTierDenied);
+                CHECK(probe.calls == 0);
+                CHECK(live_domain_rows(ts).empty());
+                CHECK(ts.audit_log == std::vector<std::string>{"mcp.get_device_live|denied"});
+                CHECK(mcp_live_count(metrics, kind, mode.outcome) == 1.0);
+                CHECK(mcp_live_count(metrics, "unknown", mode.outcome) == 0.0);
+            }
+        }
+    }
 }
 
 TEST_CASE("MCP get_device_live: the scoped gates run before the supervised and read-only refusals, so "
@@ -14555,6 +15084,9 @@ TEST_CASE("MCP get_device_live: a dispatch that reaches no agent is classified, 
         {"kill switched os", [](auto& o) { o.kill_switched_os_count = 1; }, "kill_switched_os", kPerm,
          false},
         {"invalid scope", [](auto& o) { o.scope_parse_error = "bad"; }, "invalid_scope", kInv, false},
+        {"no targets", [](auto& o) { o.intended_count = 0; }, "no_targets", kInv, false},
+        {"target resolution failed", [](auto& o) { o.resolution_failed = true; },
+         "target_resolution_failed", kInt, true},
     };
     for (const auto& row : rows) {
         INFO(row.label);
@@ -14568,6 +15100,7 @@ TEST_CASE("MCP get_device_live: a dispatch that reaches no agent is classified, 
         const auto err = live_error(res);
         CHECK(err["code"] == row.code);
         CHECK(err["data"]["reason"] == row.reason);
+        CHECK(err["data"].contains("retry_after_ms")); // present, null when permanent (A5)
         if (row.retryable)
             CHECK(err["data"]["retry_after_ms"] == 5000);
         else
@@ -14852,6 +15385,14 @@ TEST_CASE("MCP get_device_live: the poll reads the device's rows only (multi-row
         CHECK(err["data"]["retry_after_ms"] == yuzu::server::mcp::kLiveReadProcessesTimeoutRetryMs);
         CHECK(err["data"]["retry_after_ms"] != yuzu::server::mcp::kMcpLiveReadDeviceTimeoutRetryMs);
         CHECK(mcp_live_count(f.metrics, "processes", "timeout") == 1.0);
+    }
+    SECTION("a hardware kind timeout is priced as a slow kind, disk stays quick (owner decision 2026-11-28)") {
+        const auto hw = live_error(f.call("WS-1", "hw_memory"));
+        CHECK(hw["data"]["reason"] == "timeout");
+        CHECK(hw["data"]["retry_after_ms"] == yuzu::server::mcp::kLiveReadProcessesTimeoutRetryMs);
+        const auto disk = live_error(f.call("WS-1", "disk"));
+        CHECK(disk["data"]["reason"] == "timeout");
+        CHECK(disk["data"]["retry_after_ms"] == yuzu::server::mcp::kMcpLiveReadDeviceTimeoutRetryMs);
     }
     SECTION("a foreign agent's row under the same command id is never read") {
         f.put_row("live-cmd-1", "WS-2", 1, "uptime_display|SECRET-OF-WS-2");
@@ -34691,7 +35232,8 @@ TEST_CASE("MCP management-group write tools: the output schemas declare audit_pe
     std::size_t seen = 0;
     for (const auto& tool : body["result"]["tools"]) {
         const auto name = tool["name"].get<std::string>();
-        if (name != "create_management_group" && name != "add_management_group_member")
+        if (name != "create_management_group" && name != "add_management_group_member" &&
+            name != "assign_management_group_role")
             continue;
         ++seen;
         INFO("tool: " << name);
@@ -34705,7 +35247,7 @@ TEST_CASE("MCP management-group write tools: the output schemas declare audit_pe
         CHECK(desc.find("intent audit row") == std::string::npos);
         CHECK(desc.find("audit_persisted:false") != std::string::npos);
     }
-    CHECK(seen == 2);
+    CHECK(seen == 3);
 }
 
 TEST_CASE("MCP add_management_group_member: the session_revoked failure row names the principal "
@@ -35436,6 +35978,50 @@ TEST_CASE("MCP assign_management_group_role: role_name outside {Operator,Viewer}
     auto body = nlohmann::json::parse(res->body);
     REQUIRE(body.contains("error"));
     CHECK(body["error"]["message"] == "only Operator and Viewer roles can be delegated");
+    CHECK(store.get_group_roles(*created).empty());
+}
+
+TEST_CASE("MCP assign_management_group_role: an over-long principal_type is refused by the "
+          "closed-set check as invalid params, with no retry hint and nothing stored (#6969)",
+          "[mcp][pg][management_group][6969]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_mgmt_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    yuzu::server::ManagementGroupStore store{pool};
+    REQUIRE(store.is_open());
+    yuzu::server::ManagementGroup g;
+    g.name = "Cap Target";
+    g.membership_type = "static";
+    g.created_by = "admin";
+    auto created = store.create_group(g);
+    REQUIRE(created.has_value());
+    yuzu::server::pg::PgPool bad_pool{
+        {.conninfo = "host=127.0.0.1 port=1 dbname=nope user=nope connect_timeout=1", .size = 1}};
+    yuzu::server::RbacStore closed_rbac{bad_pool};
+
+    McpTestServer ts;
+    ts.mgmt_store_for_test = &store;
+    ts.rbac_store_for_test = &closed_rbac;
+    ts.start();
+    auto res = ts.call(
+        R"({"jsonrpc":"2.0","method":"tools/call","id":14,)"
+        R"("params":{"name":"assign_management_group_role",)"
+        R"("arguments":{"group_id":")" +
+        *created + R"(","principal_type":")" + std::string(1025, 'x') +
+        R"(","principal_id":"alice","role_name":"Operator"}}})");
+    REQUIRE(res->status == 200);
+    auto body = nlohmann::json::parse(res->body);
+    REQUIRE(body.contains("error"));
+    CHECK(body["error"]["code"] == yuzu::server::mcp::kInvalidParams);
+    // The closed-set check runs before the 1-1024 length rule, so a 1025-byte type is refused with
+    // the closed-set text (the 1-1024 rule is defence in depth behind it on this surface).
+    CHECK(body["error"]["message"] == "principal_type must be user, group or engine");
+    CHECK(body["error"]["message"].get<std::string>().find("xxxx") == std::string::npos); // no echo
+    // A client error is not retryable: the hint is present and null (no retry delay). `contains`
+    // first, because indexing a non-const json inserts a null for a missing key.
+    REQUIRE(body["error"].contains("data"));
+    REQUIRE(body["error"]["data"].contains("retry_after_ms"));
+    CHECK(body["error"]["data"]["retry_after_ms"].is_null());
     CHECK(store.get_group_roles(*created).empty());
 }
 
@@ -39525,6 +40111,9 @@ TEST_CASE("MCP 2405: every served schema compiles and the gated set is fully cov
         {"raise_guardian_policy_generation",
          nlohmann::json::parse(
              R"({"target_generation":5,"acknowledge_rule_set_replaced":true})")},
+        // Device removals epoch bump: Security:Write-driven gate, like the raise above.
+        {"bump_device_removals_epoch",
+         nlohmann::json::parse(R"({"acknowledge_consumers_rebaseline":true})")},
         // KEK rotation (#2395 track C): both take zero arguments.
         {"rotate_kek", nlohmann::json::parse(R"({})")},
         {"rewrap_secrets", nlohmann::json::parse(R"({})")},
@@ -59615,6 +60204,389 @@ TEST_CASE("MCP assign_management_group_role: a control byte in a field is refuse
     CHECK(store.get_group_roles(gid).size() == 1);
 }
 
+TEST_CASE("MCP assign_management_group_role: an unstorable attempted row refuses the assign and "
+          "nothing is assigned (#6969)",
+          "[mcp][pg][management_group][mgmt-audit-first][6969]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_mgmt_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    yuzu::server::ManagementGroupStore store{pool};
+    REQUIRE(store.is_open());
+    yuzu::server::ManagementGroup g;
+    g.name = "mcp-role-audit-down";
+    g.membership_type = "static";
+    const auto gid = store.create_group(g);
+    REQUIRE(gid.has_value());
+
+    // The tool needs an rbac store to be wired; the refusal under test happens before it is read.
+    yuzu::server::pg::PgPool bad_pool{
+        {.conninfo = "host=127.0.0.1 port=1 dbname=nope user=nope connect_timeout=1", .size = 1}};
+    yuzu::server::RbacStore closed_rbac{bad_pool};
+
+    McpTestServer ts;
+    ts.mgmt_store_for_test = &store;
+    ts.rbac_store_for_test = &closed_rbac;
+    ts.audit_fail_action_result_ = "management_group.assign_role|attempted";
+    ts.start();
+    const auto before = ts.audit_log.size();
+    auto res = ts.call(rs_tool_call_body("assign_management_group_role",
+                                         {{"group_id", *gid},
+                                          {"principal_id", "alice"},
+                                          {"role_name", "Operator"}}));
+    REQUIRE(res);
+    const auto body = nlohmann::json::parse(res->body);
+    REQUIRE(body.contains("error"));
+    CHECK(body["error"]["code"] == kInternalError);
+    CHECK(body["error"]["message"] == "audit log unavailable; the change was not made");
+    REQUIRE(body["error"]["data"].contains("retry_after_ms"));
+    CHECK(body["error"]["data"]["retry_after_ms"] == mcp::kMcpStoreFaultRetryMs);
+    CHECK_FALSE(body.contains("result"));
+    CHECK(store.get_group_roles(*gid).empty());
+    // No outcome row of either kind: only the refused attempt, then the generic tool row.
+    CHECK(wf_rows_since(ts, before, "management_group.assign_role|success").empty());
+    CHECK(wf_rows_since(ts, before, "management_group.assign_role|failure").empty());
+}
+
+// ---------------------------------------------------------------------------------------------
+// #6969: assign_management_group_role is audit-first, like add_management_group_member. Twin:
+// POST /api/v1/management-groups/{id}/roles. The key on every row is `<principal_id>:<role_name>`.
+// ---------------------------------------------------------------------------------------------
+
+namespace {
+
+/// A store with one group in it and the closed RbacStore the tool needs to be wired (the refusals
+/// under test never read it).
+struct MgRoleFixture {
+    yuzu::server::pg::PgPool pool;
+    yuzu::server::ManagementGroupStore store;
+    yuzu::server::pg::PgPool bad_pool;
+    yuzu::server::RbacStore closed_rbac;
+    std::string gid;
+    explicit MgRoleFixture(const std::string& dsn)
+        : pool({.conninfo = dsn, .size = 4}), store(pool),
+          bad_pool({.conninfo = "host=127.0.0.1 port=1 dbname=nope user=nope connect_timeout=1",
+                    .size = 1}),
+          closed_rbac(bad_pool) {
+        REQUIRE(pool.valid());
+        REQUIRE(store.is_open());
+        yuzu::server::ManagementGroup g;
+        g.name = "Assign Role Target";
+        g.membership_type = "static";
+        g.created_by = "admin";
+        auto created = store.create_group(g);
+        REQUIRE(created.has_value());
+        gid = *created;
+    }
+};
+
+std::string mg_role_body(const std::string& group_id, const std::string& principal_id,
+                         const std::string& role_name = "Operator",
+                         const std::string& principal_type = "user") {
+    return rs_tool_call_body("assign_management_group_role",
+                             {{"group_id", group_id},
+                              {"principal_type", principal_type},
+                              {"principal_id", principal_id},
+                              {"role_name", role_name}});
+}
+
+/// The "management_group.assign_role|<result>" rows the tool wrote, in order (the generic
+/// mcp.assign_management_group_role row is a different action and is not counted).
+std::vector<std::string> mg_role_rows(const McpTestServer& ts) {
+    std::vector<std::string> rows;
+    for (const auto& r : ts.audit_log)
+        if (r.starts_with("management_group.assign_role|"))
+            rows.push_back(r);
+    return rows;
+}
+
+/// The value of `column` on the n-th management_group.assign_role row.
+std::string mg_role_row_field(const McpTestServer& ts, const std::vector<std::string>& column,
+                              std::size_t n) {
+    std::size_t seen = 0;
+    for (std::size_t i = 0; i < ts.audit_log.size(); ++i)
+        if (ts.audit_log[i].starts_with("management_group.assign_role|") && seen++ == n)
+            return column.at(i);
+    return "<missing>";
+}
+
+const std::vector<std::string> kMgRoleAttemptedThenFailure{"management_group.assign_role|attempted",
+                                                           "management_group.assign_role|failure"};
+
+} // namespace
+
+TEST_CASE("MCP assign_management_group_role: a lost success row keeps the assignment and reports "
+          "audit_persisted:false (#6969)",
+          "[mcp][pg][management_group][mgmt-audit-first][6969]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_mgmt_tpl);
+    MgRoleFixture f(db.dsn());
+
+    McpTestServer ts;
+    ts.mgmt_store_for_test = &f.store;
+    ts.rbac_store_for_test = &f.closed_rbac;
+    ts.audit_fail_action_result_ = "management_group.assign_role|success";
+    ts.start();
+    auto res = ts.call(mg_role_body(f.gid, "alice"));
+    REQUIRE(res);
+    auto body = nlohmann::json::parse(res->body);
+    REQUIRE(body.contains("result"));
+    auto payload = nlohmann::json::parse(body["result"]["content"][0]["text"].get<std::string>());
+    CHECK(payload["assigned"] == true);
+    REQUIRE(payload.contains("audit_persisted"));
+    CHECK(payload["audit_persisted"] == false);
+    CHECK(f.store.get_group_roles(f.gid).size() == 1); // the role was assigned
+    CHECK(mg_role_rows(ts) == std::vector<std::string>{"management_group.assign_role|attempted",
+                                                       "management_group.assign_role|success"});
+    CHECK(mg_role_row_field(ts, ts.audit_details, 0) == "alice:Operator");
+    CHECK(mg_role_row_field(ts, ts.audit_details, 1) == "alice:Operator");
+}
+
+TEST_CASE("MCP assign_management_group_role: the session is checked again after the attempted row "
+          "and a lost session records session_revoked with nothing assigned (#6969)",
+          "[mcp][pg][management_group][mgmt-audit-first][6969]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_mgmt_tpl);
+    MgRoleFixture f(db.dsn());
+
+    McpTestServer ts;
+    ts.mgmt_store_for_test = &f.store;
+    ts.rbac_store_for_test = &f.closed_rbac;
+
+    SECTION("the credential is revoked while the attempted row is stored") {
+        ts.audit_succeeds_for_action_ = [&ts](const std::string& action) {
+            if (action == "management_group.assign_role")
+                ts.mock_auth_enabled = false; // the next auth_fn call answers 401
+            return true;
+        };
+        ts.start();
+        auto res = ts.call(mg_role_body(f.gid, "alice"));
+        REQUIRE(res);
+        CHECK(res->status == 401);
+    }
+    SECTION("another principal answers the second resolution") {
+        ts.audit_succeeds_for_action_ = [&ts](const std::string& action) {
+            if (action == "management_group.assign_role")
+                ts.mock_username = "someone-else";
+            return true;
+        };
+        ts.start();
+        auto res = ts.call(mg_role_body(f.gid, "alice"));
+        REQUIRE(res);
+        CHECK(res->status == 401);
+        auto body = nlohmann::json::parse(res->body);
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] == kPermissionDenied);
+        CHECK(body["error"]["message"] == "authentication required");
+    }
+
+    CHECK(f.store.get_group_roles(f.gid).empty());
+    CHECK(mg_role_rows(ts) == kMgRoleAttemptedThenFailure);
+    CHECK(mg_role_row_field(ts, ts.audit_details, 0) == "alice:Operator");
+    CHECK(mg_role_row_field(ts, ts.audit_details, 1) == "session_revoked alice:Operator");
+    CHECK(mg_role_row_field(ts, ts.audit_target_ids, 1) == f.gid);
+    CHECK(mg_role_row_field(ts, ts.audit_target_types, 1) == "ManagementGroup");
+}
+
+TEST_CASE("MCP assign_management_group_role: a permission withdrawn while the attempted row is "
+          "stored records permission_revoked with nothing assigned (#6969)",
+          "[mcp][pg][management_group][mgmt-audit-first][6969]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_mgmt_tpl);
+    MgRoleFixture f(db.dsn());
+
+    McpTestServer ts;
+    ts.mgmt_store_for_test = &f.store;
+    ts.rbac_store_for_test = &f.closed_rbac;
+    // The caller holds no ITServiceOwner row on the group, so the owner arm denies as well.
+    ts.perm_override_for_test = [&ts](const std::string& securable, const std::string& op) {
+        return !(securable == "ManagementGroup" && op == "Write" &&
+                 mg_attempted_stored(ts, "management_group.assign_role|attempted"));
+    };
+    ts.start();
+    auto res = ts.call(mg_role_body(f.gid, "alice"));
+    REQUIRE(res);
+    auto body = nlohmann::json::parse(res->body);
+    REQUIRE(body.contains("error"));
+    CHECK(body["error"]["code"] == kPermissionDenied);
+    CHECK(f.store.get_group_roles(f.gid).empty());
+    CHECK(mg_role_rows(ts) == kMgRoleAttemptedThenFailure);
+    CHECK(mg_role_row_field(ts, ts.audit_details, 0) == "alice:Operator");
+    CHECK(mg_role_row_field(ts, ts.audit_details, 1) == "permission_revoked alice:Operator");
+}
+
+TEST_CASE("MCP assign_management_group_role: a second credential of the same user with another "
+          "tier after the attempted row is session_revoked, nothing assigned (#6969)",
+          "[mcp][pg][management_group][mgmt-audit-first][6969]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_mgmt_tpl);
+    MgRoleFixture f(db.dsn());
+
+    std::string second_tier; // declared before `ts`: the callback below captures it
+    McpTestServer ts;
+    ts.mgmt_store_for_test = &f.store;
+    ts.rbac_store_for_test = &f.closed_rbac;
+    // The call starts at the empty tier (which admits every operation). The supervised tier would
+    // need an approval ticket first, so the first credential is the empty tier, and the second
+    // resolution answers a different tier: "supervised" admits the operation on its own, so only
+    // the tier comparison can refuse it; "readonly" is a weaker tier.
+    SECTION("a tier that would admit the operation on its own") {
+        second_tier = "supervised";
+    }
+    SECTION("a weaker tier") {
+        second_tier = "readonly";
+    }
+    ts.audit_succeeds_for_action_ = [&ts, &second_tier](const std::string& action) {
+        if (action == "management_group.assign_role")
+            ts.mock_tier = second_tier;
+        return true;
+    };
+    ts.start();
+    auto res = ts.call(mg_role_body(f.gid, "alice"));
+    REQUIRE(res);
+    CHECK(res->status == 401);
+    CHECK(f.store.get_group_roles(f.gid).empty());
+    CHECK(mg_role_rows(ts) == kMgRoleAttemptedThenFailure);
+    CHECK(mg_role_row_field(ts, ts.audit_details, 1) == "session_revoked alice:Operator");
+}
+
+TEST_CASE("MCP assign_management_group_role: a group deleted between the check and the insert "
+          "answers group not found and records a group_not_found failure row (#6969)",
+          "[mcp][pg][management_group][mgmt-audit-first][6969]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_mgmt_tpl);
+    MgRoleFixture f(db.dsn());
+
+    // Declared before `ts`: the callback captures them and `ts` is destroyed first. The callback
+    // runs on the HTTP worker, so it only RECORDS the delete result; the test asserts it on the
+    // main thread.
+    bool deleted = false;
+    bool delete_ok = false;
+    McpTestServer ts;
+    ts.mgmt_store_for_test = &f.store;
+    ts.rbac_store_for_test = &f.closed_rbac;
+    // Deterministic race: the group exists at the pre-read; it is deleted while the `attempted`
+    // row is being stored, so the role insert fails the foreign key.
+    ts.audit_succeeds_for_action_ = [&](const std::string& action) {
+        if (action == "management_group.assign_role" && !deleted) {
+            deleted = true;
+            delete_ok = f.store.delete_group(f.gid).has_value();
+        }
+        return true;
+    };
+    ts.start();
+    auto res = ts.call(mg_role_body(f.gid, "alice"));
+    REQUIRE(res);
+    REQUIRE(deleted);
+    CHECK(delete_ok);
+    auto body = nlohmann::json::parse(res->body);
+    REQUIRE(body.contains("error"));
+    CHECK(body["error"]["code"] == kInvalidParams);
+    CHECK(body["error"]["message"] == "group not found");
+    REQUIRE(body["error"].contains("data"));
+    REQUIRE(body["error"]["data"].contains("retry_after_ms")); // present, and null: not retryable
+    CHECK(body["error"]["data"]["retry_after_ms"].is_null());
+    CHECK(f.store.get_group_roles(f.gid).empty());
+    CHECK(mg_role_rows(ts) == kMgRoleAttemptedThenFailure);
+    CHECK(mg_role_row_field(ts, ts.audit_details, 1) == "group_not_found alice:Operator");
+    CHECK(mg_role_row_field(ts, ts.audit_target_ids, 1) == f.gid);
+    CHECK(mg_role_row_field(ts, ts.audit_target_types, 1) == "ManagementGroup");
+}
+
+TEST_CASE("MCP assign_management_group_role: an unreadable group on the pre-read is a retryable "
+          "internal error with no management_group row (#6969)",
+          "[mcp][pg][management_group][mgmt-audit-first][6969]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_mgmt_tpl);
+    MgRoleFixture f(db.dsn());
+    {
+        auto lease = f.pool.acquire();
+        REQUIRE(lease);
+        pg::PgResult drop = pg::exec_params(
+            lease.get(), "DROP TABLE management_group_store.management_groups CASCADE",
+            std::vector<std::string>{});
+        REQUIRE(drop.status() == PGRES_COMMAND_OK);
+    }
+
+    McpTestServer ts;
+    ts.mgmt_store_for_test = &f.store;
+    ts.rbac_store_for_test = &f.closed_rbac;
+    ts.start();
+    auto res = ts.call(mg_role_body(f.gid, "alice"));
+    REQUIRE(res);
+    auto body = nlohmann::json::parse(res->body);
+    REQUIRE(body.contains("error"));
+    CHECK(body["error"]["code"] == kInternalError);
+    CHECK(body["error"]["message"].get<std::string>().find("failed") == std::string::npos);
+    REQUIRE(body["error"].contains("data"));
+    REQUIRE(body["error"]["data"].contains("retry_after_ms"));
+    CHECK(body["error"]["data"]["retry_after_ms"].is_number());
+    // Refused before any management_group row: not even an `attempted` one.
+    CHECK(mg_role_rows(ts).empty());
+    const auto mcp_failure = wf_rows_since(ts, 0, "mcp.assign_management_group_role|failure");
+    REQUIRE(mcp_failure.size() == 1);
+    CHECK(mcp_failure.front() == "store_error");
+}
+
+TEST_CASE("MCP assign_management_group_role: an engine principal reaches the store, which refuses "
+          "it as invalid params with a validation_refused failure row (#6969)",
+          "[mcp][pg][management_group][mgmt-audit-first][6969]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_mgmt_tpl);
+    MgRoleFixture f(db.dsn());
+
+    McpTestServer ts;
+    ts.mgmt_store_for_test = &f.store;
+    ts.rbac_store_for_test = &f.closed_rbac;
+    ts.start();
+    auto res = ts.call(mg_role_body(f.gid, "engine:x", "Operator", "engine"));
+    REQUIRE(res);
+    auto body = nlohmann::json::parse(res->body);
+    REQUIRE(body.contains("error"));
+    CHECK(body["error"]["code"] == kInvalidParams);
+    REQUIRE(body["error"].contains("data"));
+    REQUIRE(body["error"]["data"].contains("retry_after_ms"));
+    CHECK(body["error"]["data"]["retry_after_ms"].is_null());
+    CHECK(f.store.get_group_roles(f.gid).empty());
+    CHECK(mg_role_rows(ts) == kMgRoleAttemptedThenFailure);
+    CHECK(mg_role_row_field(ts, ts.audit_details, 0) == "engine:x:Operator");
+    CHECK(mg_role_row_field(ts, ts.audit_details, 1) == "validation_refused engine:x:Operator");
+}
+
+TEST_CASE("MCP assign_management_group_role: values refused before any write burn no row of any "
+          "result (#6969)",
+          "[mcp][pg][management_group][mgmt-audit-first][6969]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_mgmt_tpl);
+    MgRoleFixture f(db.dsn());
+
+    McpTestServer ts;
+    ts.mgmt_store_for_test = &f.store;
+    ts.rbac_store_for_test = &f.closed_rbac;
+    ts.start();
+
+    struct Case {
+        const char* what;
+        std::string principal_type;
+        std::string principal_id;
+        std::string message;
+    };
+    const std::string type_text = "principal_type must be user, group or engine";
+    const std::string id_text = "group_id and principal_id must each be at most 256 bytes";
+    const std::vector<Case> cases = {
+        {"type: failed", "failed", "alice", type_text},
+        {"type: login failed", "login failed", "alice", type_text},
+        {"type: unknown word", "robot", "alice", type_text},
+        {"type: 1025 bytes", std::string(1025, 'x'), "alice", type_text},
+        // The tool's own input bound (256 bytes) answers before the 1-1024 rule.
+        {"principal_id: 257 bytes", "user", std::string(257, 'a'), id_text},
+        {"principal_id: 1025 bytes", "user", std::string(1025, 'a'), id_text},
+    };
+    for (const auto& c : cases) {
+        INFO(c.what);
+        auto res = ts.call(mg_role_body(f.gid, c.principal_id, "Operator", c.principal_type));
+        REQUIRE(res);
+        auto body = nlohmann::json::parse(res->body);
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] == kInvalidParams);
+        CHECK(body["error"]["message"] == c.message);
+        CHECK(f.store.get_group_roles(f.gid).empty());
+    }
+    // None of the six wrote an `attempted`, `denied`, `failure` or `success` row of this action.
+    CHECK(mg_role_rows(ts).empty());
+}
+
 TEST_CASE("MCP assign_management_group_role: a caller value that contains the word failed is "
           "invalid params, not a retryable store fault",
           "[mcp][pg][management_group][validation]") {
@@ -59639,8 +60611,9 @@ TEST_CASE("MCP assign_management_group_role: a caller value that contains the wo
     ts.rbac_store_for_test = &closed_rbac;
     ts.start();
 
-    // RbacStore::validate_assignment echoes the caller's principal_type in its message, so a
-    // value holding "failed" must not be read as a store fault.
+    // A principal_type outside {user, group, engine} is refused by the closed-set check before any
+    // row is written, with a fixed text that never echoes the value. A value holding "failed" must
+    // not be read as a store fault.
     for (const char* type : {"failed", "unfailed", "login failed"}) {
         INFO("principal_type " << type);
         const auto before = ts.audit_log.size();
@@ -59653,16 +60626,15 @@ TEST_CASE("MCP assign_management_group_role: a caller value that contains the wo
         const auto body = nlohmann::json::parse(res->body);
         REQUIRE(body.contains("error"));
         CHECK(body["error"]["code"] == kInvalidParams);
+        CHECK(body["error"]["message"] == "principal_type must be user, group or engine");
         REQUIRE(body["error"].contains("data"));
         REQUIRE(body["error"]["data"].contains("retry_after_ms"));
         CHECK(body["error"]["data"]["retry_after_ms"].is_null());
         CHECK(store.get_group_roles(gid).empty());
+        // No row of any result: a value that can never be stored burns no `attempted` row.
+        CHECK(wf_rows_since(ts, before, "management_group.assign_role|attempted").empty());
+        CHECK(wf_rows_since(ts, before, "management_group.assign_role|failure").empty());
         CHECK(wf_rows_since(ts, before, "management_group.assign_role|success").empty());
-        // The refusal is recorded as the store's validation message, never as a store fault.
-        const auto failures = wf_rows_since(ts, before, "management_group.assign_role|failure");
-        REQUIRE(failures.size() == 1);
-        CHECK(failures.front() != "store_error");
-        CHECK(failures.front().rfind("unrecognized principal_type", 0) == 0);
     }
 }
 
@@ -59777,7 +60749,8 @@ TEST_CASE("MCP management-group member and role tools: a store fault on an exist
         CHECK(wf_rows_since(ts, before, "management_group.assign_role|success").empty());
         const auto failure = wf_rows_since(ts, before, "management_group.assign_role|failure");
         REQUIRE(failure.size() == 1);
-        CHECK(failure.front() == "store_error");
+        CHECK(failure.front() == "store_error alice:Operator");
+        CHECK(wf_rows_since(ts, before, "management_group.assign_role|attempted").size() == 1);
         const auto mcp_failure = wf_rows_since(ts, before, "mcp.assign_management_group_role|failure");
         REQUIRE(mcp_failure.size() == 1);
         CHECK(mcp_failure.front() == "store_error");
