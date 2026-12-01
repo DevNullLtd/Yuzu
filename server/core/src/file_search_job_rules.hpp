@@ -1,0 +1,438 @@
+#pragma once
+
+/// @file file_search_job_rules.hpp
+/// Pure rules of a fleet file-search job: states, job-creation confirmation, the trial (canary)
+/// cohort, admission, and the reading of one slice's stored answer. No clock, no state and no I/O:
+/// callers pass elapsed times and window flags. The one rule that shapes the rest: an answer that
+/// cannot be proven complete is `unknown`, never an empty or finished result.
+///
+/// Rows are parsed as text only (the shapes are the file_search plugin's, file_search_rows.hpp).
+/// The 50-row cap is NOT decided here: the store decides `capped` from the rows it holds, so these
+/// rules never count matches. A chunk's error detail is never an input.
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace yuzu::server::file_search_job {
+
+/// Devices in the trial cohort; a job this small has no trial and starts running.
+inline constexpr std::size_t kCanaryDevices = 5;
+/// The JOB-CREATION threshold only: a job of more distinct devices needs an explicit confirm. The
+/// guard for direct dispatch is the follow-up to #8471.
+inline constexpr std::size_t kConfirmAbove = 100;
+inline constexpr std::size_t kMaxRowsPerDevice = 50;
+/// Reasoned, not measured; #8472 owns the number.
+inline constexpr std::size_t kMaxInFlightSlices = 100;
+inline constexpr int kMaxDeviceStalls = 3;
+inline constexpr std::int64_t kSliceAnswerTimeoutMs = 120'000;
+/// The trial's time box: at this age a `canary` job is decided on the answers it has.
+inline constexpr std::int64_t kCanaryWindowMs = 300'000;
+/// The runner ends a job at this age (there is no clock here), and every device still pending or in
+/// flight then becomes `unknown`, never `done`.
+inline constexpr std::int64_t kJobWindowMs = 86'400'000;
+/// Page size and bounds of one stored-answer read.
+inline constexpr int kAnswerPageRows = 200;
+inline constexpr std::size_t kMaxAnswerChunks = 4096;
+/// Twice the plugin's 8 MiB slice row budget (file_search_rows.hpp, kSliceRowBytes); reasoned.
+inline constexpr std::size_t kMaxAnswerBytes = 16u * 1024 * 1024;
+
+// ---- states ----
+
+enum class JobStatus { canary, running, complete, failed, cancelled };
+inline constexpr std::array kJobStatuses{JobStatus::canary, JobStatus::running, JobStatus::complete,
+                                         JobStatus::failed, JobStatus::cancelled};
+
+[[nodiscard]] constexpr std::string_view to_token(JobStatus s) noexcept {
+    switch (s) {
+    case JobStatus::canary:
+        return "canary";
+    case JobStatus::running:
+        return "running";
+    case JobStatus::complete:
+        return "complete";
+    case JobStatus::failed:
+        return "failed";
+    case JobStatus::cancelled:
+        return "cancelled";
+    }
+    return {};
+}
+
+[[nodiscard]] constexpr std::optional<JobStatus>
+job_status_from_token(std::string_view t) noexcept {
+    for (const JobStatus s : kJobStatuses) {
+        if (to_token(s) == t)
+            return s;
+    }
+    return std::nullopt;
+}
+
+enum class DeviceState { pending, in_flight, done, capped, unknown, failed };
+inline constexpr std::array kDeviceStates{DeviceState::pending, DeviceState::in_flight,
+                                          DeviceState::done,    DeviceState::capped,
+                                          DeviceState::unknown, DeviceState::failed};
+
+[[nodiscard]] constexpr std::string_view to_token(DeviceState s) noexcept {
+    switch (s) {
+    case DeviceState::pending:
+        return "pending";
+    case DeviceState::in_flight:
+        return "in_flight";
+    case DeviceState::done:
+        return "done";
+    case DeviceState::capped:
+        return "capped";
+    case DeviceState::unknown:
+        return "unknown";
+    case DeviceState::failed:
+        return "failed";
+    }
+    return {};
+}
+
+[[nodiscard]] constexpr std::optional<DeviceState>
+device_state_from_token(std::string_view t) noexcept {
+    for (const DeviceState s : kDeviceStates) {
+        if (to_token(s) == t)
+            return s;
+    }
+    return std::nullopt;
+}
+
+[[nodiscard]] constexpr bool is_terminal(DeviceState s) noexcept {
+    return s != DeviceState::pending && s != DeviceState::in_flight;
+}
+
+/// One-way: a terminal status never leaves, and only a running job can complete.
+[[nodiscard]] constexpr bool job_transition_allowed(JobStatus from, JobStatus to) noexcept {
+    const bool ends_early = to == JobStatus::failed || to == JobStatus::cancelled;
+    if (from == JobStatus::canary)
+        return to == JobStatus::running || ends_early;
+    if (from == JobStatus::running)
+        return to == JobStatus::complete || ends_early;
+    return false;
+}
+
+/// One-way: a terminal state never leaves. A pending device is claimed, or its job ends under it.
+[[nodiscard]] constexpr bool device_transition_allowed(DeviceState from, DeviceState to) noexcept {
+    if (from == DeviceState::pending)
+        return to == DeviceState::in_flight || to == DeviceState::unknown;
+    if (from == DeviceState::in_flight)
+        return to != DeviceState::in_flight;
+    return false;
+}
+
+// ---- job creation ----
+
+/// The job's frozen target set: sorted ascending, de-duplicated, empty ids dropped.
+[[nodiscard]] inline std::vector<std::string> normalize_targets(std::vector<std::string> ids) {
+    std::erase_if(ids, [](const std::string& id) { return id.empty(); });
+    std::ranges::sort(ids);
+    const auto repeats = std::ranges::unique(ids);
+    ids.erase(repeats.begin(), repeats.end());
+    return ids;
+}
+
+enum class CreateDecision { ok, empty_targets, confirmation_required };
+
+[[nodiscard]] constexpr std::string_view to_token(CreateDecision d) noexcept {
+    switch (d) {
+    case CreateDecision::ok:
+        return "ok";
+    case CreateDecision::empty_targets:
+        return "empty_targets";
+    case CreateDecision::confirmation_required:
+        return "confirmation_required";
+    }
+    return {};
+}
+
+/// `distinct_targets` is the whole job's distinct devices, connected or not. The job is the
+/// confirmed unit: nothing asks again per slice, per tick or per restart.
+[[nodiscard]] constexpr CreateDecision decide_create(std::size_t distinct_targets,
+                                                     bool confirm) noexcept {
+    if (distinct_targets == 0)
+        return CreateDecision::empty_targets;
+    if (distinct_targets > kConfirmAbove && !confirm)
+        return CreateDecision::confirmation_required;
+    return CreateDecision::ok;
+}
+
+/// The trial cohort: the first kCanaryDevices of the normalized (sorted) ids.
+[[nodiscard]] inline std::vector<std::string>
+canary_cohort(std::span<const std::string> sorted_ids) {
+    const auto first = sorted_ids.first(std::min(kCanaryDevices, sorted_ids.size()));
+    return {first.begin(), first.end()};
+}
+
+[[nodiscard]] constexpr JobStatus initial_job_status(std::size_t distinct_targets) noexcept {
+    return distinct_targets <= kCanaryDevices ? JobStatus::running : JobStatus::canary;
+}
+
+// ---- admission ----
+
+/// Admission by completion: only what the budget has free of what is ready.
+[[nodiscard]] constexpr std::size_t slices_to_admit(std::size_t in_flight, std::size_t ready,
+                                                    std::size_t budget) noexcept {
+    return std::min(ready, in_flight < budget ? budget - in_flight : std::size_t{0});
+}
+
+[[nodiscard]] inline std::string slice_execution_id(std::string_view job_id,
+                                                    std::string_view agent_id, int slice) {
+    std::string id = "fsjob-";
+    id += job_id;
+    id += '-';
+    id += agent_id;
+    id += '-';
+    id += std::to_string(slice);
+    return id;
+}
+
+// ---- the stored answer ----
+
+inline constexpr std::string_view kReasonAnswerTimeout = "answer_timeout";
+inline constexpr std::string_view kReasonAnswerTooLarge = "answer_too_large";
+inline constexpr std::string_view kReasonNoSearchRow = "no_search_row";
+inline constexpr std::string_view kReasonBadCursor = "bad_cursor";
+inline constexpr std::string_view kReasonCanaryNoAnswer = "canary_no_answer";
+
+/// What response_store.cpp appends, on its own line, when it cuts a row's output or drops rows past
+/// the per-agent cap (kTruncationMarker, kRowCapMarker there; private to that file).
+inline constexpr std::string_view kServerTruncationMarker = "...[truncated by server ingest cap]";
+inline constexpr std::string_view kServerRowCapMarker = "...[rows past per-agent cap dropped]";
+
+struct StoredChunk {
+    std::int64_t id{0};
+    int status{0};
+    std::string_view output;
+};
+
+struct SliceRead {
+    std::vector<std::string> rows;
+    bool transport_terminal{false};
+    bool saturated{false};
+};
+
+/// Chunks in any order become rows in id order (ingest order, the order live_read_poll.cpp trusts).
+/// A chunk boundary is a line boundary; empty lines are dropped. `terminal` and `saturated` are the
+/// reader's decisions and pass through.
+[[nodiscard]] inline SliceRead assemble_answer(std::span<const StoredChunk> chunks, bool terminal,
+                                               bool saturated) {
+    std::vector<StoredChunk> ordered(chunks.begin(), chunks.end());
+    std::ranges::sort(ordered, {}, &StoredChunk::id);
+    SliceRead read;
+    read.transport_terminal = terminal;
+    read.saturated = saturated;
+    for (const StoredChunk& chunk : ordered) {
+        std::string_view rest = chunk.output;
+        while (!rest.empty()) {
+            const auto end = rest.find('\n');
+            const std::string_view line = rest.substr(0, end);
+            if (!line.empty())
+                read.rows.emplace_back(line);
+            rest.remove_prefix(end == std::string_view::npos ? rest.size() : end + 1);
+        }
+    }
+    return read;
+}
+
+enum class SliceOutcome { pending, unknown, ok, busy, invalid, failed };
+
+struct SliceAnswer {
+    SliceOutcome outcome{SliceOutcome::unknown};
+    std::string reason;
+    std::string cursor;
+    std::vector<std::string> matches;
+    bool coverage_complete{false};
+};
+
+/// Judge one slice's answer. `waited_ms` is the time since its dispatch. The order of the checks is
+/// the rule: an answer still streaming is not judged, and nothing is read out of an answer that is
+/// unfinished, saturated, without a LAST-row `search|<status>|<reason>|...` trailer, or cut by the
+/// server.
+[[nodiscard]] inline SliceAnswer read_slice_answer(const SliceRead& read, std::int64_t waited_ms) {
+    const auto unknown = [](std::string_view why) {
+        SliceAnswer a;
+        a.reason = why;
+        return a;
+    };
+    if (!read.transport_terminal) {
+        if (waited_ms >= kSliceAnswerTimeoutMs)
+            return unknown(kReasonAnswerTimeout);
+        SliceAnswer a;
+        a.outcome = SliceOutcome::pending;
+        return a;
+    }
+    if (read.saturated)
+        return unknown(kReasonAnswerTooLarge);
+
+    constexpr std::string_view kTrailer = "search|";
+    std::string_view last = read.rows.empty() ? std::string_view{} : read.rows.back();
+    if (!last.starts_with(kTrailer))
+        return unknown(kReasonNoSearchRow);
+    last.remove_prefix(kTrailer.size());
+    const auto status_end = last.find('|');
+    if (status_end == std::string_view::npos)
+        return unknown(kReasonNoSearchRow);
+    const auto reason_end = last.find('|', status_end + 1);
+    if (reason_end == std::string_view::npos)
+        return unknown(kReasonNoSearchRow);
+    const std::string_view status = last.substr(0, status_end);
+
+    SliceAnswer a;
+    if (status == "ok")
+        a.outcome = SliceOutcome::ok;
+    else if (status == "busy")
+        a.outcome = SliceOutcome::busy;
+    else if (status == "invalid")
+        a.outcome = SliceOutcome::invalid;
+    else if (status == "failed")
+        a.outcome = SliceOutcome::failed;
+    else
+        return unknown(kReasonNoSearchRow);
+    a.reason = last.substr(status_end + 1, reason_end - status_end - 1);
+
+    constexpr std::string_view kCursor = "cursor|";
+    for (const std::string& row : read.rows) {
+        // ends_with: the marker is a line of its own, and no plugin row ends in its text (a file
+        // name that holds it sits mid-row).
+        if (row.ends_with(kServerTruncationMarker) || row.ends_with(kServerRowCapMarker))
+            return unknown(kReasonAnswerTooLarge);
+        if (row.starts_with("match|"))
+            a.matches.push_back(row);
+        else if (row.starts_with(kCursor))
+            a.cursor = row.substr(kCursor.size());
+        else if (row.starts_with("coverage|complete|"))
+            a.coverage_complete = true;
+    }
+    return a;
+}
+
+// ---- device and job steps ----
+
+/// The stored columns of one device that the rules read.
+struct DeviceView {
+    DeviceState state{DeviceState::pending};
+    std::string cursor;
+    int stalls{0};
+    int restarts{0};
+    std::string reason;
+};
+
+/// What to record for a device after an answer.
+struct DeviceStep {
+    DeviceState next_state{DeviceState::pending};
+    std::string cursor;
+    int stalls{0};
+    int restarts{0};
+    std::string coverage; ///< "complete" or "partial" on `done`, otherwise empty
+    std::string reason;
+};
+
+/// nullopt: record nothing (the answer is still pending, or the device is not in flight).
+[[nodiscard]] inline std::optional<DeviceStep> next_device_step(const DeviceView& view,
+                                                                const SliceAnswer& answer) {
+    if (view.state != DeviceState::in_flight || answer.outcome == SliceOutcome::pending)
+        return std::nullopt;
+    DeviceStep step;
+    step.cursor = view.cursor;
+    step.stalls = view.stalls;
+    step.restarts = view.restarts;
+    step.reason = answer.reason;
+    switch (answer.outcome) {
+    case SliceOutcome::pending: // returned above
+    case SliceOutcome::busy:    // pending again, same cursor, no stall
+        break;
+    case SliceOutcome::unknown:
+    case SliceOutcome::failed:
+        if (++step.stalls >= kMaxDeviceStalls)
+            step.next_state = answer.outcome == SliceOutcome::unknown ? DeviceState::unknown
+                                                                      : DeviceState::failed;
+        break;
+    case SliceOutcome::invalid:
+        // A refused cursor is cleared once and the search starts again. With no cursor stored there
+        // is nothing to clear, and the same request would be refused again.
+        if (answer.reason == kReasonBadCursor && view.restarts == 0 && !view.cursor.empty()) {
+            step.cursor.clear();
+            step.restarts = 1;
+        } else {
+            step.next_state = DeviceState::failed;
+        }
+        break;
+    case SliceOutcome::ok:
+        step.cursor = answer.cursor;
+        step.stalls = 0;
+        if (answer.cursor.empty()) {
+            step.next_state = DeviceState::done;
+            step.coverage = answer.coverage_complete ? "complete" : "partial";
+        } else {
+            step.reason.clear();
+        }
+        break;
+    }
+    return step;
+}
+
+enum class CanaryAction { hold, running, fail };
+
+struct CanaryVerdict {
+    CanaryAction action{CanaryAction::hold};
+    std::string reason; ///< `fail` only
+};
+
+/// True once the device has returned a search answer the job could use. It is read from what the
+/// store already keeps, so it needs no column of its own: the device is `done` or `capped`, or it
+/// holds a cursor, or it restarted one (next_device_step counts a restart only when it clears a
+/// cursor). No later step erases these marks. A `busy` answer is not one: nothing was searched.
+[[nodiscard]] inline bool has_answered(const DeviceView& v) noexcept {
+    return v.state == DeviceState::done || v.state == DeviceState::capped || !v.cursor.empty() ||
+           v.restarts > 0;
+}
+
+/// The trial's verdict, from the stored views of the CANARY devices only. `window_passed` is the
+/// caller's `now >= the job's trial deadline`. In this order:
+///   1. a device refused with `invalid` (bad_cursor aside) fails the job with that device's reason,
+///      the first in span order, whatever the window and the other devices say;
+///   2. no views holds, whatever the window: nothing was read, and no job fails on an empty read;
+///   3. every device has answered (has_answered): running;
+///   4. the window has passed and at least one device has answered: running;
+///   5. the window has passed and none has: fail, canary_no_answer;
+///   6. otherwise hold.
+///
+/// On `invalid` the plugin refused the request before it searched anything. That includes a refusal
+/// that is a fact of one device (root_not_found, root_is_link, root_not_a_directory); the trial
+/// stops on it rather than guess. It is read back as `failed` with stalls below the limit, since a
+/// device failed by stalls has reached it.
+[[nodiscard]] inline CanaryVerdict canary_verdict(std::span<const DeviceView> canary,
+                                                  bool window_passed) {
+    std::size_t answered = 0;
+    for (const DeviceView& v : canary) {
+        if (v.state == DeviceState::failed && v.stalls < kMaxDeviceStalls &&
+            v.reason != kReasonBadCursor)
+            return {CanaryAction::fail, v.reason};
+        if (has_answered(v))
+            ++answered;
+    }
+    if (canary.empty())
+        return {};
+    if (answered == canary.size() || (window_passed && answered > 0))
+        return {CanaryAction::running, {}};
+    if (window_passed)
+        return {CanaryAction::fail, std::string(kReasonCanaryNoAnswer)};
+    return {};
+}
+
+/// True when every device of the job is terminal. No views is not done.
+[[nodiscard]] inline bool job_done(std::span<const DeviceView> views) noexcept {
+    return !views.empty() &&
+           std::ranges::all_of(views, [](const DeviceView& v) { return is_terminal(v.state); });
+}
+
+} // namespace yuzu::server::file_search_job

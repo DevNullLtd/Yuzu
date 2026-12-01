@@ -1,0 +1,462 @@
+/**
+ * test_file_search_job_rules.cpp -- fixture vectors for the pure rules of a fleet file-search job:
+ * states and transitions, the job-creation confirmation, the trial cohort, admission, the
+ * stored-answer reader and the device and trial steps. No process, clock or store.
+ */
+
+#include "file_search_job_rules.hpp"
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <string>
+#include <string_view>
+#include <vector>
+
+using namespace yuzu::server::file_search_job;
+
+namespace {
+
+const std::string kMatch = "match|/home/a/x.txt|file|-|1|2|user";
+
+std::string trailer(std::string_view status, std::string_view reason = "none") {
+    return "search|" + std::string(status) + "|" + std::string(reason) +
+           "|-|seq=1|q=00000000|links_skipped=0";
+}
+
+SliceAnswer judge(std::vector<std::string> rows, bool terminal = true, bool saturated = false,
+                  std::int64_t waited_ms = 0) {
+    SliceRead read;
+    read.rows = std::move(rows);
+    read.transport_terminal = terminal;
+    read.saturated = saturated;
+    return read_slice_answer(read, waited_ms);
+}
+
+DeviceView in_flight(std::string cursor = {}, int stalls = 0, int restarts = 0,
+                     std::string reason = {}) {
+    return {DeviceState::in_flight, std::move(cursor), stalls, restarts, std::move(reason)};
+}
+
+/// The view the store would hold after `step`.
+DeviceView stored(const DeviceStep& s) {
+    return {s.next_state, s.cursor, s.stalls, s.restarts, s.reason};
+}
+
+SliceAnswer answer_of(SliceOutcome outcome, std::string reason = "none", std::string cursor = {}) {
+    SliceAnswer a;
+    a.outcome = outcome;
+    a.reason = std::move(reason);
+    a.cursor = std::move(cursor);
+    return a;
+}
+
+/// The stored view of one device, nothing stored at first, after `answers` in order; it is claimed
+/// before each one.
+DeviceView view_after(const std::vector<SliceAnswer>& answers) {
+    DeviceView view;
+    for (const SliceAnswer& answer : answers) {
+        if (view.state == DeviceState::pending)
+            view.state = DeviceState::in_flight;
+        const auto step = next_device_step(view, answer);
+        REQUIRE(step);
+        view = stored(*step);
+    }
+    return view;
+}
+
+std::vector<std::string> numbered(std::size_t n) {
+    std::vector<std::string> ids;
+    for (std::size_t i = 0; i < n; ++i)
+        ids.push_back("agent-" + std::to_string(1000 + i));
+    return ids;
+}
+
+void check_unknown(const SliceAnswer& a, std::string_view reason) {
+    CHECK(a.outcome == SliceOutcome::unknown);
+    CHECK(a.reason == reason);
+    CHECK(a.matches.empty());
+}
+
+} // namespace
+
+TEST_CASE("state tokens round-trip and refuse anything else", "[file_search_job]") {
+    const std::vector<std::string_view> jobs{"canary", "running", "complete", "failed",
+                                             "cancelled"};
+    for (std::size_t i = 0; i < jobs.size(); ++i) {
+        CHECK(to_token(kJobStatuses[i]) == jobs[i]);
+        CHECK(job_status_from_token(jobs[i]) == kJobStatuses[i]);
+    }
+    const std::vector<std::string_view> devices{"pending", "in_flight", "done",
+                                                "capped",  "unknown",   "failed"};
+    for (std::size_t i = 0; i < devices.size(); ++i) {
+        CHECK(to_token(kDeviceStates[i]) == devices[i]);
+        CHECK(device_state_from_token(devices[i]) == kDeviceStates[i]);
+    }
+    CHECK_FALSE(job_status_from_token("").has_value());
+    CHECK_FALSE(job_status_from_token("pending").has_value());
+    CHECK_FALSE(device_state_from_token("Done").has_value());
+}
+
+TEST_CASE("terminal states never leave", "[file_search_job]") {
+    for (const DeviceState from : kDeviceStates) {
+        if (!is_terminal(from))
+            continue;
+        for (const DeviceState to : kDeviceStates)
+            CHECK_FALSE(device_transition_allowed(from, to));
+        DeviceView view = in_flight();
+        view.state = from;
+        CHECK_FALSE(next_device_step(view, answer_of(SliceOutcome::ok)).has_value());
+    }
+    CHECK(device_transition_allowed(DeviceState::pending, DeviceState::in_flight));
+    CHECK(device_transition_allowed(DeviceState::pending, DeviceState::unknown));
+    CHECK_FALSE(device_transition_allowed(DeviceState::pending, DeviceState::done));
+    CHECK(device_transition_allowed(DeviceState::in_flight, DeviceState::pending));
+    CHECK(device_transition_allowed(DeviceState::in_flight, DeviceState::capped));
+    // With pending -> unknown above: how the job window ends an unanswered device.
+    CHECK(device_transition_allowed(DeviceState::in_flight, DeviceState::unknown));
+
+    for (const JobStatus from : {JobStatus::complete, JobStatus::failed, JobStatus::cancelled}) {
+        for (const JobStatus to : kJobStatuses)
+            CHECK_FALSE(job_transition_allowed(from, to));
+    }
+    CHECK(job_transition_allowed(JobStatus::canary, JobStatus::running));
+    CHECK(job_transition_allowed(JobStatus::canary, JobStatus::failed));
+    CHECK_FALSE(job_transition_allowed(JobStatus::canary, JobStatus::complete));
+    CHECK(job_transition_allowed(JobStatus::running, JobStatus::complete));
+    CHECK_FALSE(job_transition_allowed(JobStatus::running, JobStatus::canary));
+}
+
+TEST_CASE("job creation asks for confirmation only above the threshold", "[file_search_job]") {
+    for (const bool confirm : {false, true}) {
+        CHECK(decide_create(0, confirm) == CreateDecision::empty_targets);
+        CHECK(decide_create(1, confirm) == CreateDecision::ok);
+        CHECK(decide_create(100, confirm) == CreateDecision::ok);
+    }
+    CHECK(decide_create(101, false) == CreateDecision::confirmation_required);
+    CHECK(decide_create(101, true) == CreateDecision::ok);
+    CHECK(to_token(CreateDecision::empty_targets) == "empty_targets");
+    CHECK(to_token(CreateDecision::confirmation_required) == "confirmation_required");
+}
+
+TEST_CASE("targets are sorted, de-duplicated and never empty", "[file_search_job]") {
+    CHECK(normalize_targets({"c", "", "a", "c", "b", ""}) ==
+          std::vector<std::string>{"a", "b", "c"});
+    CHECK(normalize_targets({"", ""}).empty());
+
+    auto ids = numbered(100);
+    ids.push_back(ids.front());
+    REQUIRE(ids.size() == 101);
+    const auto targets = normalize_targets(ids);
+    CHECK(targets.size() == 100);
+    CHECK(decide_create(targets.size(), false) == CreateDecision::ok);
+}
+
+TEST_CASE("the trial cohort is the first five, and a small job starts running",
+          "[file_search_job]") {
+    const auto ids = numbered(8);
+    CHECK(canary_cohort(ids) == std::vector<std::string>(ids.begin(), ids.begin() + 5));
+    const auto few = numbered(3);
+    CHECK(canary_cohort(few) == few);
+    CHECK(initial_job_status(5) == JobStatus::running);
+    CHECK(initial_job_status(6) == JobStatus::canary);
+}
+
+TEST_CASE("admission fills only what the budget has free", "[file_search_job]") {
+    CHECK(slices_to_admit(0, 500, 100) == 100);
+    CHECK(slices_to_admit(97, 500, 100) == 3);
+    CHECK(slices_to_admit(10, 4, 100) == 4);
+    CHECK(slices_to_admit(100, 4, 100) == 0);
+    CHECK(slices_to_admit(130, 4, 100) == 0);
+    CHECK(slice_execution_id("j1", "a1", 7) == "fsjob-j1-a1-7");
+}
+
+TEST_CASE("chunks assemble in id order, one row per line", "[file_search_job]") {
+    const std::string tail = trailer("ok");
+    const std::vector<StoredChunk> chunks{
+        {30, 1, tail}, {10, 0, "match|a\nmatch|b\n\n"}, {20, 0, "match|c"}, {25, 0, ""}};
+    const SliceRead read = assemble_answer(chunks, true, false);
+    CHECK(read.rows == std::vector<std::string>{"match|a", "match|b", "match|c", tail});
+    CHECK(read.transport_terminal);
+    CHECK_FALSE(read.saturated);
+    CHECK(assemble_answer({}, false, true).saturated);
+}
+
+TEST_CASE("a trailer-terminated answer is read whole, with no match cap", "[file_search_job]") {
+    std::vector<std::string> rows;
+    for (int i = 0; i < 75; ++i)
+        rows.push_back("match|/f" + std::to_string(i) + "|file|-|1|2|system");
+    const auto matches = rows;
+    rows.push_back("coverage|complete|slices=1");
+    rows.push_back("cursor|tok.en");
+    rows.push_back(trailer("ok"));
+
+    const SliceAnswer a = judge(rows);
+    CHECK(a.outcome == SliceOutcome::ok);
+    CHECK(a.reason == "none");
+    CHECK(a.cursor == "tok.en");
+    CHECK(a.matches == matches);
+    CHECK(a.coverage_complete);
+
+    CHECK_FALSE(judge({"coverage|partial|slices=1", trailer("ok")}).coverage_complete);
+    CHECK(judge({trailer("busy", "device_busy")}).outcome == SliceOutcome::busy);
+    CHECK(judge({trailer("invalid", "bad_cursor")}).reason == "bad_cursor");
+    CHECK(judge({trailer("failed", "timed_out")}).outcome == SliceOutcome::failed);
+}
+
+TEST_CASE("stored matches with a terminal status and no trailer are unknown (#8470)",
+          "[file_search_job]") {
+    check_unknown(judge({kMatch, kMatch}), "no_search_row");
+    check_unknown(judge({kMatch, "coverage|complete|slices=1", "cursor|t"}), "no_search_row");
+    check_unknown(judge({}), "no_search_row");
+    check_unknown(judge({"search|ok"}), "no_search_row");
+    check_unknown(judge({"search|ok|none"}), "no_search_row");
+    check_unknown(judge({trailer("sideways")}), "no_search_row");
+}
+
+TEST_CASE("a trailer that is not the last row is unknown", "[file_search_job]") {
+    check_unknown(judge({trailer("ok"), kMatch}), "no_search_row");
+}
+
+TEST_CASE("an answer the server cut is unknown", "[file_search_job]") {
+    for (const std::string_view marker : {kServerTruncationMarker, kServerRowCapMarker}) {
+        // As the store appends it: on its own line after the cut or newest retained output.
+        const std::string cut = kMatch + "\n" + std::string(marker);
+        const std::string tail = trailer("ok");
+        const std::vector<StoredChunk> before_trailer{{1, 0, cut}, {2, 1, tail}};
+        check_unknown(read_slice_answer(assemble_answer(before_trailer, true, false), 0),
+                      "answer_too_large");
+        // On the trailer's own chunk the marker is the last row.
+        check_unknown(judge({trailer("ok"), std::string(marker)}), "no_search_row");
+    }
+    // A file merely named like a marker sits mid-row and changes nothing.
+    const std::string named = "match|/tmp/" + std::string(kServerRowCapMarker) + "|file|-|1|2|user";
+    CHECK(judge({named, trailer("ok")}).outcome == SliceOutcome::ok);
+}
+
+TEST_CASE("an answer still streaming is pending, then reads once complete (R9)",
+          "[file_search_job]") {
+    for (const auto& rows : {std::vector<std::string>{}, std::vector<std::string>{kMatch},
+                             std::vector<std::string>{kMatch, trailer("ok")}}) {
+        const SliceAnswer a = judge(rows, false, false, kSliceAnswerTimeoutMs - 1);
+        CHECK(a.outcome == SliceOutcome::pending);
+        CHECK_FALSE(next_device_step(in_flight("c", 2), a).has_value());
+    }
+    // Saturation does not judge a streaming answer early either.
+    CHECK(judge({kMatch}, false, true, 0).outcome == SliceOutcome::pending);
+
+    const SliceAnswer later = judge({kMatch, trailer("ok")}, true, false, 5'000);
+    CHECK(later.outcome == SliceOutcome::ok);
+    CHECK(later.matches == std::vector<std::string>{kMatch});
+}
+
+TEST_CASE("an answer unfinished after the wait is unknown", "[file_search_job]") {
+    check_unknown(judge({kMatch, trailer("ok")}, false, false, kSliceAnswerTimeoutMs),
+                  "answer_timeout");
+    check_unknown(judge({}, false, true, kSliceAnswerTimeoutMs + 1), "answer_timeout");
+}
+
+TEST_CASE("a saturated read is unknown even with a trailer last (R3)", "[file_search_job]") {
+    check_unknown(judge({kMatch, trailer("ok")}, true, true), "answer_too_large");
+}
+
+TEST_CASE("ok answers continue on a cursor and finish without one", "[file_search_job]") {
+    const auto more =
+        next_device_step(in_flight("old", 2, 1), answer_of(SliceOutcome::ok, "none", "new"));
+    REQUIRE(more);
+    CHECK(more->next_state == DeviceState::pending);
+    CHECK(more->cursor == "new");
+    CHECK(more->stalls == 0);
+    CHECK(more->restarts == 1);
+
+    for (const bool complete : {true, false}) {
+        SliceAnswer last = answer_of(SliceOutcome::ok);
+        last.coverage_complete = complete;
+        const auto done = next_device_step(in_flight("old"), last);
+        REQUIRE(done);
+        CHECK(done->next_state == DeviceState::done);
+        CHECK(done->cursor.empty());
+        CHECK(done->coverage == (complete ? "complete" : "partial"));
+    }
+}
+
+TEST_CASE("busy retries the same cursor without a stall", "[file_search_job]") {
+    const auto step =
+        next_device_step(in_flight("c", 2), answer_of(SliceOutcome::busy, "device_busy"));
+    REQUIRE(step);
+    CHECK(step->next_state == DeviceState::pending);
+    CHECK(step->cursor == "c");
+    CHECK(step->stalls == 2);
+    CHECK(step->reason == "device_busy");
+}
+
+TEST_CASE("the third stall ends the device, and progress resets the count", "[file_search_job]") {
+    for (const SliceOutcome outcome : {SliceOutcome::unknown, SliceOutcome::failed}) {
+        DeviceView view = in_flight("c");
+        for (int stall = 1; stall <= kMaxDeviceStalls; ++stall) {
+            const auto step = next_device_step(view, answer_of(outcome, "answer_timeout"));
+            REQUIRE(step);
+            CHECK(step->stalls == stall);
+            CHECK(step->cursor == "c");
+            if (stall < kMaxDeviceStalls) {
+                CHECK(step->next_state == DeviceState::pending);
+            } else {
+                CHECK(step->next_state == (outcome == SliceOutcome::unknown ? DeviceState::unknown
+                                                                            : DeviceState::failed));
+                CHECK(step->reason == "answer_timeout");
+            }
+            view = stored(*step);
+            view.state = DeviceState::in_flight;
+        }
+    }
+    const auto progressed =
+        next_device_step(in_flight("c", 2), answer_of(SliceOutcome::ok, "none", "d"));
+    REQUIRE(progressed);
+    CHECK(progressed->stalls == 0);
+    const auto after = next_device_step(in_flight("d", progressed->stalls),
+                                        answer_of(SliceOutcome::unknown, "no_search_row"));
+    REQUIRE(after);
+    CHECK(after->next_state == DeviceState::pending);
+}
+
+TEST_CASE("bad_cursor restarts once, then fails", "[file_search_job]") {
+    const SliceAnswer bad = answer_of(SliceOutcome::invalid, "bad_cursor");
+    const auto reset = next_device_step(in_flight("c"), bad);
+    REQUIRE(reset);
+    CHECK(reset->next_state == DeviceState::pending);
+    CHECK(reset->cursor.empty());
+    CHECK(reset->restarts == 1);
+
+    const auto again = next_device_step(in_flight("d", 0, reset->restarts), bad);
+    REQUIRE(again);
+    CHECK(again->next_state == DeviceState::failed);
+    CHECK(again->reason == "bad_cursor");
+
+    const auto other =
+        next_device_step(in_flight(), answer_of(SliceOutcome::invalid, "root_not_found"));
+    REQUIRE(other);
+    CHECK(other->next_state == DeviceState::failed);
+    CHECK(other->reason == "root_not_found");
+
+    // No cursor stored: nothing to clear, so no restart is counted and nothing reads as answered.
+    const auto uncursored = next_device_step(in_flight(), bad);
+    REQUIRE(uncursored);
+    CHECK(uncursored->next_state == DeviceState::failed);
+    CHECK(uncursored->reason == "bad_cursor");
+    CHECK(uncursored->restarts == 0);
+    CHECK_FALSE(has_answered(stored(*uncursored)));
+}
+
+TEST_CASE("the trial passes, fails or waits", "[file_search_job]") {
+    const SliceAnswer page = answer_of(SliceOutcome::ok, "none", "c");
+    const SliceAnswer busy = answer_of(SliceOutcome::busy, "device_busy");
+    const SliceAnswer timeout = answer_of(SliceOutcome::unknown, "answer_timeout");
+    const SliceAnswer bad = answer_of(SliceOutcome::invalid, "bad_cursor");
+    const SliceAnswer crash = answer_of(SliceOutcome::failed, "internal_error");
+
+    const DeviceView waiting{};
+    const DeviceView paged = view_after({page});
+    const DeviceView finished = view_after({answer_of(SliceOutcome::ok)});
+    REQUIRE(finished.state == DeviceState::done);
+    const DeviceView busy_only = view_after({busy});
+    const DeviceView stalled_out = view_after({timeout, timeout, timeout});
+    REQUIRE(stalled_out.state == DeviceState::unknown);
+    const DeviceView refused = view_after({answer_of(SliceOutcome::invalid, "pattern_too_long")});
+    REQUIRE(refused.state == DeviceState::failed);
+
+    const CanaryVerdict hold{CanaryAction::hold, {}};
+    const CanaryVerdict running{CanaryAction::running, {}};
+    const CanaryVerdict silent{CanaryAction::fail, "canary_no_answer"};
+    const CanaryVerdict too_long{CanaryAction::fail, "pattern_too_long"};
+    struct Row {
+        std::vector<DeviceView> views;
+        CanaryVerdict open;   ///< window not passed
+        CanaryVerdict closed; ///< window passed
+    };
+    const std::vector<Row> table{
+        {{finished, paged}, running, running},     {{}, hold, hold},
+        {{finished, waiting}, hold, running},      {{waiting, waiting}, hold, silent},
+        {{busy_only, busy_only}, hold, silent},    {{busy_only, finished}, hold, running},
+        {{stalled_out, waiting}, hold, silent},    {{stalled_out, finished}, hold, running},
+        {{finished, refused}, too_long, too_long}, {{waiting, refused}, too_long, too_long},
+    };
+    for (std::size_t i = 0; i < table.size(); ++i) {
+        for (const bool window_passed : {false, true}) {
+            INFO("row " << i << ", window passed " << window_passed);
+            const CanaryVerdict& want = window_passed ? table[i].closed : table[i].open;
+            const CanaryVerdict got = canary_verdict(table[i].views, window_passed);
+            CHECK(got.action == want.action);
+            CHECK(got.reason == want.reason);
+        }
+    }
+
+    const auto verdict = [](const DeviceView& only, bool window_passed) {
+        return canary_verdict(std::vector<DeviceView>{only}, window_passed);
+    };
+    // Failing by stalls is not a refusal: the device's own reason does not fail the job.
+    const DeviceView broken = view_after({crash, crash, crash});
+    REQUIRE(broken.state == DeviceState::failed);
+    CHECK(verdict(broken, true).action == CanaryAction::fail);
+    CHECK(verdict(broken, true).reason == "canary_no_answer");
+
+    // An ok answer still counts after the device ends by later stalls.
+    const DeviceView went_quiet = view_after({page, timeout, timeout, timeout});
+    REQUIRE(went_quiet.state == DeviceState::unknown);
+    CHECK(verdict(went_quiet, false).action == CanaryAction::running);
+
+    // A second refused cursor fails the device, not the job.
+    const DeviceView twice_refused = view_after({page, bad, page, bad});
+    REQUIRE(twice_refused.state == DeviceState::failed);
+    CHECK(verdict(twice_refused, false).action == CanaryAction::running);
+}
+
+TEST_CASE("an answered device is told from the stored columns and never forgotten",
+          "[file_search_job]") {
+    const std::vector<SliceAnswer> answers{
+        answer_of(SliceOutcome::ok),
+        answer_of(SliceOutcome::ok, "none", "next"),
+        answer_of(SliceOutcome::busy, "device_busy"),
+        answer_of(SliceOutcome::unknown, "answer_timeout"),
+        answer_of(SliceOutcome::failed, "timed_out"),
+        answer_of(SliceOutcome::invalid, "bad_cursor"),
+        answer_of(SliceOutcome::invalid, "root_not_found"),
+    };
+    constexpr int kDepth = 5;
+    std::size_t sequences = 1;
+    for (int i = 0; i < kDepth; ++i)
+        sequences *= answers.size();
+
+    for (std::size_t n = 0; n < sequences; ++n) {
+        DeviceView view = in_flight();
+        bool ok_seen = false;
+        std::size_t pick = n;
+        for (int depth = 0; depth < kDepth; ++depth, pick /= answers.size()) {
+            const SliceAnswer& answer = answers[pick % answers.size()];
+            const auto step = next_device_step(view, answer);
+            if (!step)
+                break; // terminal: nothing more is recorded
+            ok_seen = ok_seen || answer.outcome == SliceOutcome::ok;
+            view = stored(*step);
+            INFO("sequence " << n << ", step " << depth);
+            REQUIRE(has_answered(view) == ok_seen);
+            if (view.state == DeviceState::pending)
+                view.state = DeviceState::in_flight; // claimed again
+        }
+    }
+
+    DeviceView capped = in_flight();
+    capped.state = DeviceState::capped; // the store's decision, from rows the device returned
+    CHECK(has_answered(capped));
+}
+
+TEST_CASE("a job is done when every device is terminal", "[file_search_job]") {
+    std::vector<DeviceView> views;
+    CHECK_FALSE(job_done(views));
+    for (const DeviceState s :
+         {DeviceState::done, DeviceState::capped, DeviceState::unknown, DeviceState::failed})
+        views.push_back({s, "", 0, 0, ""});
+    CHECK(job_done(views));
+    views.push_back({DeviceState::pending, "", 0, 0, ""});
+    CHECK_FALSE(job_done(views));
+    views.back().state = DeviceState::in_flight;
+    CHECK_FALSE(job_done(views));
+}
