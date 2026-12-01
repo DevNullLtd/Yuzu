@@ -250,6 +250,10 @@ def main() -> int:
         "resolver-no-mgmt-store-token": ("forensics_visibility.cpp", "if (!deps.mgmt_store) return x;"),
         "resolver-no-rbac-store-token": ("forensics_visibility.cpp", "if (!deps.rbac_store) return x;"),
         "resolver-deps-no-stores": ("forensics_visibility.hpp", "const RbacStore* rbac_store{nullptr};"),
+        "stored-resolver-no-scoped-lookup": ("forensics_visibility_stored.hpp",
+                                             "auto v = rbac->visible_agents_for_permission(u, s, op, m);"),
+        "stored-resolver-no-mgmt-store-token": ("forensics_visibility_stored.hpp",
+                                                "if (!mgmt_store) return x;"),
         "filter-no-exempt-agents": ("response_tier_filter.hpp", "std::vector<std::string> exempt_agents_;"),
         "store-no-exempt-agents": ("response_store.cpp", "const auto& e = tier.exempt_agents();"),
     }

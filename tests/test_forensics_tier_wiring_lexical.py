@@ -303,6 +303,8 @@ FORBIDDEN: list[tuple[str, str, str]] = [
 # some other way (for example a new Deps member of another type), nor a SQL arm that names the agent
 # column through a different variable; the unit tests assert the behavior (a group-scoped grant and
 # an unsupported subset both read no Forensics row) and review covers the rest.
+# The stored-principal resolver lives in its own header because it must hold the RBAC store; the
+# session resolver's two files stay store-free. Its header is pinned to one global proof.
 FORBIDDEN_TIER_TOKENS: dict[str, list[tuple[str, str, str]]] = {
     "forensics_visibility.cpp": [
         ("resolver-no-scoped-lookup", r"visible_agents_for_permission",
@@ -316,6 +318,14 @@ FORBIDDEN_TIER_TOKENS: dict[str, list[tuple[str, str, str]]] = {
         ("resolver-deps-no-stores", r"mgmt_store|ManagementGroupStore|rbac_store|RbacStore|"
          r"ScopeReadFailed|scope_read_failed",
          "ForensicsVisibilityDeps must not hold a store, and the reason set has no scope_read_failed"),
+    ],
+    "forensics_visibility_stored.hpp": [
+        ("stored-resolver-no-scoped-lookup",
+         r"visible_agents_for_permission|check_scoped_permission|holds_permission_via_any_group",
+         "the stored-principal resolver makes one global proof and never a scoped lookup "
+         "(no scoped Forensics read tier)"),
+        ("stored-resolver-no-mgmt-store-token", r"mgmt_store|ManagementGroupStore|management_group_store",
+         "the stored-principal resolver must not reference a management-group store"),
     ],
     "response_tier_filter.hpp": [
         ("filter-no-exempt-agents", r"exempt_agents",
