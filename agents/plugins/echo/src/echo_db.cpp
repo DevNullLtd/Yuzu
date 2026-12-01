@@ -449,8 +449,8 @@ int exec_ddl_batch(sqlite3* db, const char* ddl, char** err_msg) {
 //    which owning a file does not grant) and, when the former owner is neither SYSTEM nor
 //    Administrators, until it owns them too, since the owner test refuses them first. A former
 //    owner of SYSTEM or Administrators passes the owner test, so no owner is named: the log shows
-//    "could not open ... (error 5)", then "failed to open echo.db". Not yet verified on a Windows
-//    host.
+//    "could not open ... (error 5)", then "failed to open echo.db" (both seen on a Windows 11
+//    host, for a service account after LocalSystem).
 
 // The shared pass returns notes; this is where Echo logs them, under its own prefix. Returns the
 // pass's refusal message when one must stop the open, else nullopt: an echo.db that is
