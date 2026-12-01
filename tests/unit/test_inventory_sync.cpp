@@ -7219,22 +7219,17 @@ TEST_CASE("component facet: the shared budget adds lim=1; the token alone moves 
         INFO(cause);
         Collector c(component_plugins(), must_complete_tuning());
         baseline(c);
+        // The cause is on the sweep row and on a kind that still had work.
         g_comp.sweep_tokens = std::string("linux:component_inventory:") + cause;
-        check_empty_delta(run_cycle(c).comp, "lim=1");
+        g_comp.by_kind["native"].level = yuzu::shared::StatusLevel::constrained;
+        g_comp.by_kind["native"].tokens = g_comp.sweep_tokens;
+        check_empty_delta(run_cycle(c).comp, "native=part,lim=1"); // after the kind markers
         c.ack();
         CHECK_FALSE(run_cycle(c).comp.has_value()); // unchanged rows, unchanged token
         g_comp.sweep_tokens.clear();
+        g_comp.by_kind["native"].level = yuzu::shared::StatusLevel::supported;
+        g_comp.by_kind["native"].tokens.clear();
         check_empty_delta(run_cycle(c).comp, ""); // the budget holds again: no marker
-    }
-    SECTION("after the kind markers") {
-        Collector c(component_plugins(), must_complete_tuning());
-        baseline(c);
-        g_comp.sweep_tokens = "linux:component_inventory:budget_time";
-        g_comp.by_kind["native"].level = yuzu::shared::StatusLevel::constrained;
-        g_comp.by_kind["native"].tokens = "linux:component_inventory:budget_time";
-        const auto run = run_cycle(c);
-        REQUIRE(run.comp.has_value());
-        CHECK(run.comp->token == "native=part,lim=1");
     }
 }
 
@@ -8098,6 +8093,15 @@ TEST_CASE("component sweep: the classification runs in its declared order", "[sy
     CHECK(m.status == Status::constrained);
     CHECK(m.token == "mount_table_unreadable");
     CHECK_FALSE(m.completeness_unknown);
+    // (d) a budget cause beside no constrained kind row contradicts itself.
+    const auto no_kind = classify_component_sweep(
+        call(nl({"status|sweep|constrained|linux:component_inventory:budget_time",
+                 "status|scan|supported|-", "status|python|supported|-", "status|node|supported|-",
+                 "status|native|supported|-", "comp|java|a|1.0|manifest|/opt/a|1|2|acme"}),
+             0, false, YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL),
+        all);
+    CHECK(no_kind.token == "malformed");
+    CHECK(no_kind.rows.empty());
     // (e) outranks (f): nothing to read when every requested kind has no leg.
     const auto na = classify_component_sweep(
         call(planned, 0, false, YUZU_RESULT_STATUS_UNAVAILABLE, kUnknown), all);

@@ -330,12 +330,13 @@ YUZU_EXPORT ComponentAnswer compose_component_answer(ComponentSweepRead read,
 
 /// Classify a finished call, in this order: (b) rc not 0 -> `constrained`, `rc=<n>`; a truncated
 /// capture -> `constrained`, `truncated`; (c) not exactly one sweep row, not exactly one status row
-/// per requested kind, a status row for a kind not requested, an unknown level, a sweep row that
-/// is `unsupported`, or a requested kind that is `unsupported` with a row, kept or dropped ->
+/// per requested kind, a status row for a kind not requested, an unknown level, a sweep row that is
+/// `unsupported`, or a requested kind that is `unsupported` with a row, kept or dropped ->
 /// `constrained`, `malformed`; (d) the sweep row constrained with a cause other than
-/// kComponentBudgetTime / kComponentBudgetEntries (the text after the last colon of its token;
-/// the unreadable mount table is one: nothing was walked) -> `constrained` with that cause, so the
-/// server keeps what it holds; (e) every requested kind unsupported -> `unsupported` (the typed
+/// kComponentBudgetTime / kComponentBudgetEntries (the text after the last colon of its token; the
+/// unreadable mount table is one: nothing was walked) -> `constrained` with that cause, so the
+/// server keeps what it holds, and a budget cause beside no constrained requested kind row ->
+/// `constrained`, `malformed`; (e) every requested kind unsupported -> `unsupported` (the typed
 /// result is not read); (f) completeness UNKNOWN -> `constrained`, `unknown`,
 /// `completeness_unknown`; (g) a typed result other than CONSTRAINED and PARTIAL beside a
 /// constrained sweep or kind row, or other than OK and FULL beside none -> `constrained`,

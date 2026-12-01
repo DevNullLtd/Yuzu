@@ -897,13 +897,16 @@ ComponentAnswer classify_component_sweep(const LocalDispatcher::Result& call,
     }
 
     bool any_leg = false;
-    bool any_constrained = sweep_constrained;
+    bool kind_constrained = false;
     for (std::size_t i = 0; i < kComponentKindCount; ++i) {
         if (!requested[i])
             continue;
         any_leg = any_leg || read.kinds[i].status.level != Level::unsupported;
-        any_constrained = any_constrained || read.kinds[i].status.level == Level::constrained;
+        kind_constrained = kind_constrained || read.kinds[i].status.level == Level::constrained;
     }
+    // A shared budget ends the walk only while a kind still has work, and that kind is constrained.
+    if (limited && !kind_constrained)
+        return status_only(Status::constrained, "malformed");
     if (!any_leg) // the typed result (UNAVAILABLE, UNKNOWN) is not a failure and is not read
         return status_only(Status::unsupported, "unsupported");
 
@@ -918,7 +921,7 @@ ComponentAnswer classify_component_sweep(const LocalDispatcher::Result& call,
                             call.result_completeness == YUZU_RESULT_COMPLETENESS_FULL;
     const bool typed_partial = call.result_status == YUZU_RESULT_STATUS_CONSTRAINED &&
                                call.result_completeness == YUZU_RESULT_COMPLETENESS_PARTIAL;
-    if (!(any_constrained ? typed_partial : typed_full)) // the rows and the typed result disagree
+    if (!(kind_constrained ? typed_partial : typed_full)) // the rows and the typed result disagree
         return status_only(Status::constrained, "malformed");
     return compose_component_answer(std::move(read), requested, limited);
 }
