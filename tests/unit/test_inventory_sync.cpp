@@ -8073,6 +8073,25 @@ TEST_CASE("component sweep: the classification runs in its declared order", "[sy
     const auto u = classify_component_sweep(call(ok, 0, false, YUZU_RESULT_STATUS_UNDECLARED, kUnknown), all);
     CHECK(u.token == "unknown");
     CHECK(u.completeness_unknown);
+    // (g) beside a constrained row only CONSTRAINED and PARTIAL is believed.
+    const std::string part =
+        nl({"status|sweep|supported|-", "status|scan|constrained|x", "status|python|supported|-",
+            "status|node|supported|-", "status|native|supported|-",
+            "comp|java|a|1.0|manifest|/opt/a|1|2|acme"});
+    for (const auto& [st, completeness] :
+         {std::pair{YUZU_RESULT_STATUS_UNAVAILABLE, YUZU_RESULT_COMPLETENESS_PARTIAL},
+          std::pair{YUZU_RESULT_STATUS_PERMISSION_DENIED, kFull}}) {
+        const auto bad = classify_component_sweep(call(part, 0, false, st, completeness), all);
+        CHECK(bad.status == Status::constrained);
+        CHECK(bad.token == "malformed");
+        CHECK(bad.rows.empty());
+    }
+    const auto kept = classify_component_sweep(
+        call(part, 0, false, YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL),
+        all);
+    CHECK(kept.status == Status::ok);
+    CHECK(kept.token == "java=part");
+    CHECK(kept.rows.size() == 1);
     // (h) a clean read of nothing is an empty row-bearing answer with no marker.
     const auto clean = classify_component_sweep(call(ok, 0, false, kOk, kFull), all);
     CHECK(clean.status == Status::ok);

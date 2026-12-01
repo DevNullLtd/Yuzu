@@ -332,10 +332,11 @@ YUZU_EXPORT ComponentAnswer compose_component_answer(ComponentSweepRead read,
 /// than kComponentBudgetTime / kComponentBudgetEntries (the text after the last colon of its token;
 /// the unreadable mount table is one: nothing was walked) -> `constrained` with that cause, so the
 /// server keeps what it holds; (e) every requested kind unsupported -> `unsupported` (the typed
-/// result is not read); (f) completeness UNKNOWN -> `constrained`, `unknown`, `completeness_unknown`;
-/// (g) typed OK and FULL beside a constrained sweep or kind row, or anything else beside none ->
-/// `constrained`, `malformed`; (h) compose_component_answer. A busy, rejected or timed-out call
-/// never reaches here.
+/// result is not read); (f) completeness UNKNOWN -> `constrained`, `unknown`,
+/// `completeness_unknown`; (g) a typed result other than CONSTRAINED and PARTIAL beside a
+/// constrained sweep or kind row, or other than OK and FULL beside none -> `constrained`,
+/// `malformed`; (h) compose_component_answer. A busy, rejected or timed-out call never reaches
+/// here.
 YUZU_EXPORT ComponentAnswer classify_component_sweep(const LocalDispatcher::Result& call,
                                                      const ComponentKindSet& requested);
 

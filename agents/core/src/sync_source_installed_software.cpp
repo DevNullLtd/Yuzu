@@ -900,7 +900,9 @@ ComponentAnswer classify_component_sweep(const LocalDispatcher::Result& call,
     }
     const bool typed_full = call.result_status == YUZU_RESULT_STATUS_OK &&
                             call.result_completeness == YUZU_RESULT_COMPLETENESS_FULL;
-    if (typed_full == any_constrained) // the status rows and the typed result disagree
+    const bool typed_partial = call.result_status == YUZU_RESULT_STATUS_CONSTRAINED &&
+                               call.result_completeness == YUZU_RESULT_COMPLETENESS_PARTIAL;
+    if (!(any_constrained ? typed_partial : typed_full)) // the rows and the typed result disagree
         return status_only(Status::constrained, "malformed");
     return compose_component_answer(std::move(read), requested, limited);
 }
