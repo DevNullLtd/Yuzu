@@ -313,7 +313,7 @@ struct ReadFailure {
 /// `hardware_ci_page::ReadFailure` for the field meanings. `domain_audit_row` is true for `kDegraded`
 /// (a failed store read writes an `inventory.devices.removals` failure row, best effort) and for
 /// `kNeedsGlobalRead` (a `denied` row, best effort on REST, plus the generic row on MCP, as the
-/// hardware CI delta's scope refusal does). Every other refusal (a cursor, a too-old removed_since, an
+/// hardware CI delta's scope refusal does). Every other refusal that is decided after the read (a too-old removed_since, an
 /// epoch mismatch) writes no domain row on either transport and on MCP only the generic `denied` row;
 /// the retryable `kClaimWarming` refusal writes no domain row and on MCP only the generic row (outcome
 /// `failure`; REST writes none); a busy refusal writes none at all (it holds no slot).

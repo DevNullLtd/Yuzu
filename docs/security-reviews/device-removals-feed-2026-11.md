@@ -136,7 +136,7 @@ tombstone, so there is nothing further to redact.
    ceiling admits it. On MCP the tool is classed `ServiceScopeClass::denied` (the honest declaration: every service-scoped
    caller is refused, never a partial answer), so a service-scoped session is always refused there, and a
    management-group caller gets a terminal `-32602`. The confined refusal is decided after argument parsing and before
-   any store read, so a request with bad arguments gets only the argument `400` and no `denied` row.
+   any store read, so a request whose arguments fail to parse (`limit`, `epoch`, `removed_since`, cursor text) gets only the argument `400` and no `denied` row; a cursor that parses but does not decode is checked after the scope refusal.
     The two surfaces follow one audit rule and one `limit` rule (#9100). A request refused on its own arguments before any
     store read writes NO audit row on either surface (REST `400`, MCP `-32602`: neither the `inventory.devices.removals` row
     nor the generic `mcp.list_device_removals` row), so a caller looping on a bad argument cannot grow the audit log. The

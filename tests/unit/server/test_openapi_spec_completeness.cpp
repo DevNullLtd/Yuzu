@@ -761,7 +761,7 @@ TEST_CASE("openapi_spec_json(): POST /inventory/removals/epoch-bump documents th
     std::set<std::string> statuses;
     for (const auto& [code, _] : post["responses"].items())
         statuses.insert(code);
-    CHECK(statuses == std::set<std::string>{"200", "400", "401", "403", "413", "503"});
+    CHECK(statuses == std::set<std::string>{"200", "400", "401", "403", "411", "413", "503"});
 
     const std::string d = post["description"].get<std::string>();
     for (const char* needle :
@@ -3241,10 +3241,11 @@ TEST_CASE("openapi documents: the response status set of the hand-checked operat
         // HardwareRoutes sink.Post("/api/v1/inventory/removals/epoch-bump") (hardware_routes.cpp): 200
         // (also with audit_persisted false); 400 (invalid JSON, not an object, unknown field,
         // acknowledgement missing or not true); 401 (auth_fn, step-up); 403 (administrator decision,
-        // cross-site cookie write); 413 (a body over 1 KiB, `eb::kBodyMaxBytes`, which the handler
-        // publishes itself); 503 (decision cannot be confirmed, epoch unreadable, attempted
+        // cross-site cookie write); 411 (a body with no declared length, refused pre-routing because the
+        // table row requires a measurable body); 413 (a body over 1 KiB, `eb::kBodyMaxBytes`, which the
+        // handler publishes itself); 503 (decision cannot be confirmed, epoch unreadable, attempted
         // audit row, store failure).
-        {"/inventory/removals/epoch-bump", "post", {"200", "400", "401", "403", "413", "503"}},
+        {"/inventory/removals/epoch-bump", "post", {"200", "400", "401", "403", "411", "413", "503"}},
         // register_routes(): sink.Post("/api/v1/quarantine"): 201; 400 (body, whitelist, dispatch
         // check cannot classify); 401 (auth_fn); 403 (scoped gate, dispatch check); 500 (gate or
         // authorizer not wired); 503 (store not open, store fault, attempt audit unavailable).
