@@ -445,7 +445,7 @@ its own, built from these words, in this order:
 
 | Token | Meaning |
 |---|---|
-| `<kind>=part` | That kind's walk did not finish, or two of its rows shared a path (one is kept): it sends what it reached; the rows it did not reach are removed. The device reads `unconfirmed` |
+| `<kind>=part` | That kind's walk did not finish, a row of it was dropped by the parser (#9130), or two of its rows shared a path (one is kept): it sends what it reached; the rows it did not reach are removed. The device reads `unconfirmed` |
 | `<kind>=off` | That kind is switched off (see "How to opt out"): it is not walked and its rows are not in the list. Not a partial marker |
 | `<kind>=na` | That kind has no reader on this OS (`python=na,node=na` on Windows). Not a partial marker |
 | `lim=1` | The shared 45-second or 400,000-entry budget ended the walk. Not a partial marker on its own; the kinds that still had work are `=part` |
@@ -534,8 +534,9 @@ walking the kind (see [Upgrading](upgrading.md)).
   carry the marker.
 - **The alert.** `YuzuInventoryComponentCycleAtLimit` (warning, 24-hour hold) fires when more than
   5% of the devices that sent component rows ended their last cycle at a limit, with at least 20
-  such devices. It is the kill criterion for the daily component collection. See the runbook
-  below.
+  such devices. It is the kill criterion for the daily component collection, with one exception: a
+  device whose section was cut at the row or byte cap (`cut=`) is not counted by the gauge or the
+  alert; find those with the coverage filter (#9059, #9060). See the runbook below.
 
 ### The component cycle at the limit
 
