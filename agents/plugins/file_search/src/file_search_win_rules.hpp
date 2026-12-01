@@ -668,6 +668,12 @@ inline constexpr std::uint32_t kBusMmc = 13;
                : std::string_view{};
 }
 
+/// The Windows leg's answer for a match whose path passes a folder the walk would never list (a recall-marked
+/// or offline cloud folder): a hop to the match's folder was refused as dataless and nothing was opened for the
+/// match. It rides the extents note of the leg's facts and is never printed: the driver drops the match and
+/// reports that folder's gap.
+inline constexpr std::string_view kNoteDatalessFolder = "dataless_folder";
+
 /// The volume name the NTFS reads take (`Volume{guid}`) from a volume GUID path `\\?\Volume{guid}\`; empty
 /// for anything else. The reads open by this name and never by a drive letter, so a letter re-pointed at
 /// another volume cannot move them.

@@ -2790,3 +2790,322 @@ TEST_CASE("file_search driver: a worker blocked in a listing after clear load re
     hang.release(); // the listing returns: the worker was given up on, so it lists nothing further
     CHECK(asked.size() == 2); // the root and the directory it was blocked in
 }
+
+// ---- the NTFS source of a unit ----
+
+namespace {
+
+/// A `/C:` rig whose one unit takes `source` (the mount entry's source column), and a fake NTFS volume bound to
+/// it: pages by start FRN (any other start answers `end`) and one name per record.
+struct NtfsRig {
+    static constexpr std::uint64_t kSerial = 0x342805EA2805ABC4ULL;
+    Rig rig;
+    std::map<std::uint64_t, yuzu::agent::win::UsnEnumPage> pages;
+    std::map<std::uint64_t, std::u16string> names_of; // by record number
+    std::function<void(yuzu::agent::win::UsnEnumPage&, std::uint64_t start)> page_hook;
+    int reads_bound{0};
+
+    explicit NtfsRig(const std::string& source = std::string(kNtfsEnumSource)) {
+        rig.b.os = Os::windows;
+        rig.fs.add_dir("/C:");
+        use(source);
+        rig.b.make_ntfs_ops = [this](const Unit& u) {
+            ++reads_bound;
+            CHECK(u.source == UnitSource::ntfs_enum);
+            NtfsOps ops;
+            ops.page = [this](std::uint64_t start, std::chrono::milliseconds) {
+                yuzu::agent::win::UsnEnumPage out;
+                const auto it = pages.find(start);
+                if (it != pages.end()) {
+                    out = it->second;
+                } else {
+                    out.status = yuzu::agent::BoundedStatus::Completed;
+                    out.volume_serial = kSerial;
+                    out.end = true;
+                }
+                if (page_hook)
+                    page_hook(out, start);
+                return out;
+            };
+            ops.names = [this](const std::vector<yuzu::agent::win::NtfsFileId>& ids, std::chrono::milliseconds) {
+                yuzu::agent::win::FileNames out;
+                out.status = yuzu::agent::BoundedStatus::Completed;
+                out.volume_serial = kSerial;
+                out.processed = static_cast<std::uint32_t>(ids.size());
+                for (const auto& id : ids)
+                    out.entries.push_back({.paths = {names_of.at(id.lo & kNtfsRecordNumberMask)}});
+                return out;
+            };
+            return ops;
+        };
+    }
+
+    /// The volume's mount entry with another source column: what the shell would answer for another choice.
+    void use(const std::string& source) {
+        rig.mounts = Mounts{};
+        rig.mounts.add("/C:", "NTFS", "0:5", "volume-guid", source);
+    }
+
+    /// A record of page `start` (whose next page is `next`) named by `path` below the volume, and the same entry
+    /// in the rig's tree, so the leg's facts and a walk both find it.
+    void record(std::uint64_t start, std::uint64_t next, std::uint64_t number, const std::string& path,
+                std::uint32_t attributes = 0x20) {
+        const bool dir = (attributes & 0x10) != 0;
+        if (dir)
+            rig.fs.add_dir("/C:" + path);
+        else
+            rig.fs.add_file("/C:" + path, "x");
+        const std::string leaf = path.substr(path.rfind('/') + 1);
+        std::u16string wide(path.begin(), path.end());
+        std::ranges::replace(wide, u'/', u'\\');
+        names_of[number] = wide;
+        auto& page = pages[start];
+        page.status = yuzu::agent::BoundedStatus::Completed;
+        page.volume_serial = kSerial;
+        page.next_frn = next;
+        yuzu::shared::ntfs::UsnRecord r;
+        r.frn_lo = number;
+        r.attributes = attributes;
+        r.name = std::u16string(leaf.begin(), leaf.end());
+        page.records.push_back(std::move(r));
+    }
+
+    /// Three matches over two pages.
+    void controls() {
+        record(0, 100, 20, "/a/yuzu-fs-control-1.bin");
+        record(0, 100, 21, "/a/other.txt");
+        record(0, 100, 22, "/yuzu-fs-control-2.bin");
+        record(100, 200, 101, "/b/c/yuzu-fs-control-3.bin");
+    }
+};
+
+const Strs kNtfsControls{"/C:/a/yuzu-fs-control-1.bin", "/C:/yuzu-fs-control-2.bin", "/C:/b/c/yuzu-fs-control-3.bin"};
+
+} // namespace
+
+TEST_CASE("file_search driver: an ntfs_enum unit runs the source and never the walk; a walk unit never binds the reads",
+          "[file_search][file_search_driver][ntfs]") {
+    NtfsRig n;
+    n.controls();
+    const Run run = search(n.rig, kCtl, "/C:");
+    REQUIRE(run.last().status == Status::ok);
+    CHECK(run.slices.size() == 1);
+    CHECK(found(run) == kNtfsControls);
+    CHECK(complete(run));
+    CHECK(n.rig.fs.listed.empty()); // nothing was walked
+    CHECK(n.reads_bound == 1);
+    CHECK(n.rig.facts_calls == kNtfsControls); // size, time and extents come from the leg's own facts
+    const auto match = split(rows_of_kind(run, "match|").front());
+    CHECK(match[2] == "file");
+    CHECK(match[3] == "342805ea2805abc4:0000000000000014"); // the volume serial and the record's file reference
+    CHECK(match[4] == "1");
+
+    NtfsRig walked("volume-guid");
+    walked.controls();
+    const Run other = search(walked.rig, kCtl, "/C:");
+    CHECK(sorted(found(other)) == sorted(kNtfsControls));
+    CHECK_FALSE(walked.rig.fs.listed.empty());
+    CHECK(walked.reads_bound == 0);
+
+    // the reads are bound on the worker: a refused worker binds none
+    NtfsRig refused;
+    refused.rig.mode = Rig::Mode::reject;
+    CHECK(checked_slice(make_request(kCtl, "/C:"), refused.rig.b).reason == "rejected");
+    CHECK(refused.reads_bound == 0);
+}
+
+TEST_CASE("file_search driver: the volume row names the NTFS source, and a walked unit's row is unchanged",
+          "[file_search][file_search_driver][ntfs]") {
+    NtfsRig n;
+    n.controls();
+    const SliceResult r = checked_slice(make_request(kCtl, "/C:"), n.rig.b);
+    CHECK(row_of(r, "volume|") == "volume|/C:|NTFS|complete|none|extents=collected|entries=4|source=ntfs_enum");
+    NtfsRig walked("volume-guid");
+    walked.rig.fs.add_file("/C:/yuzu-fs-control-2.bin", "x");
+    const SliceResult w = checked_slice(make_request(kCtl, "/C:"), walked.rig.b);
+    CHECK(row_of(w, "volume|") == "volume|/C:|NTFS|complete|none|extents=collected|entries=1");
+    // a slice that returned no result ran no source
+    NtfsRig lost;
+    lost.rig.mode = Rig::Mode::timeout;
+    CHECK(row_of(checked_slice(make_request(kCtl, "/C:"), lost.rig.b), "volume|") ==
+          "volume|/C:|NTFS|partial|stalled|extents=collected|entries=0");
+}
+
+TEST_CASE("file_search driver: an NTFS search cut by its budgets resumes by cursor and finds what an uncut one finds",
+          "[file_search][file_search_driver][ntfs]") {
+    for (const bool by_rows : {true, false}) {
+        NtfsRig n;
+        n.controls();
+        if (by_rows)
+            n.rig.b.limits.max_rows = 1;
+        else
+            n.rig.b.limits.max_entries = 1;
+        const Run run = search(n.rig, kCtl, "/C:"); // every cursor passed the transition validator to be issued
+        CHECK(run.slices.size() > 2);
+        CHECK(run.last().status == Status::ok);
+        CHECK(run.last().cursor.empty());
+        CHECK(found(run) == kNtfsControls);
+        CHECK(complete(run));
+        CHECK(row_of(run.slices.front(), "search|").starts_with(by_rows ? "search|ok|budget_rows|"
+                                                                        : "search|ok|budget_entries|"));
+    }
+}
+
+TEST_CASE("file_search driver: a cursor is bound to its source, and stands when the choice comes back",
+          "[file_search][file_search_driver][ntfs]") {
+    NtfsRig n;
+    n.controls();
+    n.rig.b.limits.max_rows = 1;
+    const SliceResult first = checked_slice(make_request(kCtl, "/C:"), n.rig.b);
+    REQUIRE_FALSE(first.cursor.empty());
+    for (const bool issued_by_records : {true, false}) {
+        INFO(issued_by_records);
+        const std::string cursor = issued_by_records ? first.cursor : [&] {
+            n.use("volume-guid");
+            n.rig.fs.add_file("/C:/yuzu-fs-control-4.bin", "x");
+            return checked_slice(make_request(kCtl, "/C:"), n.rig.b).cursor;
+        }();
+        REQUIRE_FALSE(cursor.empty());
+        n.use(issued_by_records ? std::string("volume-guid") : std::string(kNtfsEnumSource)); // the other choice
+        const int calls = n.rig.runner_calls;
+        const SliceResult changed = checked_slice(make_request(kCtl, "/C:", "files", cursor), n.rig.b);
+        CHECK(changed.status == Status::failed);
+        CHECK(changed.reason == "mount_table_changed");
+        CHECK(changed.cursor.empty());
+        CHECK(n.rig.runner_calls == calls);
+        n.use(issued_by_records ? std::string(kNtfsEnumSource) : std::string("volume-guid"));
+        CHECK(checked_slice(make_request(kCtl, "/C:", "files", cursor), n.rig.b).status == Status::ok);
+    }
+}
+
+TEST_CASE("file_search driver: a read that gave no answer three times ends stalled, with no volume recorded as blocked",
+          "[file_search][file_search_driver][ntfs]") {
+    NtfsRig n;
+    n.controls();
+    n.page_hook = [](yuzu::agent::win::UsnEnumPage& p, std::uint64_t) {
+        p = {};
+        p.status = yuzu::agent::BoundedStatus::TimedOut;
+    };
+    for (int attempt = 1; attempt <= 3; ++attempt) {
+        INFO(attempt);
+        const SliceResult r = checked_slice(make_request(kCtl, "/C:"), n.rig.b);
+        CHECK(r.status == Status::failed);
+        CHECK(r.reason == (attempt < 3 ? "no_progress" : "stalled"));
+        CHECK(r.cursor.empty());
+        CHECK(row_of(r, "volume|") == "volume|/C:|NTFS|partial|stalled|extents=collected|entries=0|source=ntfs_enum");
+        CHECK(r.counters.stalled == (attempt < 3 ? 0u : 1u));
+        CHECK(r.counters.timed_out == 0);
+        CHECK(n.rig.state.abandoned_count() == 0);
+    }
+    CHECK(n.rig.fs.listed.empty());
+
+    // on a busy device it is no stalled attempt: the same cursor is retried and nothing is counted
+    NtfsRig busy;
+    busy.page_hook = n.page_hook;
+    Load load{[](int) { return load_at(100); }};
+    load.attach(busy.rig);
+    check_device_busy(checked_slice(make_request(kCtl, "/C:"), busy.rig.b));
+}
+
+TEST_CASE("file_search driver: a volume that changes under the NTFS source ends mount_table_changed with no cursor",
+          "[file_search][file_search_driver][ntfs]") {
+    NtfsRig n;
+    n.controls();
+    n.page_hook = [](yuzu::agent::win::UsnEnumPage& p, std::uint64_t start) {
+        if (start == 100)
+            p.volume_serial = NtfsRig::kSerial + 1;
+    };
+    const SliceResult r = checked_slice(make_request(kCtl, "/C:"), n.rig.b);
+    CHECK(r.status == Status::failed);
+    CHECK(r.reason == "mount_table_changed");
+    CHECK(r.cursor.empty());
+    CHECK(found(Run{{r}}) == Strs{kNtfsControls[0], kNtfsControls[1]}); // what the first volume held stands
+    CHECK(row_of(r, "volume|").empty()); // the reason is the search row's alone
+    CHECK(row_of(r, "coverage|").starts_with("coverage|partial|"));
+    CHECK(r.counters.failed == 1);
+    CHECK(n.rig.state.abandoned_count() == 0);
+}
+
+TEST_CASE("file_search driver: a failed NTFS read ends the search ntfs_read_failed on the volume row and the trailer",
+          "[file_search][file_search_driver][ntfs]") {
+    NtfsRig n;
+    n.controls();
+    n.page_hook = [](yuzu::agent::win::UsnEnumPage& p, std::uint64_t start) {
+        if (start == 100) {
+            p.win_error = 5;
+            p.records.clear();
+        }
+    };
+    // a busy device does not turn a failed read into a retry
+    Load load{[](int reading) { return load_at(reading == 0 ? 0 : 100); }};
+    load.attach(n.rig);
+    const SliceResult r = checked_slice(make_request(kCtl, "/C:"), n.rig.b);
+    CHECK(r.status == Status::failed);
+    CHECK(r.reason == "ntfs_read_failed");
+    CHECK(r.cursor.empty());
+    CHECK(row_of(r, "search|").starts_with("search|failed|ntfs_read_failed|"));
+    CHECK(row_of(r, "volume|") ==
+          "volume|/C:|NTFS|partial|ntfs_read_failed|extents=collected|entries=3|source=ntfs_enum");
+    CHECK(found(Run{{r}}) == Strs{kNtfsControls[0], kNtfsControls[1]});
+    CHECK(row_of(r, "coverage|").starts_with("coverage|partial|"));
+
+    // reads nothing is bound to are a failed search, never an empty complete one
+    NtfsRig unbound;
+    unbound.rig.b.make_ntfs_ops = nullptr;
+    CHECK(checked_slice(make_request(kCtl, "/C:"), unbound.rig.b).reason == "ntfs_read_failed");
+}
+
+TEST_CASE("file_search driver: an NTFS match behind a cloud folder the leg refuses is not emitted and counts as that folder's gap",
+          "[file_search][file_search_driver][ntfs]") {
+    NtfsRig n;
+    n.record(0, 100, 20, "/open/yuzu-fs-control-1.bin");
+    n.record(0, 100, 21, "/cloud/yuzu-fs-control-2.bin");
+    n.record(0, 100, 22, "/cloud/sub/yuzu-fs-control-3.bin");
+    n.record(0, 100, 23, "/cloud/sub/yuzu-fs-control-dir.bin", 0x10); // a directory is gated the same way
+    n.record(0, 100, 24, "/open/yuzu-fs-control-dir.bin", 0x10);
+    // the leg's rule: a hop into /C:/cloud is refused, so nothing at or below it is reached
+    n.rig.facts_override = [](const std::string& dir, const DirEntry&) {
+        FileFacts f;
+        if (under(dir, "/C:/cloud")) {
+            f.extents.state = ExtentsState::unsupported;
+            f.extents.note = win_rules::kNoteDatalessFolder;
+        }
+        return f;
+    };
+    const SliceResult r = checked_slice(make_request(kCtl, "/C:", "both"), n.rig.b);
+    CHECK(r.status == Status::ok);
+    CHECK(found(Run{{r}}) == Strs{"/C:/open/yuzu-fs-control-1.bin", "/C:/open/yuzu-fs-control-dir.bin"});
+    CHECK(rows_of_kind(Run{{r}}, "extents|").size() == 1); // nothing about the refused matches is printed
+    CHECK(rows_of_kind(Run{{r}}, "gap|") == Strs{"gap|/C:/cloud|dataless"}); // one gap, the folder the walk would name
+    CHECK(row_of(r, "coverage|").starts_with("coverage|partial|"));
+    for (const auto& row : r.rows)
+        CHECK(row.find("dataless_folder") == std::string::npos);
+}
+
+TEST_CASE("file_search driver: an NTFS match deeper than the walk enters is a depth gap, never a match",
+          "[file_search][file_search_driver][ntfs]") {
+    std::string deep;
+    for (std::size_t i = 0; i < fsr::kMaxPositionDepth; ++i)
+        deep += "/d";
+    NtfsRig n;
+    n.record(0, 100, 20, deep + "/yuzu-fs-control-1.bin");   // in the deepest folder the walk enters
+    n.record(0, 100, 21, deep + "/e/yuzu-fs-control-2.bin"); // one deeper
+    n.record(0, 100, 22, deep + "/e/yuzu-fs-control-3.bin");
+    const SliceResult r = checked_slice(make_request(kCtl, "/C:"), n.rig.b);
+    CHECK(found(Run{{r}}) == Strs{"/C:" + deep + "/yuzu-fs-control-1.bin"});
+    CHECK(rows_of_kind(Run{{r}}, "gap|") == Strs{"gap|/C:" + deep + "/e|depth"});
+}
+
+TEST_CASE("file_search driver: the NTFS source shares the walk's kinds, pattern and per-directory rules",
+          "[file_search][file_search_driver][ntfs]") {
+    NtfsRig n;
+    for (std::uint64_t i = 0; i < kMaxMatchesPerDirectory + 2; ++i)
+        n.record(0, 5000, 100 + i, "/many/yuzu-fs-control-" + std::to_string(i) + ".bin");
+    n.record(0, 5000, 4000, "/Users/alex/yuzu-fs-control-u.bin");
+    n.record(0, 5000, 4001, "/yuzu-fs-control-folder.bin", 0x10);
+    const Run run = search(n.rig, kCtl, "/C:");
+    CHECK(found(run).size() == kMaxMatchesPerDirectory + 1); // files only: the folder is no match
+    CHECK(rows_of_kind(run, "gap|") == Strs{"gap|/C:/many|match_cap"});
+    CHECK(scopes_of(run).at("/C:/Users/alex/yuzu-fs-control-u.bin") == "user");
+    CHECK(found(search(n.rig, kCtl, "/C:", "directories")) == Strs{"/C:/yuzu-fs-control-folder.bin"});
+}
