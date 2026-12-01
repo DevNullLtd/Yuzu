@@ -436,13 +436,10 @@ query finished a 20M-row pass in 13.35 s (a Gate 8 measurement on PostgreSQL 16,
 the uncapped pass would have exceeded the timeout it deleted nothing, and the cap is a pure gain;
 the row count at which that starts was not independently measured. Additional bounded passes in the
 same tick are tracked in [#8966](https://github.com/DevNullLtd/Yuzu/issues/8966).
-At open the store checks that the four triggers are present,
-`ENABLE ALWAYS`, of v7's shape and bound to v7's function bodies; otherwise, or if the check cannot be read, it
-logs an error and serves membership uncached. A writer that disables the triggers while servers run, or writes
-`membership_generation` directly, breaks the
-invariant and requires a restart of every replica (`docs/user-manual/server-admin.md`, "Result-set
-membership after a restore or repair"). A new member writer keeps the stamp and never disables
-the triggers.
+Migration v8 replaces the v7 single-slot marker with an unconditional BEFORE DELETE trigger.
+Two header triggers mint a fresh UUID for every explicit non-null generation write, including a restored header.
+A null generation keeps the set uncached. Startup verifies all six triggers and their functions.
+A replica that cannot verify them serves membership directly from PostgreSQL. Before a repair that disables or replaces these triggers, stop every replica and prevent automatic restarts until the repair commits and the triggers are restored. See [Result-set membership after a restore or repair](../user-manual/server-admin.md#result-set-membership-after-a-restore-or-repair).
 
 Also in this change: an unpinned set past `ttl_at` is refused (`NotFound`) by `member_set_owned`
 before `gc_sweep` deletes it, using PostgreSQL statement time. Creation, touch, unpin, membership checks,

@@ -70,22 +70,21 @@
 /// same: every write to `result_set_members` re-stamps the generation of each affected set
 /// that carries one, in the writing transaction. The two C++ writers stamp it themselves
 /// (`insert_row_impl` in the header INSERT, `materialize` in its status-guarded UPDATE), and
-/// the v7 triggers enforce it for every other writer (manual SQL, a data-only restore, a
+/// the database triggers enforce it for every other writer (manual SQL, a data-only restore, a
 /// delete issued from another trigger, a future code path): INSERT and UPDATE re-stamp, per
 /// statement, the sets named in their transition tables; DELETE (BEFORE, per row) re-stamps the
-/// set the row belonged to, skipping the following rows of the same set by a single-slot
-/// per-transaction marker; TRUNCATE re-stamps every set that carries a generation. Every INSERT,
+/// set the row belonged to; TRUNCATE re-stamps every set that carries a generation. Every INSERT,
 /// UPDATE and DELETE re-stamp locks the header row, a pending one included, so an out-of-band
 /// write is ordered against `materialize`'s stamping UPDATE; TRUNCATE is ordered by its ACCESS
 /// EXCLUSIVE lock on `result_set_members` instead. A delete that cascades from `result_sets`
 /// (`delete_set`, `gc_sweep`) writes nothing: its header is gone and every cached copy reads
-/// `NotFound`. The constructor checks that the four triggers are present, ENABLE ALWAYS, of v7's
-/// shape and bound to v7's function bodies; when they are not, or the check cannot be read, it
+/// `NotFound`. The constructor checks that all six triggers are present, ENABLE ALWAYS, and match the
+/// expected definitions; when they are not, or the check cannot be read, it
 /// retains nothing, so every read takes the joined read. The status check logs database errors;
 /// the constructor also reports unusable triggers when the cache budget is nonzero.
 /// A writer that bypasses triggers (`ALTER TABLE ... DISABLE TRIGGER`, `pg_restore
-/// --disable-triggers`), or that writes `membership_generation` directly, while servers are
-/// running breaks the invariant; every replica must then be restarted
+/// --disable-triggers`) must stop every replica before that repair and restart after commit.
+/// The v8 header triggers mint a fresh token on every explicit non-null generation write
 /// (`docs/user-manual/server-admin.md`, "Result-set membership after a restore or repair").
 /// A new member writer must keep the generation stamp; never add one that disables the
 /// triggers.
@@ -604,7 +603,7 @@ private:
         std::size_t bytes;
     };
     const std::size_t member_cache_budget_;
-    // Set once in the constructor, before the store is shared: migration v7's triggers were
+    // Set once in the constructor, before the store is shared: the generation triggers were
     // verified in force. When false nothing is retained, so every read takes the joined read.
     bool member_cache_enforced_{false};
     std::mutex member_cache_mutex_;

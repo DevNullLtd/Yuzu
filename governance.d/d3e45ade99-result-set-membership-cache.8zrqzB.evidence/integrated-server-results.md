@@ -154,3 +154,9 @@ The PostgreSQL member-cache suite passed 607 assertions across 13 cases. It exer
 The integrated build at `3e54252c37` passed 6,498 assertions in 314 result-set cases and 73 assertions in three cases at each of the two process-clock offsets (+2 and −2 days). Logs are `result-set-3e54252c37.log`, `clock+2d-3e54252c37.log` and `clock-2d-3e54252c37.log` under `/var/tmp/yuzu-p12-7c82529aef`. Its full server suite is in progress.
 
 The clock-skew harness now checks the Catch2 JUnit report for executed, unskipped test cases at each offset. On Big Tam the revised harness passed 73 assertions in three PostgreSQL cases at each offset (`/var/tmp/yuzu-p12-a43d970565/clock-harness-noskip.log`). A negative control returned process success with a skipped JUnit case, and the harness rejected it with exit code 1.
+
+## Migration v8 verification, 1 December 2026
+
+The Big Tam store suite passed 1,774 assertions in 64 PostgreSQL cases. Tests cover old-schema migration, a fresh generation on a direct header update, null generation preservation, startup fallback when the header update trigger is disabled, and invalidation on member deletion. The store log is `/var/tmp/yuzu-p12-a43d970565/v8-store.log`.
+
+A separate private PostgreSQL instance exercised the store table and index layout, the v8 header and member DELETE triggers, and the actual cascading foreign key. Deleting 50 headers with 100,000 members each took 15,754.440 ms and left zero members. The session used a 30 s statement timeout and 64 kB each for work_mem and temp_file_limit. The fixture measured the cascade alone. The SQL and plan are on Big Tam in `/var/tmp/yuzu-p12-v8-cascade.sql` and `/var/tmp/yuzu-p12-a43d970565/v8-cascade.log`.

@@ -205,15 +205,28 @@ BEGIN
   RETURN OLD;
 END )sql";
 
-// The DELETE trigger's WHEN clause as v7 writes it, and as PostgreSQL 16 to 18 deparse it
-// (pg_get_expr). member_triggers_in_force compares the deparsed text; a server version that
-// deparses it differently reads as "not in force" and serves membership uncached, never stale.
+// The legacy v7 predicate is retained solely to replay the migration history.
 constexpr std::string_view kRestampDeletedWhen =
     "pg_catalog.current_setting('result_set_store.restamped', true) IS DISTINCT FROM "
     "pg_catalog.pg_current_xact_id()::text || '/' || OLD.result_set_id";
-constexpr std::string_view kRestampDeletedWhenDeparsed =
-    "(current_setting('result_set_store.restamped'::text, true) IS DISTINCT FROM "
-    "(((pg_current_xact_id())::text || '/'::text) || result_set_id))";
+
+constexpr std::string_view kRestampDeletedV8Body = R"sql(
+BEGIN
+  UPDATE result_set_store.result_sets r
+     SET membership_generation = r.membership_generation
+   WHERE r.id = OLD.result_set_id;
+  RETURN OLD;
+END )sql";
+
+// Every explicit generation write mints a new token. NULL keeps legacy and pending
+// sets uncached. Updating unrelated header fields does not run the UPDATE OF trigger.
+constexpr std::string_view kMintGenerationBody = R"sql(
+BEGIN
+  IF NEW.membership_generation IS NOT NULL THEN
+    NEW.membership_generation := gen_random_uuid();
+  END IF;
+  RETURN NEW;
+END )sql";
 
 const std::vector<pg::PgMigration>& migrations() {
     // Unqualified DDL: the runner sets `search_path` to the store schema for
@@ -319,7 +332,7 @@ const std::vector<pg::PgMigration>& migrations() {
         //   TRUNCATE has no rows: every set carrying a generation is re-stamped.
         // ENABLE ALWAYS: also fires under session_replication_role = replica. It does not fire
         // when the trigger is disabled (ALTER TABLE ... DISABLE TRIGGER, pg_restore
-        // --disable-triggers): the operator doc requires a restart of every replica then.
+        // --disable-triggers): stop every replica before the restore and restart after trigger restoration.
         // Idempotent (OR REPLACE / IF EXISTS) so a test that rolls the version back re-runs it.
         {7, std::string(R"sql(
 SET LOCAL client_min_messages = warning;
@@ -349,6 +362,26 @@ ALTER TABLE result_set_members ENABLE ALWAYS TRIGGER result_set_members_restamp_
 ALTER TABLE result_set_members ENABLE ALWAYS TRIGGER result_set_members_restamp_del;
 ALTER TABLE result_set_members ENABLE ALWAYS TRIGGER result_set_members_restamp_trunc;
 )sql")},
+        {8, std::string(R"sql(
+CREATE OR REPLACE FUNCTION result_set_store.result_sets_mint_generation() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$)sql") +
+                std::string(kMintGenerationBody) + std::string(R"sql($$;
+DROP TRIGGER IF EXISTS result_sets_generation_ins ON result_sets;
+DROP TRIGGER IF EXISTS result_sets_generation_upd ON result_sets;
+CREATE TRIGGER result_sets_generation_ins BEFORE INSERT ON result_sets
+  FOR EACH ROW EXECUTE FUNCTION result_set_store.result_sets_mint_generation();
+CREATE TRIGGER result_sets_generation_upd BEFORE UPDATE OF membership_generation ON result_sets
+  FOR EACH ROW EXECUTE FUNCTION result_set_store.result_sets_mint_generation();
+ALTER TABLE result_sets ENABLE ALWAYS TRIGGER result_sets_generation_ins;
+ALTER TABLE result_sets ENABLE ALWAYS TRIGGER result_sets_generation_upd;
+CREATE OR REPLACE FUNCTION result_set_store.result_set_members_restamp_deleted() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$)sql") +
+                std::string(kRestampDeletedV8Body) + std::string(R"sql($$;
+DROP TRIGGER IF EXISTS result_set_members_restamp_del ON result_set_members;
+CREATE TRIGGER result_set_members_restamp_del BEFORE DELETE ON result_set_members
+  FOR EACH ROW EXECUTE FUNCTION result_set_store.result_set_members_restamp_deleted();
+ALTER TABLE result_set_members ENABLE ALWAYS TRIGGER result_set_members_restamp_del;
+)sql")},
     };
     return kMigrations;
 }
@@ -361,30 +394,28 @@ std::int64_t to_i64(const char* s) {
 int to_int(const char* s) { return static_cast<int>(to_i64(s)); }
 bool to_bool(const char* s) { return s != nullptr && s[0] == 't'; }
 
-// InForce only when migration v7's four triggers are present, ENABLE ALWAYS, of the shape v7
-// creates (no column list, a WHEN clause on the DELETE trigger only, the transition tables) and
-// bound to the v7 function bodies, pinned search_path and no SECURITY DEFINER included (the
-// auth_db check_factor_trigger precedent). pg_restore's DISABLE/ENABLE TRIGGER ALL leaves them
-// enabled ORIGIN only ('O'), which does not fire under session_replication_role = replica, so
-// 'O' fails the check too. NotInForce and Unreadable both keep the member cache off.
+// All six triggers must be ENABLE ALWAYS with the expected relation, event, column
+// filter, transition tables and invoker-security function. Otherwise serve uncached.
 enum class MemberTriggerCheck { InForce, NotInForce, Unreadable };
 
 [[nodiscard]] MemberTriggerCheck query_member_triggers(PGconn* conn) {
-    // tgattr: a column list exists only on UPDATE OF, and PostgreSQL refuses one on a trigger
-    // with transition tables, so this conjunct cannot fail for a trigger that passes the rest;
-    // it is defence in depth only.
     pg::PgResult res = pg::exec_params(
         conn,
-        "SELECT count(*) = 4 AND COALESCE(bool_and("
+        "SELECT count(*) = 6 AND COALESCE(bool_and("
         "  t.tgenabled = 'A'"
-        "  AND pg_catalog.pg_get_expr(t.tgqual, t.tgrelid) IS NOT DISTINCT FROM CASE t.tgname"
-        "        WHEN 'result_set_members_restamp_del' THEN $3::text END"
+        "  AND t.tgqual IS NULL"
         "  AND (t.tgtype & 127) = CASE t.tgname"
         "        WHEN 'result_set_members_restamp_ins' THEN 4"
         "        WHEN 'result_set_members_restamp_upd' THEN 16"
         "        WHEN 'result_set_members_restamp_del' THEN 11"
+        "        WHEN 'result_sets_generation_ins' THEN 7"
+        "        WHEN 'result_sets_generation_upd' THEN 19"
         "        ELSE 32 END"
-        "  AND cardinality(t.tgattr::int2[]) = 0"
+        "  AND CASE WHEN t.tgname = 'result_sets_generation_upd'"
+        "        THEN cardinality(t.tgattr::int2[]) = 1 AND t.tgattr[0] ="
+        "          (SELECT attnum FROM pg_catalog.pg_attribute WHERE attrelid = t.tgrelid"
+        "           AND attname = 'membership_generation' AND NOT attisdropped)"
+        "        ELSE cardinality(t.tgattr::int2[]) = 0 END"
         "  AND t.tgoldtable::text IS NOT DISTINCT FROM CASE t.tgname"
         "        WHEN 'result_set_members_restamp_upd' THEN 'removed' END"
         "  AND t.tgnewtable::text IS NOT DISTINCT FROM CASE t.tgname"
@@ -396,15 +427,19 @@ enum class MemberTriggerCheck { InForce, NotInForce, Unreadable };
         "  AND COALESCE(p.proconfig = ARRAY['search_path=pg_catalog, pg_temp']::text[], false)"
         "  AND CASE WHEN t.tgname = 'result_set_members_restamp_del'"
         "        THEN p.proname = 'result_set_members_restamp_deleted' AND p.prosrc = $2::text"
+        "        WHEN t.tgname IN ('result_sets_generation_ins', 'result_sets_generation_upd')"
+        "        THEN p.proname = 'result_sets_mint_generation' AND p.prosrc = $3::text"
         "        ELSE p.proname = 'result_set_members_restamp' AND p.prosrc = $1::text END"
         "), false) "
         "FROM pg_catalog.pg_trigger t JOIN pg_catalog.pg_proc p ON p.oid = t.tgfoid "
-        "WHERE t.tgrelid = 'result_set_store.result_set_members'::regclass AND NOT t.tgisinternal"
+        "WHERE NOT t.tgisinternal AND ((t.tgrelid = 'result_set_store.result_set_members'::regclass"
         "  AND t.tgname IN ('result_set_members_restamp_ins', 'result_set_members_restamp_upd',"
-        "                   'result_set_members_restamp_del', 'result_set_members_restamp_trunc')",
+        "                   'result_set_members_restamp_del', 'result_set_members_restamp_trunc'))"
+        "  OR (t.tgrelid = 'result_set_store.result_sets'::regclass"
+        "      AND t.tgname IN ('result_sets_generation_ins', 'result_sets_generation_upd')))",
         std::vector<std::string>{std::string(kRestampStatementBody),
-                                 std::string(kRestampDeletedBody),
-                                 std::string(kRestampDeletedWhenDeparsed)});
+                                 std::string(kRestampDeletedV8Body),
+                                 std::string(kMintGenerationBody)});
     if (res.status() != PGRES_TUPLES_OK || PQntuples(res.get()) != 1) {
         spdlog::error("ResultSetStore: could not read the result_set_members re-stamp triggers "
                       "from the catalogue: {}",
@@ -415,8 +450,8 @@ enum class MemberTriggerCheck { InForce, NotInForce, Unreadable };
                                                 : MemberTriggerCheck::NotInForce;
 }
 
-// pg_get_expr qualifies a name that the session's search_path would resolve elsewhere, so the
-// deparse comparison runs under a pinned search_path, in a transaction that is rolled back.
+// Resolve catalogue expressions under a pinned search path, then return the connection
+// to the pool with its original session settings.
 [[nodiscard]] MemberTriggerCheck member_triggers_in_force(PGconn* conn) {
     {
         pg::PgResult begin{PQexec(conn, "BEGIN; SET LOCAL search_path = pg_catalog, pg_temp")};

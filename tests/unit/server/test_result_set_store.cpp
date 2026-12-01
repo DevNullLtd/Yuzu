@@ -701,6 +701,7 @@ TEST_CASE("ResultSetStore: migration v4 applies on a v3 database and is a no-op 
         REQUIRE(rs.has_value());
         old_id = rs->id;
     }
+    exec_sql(db.dsn(), "DROP FUNCTION result_set_store.result_sets_mint_generation() CASCADE");
     exec_sql(db.dsn(), "ALTER TABLE result_set_store.result_sets DROP COLUMN agents_failed, "
                        "DROP COLUMN membership_generation");
     // A v3 database has no member triggers either: v7 must create them from nothing.
@@ -724,7 +725,7 @@ TEST_CASE("ResultSetStore: migration v4 applies on a v3 database and is a no-op 
         CHECK(got->device_count == 2);
         CHECK(got->agents_failed == 0);
         CHECK(query_scalar(db.dsn(), "SELECT version FROM public.schema_meta WHERE store = "
-                                     "'result_set_store'") == "7");
+                                     "'result_set_store'") == "8");
         CHECK(query_scalar(db.dsn(),
                            "SELECT count(*) FROM pg_trigger t JOIN pg_class c ON c.oid = "
                            "t.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace WHERE "
@@ -752,6 +753,7 @@ TEST_CASE("ResultSetStore: migration v5 applies on a v4 database and old rows re
         REQUIRE(rs.has_value());
         old_id = rs->id;
     }
+    exec_sql(db.dsn(), "DROP FUNCTION result_set_store.result_sets_mint_generation() CASCADE");
     exec_sql(db.dsn(), "ALTER TABLE result_set_store.result_sets DROP COLUMN agents_unanswered, "
                        "DROP COLUMN membership_generation");
     exec_sql(db.dsn(), "UPDATE public.schema_meta SET version = 4 WHERE store = 'result_set_store'");
@@ -772,7 +774,7 @@ TEST_CASE("ResultSetStore: migration v5 applies on a v4 database and old rows re
         REQUIRE(got.has_value());
         CHECK(got->agents_unanswered == 0);
         CHECK(query_scalar(db.dsn(), "SELECT version FROM public.schema_meta WHERE store = "
-                                     "'result_set_store'") == "7");
+                                     "'result_set_store'") == "8");
         // v7 re-ran over its own objects (this test keeps them): still four, all ALWAYS.
         CHECK(query_scalar(db.dsn(),
                            "SELECT count(*) FROM pg_trigger t JOIN pg_class c ON c.oid = "
@@ -1341,6 +1343,25 @@ TEST_CASE("ResultSetStore: a GC sweep cascading many member rows succeeds under 
     CHECK(member_set_owned_ok(store, live_id, "alice") == std::unordered_set<std::string>{"y"});
 }
 
+TEST_CASE("ResultSetStore: a header restore receives a fresh membership generation",
+          "[pg][result_set][member_cache]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    ResultSetStore store(pool);
+    REQUIRE(store.membership_cache_enabled());
+    const auto set = store.create_materialized(req("alice"), {"dev-1"});
+    REQUIRE(set.has_value());
+    const std::string by_id = " WHERE id='" + set->id + "'";
+    const std::string read = "SELECT membership_generation::text FROM result_set_store.result_sets" + by_id;
+    const auto original = query_scalar(db.dsn(), read);
+    REQUIRE_FALSE(original.empty());
+    exec_sql(db.dsn(), "UPDATE result_set_store.result_sets SET membership_generation='" +
+                       original + "'" + by_id);
+    CHECK(query_scalar(db.dsn(), read) != original);
+    exec_sql(db.dsn(), "UPDATE result_set_store.result_sets SET membership_generation=NULL" + by_id);
+    CHECK(query_scalar(db.dsn(), "SELECT membership_generation IS NULL FROM result_set_store.result_sets" + by_id) == "t");
+}
+
 // The constructor verifies the v7 triggers. A store opened while one is disabled, or demoted to
 // ENABLE ORIGIN (what pg_restore's DISABLE/ENABLE TRIGGER ALL leaves), or missing, or bound to an
 // altered function, retains nothing; restoring v7's state lets the next opened store cache again.
@@ -1367,6 +1388,11 @@ TEST_CASE("ResultSetStore: a store opened without the re-stamp triggers in force
     const std::string always =
         "ALTER TABLE result_set_store.result_set_members ENABLE ALWAYS TRIGGER ";
     std::string repair;
+    SECTION("the header generation UPDATE trigger is disabled") {
+        exec_sql(db.dsn(), "ALTER TABLE result_set_store.result_sets DISABLE TRIGGER "
+                           "result_sets_generation_upd");
+        repair = "ALTER TABLE result_set_store.result_sets ENABLE ALWAYS TRIGGER result_sets_generation_upd";
+    }
     SECTION("a disabled DELETE trigger") {
         exec_sql(db.dsn(), "ALTER TABLE result_set_store.result_set_members DISABLE TRIGGER "
                            "result_set_members_restamp_del");
