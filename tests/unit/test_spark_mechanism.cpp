@@ -26091,17 +26091,23 @@ TEST_CASE("Registry mechanism (Windows): a fault edge whose submission throws is
 //
 // Mutation pinned (RED under it): delete the `faulted_now != faulted_reported` wake clause in
 // next_wake_locked() (the `wake = std::min(wake, now + cadence)` before the `switch (w->probe)`).
-// Then, after the throw, the watch is Idle and armed, no other term applies (path_verify_interval is
-// 86400 s, so its wake is a day away; no resync debt; no coverage report; no drain; no other watch),
-// the next wake is the 1 h ceiling, and the SECOND faulted == false submission never arrives within
-// kDeafBound: the `fault_false_calls >= 2` wait times out. With the clause the next wake is one
-// sweep cadence (10 ms) away, the pass re-stages the edge and the second submission succeeds.
+//
+// Why TWO throws. The commit that makes the watch Idle also calls mark_coverage_locked(), which sets
+// `coverage_report_due` AFTER that visit's drain of it. So when the first recovery submission throws,
+// a coverage report is still due, next_wake_locked() returns `now` for it, and the very next pass
+// runs at once and re-stages the restored edge: the coverage wake, not the owed-edge clause,
+// delivers the second submission. That pass drains the coverage flag. If its re-send throws too,
+// nothing else is due (path_verify_interval is 86400 s, so its wake is a day away; no resync debt; no
+// drain; no other watch), so only the owed-edge clause can wake the sweeper for the THIRD
+// submission. Without the clause the next wake is the 1 h ceiling and the `fault_false_calls >= 3`
+// wait times out; with it the next wake is one sweep cadence (10 ms) away and the third submission
+// succeeds. (An earlier version of this case threw once and so could not tell the two wakes apart.)
 //
 // Recipe (mechanism-direct, as the sibling): the initial probe is parked in a ProbeGate off-lock, so
 // watch() returns success-with-pending; the short health_grace trips grace_check_locked() and the
 // faulted == true edge is DELIVERED NORMALLY (the sink does not throw for it). Only then is the gate
 // released: the probe commits, the watch becomes Idle and armed, `faulted_now` flips false, and the
-// recovery edge is staged; the sink throws on the FIRST faulted == false call only. Parking rules: the
+// recovery edge is staged; the sink throws on the FIRST TWO faulted == false calls. Parking rules: the
 // probe worker is parked off mu_, so the counters may be read while it is parked; the gate is released
 // by an RAII guard declared AFTER the mechanism; no Catch assertion runs inside the sink or on a
 // worker thread (atomics only).
@@ -26110,7 +26116,8 @@ TEST_CASE("Registry mechanism (Windows): a fault edge whose submission throws is
 // registry_watch_admission_for_test() (which takes mu_) is safe, and it must report probe == Idle and
 // armed == true. That observation is not racy: the commit that makes the watch Idle and armed
 // precedes the staging of the recovery edge whose submission threw, and nothing later changes either
-// (no verification is due, nothing writes the scratch key).
+// (no verification is due, nothing writes the scratch key). It is taken after the SECOND throw, once
+// the coverage report has been drained, so the watch is Idle with an owed edge and no other wake.
 TEST_CASE("Registry mechanism (Windows): a recovery edge whose submission throws on an Idle watch "
           "is re-sent, the sweeper is woken for it (#7877 R3 A0-1, UP-11 idle)",
           "[spark][mechanism][windows][5719][7877]") {
@@ -26122,7 +26129,7 @@ TEST_CASE("Registry mechanism (Windows): a recovery edge whose submission throws
     // the sweeper and the probe worker (the guard below opens the gate first).
     ProbeGate gate; // parks A's initial probe; closed until the recovery step
     std::atomic<int> fault_true_calls{0};  // calls carrying faulted == true (never throw)
-    std::atomic<int> fault_false_calls{0}; // calls carrying faulted == false, the throwing one included
+    std::atomic<int> fault_false_calls{0}; // calls with faulted == false, throwing ones included
     std::atomic<bool> false_threw{false};  // the first faulted == false call is about to throw
     std::atomic<int> foreign_key_calls{0}; // a call for any other key: a defect of the case
 
@@ -26150,9 +26157,9 @@ TEST_CASE("Registry mechanism (Windows): a recovery edge whose submission throws
                 return;
             }
             const int n = fault_false_calls.fetch_add(1, std::memory_order_acq_rel) + 1;
-            if (n == 1) {
+            if (n <= 2) { // call 1: coverage wake rescues it; call 2: only the owed-edge clause
                 false_threw.store(true, std::memory_order_release);
-                throw std::runtime_error("injected fault-submission failure (first recovery call)");
+                throw std::runtime_error("injected fault-submission failure (recovery call 1 or 2)");
             }
         });
     const auto counters = [&] {
@@ -26172,10 +26179,11 @@ TEST_CASE("Registry mechanism (Windows): a recovery edge whose submission throws
     CHECK(counters().fault_failed == base_failed);
 
     // (2) Release the probe: the watch commits (Idle, armed), `faulted_now` flips false, and the
-    // recovery edge's first submission throws and is counted.
+    // recovery edge's first submission throws and is counted. The coverage-woken next pass re-sends
+    // it and that second submission throws and is counted too.
     gate.release();
     REQUIRE(eventually([&] { return false_threw.load(std::memory_order_acquire); }, kDeafBound));
-    REQUIRE(eventually([&] { return counters().fault_failed == base_failed + 1; }, kDeafBound));
+    REQUIRE(eventually([&] { return counters().fault_failed == base_failed + 2; }, kDeafBound));
 
     // (3) The watch really is Idle and armed when the edge is owed again (see the header).
     {
@@ -26186,21 +26194,22 @@ TEST_CASE("Registry mechanism (Windows): a recovery edge whose submission throws
         CHECK(adm->armed);
     }
 
-    // (4) The recovery edge arrives AGAIN, with no other event in between: only the owed-edge wake
-    // can run the pass that re-stages it. This is the wait that times out without that wake.
-    REQUIRE(eventually([&] { return fault_false_calls.load(std::memory_order_acquire) >= 2; },
+    // (4) The recovery edge arrives a THIRD time, with no other event in between: the coverage flag
+    // is drained, so only the owed-edge wake can run the pass that re-stages it. This is the wait
+    // that times out without that wake.
+    REQUIRE(eventually([&] { return fault_false_calls.load(std::memory_order_acquire) >= 3; },
                        kDeafBound));
 
-    // (5) No unbounded re-send: the successful second submission stands. (Precisely two is
+    // (5) No unbounded re-send: the successful third submission stands. (Precisely three is
     // expected; one extra is tolerated, a count that keeps climbing is the defect.)
     std::this_thread::sleep_for(300ms);
-    CHECK(fault_false_calls.load() >= 2);
-    CHECK(fault_false_calls.load() <= 3);
+    CHECK(fault_false_calls.load() >= 3);
+    CHECK(fault_false_calls.load() <= 4);
     CHECK(stable_for([&] { return fault_false_calls.load(std::memory_order_acquire); }, 300ms,
                      kDeafBound));
     CHECK(fault_true_calls.load() == 1); // the faulted edge was neither re-sent nor re-raised
     CHECK(foreign_key_calls.load() == 0);
-    CHECK(counters().fault_failed == base_failed + 1); // only the injected throw was counted
+    CHECK(counters().fault_failed == base_failed + 2); // only the two injected throws were counted
 
     mech->stop();
     CHECK(eventually([&] { return counters().probe_workers_active == 0; }, kDeafBound));

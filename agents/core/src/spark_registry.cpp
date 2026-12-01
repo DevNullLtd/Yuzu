@@ -3125,7 +3125,8 @@ private:
             // publish_locked()/unwind_pass_locked() exactly so that this holds; without a wake
             // here an Idle watch (whose case `continue`s below) sleeps to the 1 h ceiling with
             // the consumer still holding the old state. Paced at the sweep cadence, the rate a
-            // Pending watch already wakes at; the same rule as the File mechanism's wake.
+            // Pending watch already wakes at. The File mechanism's wake has the same trigger but
+            // fires at once; this one is paced.
             if (w->faulted_now != w->faulted_reported)
                 wake = std::min(wake, now + cadence);
             switch (w->probe) {
@@ -3680,7 +3681,8 @@ private:
     /// same restore publish_locked() makes, epoch-checked so a re-created key is
     /// not handed a stale one), and a Fault edge still Unattempted or recorded Failed
     /// is un-marked reported so a later pass re-stages it (pointer and serial
-    /// checked), the sweeper being woken for it at the sweep cadence. The Fault
+    /// checked), the sweeper being woken for it (after the pass-failure backoff that
+    /// follows a thrown pass, then at the sweep cadence). The Fault
     /// restore is defensive in production (SparkEngine::report_fault swallows submit
     /// failures and ignores a repeat of the same state); a persistently throwing sink
     /// is re-sent every cadence with no backoff. A Submitted or Stale action is never
@@ -3745,8 +3747,9 @@ private:
                 // serial): this arm is reachable for a throw inside run_off_lock(), which
                 // runs off mu_, so the key may have been re-created since staging. A Failed
                 // edge (fault_() threw) is restored the same way as publish_locked() does.
-                // "Next pass" below means a later pass the sweeper is woken for at the sweep
-                // cadence (next_wake_locked()); defensive in production, as documented above.
+                // "Next pass" below means a later pass the sweeper is woken for
+                // (next_wake_locked()), after the pass-failure backoff that follows a thrown
+                // pass; defensive in production, as documented above.
                 w.faulted_reported = !w.faulted_now; // re-stage the edge next pass
             }
         }
