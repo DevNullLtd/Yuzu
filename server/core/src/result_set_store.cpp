@@ -311,6 +311,23 @@ distinct_members(const std::vector<std::string>& members, std::size_t limit) {
 }
 
 // A missing or terminal row needs no update. A materializer already owns the pending row lock.
+// The maintenance thread also runs the other reapers. Bound relation/statement waits
+// even with operator-supplied PGOPTIONS, and keep stricter existing limits. These
+// three GUCs use milliseconds in pg_settings; zero denotes no configured limit.
+bool bound_pending_write(PGconn* conn) {
+    auto bounds = pg::exec_params(
+        conn,
+        "SELECT set_config(name, LEAST(NULLIF(setting::bigint, 0), CASE name "
+        "WHEN 'lock_timeout' THEN 250 ELSE 30000 END)::text, true) FROM pg_settings "
+        "WHERE name IN ('lock_timeout', 'statement_timeout', 'idle_in_transaction_session_timeout')",
+        std::vector<std::string>{});
+    if (bounds.status() == PGRES_TUPLES_OK && PQntuples(bounds.get()) == 3)
+        return true;
+    spdlog::error("ResultSetStore: could not set pending-write transaction timeouts: {}",
+                  PQerrorMessage(conn));
+    return false;
+}
+
 bool mark_failed_on(PGconn* conn, const std::string& id, const std::string& reason);
 
 // Shared by pin() (same connection, no extra round trip) and the public
@@ -1069,11 +1086,13 @@ std::expected<void, ResultSetError> ResultSetStore::materialize(
 
     std::optional<ResultSetError> refusal;
     bool ok = pool_.with_txn_for(kWriteTimeout, [&](PGconn* conn) -> bool {
+        if (!bound_pending_write(conn))
+            return false;
         // Read and lock the authoritative pending row before allocating for the
         // fill. Concurrent fillers cannot select a kind or install stale members.
         auto pending = pg::exec_params(conn,
                                        "SELECT source_kind FROM result_set_store.result_sets "
-                                       "WHERE id = $1 AND status = 'pending' FOR NO KEY UPDATE",
+                                       "WHERE id = $1 AND status = 'pending' FOR NO KEY UPDATE NOWAIT",
                                        std::vector<std::string>{id});
         if (pending.status() != PGRES_TUPLES_OK) {
             spdlog::error("ResultSetStore::materialize: could not lock pending row: {}",
@@ -1123,7 +1142,7 @@ bool mark_failed_on(PGconn* conn, const std::string& id, const std::string& reas
     pg::PgResult sel = pg::exec_params(
         conn,
         "SELECT source_payload FROM result_set_store.result_sets WHERE id = $1 AND status = "
-        "'pending'",
+        "'pending' FOR NO KEY UPDATE NOWAIT",
         std::vector<std::string>{id});
     if (sel.status() != PGRES_TUPLES_OK) {
         spdlog::error("ResultSetStore::mark_failed: read failed: {}", PQerrorMessage(conn));
@@ -1175,12 +1194,11 @@ bool mark_failed_on(PGconn* conn, const std::string& id, const std::string& reas
 void ResultSetStore::mark_failed(const std::string& id, const std::string& reason) {
     if (!open_)
         return;
-    auto lease = pool_.try_acquire_for(kWriteTimeout);
-    if (!lease) {
-        spdlog::error("ResultSetStore::mark_failed: no connection ({})", pool_.last_error());
-        return;
+    if (!pool_.with_txn_for(kWriteTimeout, [&](PGconn* conn) {
+            return bound_pending_write(conn) && mark_failed_on(conn, id, reason);
+        })) {
+        spdlog::error("ResultSetStore::mark_failed: could not commit pending-set failure");
     }
-    mark_failed_on(lease.get(), id, reason);
 }
 
 bool ResultSetStore::heal_poisoned_payload(const std::string& id) {
