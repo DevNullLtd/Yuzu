@@ -1488,9 +1488,11 @@ public:
             // downstream step in it (ConvergenceScheduler::stop(), OutboxDrainWorker::stop(),
             // stop_all_guards_locked(), GuardianSparkRuntime::begin_stop(),
             // lifecycle_journal_->request_stop()) is independently idempotent - verified, not
-            // a barrier. The Spark baseline Stop pass is the exception: a once-only latch
-            // makes a second call skip it (see GuardianEngine::stop()). #2233 item 3's
-            // watchdog above
+            // a barrier. The Spark baseline Stop pass runs again too: a pass with nothing staged
+            // makes no baseline write; one that would start 18 s or more after the first call's
+            // mark, on a shutdown with slow-store evidence at that point, is skipped whole, and one that
+            // starts earlier runs to its own budget (see GuardianEngine::stop(), #5641). #2233
+            // item 3's watchdog above
             // covers the case where the call THIS thread is executing hangs; it is
             // deliberately NOT layered with an AgentImpl-level once-only guard on top of
             // these calls - an earlier revision of this PR added one (stop_guardian_once/
@@ -1696,7 +1698,49 @@ public:
                 // forms. Service's Linux mechanism accepts and ignores the
                 // counter (it launches no detached workers - only the
                 // Windows SCM half restructures off mech_ops_mu_by_type_).
-                try_register(SparkType::File, make_file_mechanism(spark_detached_workers_));
+                // File path verification is ON at 5 s unless the operator set it at boot
+                // (--spark-file-path-verify-interval, #7877 item 48); 0 is OFF. The clamped
+                // value is what the factory receives. Its default argument is the same 5 s,
+                // never zero, so passing the clamped value is the only place the operator's
+                // setting enters.
+                const auto file_path_verify =
+                    clamp_file_path_verify(cfg_.spark_file_path_verify_interval_s);
+                // ONE effective-state line per boot in which SparkEngine is instantiated,
+                // whether or not the setting applies on this OS (numeric value only: a plain
+                // integer cannot tell an omitted flag from an explicit 5).
+                {
+                    if (file_path_verify.count() == 0) {
+#ifdef _WIN32
+                        spdlog::warn("SparkEngine: File path verification: OFF (interval 0); "
+                                     "a renamed, moved or replaced watched directory is not "
+                                     "detected and an unverifiable one is not faulted");
+#else
+                        spdlog::info("SparkEngine: File path verification: off "
+                                     "(Windows only; ignored)");
+#endif
+                    } else {
+#ifdef _WIN32
+                        const auto configured_s = cfg_.spark_file_path_verify_interval_s;
+                        // 1..4 s was configured and raised to the floor.
+                        const char* note = (configured_s >= 1 &&
+                                            file_path_verify.count() > std::int64_t{configured_s} * 1000)
+                                               ? "; the configured value was raised to the floor"
+                                               : "";
+                        spdlog::info("SparkEngine: File path verification: every {} ms "
+                                     "(floor {} ms; 0 = off){}; each check re-opens every idle "
+                                     "watched directory by path (see docs/user-manual/"
+                                     "guaranteed-state.md)",
+                                     file_path_verify.count(), kFilePathVerifyFloor.count(),
+                                     note);
+#else
+                        spdlog::info("SparkEngine: File path verification: every {} ms "
+                                     "(Windows only; ignored)",
+                                     file_path_verify.count());
+#endif
+                    }
+                }
+                try_register(SparkType::File,
+                             make_file_mechanism(spark_detached_workers_, file_path_verify));
                 // Registry path verification is OFF unless the operator opted in at boot
                 // (--spark-registry-path-verify-interval, REG-15-I2): the factory's own
                 // default is zero, so passing the clamped config value (0 -> 0) is the

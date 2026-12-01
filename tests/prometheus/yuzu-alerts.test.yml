@@ -1,9 +1,16 @@
 # Unit tests for docs/prometheus/yuzu-alerts.yml, run with promtool.
 #
 # WHERE THESE RUN. CI runs them in the `docs-lint` workflow's own
-# `prometheus-rules` job (its own job deliberately -- it is the only Docker Hub
+# Prometheus jobs (their own jobs deliberately -- they are the only Docker Hub
 # dependency in that workflow, and a registry outage must report under a
-# name that says so). `meson test --suite docs` runs them too, via
+# name that says so): each `prometheus-rules-slice` leg runs every Nth case,
+# and the `prometheus-rules` job checks the legs together ran every case.
+# Slicing cuts this file's bytes case by case, so CI fails at once on a shape
+# it cannot cut exactly: a YAML anchor or alias, a merge key, a repeated key,
+# or a flow-style `tests:` list (a file of one case or none is not cut at all,
+# and only the anchor/alias and repeated-key refusals apply to it). Keep each
+# case a plain block entry.
+# `meson test --suite docs` runs them too, via
 # `tests/prometheus/run_promtool_tests.py`, but ONLY where a promtool is
 # actually available: that harness needs a native promtool of the pinned major,
 # or an explicit `YUZU_TEST_ENABLE_PROMTOOL_DOCKER=1` opt-in, and skips
@@ -12702,3 +12709,53 @@ tests:
         exp_samples:
           - labels: 'ALERTS{alertname="YuzuPgServerEncodingNotUtf8", alertstate="firing", job="yuzu", severity="warning"}'
             value: 1
+
+  # -- HA WS-13 slice 13.7 (#7062): commands that never reached the gateway
+  #    management plane. Behind a dead `--gateway-command-addr` node the
+  #    only server-side signal was this counter rising (spike finding 5). ------
+
+  # CASE 13.7-A -- the counter is pre-seeded at 0, then 3 forwards drop after their
+  # third attempt at t = 6m. The rule is pending for its 2 m hold and fires from 8m.
+  - interval: 1m
+    name: gateway forward unavailable - a dropped forward fires after the hold
+    input_series:
+      - series: 'yuzu_server_gateway_forward_total{job="yuzu",instance="s1",cluster_id="default",status="unavailable"}'
+        values: "0x5 3x30"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuGatewayForwardUnavailable", alertstate="firing"}'
+        eval_time: 5m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuGatewayForwardUnavailable", alertstate="pending"}'
+        eval_time: 7m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGatewayForwardUnavailable", alertstate="pending", cluster_id="default", instance="s1", job="yuzu", severity="warning", status="unavailable"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuGatewayForwardUnavailable", alertstate="firing"}'
+        eval_time: 9m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGatewayForwardUnavailable", alertstate="firing", cluster_id="default", instance="s1", job="yuzu", severity="warning", status="unavailable"}'
+            value: 1
+
+  # CASE 13.7-B -- a healthy server (series pre-seeded at 0, never moving) never alerts,
+  # and neither does an old total that stopped rising: the rule reads the increase over
+  # the last 10 m, so it resolves once the drops are 10 m old.
+  - interval: 1m
+    name: gateway forward unavailable - flat zero and an old stopped total stay quiet
+    input_series:
+      - series: 'yuzu_server_gateway_forward_total{job="yuzu",instance="s1",cluster_id="default",status="unavailable"}'
+        values: "0x40"
+      - series: 'yuzu_server_gateway_forward_total{job="yuzu",instance="s2",cluster_id="default",status="unavailable"}'
+        values: "0x2 3x40"
+      # a different status rising (here a forward that succeeded) is not this alert
+      - series: 'yuzu_server_gateway_forward_total{job="yuzu",instance="s3",cluster_id="default",status="ok"}'
+        values: "0+3x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuGatewayForwardUnavailable", instance="s3"}'
+        eval_time: 30m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuGatewayForwardUnavailable", instance="s1"}'
+        eval_time: 30m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuGatewayForwardUnavailable", instance="s2"}'
+        eval_time: 30m
+        exp_samples: []

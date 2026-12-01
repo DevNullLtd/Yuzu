@@ -3351,7 +3351,7 @@ private:
 // ── Linux legs ──────────────────────────────────────────────────────────────
 
 /// Can the Linux agent run the privileged tool at all? The packaged systemd unit
-/// runs as `yuzu-agent` with NoNewPrivileges=true, a one-capability bounding set and
+/// runs as `yuzu-agent` with NoNewPrivileges=true, no CAP_NET_ADMIN in its bounding set and
 /// no sudoers grant, so `sudo` cannot elevate: every containment tool call would
 /// fail AFTER the `applying` record was written, and the failed delete would then
 /// strand it. A non-root agent under no_new_privs is refused up front, before any
