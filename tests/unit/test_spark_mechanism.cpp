@@ -19799,6 +19799,18 @@ TEST_CASE("File spark (real mechanism): a fifth re-arm waits behind four parked 
         const auto d = f2_counters(*raw);
         CHECK(d.sentinel_rearm_workers == 4); // never above four, and not freed by the unwatch
     }
+    // The re-armed watches come due once their refused-open retry (1 s) has run. The four
+    // abandoned workers are still parked, so the GATE refuses each of them and counts it. The
+    // lane would also refuse a fifth worker, but that is not the gate's count: a gate that
+    // counted attached calls (all four were dropped by the unwatch) would admit them, let the
+    // lane turn them away, and never count one. Mutation M42b: admission counts attached calls
+    // instead of the lane's live workers.
+    {
+        const auto deferred0 = f2_counters(*raw).sentinel_gate_deferred;
+        CHECK(eventually(
+            [&] { return f2_counters(*raw).sentinel_gate_deferred >= deferred0 + 3; }, kDeafBound));
+        CHECK(f2_counters(*raw).sentinel_rearm_workers == 4);
+    }
     // Discovery is not affected by the parked re-arm workers: a FRESH watch still establishes.
     // Mutation M42 (the lane half): re-arm jobs on the discovery lane -> they hold its slots.
     // File watch() may return success with its discovery probe still running past the caller's
@@ -27308,6 +27320,145 @@ TEST_CASE("Registry spark (real mechanism): unwatch and stop while verification 
         CHECK(eventually([&] { return f3->load() == 0; }, kDeafBound));
         CHECK(eventually([&] { return h.counters().probe_workers_active == 0; }, kDeafBound));
     }
+}
+
+
+// ── Qualification cases for the survivors of the phase A mutation run (#7877 F2) ─────────────────
+// Each case names the mutation it was written to kill. They add to the cases above and replace
+// none of them.
+
+TEST_CASE("File spark (real mechanism): a check in flight with the periodic check off is polled "
+          "on the sweep cadence, neither left unwatched nor spun on (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    auto gate = std::make_shared<F2Gate>();
+    F2GateRelease release_at_exit{gate};
+    gate->park.store(true, std::memory_order_release); // the confirming check itself parks
+    auto ctl = f2_controls();
+    ctl.verify_hook = f2_gate_hook(gate);
+    F2Rig rig("poll_cadence", std::move(ctl));
+    REQUIRE(eventually([&] { return gate->parked.load() >= 1; }, kDeafBound));
+    REQUIRE(eventually([&] { return rig.d().sentinel_verify_launched == 1; }, kDeafBound));
+    REQUIRE(rig.d().path_verify_ms == 0); // the periodic check really is off
+    // Let the pass that staged the check finish before the window opens.
+    std::this_thread::sleep_for(400ms);
+    const auto p0 = rig.passes();
+    std::this_thread::sleep_for(1500ms);
+    const auto passes = rig.passes() - p0;
+    INFO("sweep passes in 1500 ms with one check in flight, periodic check off: " << passes);
+    // The poll is one pass per sweep cadence (20 ms here): about 75. Mutation M25a/M25b: the poll
+    // inside the periodic guard, or gone while the debt branch still wakes at its past due time
+    // -> a zero timeout, thousands of passes. Mutation M25c: nothing wakes the worker -> none.
+    CHECK(passes >= 20);
+    CHECK(passes <= 300);
+    gate->release();
+    CHECK(eventually([&] { return rig.d().sentinel_verify_same == 1; }, kDeafBound));
+}
+
+TEST_CASE("File spark (real mechanism): a slot that died while a check was in flight is not "
+          "found stale by that check's Same (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    auto gate = std::make_shared<F2Gate>();
+    F2GateRelease release_at_exit{gate};
+    auto fail_reissue = std::make_shared<std::atomic<bool>>(false);
+    gate->park.store(true, std::memory_order_release); // the confirming check parks
+    auto ctl = f2_controls();
+    ctl.backend_retry_base = 60'000ms; // no timed re-arm inside this case
+    ctl.verify_hook = f2_gate_hook(gate);
+    ctl.sentinel_fail_hook = [fail_reissue](FileSentinelStage stage, std::wstring_view) {
+        return stage == FileSentinelStage::Reissue && fail_reissue->load(std::memory_order_acquire);
+    };
+    F2Rig rig("died_in_flight", std::move(ctl));
+    REQUIRE(eventually([&] { return gate->parked.load() >= 1; }, kDeafBound));
+    REQUIRE(rig.d().live_sentinels == 1);
+    // The slot's read completes (a sibling is created beside the member) and its reissue is
+    // failed: the slot is killed and its member orphaned, while the check is still in flight.
+    fail_reissue->store(true, std::memory_order_release);
+    std::error_code ec;
+    std::filesystem::create_directory(rig.tree.p / "sibling", ec);
+    REQUIRE_FALSE(ec);
+    REQUIRE(eventually([&] { return rig.d().live_sentinels == 0; }, kDeafBound));
+    REQUIRE(rig.d().sentinel_completion_failed == 1);
+    REQUIRE(f2_unarmed(*rig.raw, file_sentinel::UnarmedReason::ReadFailed) == 1);
+    gate->release();
+    REQUIRE(eventually([&] { return rig.d().sentinel_verify_same >= 1; }, kDeafBound));
+    // That check was staged for a slot the member no longer belongs to, so it revalidates nothing.
+    // Mutation M43a: revalidation also for a detached member -> the orphan is relabelled stale
+    // (its ReadFailed reason overwritten, and a stale episode counted for a slot that is gone).
+    const auto d = rig.d();
+    CHECK(d.sentinel_stale_slot == 0);
+    CHECK(d.sentinel_unarmed[static_cast<std::size_t>(file_sentinel::UnarmedReason::Stale)] == 0);
+    CHECK(d.sentinel_unarmed[static_cast<std::size_t>(file_sentinel::UnarmedReason::ReadFailed)] ==
+          1);
+    CHECK(d.pass_failed == 0);
+    CHECK(rig.faulted() == 0);
+}
+
+TEST_CASE("File spark (real mechanism): a slot found stale behind a Same owes nothing more, so "
+          "the stale episode is one check and one fire (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    auto deny = std::make_shared<std::atomic<bool>>(false);
+    auto ctl = f2_controls();
+    ctl.sentinel_floor = 1500ms;       // long: both records of the round trip precede the check
+    ctl.backend_retry_base = 60'000ms; // no timed re-arm inside this case
+    ctl.sentinel_open_hook = [deny](std::wstring_view) -> unsigned long {
+        return deny->load(std::memory_order_acquire) ? 5 : 0; // ERROR_ACCESS_DENIED
+    };
+    F2Rig rig("stale_one_check", std::move(ctl));
+    rig.settle();
+    const auto fired0 = rig.fired();
+    const auto launched0 = rig.d().sentinel_verify_launched;
+    deny->store(true, std::memory_order_release); // the check cannot re-open the parent
+    f2_round_trip(rig.tree.watched);
+    // The check waits out one floor from the confirming check, then finds the directory Same
+    // and its slot stale: one fire (the resync the records owed).
+    REQUIRE(eventually([&] { return rig.d().sentinel_stale_slot == 1; }, kDeafBound));
+    REQUIRE(eventually([&] { return rig.fired() >= fired0 + 1; }, kDeafBound));
+    const auto launched_settled = rig.d().sentinel_verify_launched;
+    const auto fired_settled = rig.fired();
+    CHECK(launched_settled == launched0 + 1);
+    CHECK(fired_settled == fired0 + 1);
+    std::this_thread::sleep_for(2500ms); // more than one floor after the stale detach
+    // Mutation M43b: debt noted at the stale detach -> one more check a floor later, and its
+    // Same stages one more resync fire.
+    const auto d = rig.d();
+    CHECK(d.sentinel_verify_launched == launched_settled);
+    CHECK(rig.fired() == fired_settled);
+    CHECK(d.sentinel_stale_slot == 1);
+    CHECK(d.sentinel_unarmed_now_target == 1);
+    CHECK(d.pass_failed == 0);
+}
+
+TEST_CASE("File spark (real mechanism): a shelter whose parent watch is refused on a re-check is "
+          "re-confirmed one full period later, not at once (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    auto deny = std::make_shared<std::atomic<bool>>(false);
+    auto ctl = f2_controls();
+    ctl.backend_retry_base = 200ms; // re-confirmation period: ten times this, 2 s
+    ctl.sentinel_open_hook = [deny](std::wstring_view) -> unsigned long {
+        return deny->load(std::memory_order_acquire) ? 5 : 0; // ERROR_ACCESS_DENIED
+    };
+    F2ShelterRig rig("shelter_recheck", std::move(ctl));
+    REQUIRE(eventually([&] { return rig.d().live_sentinels == 1; }, kDeafBound));
+    REQUIRE(rig.d().sentinel_unarmed_now_shelter == 0);
+    rig.quiesce_probes();
+    // Armed for more than one period: a re-confirmation clock that was started at the arm, and
+    // not cleared by it, is now past due.
+    std::this_thread::sleep_for(2300ms);
+    const auto r0 = rig.d().sentinel_shelter_reconfirms;
+    // A second dependent of the same shelter is probed; its fresh parent handle is refused, which
+    // re-checks the shelter's slot and leaves the shelter unarmed.
+    deny->store(true, std::memory_order_release);
+    auto late = rig.engine.arm(rig.consumer,
+                               file_spec((rig.tree.p / "late" / "file.txt").string()));
+    REQUIRE(late.has_value());
+    REQUIRE(eventually([&] { return rig.d().sentinel_unarmed_now_shelter == 1; }, kDeafBound));
+    REQUIRE(rig.d().live_sentinels == 0);
+    // Its clock starts now: nothing is due for a full period. Mutation M37 (guard 1): the clock
+    // is stamped while armed -> it is long past due the moment the shelter loses its watch.
+    std::this_thread::sleep_for(1200ms);
+    CHECK(rig.d().sentinel_shelter_reconfirms == r0);
+    CHECK(rig.d().pass_failed == 0);
+    rig.engine.disarm(*late);
 }
 
 #endif // _WIN32
