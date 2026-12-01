@@ -203,6 +203,10 @@ constexpr ExpectedResolution kExpected[] = {
     // GET under no named `inventory` row (only `/api/v1/inventory/software/...` prefixes exist), so
     // it resolves to the catch-all, the reviewed decision for a bodyless GET, like the bulk CI read.
     {"GET",    "/api/v1/inventory/removals",              4u * 1024 * 1024,   false, "default"},
+    // body_cap_policy.hpp removals_epoch_bump row: the operator epoch bump, a SPECIFIC prefix so the feed
+    // read above stays on the catch-all. ANY method; a lookalike is the default.
+    {"POST",   "/api/v1/inventory/removals/epoch-bump",   1u * 1024,          true,  "removals_epoch_bump"},
+    {"POST",   "/api/v1/inventory/removals/epoch-bumpevil", 4u * 1024 * 1024, false, "default"},
     {"POST",   "/api/v1/hardware/agent-1/sync",           4u * 1024,          true,  "hardware"},
     {"POST",   "/api/v1/hardware/sync",                   4u * 1024,          true,  "hardware"},
     // body_cap_policy.hpp rbac_role_assignment row — A2 global human role
@@ -341,6 +345,7 @@ constexpr std::string_view kExpectedPathClasses[] = {
     "software_alias_pack",
     "software_collection_settings",
     "software_lifecycle_rules",
+    "removals_epoch_bump",
     "default",
 };
 
@@ -502,11 +507,12 @@ TEST_CASE("kBodyCapTable: the row count is locked", "[body_cap]") {
     // crypto_revocation_sources(1: ADR-0070 R1 registered CRL sources, 192 KiB) +
     // software_curation(1: the curation subtree) + software_alias_pack(1: the pack CSV) +
     // software_collection_settings(1: the collection settings subtree) +
-    // software_lifecycle_rules(1: the lifecycle rule import) + default(1).
+    // software_lifecycle_rules(1: the lifecycle rule import) + removals_epoch_bump(1: the removals feed
+    // epoch bump, 1 KiB) + default(1).
     // + result_sets(1: POST /api/v1/result-sets, the 200000-value budget of device_ids).
     // + workflow_execute(1: POST under /api/workflows/, the execute subtree, 4 MiB and 30000 values).
     // + upload_commit(1: POST under /api/v1/uploads/, the commit's small JSON body, 4 KiB).
-    CHECK(std::size(kBodyCapTable) == 46);
+    CHECK(std::size(kBodyCapTable) == 47);
 }
 
 // The dex_score_policy_form row is derived from the document's own limits (body_cap_policy.hpp),
@@ -605,7 +611,7 @@ TEST_CASE("resolve_body_cap: the largest legitimate Scoring form fits under its 
 // regression on the upload_session opt-in would have shipped with this
 // test green.
 TEST_CASE("resolve_body_cap: requires_measurable is ON for /mcp/ and upload_session and "
-         "upload_commit and hardware and dex_score_policy and dex_score_policy_form and OFF for every other named class",
+         "upload_commit and hardware and dex_score_policy and dex_score_policy_form and removals_epoch_bump and OFF for every other named class",
          "[body_cap]") {
     CHECK(resolve_body_cap("POST", "/mcp/v1/").requires_measurable);
     CHECK(resolve_body_cap("GET", "/mcp/v1/").requires_measurable);
@@ -618,6 +624,9 @@ TEST_CASE("resolve_body_cap: requires_measurable is ON for /mcp/ and upload_sess
     CHECK(resolve_body_cap("PUT", "/api/v1/dex/score-policy").requires_measurable);
     CHECK(resolve_body_cap("GET", "/api/v1/dex/score-policy").requires_measurable);
     CHECK(resolve_body_cap("POST", "/api/settings/dex-scoring/save").requires_measurable);
+    CHECK(resolve_body_cap("POST", "/api/v1/inventory/removals/epoch-bump").requires_measurable);
+    // The bodyless feed read stays on the catch-all, which does not require one.
+    CHECK_FALSE(resolve_body_cap("GET", "/api/v1/inventory/removals").requires_measurable);
 
     // Public REST (bundles), SCIM, certificate import (REST + dashboard),
     // product-pack/workflow authoring, OTA upload, and plugin-config all
@@ -1015,7 +1024,7 @@ TEST_CASE("Pre-routing body cap: a non-chunked Transfer-Encoding does NOT suppre
     // branch and reads that many bytes.
     //
     // So while the size check was gated on `!unmeasurable`, one header
-    // suppressed the cap on all 24 classes (34 today) that do not set
+    // suppressed the cap on all 24 classes (35 today) that do not set
     // requires_measurable, including the probe paths,
     // while httplib went on to read the declared body in full. Production now
     // gates the size check on `content_length_is_authoritative` instead, which

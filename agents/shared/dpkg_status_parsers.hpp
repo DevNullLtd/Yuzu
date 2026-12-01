@@ -6,8 +6,8 @@
  *
  * Header-only, no I/O: the caller hands over the file's text, so every case is
  * fixture-fed on any host (docs/testing/unit-test-conventions.md "pure core,
- * thin shell"). The directory walk and the no-follow opens live in the plugin's
- * shell (installed_apps_pkgdb_read.hpp).
+ * thin shell"). The directory walk and the no-follow opens live in the agent-core
+ * reader (agents/core/include/yuzu/agent/pkgdb_read.hpp).
  *
  * Grammar (deb-control(5), the subset this reader needs):
  *   - a stanza is a run of lines ended by an empty line or the end of the text;
@@ -16,12 +16,13 @@
  *   - a line starting with a space or tab continues the previous field and is
  *     ignored (Description, Conffiles ... are never read);
  *   - a line starting with '#' is a comment and is skipped (deb-control(5));
- *   - only Package, Version, Architecture, Maintainer and Status are read.
+ *   - only Package, Version, Architecture, Maintainer, Status and Multi-Arch are read.
  *
  * Strictness (a degraded answer is loud, a guessed one is not): the whole text
  * is refused as `corrupt` for a NUL byte, a non-continuation line without a
  * colon, a continuation line before any field, a stanza without a Package, a
- * duplicate of a field this parser reads, and a Status that is not exactly
+ * duplicate of a field this parser reads (dpkg itself refuses any duplicate field, so no file dpkg
+ * accepts changes an answer here), and a Status that is not exactly
  * three space-separated words of dpkg's vocabulary (`<want> <flag> <state>`,
  * see kWants, kFlags and kStates). dpkg-query exited nonzero on a Status word
  * outside that vocabulary, so the old read degraded on it and so does this one:
@@ -53,6 +54,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <iterator>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -72,6 +74,11 @@ struct DpkgPackage {
     std::string want;   ///< unknown | install | hold | deinstall | purge
     std::string flag;   ///< ok | reinstreq
     std::string status; ///< installed | not-installed | config-files | half-installed | ...
+    /// Multi-Arch is `same`, compared without regard to case as dpkg does (f_multiarch in
+    /// lib/dpkg/fields.c reads it through parse_nv in lib/dpkg/namevalue.c, which uses strncasecmp). It
+    /// decides the name of the package's info/*.list file in a multiarch info database
+    /// (dpkg_list_parsers.hpp, dpkg_list_leaf); no other value is kept.
+    bool multi_arch_same = false;
 };
 
 /// What a stanza with no Status field means. The status file requires one (`corrupt`); a status.d
@@ -101,19 +108,19 @@ namespace dpkg_detail {
     return v;
 }
 
-/// One stanza under construction. `seen` records which of the five read fields
+/// One stanza under construction. `seen` records which of the six read fields
 /// already appeared (a duplicate is refused); `in_field` says a continuation
 /// line has something to continue.
 struct Stanza {
     DpkgPackage pkg;
-    bool seen[5] = {false, false, false, false, false};
+    bool seen[6] = {false, false, false, false, false, false};
     bool started = false;  ///< at least one field line was read
     bool in_field = false; ///< a continuation is legal
     std::string status_raw;
 };
 
-inline constexpr std::string_view kFields[5] = {"Package", "Version", "Architecture", "Maintainer",
-                                                "Status"};
+inline constexpr std::string_view kFields[6] = {"Package", "Version", "Architecture", "Maintainer",
+                                                "Status", "Multi-Arch"};
 
 /// dpkg's Status vocabulary (pkg-namevalue.c wantinfos, eflaginfos, statusinfos), spelled as dpkg
 /// writes it (dump.c w_status), compared exactly. A word outside its table is a damaged record, not
@@ -233,7 +240,7 @@ parse_dpkg_status(std::string_view text, PkgDbBudget& budget,
         st.started = true;
         st.in_field = true;
         const std::string_view name = line.substr(0, colon);
-        for (std::size_t k = 0; k < 5; ++k) {
+        for (std::size_t k = 0; k < std::size(kFields); ++k) {
             if (!iequals(name, kFields[k]))
                 continue;
             if (st.seen[k])
@@ -245,7 +252,8 @@ parse_dpkg_status(std::string_view text, PkgDbBudget& budget,
             case 1: st.pkg.version.assign(value); break;
             case 2: st.pkg.architecture.assign(value); break;
             case 3: st.pkg.maintainer.assign(value); break;
-            default: st.status_raw.assign(value); break;
+            case 4: st.status_raw.assign(value); break;
+            default: st.pkg.multi_arch_same = iequals(value, "same"); break;
             }
             break;
         }
