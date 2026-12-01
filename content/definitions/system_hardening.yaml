@@ -202,7 +202,7 @@ spec:
         platforms: [windows]
       - name: slots_max
         type: string
-        description: 'summary: the host''s session limit as the kernel reports it, "-" when it could not be read.'
+        description: 'summary: the host''s session limit as the kernel reports it, "-" when it could not be read or is reported as zero (the session array then holds 64 entries).'
         example: '128'
         platforms: [windows]
     aggregation:
