@@ -2103,6 +2103,10 @@ TEST_CASE("KvStore quarantine: an entry whose kind cannot be read counts in the 
     const kvq::KindOf wal_none = [](const fs::path& p) {
         return p.filename() == "kv_store.db-wal" ? fs::file_type::none : kvq::kind_no_follow(p);
     };
+    const kvq::KindOf wal_regular = [](const fs::path& p) {
+        return p.filename() == "kv_store.db-wal" ? fs::file_type::regular
+                                                 : kvq::kind_no_follow(p);
+    };
 
     SECTION("an entry under an aside name whose kind query fails") {
         put_file(wal, "wal");
@@ -2121,6 +2125,12 @@ TEST_CASE("KvStore quarantine: an entry whose kind cannot be read counts in the 
         put_file(wal, "");
         CHECK_FALSE(found().has_value());
         CHECK(found(wal_none) == std::optional<fs::path>{wal});
+    }
+    SECTION("a sidecar whose size query fails") {
+        put_file(aside, "aside");
+        CHECK_FALSE(found().has_value()); // no -wal at all
+        // Read as a file, with nothing at the name: the size query fails.
+        CHECK(found(wal_regular) == std::optional<fs::path>{wal});
     }
     SECTION("an entry under an aside name that is no longer there") {
         put_file(aside, "aside");
