@@ -179,3 +179,34 @@ that the v3 rename survives the subsequent migrations through v8. It passed
 in `echo-v8.log` and `focused-echo-v8.log` under
 `/var/tmp/yuzu-p12-7c82529aef`. That binary predates the header-only restore
 section. Meson could not start the full suite while its binary was relinking.
+
+## Combined v8 migration and result-set verification at 0a9c756849
+
+The integrated test binary contained the header-only restore section. PostgreSQL
+ran on a private Unix socket. The SHA-256 digests below were calculated from
+the Git blobs at `0a9c756849` for all server and test paths changed relative to
+the merge base with dev. All ten passed `sha256sum --check` in the Big Tam
+checkout at `/var/tmp/yuzu-p12-7c82529aef`.
+
+```text
+3ffa016acbe93851d269add77de7a051492b22c5ade1134b4cb0c686f13f2706  server/core/src/agent_registry.cpp
+bed1e3f76567628499c2b66f9357680d1ef1361fa7b11699149b7a69fc360300  server/core/src/dispatch_scope_ladder.hpp
+f82f2826a8d5e8ff9ceadda7670ec22f748d0ba8dc2b898f427c0bf945a31679  server/core/src/result_set_store.cpp
+076819d144d4b4f16e997f373759b4f325a4478bd127845c9a661cfcef7bd1f1  server/core/src/result_set_store.hpp
+7adb8406875a59b4acfa4db9ede79d41041156424caa7b6e074764fa5dcf98de  server/core/src/scope_yaml.hpp
+4c549746af9913dd5e2ad0b6e974ede16a2cb5f7155f697a89aaed3897003e70  server/core/src/server.cpp
+0b0d462fd34d68a2716698b35c8f4595c241f45b44fb7a0923236c630a7b899d  tests/unit/server/test_echo_rename_migration_pg.cpp
+ef8adc3207923eff4f4865e6055613f43767215456d2d04bc7bef068335013f2  tests/unit/server/test_rest_result_sets_async.cpp
+663b336d9df4276f61804c7c3e16f0cfe8f387dc53de8d7cbe7e262178e98baa  tests/unit/server/test_rest_scope_v1_routes.cpp
+ad131b97268e059dfcb6bc7dce9234cf491d52dbf465324d866108d23a4b0dcd  tests/unit/server/test_result_set_store.cpp
+```
+
+The full logs were copied to the local Instructions evidence directory
+`.cache/instructions-ladder/evidence/8594/` and matched these Big Tam digests.
+
+```text
+314b36f803e6ead5c53fbbe253c27e2f18eb9a07eb1db7ea8dc9d3b7fbd2307e  focused-echo-v8-final.log
+All tests passed (6586 assertions in 316 test cases)
+6603a1baff1e5708ea0386bd6df6a50dc170672a1defe63756f0f02d8ff8c2a1  echo-v8-final.log
+All tests passed (30 assertions in 1 test case)
+```

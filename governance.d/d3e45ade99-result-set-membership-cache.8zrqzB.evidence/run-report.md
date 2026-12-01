@@ -1,7 +1,14 @@
 # Governance run report — feat/instructions-membership-cache (Gate 7 fixes + re-review)
 
-The verdict below covers the November review range. The 1 December changes to the sweep SQL and locked-header tests have focused PostgreSQL evidence. The integrated run and independent re-review at the revised code are pending. [December test results](integrated-server-results.md#materialized-sweep-cohort-and-clock-step-verification-1-december-2026).
+## 1 December review status
 
+Packet 1.2 is awaiting independent Gate 8 re-review of migration v8. The
+integrated result-set tests at `0a9c756849` passed 6,586 assertions in 316
+cases, including the header-only restore. The full server suite is pending.
+The ledger contains 257 records as of this commit. S-7, SG8-2 and UP9-2
+remain open. [Test results and source digests](integrated-server-results.md#combined-v8-migration-and-result-set-verification-at-0a9c756849)
+
+## November run scope
 
 - Range: merge-base `ddb5649aba` .. `d3e45ade99` (use `git diff $(git merge-base origin/dev HEAD)..HEAD`;
   two-dot `origin/dev..HEAD` also shows unrelated dev commits).
