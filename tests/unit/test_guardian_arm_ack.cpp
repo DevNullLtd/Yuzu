@@ -3452,9 +3452,9 @@ const std::vector<SeamContractSite>& seam_contract_sites() {
          [](RT& rt, const RT::ArmReceipt& r) { return static_cast<int>(rt.receipt_recovery_status(r)); }},
         {"receipt_recovered", RT::ReceiptReadSite::Recovered, false, true,
          [](RT& rt, const RT::ArmReceipt& r) { return rt.receipt_recovered(r) ? 1 : 0; }},
-        // receipt_status() stays Wedged after the adoption, and a late failure was tried too: it
-        // leaves the wedged claim's end unchanged as well, so the value this accessor returns
-        // never differs across the landing and `got == before` is not a value-level check here.
+        // receipt_status() stays Wedged after the adoption, and a late failure leaves the wedged
+        // claim's end unchanged as well, so the value this accessor returns never differs across
+        // the landing and `got == before` is not a value-level check here.
         // The is_terminal row (a Pending receipt, whose value does change) carries the
         // value-level proof for the Status site; this row proves the call, the site, the consumed
         // hook and the landing (rule_count()).
@@ -3808,6 +3808,14 @@ struct RaceTotals {
 /// case calls run_ledger_race().
 std::atomic<bool> g_race_stalled_5550{false};
 
+/// The reason the FIRST stall gave (scenario, iteration, which condition held, and the text of any
+/// actor exception of that iteration), kept so a later section's failure names the cause instead of
+/// only saying that an earlier one stalled. Process-lifetime like the flag, for the same reason.
+/// Written once, on the case thread, in run_ledger_race() just before it sets the flag, and read
+/// only on the case thread in report_and_check_race(): the actors are joined before either, so it
+/// needs no synchronisation (the flag stays an atomic only for its own, unchanged, semantics).
+std::string g_race_first_stall_5550;
+
 /// The text of an actor's exception, so the failure report names the cause instead of dropping it.
 std::string describe_exception(const std::exception_ptr& ep) {
     try {
@@ -3911,13 +3919,20 @@ RaceTotals run_ledger_race(RaceScenario scenario, RaceLoop loop, int iterations)
 
         // Join first, then read. A harness failure is never counted as a detector observation.
         ++t.iterations;
+        std::string actor_text; // the actors' exception text, kept for a stall's reason below
         const std::string tag = std::string{race_name(scenario, loop)} + " iteration " + std::to_string(i);
         if (heart_err || release_err) {
             ++t.actor_exceptions;
-            if (heart_err)
+            if (heart_err) {
+                actor_text += "the heartbeat actor threw: " + describe_exception(heart_err);
                 add_note(t, tag + ": the heartbeat actor threw: " + describe_exception(heart_err));
-            if (release_err)
+            }
+            if (release_err) {
+                if (!actor_text.empty())
+                    actor_text += "; ";
+                actor_text += "the releaser actor threw: " + describe_exception(release_err);
                 add_note(t, tag + ": the releaser actor threw: " + describe_exception(release_err));
+            }
         }
         if (!rec.saw_pre) {
             ++t.pre_unobserved;
@@ -3956,6 +3971,9 @@ RaceTotals run_ledger_race(RaceScenario scenario, RaceLoop loop, int iterations)
                 add_why("land_timed_out");
             if (!rec.saw_landed || !sh.landed.load())
                 add_why("not_landed");
+            g_race_first_stall_5550 = tag + ": " + t.stalled_why;
+            if (!actor_text.empty())
+                g_race_first_stall_5550 += " (" + actor_text + ")";
             g_race_stalled_5550.store(true);
             break; // fail fast: the repair and end-state checks below add nothing to a stall
         }
@@ -4007,7 +4025,7 @@ RaceTotals run_ledger_race(RaceScenario scenario, RaceLoop loop, int iterations)
 /// iteration never stops collection early. No hit-rate figure is asserted anywhere.
 void report_and_check_race(RaceScenario scenario, RaceLoop loop, int iterations) {
     if (g_race_stalled_5550.load())
-        FAIL("an earlier section stalled; not waiting again");
+        FAIL("an earlier section stalled: " << g_race_first_stall_5550 << "; not waiting again");
     auto t = run_ledger_race(scenario, loop, iterations);
     std::sort(t.rounds_before_landing.begin(), t.rounds_before_landing.end());
     const unsigned long long rmin = t.rounds_before_landing.empty() ? 0 : t.rounds_before_landing.front();

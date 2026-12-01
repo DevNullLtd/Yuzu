@@ -1921,11 +1921,24 @@ public:
     /// holds (the engine's mtx_ on the tick) and with registry_mu_ already released, so it
     /// must not call the ledger or the engine or wait on anything that needs the engine's
     /// mtx_; it may call non-receipt runtime accessors that take registry_mu_ briefly
-    /// (rule_count(), claim_queue_depth_for_test()). A hook must not throw: if one does,
-    /// the exception propagates out of the accessor to its caller, the hook is already
-    /// consumed and registry_mu_ is already released, and that is unsupported under the
-    /// engine's mtx_ (the [5550seamcontract] case pins the propagate-and-consumed
-    /// behaviour at the runtime level only). A call of ANY hooked accessor
+    /// (rule_count(), claim_queue_depth_for_test()).
+    ///
+    /// A hook must not throw. If one does, the exception propagates out of the accessor
+    /// to its caller, the hook is already consumed and registry_mu_ is already released
+    /// (the [5550seamcontract] case pins exactly that, at the runtime level only). Under the
+    /// engine's mtx_ it is unsupported: the only production callers of the hooked
+    /// accessors are GuardianArmAckLedger::drain_locked() and decide_retry(), neither
+    /// catches, and what the engine then does is not a design of this seam. On
+    /// the heartbeat tick the exception leaves drain_locked() and is caught by
+    /// journal_maintenance_tick(), which counts it in ack_maint_exceptions_ and ends that
+    /// tick's ack work (no can_advance() check, no generation publish); receipts drained
+    /// before the throwing one stay fully accounted, the throwing one is untouched and
+    /// is read again on the next tick, and drain_locked()'s returned count is lost. On a
+    /// push, decide_retry() runs under mtx_ inside apply_rules() before the
+    /// begin_*_application() call, so the unwind guard that latches an application is not
+    /// yet armed and the ledger is unchanged; the exception leaves apply_rules() and
+    /// dispatch() and the agent's __guard__ command handler answers FAILURE. Neither path
+    /// is exercised by a test: this is read from the code. A call of ANY hooked accessor
     /// by the test itself between arming and the operation consumes the hook. Empty by
     /// default; no production caller of this setter. Cost when unset: two empty
     /// std::function tests (one on the member under the lock, one on the local after the
