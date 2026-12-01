@@ -889,6 +889,10 @@ TEST_CASE("binary_header_pe: a String with no value bytes and a zero wValueLengt
         if (zero_bytes) {
             set16(s.blob, a + 2, 2); // now it claims a value, and none is there
             CHECK(error_of(parse(build_image(s).bytes)) == ParseError::malformed);
+        } else {
+            set16(s.blob, a, 13); // one byte past the value offset: neither empty form
+            set16(s.blob, a + 2, 0);
+            CHECK(error_of(parse(build_image(s).bytes)) == ParseError::malformed);
         }
     }
 }
