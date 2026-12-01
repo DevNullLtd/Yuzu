@@ -11,6 +11,8 @@ fi
 binary="$1/tests/yuzu_server_tests"
 shim="$2"
 filter='[result_set][clock_skew],ResultSetStore: async create -> materialize*'
+report=$(mktemp)
+trap 'rm -f "$report"' EXIT
 for days in +2 -2; do
     real=$(date +%s)
     (
@@ -22,6 +24,14 @@ for days in +2 -2; do
             exit 1
         fi
         echo "Testing with application clock offset ${days} days"
-        "$binary" "$filter"
+        "$binary" "$filter" --reporter console --reporter "JUnit::out=$report"
+        python3 - "$report" <<'PYTHON'
+import sys
+import xml.etree.ElementTree as ET
+
+cases = ET.parse(sys.argv[1]).findall(".//testcase")
+if not cases or any(case.find("skipped") is not None for case in cases):
+    sys.exit("clock-skew verification requires every selected PostgreSQL case to execute")
+PYTHON
     )
 done

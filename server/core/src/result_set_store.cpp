@@ -1559,7 +1559,7 @@ bool ResultSetStore::heal_poisoned_payload(const std::string& id) {
 namespace {
 constexpr int64_t kGcSweepCapPerPass = 5000;      // part 5: unconditional
 // part 5, second half: a pass also stops at this many member rows (summed device_count, the
-// stored member count), always taking at least one set. The set cap alone let one pass cascade
+// stored member count), admitting the first eligible unlocked set even if it exceeds the budget. The set cap alone let one pass cascade
 // up to 5000 x kMaxMembersPerSet server-written rows; past the 30 s statement_timeout the pass
 // rolls back and the next one retries the same oldest-first cohort forever. With the v7 DELETE
 // trigger, this statement deleting 5M rows took 3.13 to 3.35 s, and 3.65 s in a second run, in
