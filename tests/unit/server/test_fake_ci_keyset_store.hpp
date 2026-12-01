@@ -10,7 +10,7 @@
 /// digits against letters) checks this fake and the real store against one rule. A present-empty
 /// `agent_ids` reads nothing. A `limit` of zero or below, or above `kStoreRowCeiling`, reads the
 /// ceiling, as the store does (it never answers zero rows for a non-positive limit). `degraded`
-/// makes every read fail (nullopt), as a closed store or a query error does.
+/// makes every read fail (kDegraded), as a closed store or a query error does.
 ///
 /// It exists so a confinement test can assert the EXACT set of devices that came back: a fake
 /// that only recorded the scope it was handed would stay green with the intersection deleted.
@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <expected>
 #include <functional>
 #include <optional>
 #include <set>
@@ -79,6 +80,9 @@ inline constexpr int kStoreRowCeiling = 100000;
 struct FakeCiKeysetStore {
     std::vector<DeviceCiRecord> rows; // kept sorted by agent_id
     bool degraded = false;
+    /// Every read fails as the store reports a statement timeout (`CiReadError::kStatementTimeout`);
+    /// wins over `degraded` when both are set.
+    bool statement_timeout = false;
     int reads = 0;
     std::vector<DeviceCiKeysetQuery> queries;
 
@@ -93,11 +97,13 @@ struct FakeCiKeysetStore {
         std::erase_if(rows, [&](const auto& r) { return r.agent_id == id; });
     }
 
-    std::optional<std::vector<DeviceCiRecord>> read(const DeviceCiKeysetQuery& q) {
+    std::expected<std::vector<DeviceCiRecord>, CiReadError> read(const DeviceCiKeysetQuery& q) {
         ++reads;
         queries.push_back(q);
+        if (statement_timeout)
+            return std::unexpected(CiReadError::kStatementTimeout);
         if (degraded)
-            return std::nullopt;
+            return std::unexpected(CiReadError::kDegraded);
         std::vector<DeviceCiRecord> out;
         if (q.agent_ids && q.agent_ids->empty())
             return out;
@@ -124,7 +130,7 @@ struct FakeCiKeysetStore {
     }
 
     /// The Reader closure. Captures `this`: the store must outlive the closure's use.
-    std::function<std::optional<std::vector<DeviceCiRecord>>(const DeviceCiKeysetQuery&)> reader() {
+    std::function<std::expected<std::vector<DeviceCiRecord>, CiReadError>(const DeviceCiKeysetQuery&)> reader() {
         return [this](const DeviceCiKeysetQuery& q) { return read(q); };
     }
 };

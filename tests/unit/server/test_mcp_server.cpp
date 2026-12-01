@@ -2705,6 +2705,9 @@ TEST_CASE("MCP 2g PR2: every tool advertises all four spec hints, coherent with 
         // Converges every agent behind the new generation to the current rule set,
         // replacing what that agent holds.
         {"raise_guardian_policy_generation", true},
+        // Refuses every removals consumer holding the old epoch; each call yields a further new
+        // epoch, so it is not idempotent.
+        {"bump_device_removals_epoch", true},
         {"open_access_review", false}, // additive
         {"record_attestation", true},      {"close_access_review", true}, // was false-safe
     };
@@ -40108,6 +40111,9 @@ TEST_CASE("MCP 2405: every served schema compiles and the gated set is fully cov
         {"raise_guardian_policy_generation",
          nlohmann::json::parse(
              R"({"target_generation":5,"acknowledge_rule_set_replaced":true})")},
+        // Device removals epoch bump: Security:Write-driven gate, like the raise above.
+        {"bump_device_removals_epoch",
+         nlohmann::json::parse(R"({"acknowledge_consumers_rebaseline":true})")},
         // KEK rotation (#2395 track C): both take zero arguments.
         {"rotate_kek", nlohmann::json::parse(R"({})")},
         {"rewrap_secrets", nlohmann::json::parse(R"({})")},

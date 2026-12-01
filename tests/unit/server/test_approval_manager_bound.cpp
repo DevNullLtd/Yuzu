@@ -1362,6 +1362,7 @@ TEST_CASE("consume (pooled): a reviewer rewrite committed BETWEEN the integrity 
     for (int i = 0; i < 200 && !blocked; ++i) {
         auto q = run_sql(bundle.pool(),
                          "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' "
+                         "AND datname = current_database() "
                          "AND query LIKE 'UPDATE approval_manager.approvals SET consumed_at%'");
         blocked = q.status() == PGRES_TUPLES_OK && std::string(PQgetvalue(q.get(), 0, 0)) != "0";
         if (!blocked)

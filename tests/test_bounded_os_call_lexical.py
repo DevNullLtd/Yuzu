@@ -4,7 +4,8 @@
 Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals blanked:
   (a) no direct call of a Windows API that agent-core reads for plugins (BANNED, the two WTS reads
       in their unsuffixed, A, W and Ex spellings); GetAdaptersAddresses stays allowed in the
-      firewall plugin only;
+      firewall plugin only; and no spelling at all of the three NTFS-only control codes the NTFS
+      reads use (BANNED_CODES: a code is an argument, so a call pattern would not see it);
   (b) no include of the agent-core driver bounded_single_flight.hpp, and no use of a *_for_test
       seam declared in agents/core/include/yuzu/agent/win_*.hpp, proc_snapshot_read.hpp or
       agents/core/src/device_load_read.hpp;
@@ -23,9 +24,10 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
       WIRED row keeps it to that one.
 
 Stated limits: a wrapper whose name does not start with `bounded_call` is not seen, nor is a call
-with explicit template arguments (`bounded_call_ex<F>(`); (a) matches the listed spellings only;
-(b) sees a direct include, not a transitive one; (e) does not see `->detach(`; (f) sees the two public names only, not the `detail::` readers
-beneath them (read_dpkg, read_rpm_host). Lexical only; the
+with explicit template arguments (`bounded_call_ex<F>(`); (a) matches the listed spellings only
+(IOCTL_STORAGE_QUERY_PROPERTY stays allowed: disk_actions and echo use it); (b) sees a direct
+include, not a transitive one; (e) does not see `->detach(`; (f) sees the two public names only,
+not the `detail::` readers beneath them (read_dpkg, read_rpm_host). Lexical only; the
 self-test plants each violation in memory and requires it flagged.
 """
 import functools
@@ -41,7 +43,9 @@ BANNED = (
     "NetShareEnum", "NetUserEnum", "NetLocalGroupGetMembers", "NetSessionEnum",
     "NetGetJoinInformation", "WTSEnumerateSessions(?:Ex)?[AW]?",
     "WTSQuerySessionInformation(?:Ex)?[AW]?", "CreateVssBackupComponents", "GetAdaptersAddresses",
+    "OpenFileById",
 )
+BANNED_CODES = ("FSCTL_ENUM_USN_DATA", "FSCTL_QUERY_USN_JOURNAL", "FSCTL_GET_NTFS_VOLUME_DATA")
 ALLOWED = {("firewall/src/firewall_plugin.cpp", "GetAdaptersAddresses"),
            ("installed_apps/src/installed_apps_pkgdb_read.hpp", "read_host_packages")}
 
@@ -119,6 +123,7 @@ WIRED = (
 
 SITE = re.compile(r"\bbounded_call\w*\s*\(")
 BANNED_CALL = re.compile(r"\b(" + "|".join(BANNED) + r")\s*\(")
+BANNED_CODE = re.compile(r"\b(" + "|".join(BANNED_CODES) + r")\b")
 DETACH = re.compile(r"\.\s*detach\s*\(")
 UNBOUNDED_PKGDB = re.compile(r"\b(read_package_files|read_host_packages)\b")
 INCLUDE = re.compile(r"^[ \t]*#[ \t]*include\b", re.M)
@@ -161,6 +166,8 @@ def scan(name, raw, seam):
     for m in BANNED_CALL.finditer(code):
         if (name, m[1]) not in ALLOWED:
             found.append(f"{name}: calls {m[1]}: use the bounded agent-core read (ADR-3008)")
+    for m in BANNED_CODE.finditer(code):
+        found.append(f"{name}: spells {m[1]}: use the bounded agent-core read (ADR-3008)")
     if any(DRIVER.match(raw, m.end()) for m in INCLUDE.finditer(code)):
         found.append(f"{name}: includes bounded_single_flight.hpp, which is agent-core only")
     for m in seam.finditer(code):
@@ -228,6 +235,12 @@ class BoundedOsCall(unittest.TestCase):
         for name, line, needle in (
             (new, "void f() { ::NetShareEnum (nullptr); }", "calls NetShareEnum"),
             (new, "void f() { GetAdaptersAddresses(0); }", "calls GetAdaptersAddresses"),
+            (new, "void f() { ::OpenFileById(h, &d, 0, 0, nullptr, 0); }", "calls OpenFileById"),
+            (new, "auto c = FSCTL_ENUM_USN_DATA;", "spells FSCTL_ENUM_USN_DATA"),
+            (new, "DeviceIoControl(h, FSCTL_QUERY_USN_JOURNAL, 0, 0, o, 8, &n, 0);",
+             "spells FSCTL_QUERY_USN_JOURNAL"),
+            (new, "constexpr auto c = ::FSCTL_GET_NTFS_VOLUME_DATA;",
+             "spells FSCTL_GET_NTFS_VOLUME_DATA"),
             (new, "#include <yuzu/agent/bounded_single_flight.hpp>", "agent-core only"),
             (new, '  #  include "bounded_single_flight.hpp"', "agent-core only"),
             (new, "auto r = read_vss_snapshots_for_test(d, f);", "seam for test binaries"),
@@ -297,6 +310,8 @@ class BoundedOsCall(unittest.TestCase):
                 'auto r = R"x(bounded_call(")x";\n// #include <bounded_single_flight.hpp>\n'
                 'auto t = "#include <bounded_single_flight.hpp>";\n'
                 'void f() { dism_bounded_call(); }\n'
+                '// OpenFileById( FSCTL_ENUM_USN_DATA\nauto n = "FSCTL_QUERY_USN_JOURNAL";\n'
+                'auto k = IOCTL_STORAGE_QUERY_PROPERTY;\n'
                 '// read_package_files(r, n, l, e)\nauto u = "read_package_files(";\n'
                 'void g() { read_package_files_bounded(); }\n'
                 '// read_host_packages(r, l, e)\nauto v = "read_host_packages(";\n'

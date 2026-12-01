@@ -2673,6 +2673,7 @@ TEST_CASE("WorkflowEngine idempotency: when the admission INSERT returns ZERO ro
         for (int i = 0; i < 500 && !parked; ++i) {
             parked = count_rows(wf_db_fx_.dsn(),
                                 "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' "
+                                "AND datname = current_database() "
                                 "AND query LIKE 'INSERT INTO workflow_engine.workflow_executions%'") > 0;
             if (!parked)
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
