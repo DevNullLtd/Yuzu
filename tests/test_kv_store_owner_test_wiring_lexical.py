@@ -19,7 +19,8 @@ agent's own, without having read an owner. This gate pins:
   3. Neither of the two caller files negates a `foreign_owner(` call.
   4. kv_store.cpp: `if (!new_file_reads_as_ours(db, dacl)) { return {std::format(` exactly once,
      ahead of the call of move_refused_store_aside(): the first statement of the guard is its
-     return, whose first value is a `std::format(` text: the refusal.
+     return, whose first value is a `std::format(` text: the refusal. The test itself,
+     `new_file_reads_as_ours(db, dacl)`, stands exactly once in the file.
   5. kv_store.cpp: unexamined_main_refusal() is called exactly three times.
   6. kv_store.cpp: the statement right after the second pass tests `again.main_access_denied` and
      sets that refusal, and the next one returns it: `return {std::move(again.refusal), true};`.
@@ -63,6 +64,7 @@ MOVE_RETURN = ("return file.get() != INVALID_HANDLE_VALUE && "
 MAIN_OWNED = "if (is_main && why.empty() && probe.owner_accepted(h.get())) main_ours = true;"
 NEGATED = r"![ (]*(?:[A-Za-z_]\w*(?:\(\))?(?:\.|->|::))*foreign_owner\("
 MOVE_GUARD = "if (!new_file_reads_as_ours(db, dacl)) { return {std::format("
+MOVE_TEST = "new_file_reads_as_ours(db, dacl)"
 REFUSAL_CALL = r"(?<!std::string )\bunexamined_main_refusal\("
 SECOND_PASS = ("auto again = secure_kv_db_files(db, dacl); if (!again.refusal && "
                "again.main_access_denied) again.refusal = unexamined_main_refusal(db); "
@@ -129,10 +131,10 @@ def problems(sources):
         if re.search(NEGATED, text):
             out.append(f"{name} {NEGATED_PROBLEM}, which is also true when the owner could not be "
                        "read; use owner_accepted()")
-    if kv.count(MOVE_GUARD) != 1 or \
+    if kv.count(MOVE_GUARD) != 1 or kv.count(MOVE_TEST) != 1 or \
             not 0 <= kv.find(MOVE_GUARD) < kv.find("move_refused_store_aside("):
         out.append(f"kv_store.cpp {MOVE_GUARD_PROBLEM}: `{MOVE_GUARD}` exactly once, ahead of "
-                   "move_refused_store_aside()")
+                   f"move_refused_store_aside(), and `{MOVE_TEST}` nowhere else")
     if len(re.findall(REFUSAL_CALL, kv)) != 3:
         out.append(f"kv_store.cpp {CALLS_PROBLEM}")
     if kv.count(SECOND_PASS) != 1:
@@ -192,6 +194,9 @@ MUTATIONS = [
     ("kv_store.cpp",
      r"(if \(!new_file_reads_as_ours\(db, dacl\)\) \{(?:\s*//[^\n]*\n)*\s*)return \{std::format\(",
      r"\1return {}; return {std::format(", [MOVE_GUARD_PROBLEM]),
+    # A second guard on the same test ahead of the real one, returning no refusal: the open goes on.
+    ("kv_store.cpp", r"(if \(!new_file_reads_as_ours\(db, dacl\)\) \{)", r"\1 return {}; } \1",
+     [MOVE_GUARD_PROBLEM]),
     # The end-of-open pass's test dropped.
     ("kv_store.cpp", r"if \(secured\.main_access_denied\)", "if (false)", [END_PROBLEM]),
     # The pass's guard ahead of its delete removed.
