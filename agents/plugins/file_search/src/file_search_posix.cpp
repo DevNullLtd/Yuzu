@@ -256,6 +256,11 @@ std::expected<std::string, RequestError> os_normalise_root(std::string_view raw)
     return normalise_root(raw);
 }
 
+/// No unit of a POSIX plan takes the NTFS source (build_plan reads it from a Windows mount entry alone).
+NtfsOps os_ntfs_ops(const Unit&) {
+    return {};
+}
+
 /// A POSIX unit has no profile directories beyond the path rule of is_user_profile_path.
 std::vector<std::string> os_user_roots(const Unit&) {
     return {};

@@ -339,10 +339,12 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
         // The folder the walk's dataless gap would name: the first one on the way to `dir` that the leg refuses to
         // reach (a folder entry with no name asks for the hops alone).
         const auto first_dataless = [&](const std::string& dir) {
+            ci::DirEntry hops_only;
+            hops_only.type = Type::dir;
             for (std::size_t at = dir.find('/', in.unit.walk_root.size() + 1); at != std::string::npos;
                  at = dir.find('/', at + 1)) {
                 const std::string prefix = dir.substr(0, at);
-                if (leg.facts(prefix, ci::DirEntry{.type = Type::dir}).extents.note == win_rules::kNoteDatalessFolder)
+                if (leg.facts(prefix, hops_only).extents.note == win_rules::kNoteDatalessFolder)
                     return prefix;
             }
             return dir;
