@@ -20852,6 +20852,19 @@ TEST_CASE("File spark (real mechanism): a failed ancestor re-arm plus a failing 
             return d.has_value() && d->live_ancestors >= 1;
         },
         kDeafBound));
+    // The establishment is over before the injections go in. The first probe's commit makes
+    // the ancestor live, and the commit arms the shelter's sentinel, which owes one confirming
+    // probe (#7877 F2). If the injections land between that probe's worker finishing and its
+    // commit being taken, the forced re-arm failure tears the ancestor down first and the
+    // commit then creates a new one, so the oracle below reads 1 (measured: under 1 ms apart,
+    // 9 of 10 runs failed that way with a slow enough test thread, 10 of 10 passed with 300 ms
+    // of quiet first). The bounded quiet wait makes the starting point the one the case means.
+    REQUIRE(stable_for(
+        [&] {
+            const auto d = file_debug_counters_for_test(*raw);
+            return d.has_value() ? d->probe_launched : ~std::uint64_t{0};
+        },
+        150ms, 5000ms));
     REQUIRE(engine.stats().armed_faulted == 0); // precondition: sheltered and healthy
 
     an->fail_rearm.store(true, std::memory_order_release);
