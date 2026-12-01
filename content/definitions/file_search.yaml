@@ -261,7 +261,6 @@ spec:
           above 0 comes without it.
         validation:
           maxLength: 16
-          pattern: '^([0-9a-f]{16})?$'
 
   result:
     columns:

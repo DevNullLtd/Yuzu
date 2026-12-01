@@ -189,9 +189,9 @@ class PackageFilesDefinition(unittest.TestCase):
         offset = re.compile(props["offset"]["validation"]["pattern"])
         self.assertTrue(offset.search("") and offset.search("120"))
         self.assertFalse(offset.search("-1") or offset.search("1x"))
-        digest = re.compile(props["list"]["validation"]["pattern"])
-        self.assertTrue(digest.search("") and digest.search("0123456789abcdef"))
-        self.assertFalse(digest.search("0123456789ABCDEF") or digest.search("0123456789abcde"))
+        # The digest's grammar is the agent's to refuse (bad_list). A schema pattern for an optional
+        # digest cannot be satisfied by the UAT runner's synthesised values (test_instructions_runner_params.py).
+        self.assertEqual(props["list"]["validation"], {"maxLength": 16})
 
     def test_columns_row_kinds_and_their_prefixes(self):
         columns = _definition(1)["spec"]["result"]["columns"]

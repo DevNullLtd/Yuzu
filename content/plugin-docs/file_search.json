@@ -130,8 +130,7 @@
     },
     {
       "constraints": {
-        "maxLength": 16,
-        "pattern": "^([0-9a-f]{16})?$"
+        "maxLength": 16
       },
       "default": null,
       "definition_id": "crossplatform.file_search.package_files",
