@@ -4419,7 +4419,8 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
 
     // POST /api/product-packs -- install product pack from YAML bundle
     sink.Post("/api/product-packs", [perm_fn, audit_fn, emit_fn, product_pack_store,
-                                     instruction_store, policy_store, workflow_engine](
+                                     instruction_store, policy_store, workflow_engine,
+                                     authorize_instruction_fn = deps.authorize_instruction_fn](
                                         const httplib::Request& req, httplib::Response& res) {
         if (!perm_fn(req, res, "ProductPack", "Write"))
             return;
@@ -4462,7 +4463,7 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
 
         // Install callback: delegate each document to the appropriate store
         auto install_fn =
-            [instruction_store, policy_store, workflow_engine](
+            [instruction_store, policy_store, workflow_engine, authorize_instruction_fn, &req](
                 const std::string& kind,
                 const std::string& yaml_source) -> std::expected<std::string, std::string> {
             if (kind == "InstructionDefinition") {
@@ -4500,9 +4501,43 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             } else if (kind == "PolicyFragment") {
                 if (!policy_store || !policy_store->is_open())
                     return std::unexpected("policy store not available");
-                // WP06 F4, interim: no authorisation snapshot yet (it arrives with the pack
-                // authoring-time check); "" stores none. Until then this is today's behaviour.
-                return policy_store->create_fragment(yaml_source, /*instruction_pairs=*/"");
+                // WP06 F4: a pack's PolicyFragment is authorized exactly like
+                // POST /api/policy-fragments: the installing principal must be authorized for the
+                // pair of every instruction it names (resolved NOW, so an instruction that exists
+                // is seen), and the answers are stored as the snapshot, two fields each. Unwired
+                // is refused. The error's prefix carries the HTTP class through the pack's
+                // string-typed error (product_pack_error_status): 403 refused, 503 unavailable,
+                // and an UNKNOWN instruction (400) is a plain validation error, never 403.
+                nlohmann::json pairs = nlohmann::json::object();
+                const auto named = PolicyStore::peek_fragment_instructions(yaml_source);
+                if (!named.empty() && !authorize_instruction_fn)
+                    return std::unexpected(std::string(kProductPackAuthzUnavailablePrefix) +
+                                           "instruction authorization is not available");
+                for (const auto& n : named) {
+                    if (pairs.contains(n.id))
+                        continue; // one id named by two sections is authorized once
+                    const auto a = authorize_instruction_fn(req, n.id);
+                    if (!a.ok) {
+                        const std::string what =
+                            "policy fragment " + n.role + " instruction " + n.id;
+                        const std::string reason = a.message.empty() ? "refused" : a.message;
+                        if (a.status == 503)
+                            return std::unexpected(std::string(kProductPackAuthzUnavailablePrefix) +
+                                                   what + " could not be authorized: " + reason);
+                        if (a.status == 400) // unknown instruction: validation, not authorization
+                            return std::unexpected(what + ": " + reason);
+                        return std::unexpected(std::string(kProductPackAuthzDeniedPrefix) + what +
+                                               " is not authorized for the installing principal: " +
+                                               reason);
+                    }
+                    if (a.plugin.empty() || a.action.empty())
+                        return std::unexpected(std::string(kProductPackAuthzUnavailablePrefix) +
+                                               "instruction authorization returned no plugin and "
+                                               "action for " + n.id);
+                    pairs[n.id] = nlohmann::json{{"plugin", a.plugin}, {"action", a.action}};
+                }
+                return policy_store->create_fragment(yaml_source,
+                                                     pairs.empty() ? std::string{} : pairs.dump());
             } else if (kind == "Policy") {
                 if (!policy_store || !policy_store->is_open())
                     return std::unexpected("policy store not available");

@@ -1759,3 +1759,85 @@ name: def-2
                                             "PolicyFragment:frag-1", "Policy:pol-1"};
     CHECK(order == expected);
 }
+
+// ── WP06 F4 on G01 (D5): an authorisation refusal keeps its class; a partial install records no key ──
+
+TEST_CASE("ProductPackStore::install (D5): an authorization refusal keeps its class through the "
+          "aggregation, and unavailable outranks denied",
+          "[product_pack_store][pg][d5]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, product_pack_store_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    ProductPackStore store{pool};
+    REQUIRE(store.is_open());
+    store.set_require_signed_packs(false);
+
+    constexpr const char* kTwoFragments = R"(apiVersion: yuzu.io/v1alpha1
+kind: ProductPack
+name: test-authz-class
+version: 1.0.0
+description: two fragments, each refused
+---
+apiVersion: yuzu.io/v1alpha1
+kind: PolicyFragment
+name: frag-a
+---
+apiVersion: yuzu.io/v1alpha1
+kind: PolicyFragment
+name: frag-b
+)";
+    const std::string denied{yuzu::server::kProductPackAuthzDeniedPrefix};
+    const std::string unavailable{yuzu::server::kProductPackAuthzUnavailablePrefix};
+
+    // Both denied: the final error starts with the denied marker, at byte 0.
+    auto both_denied = [&](const std::string&, const std::string&)
+        -> std::expected<std::string, std::string> {
+        return std::unexpected(denied + "fragment not authorized");
+    };
+    auto r1 = store.install(kTwoFragments, both_denied);
+    REQUIRE_FALSE(r1.has_value());
+    CHECK(r1.error().starts_with(denied));
+
+    // One denied, one unavailable: unavailable wins (a retry may succeed).
+    auto mixed = [&](const std::string&, const std::string& yaml)
+        -> std::expected<std::string, std::string> {
+        if (ProductPackStore::extract_yaml_value(yaml, "name") == "frag-a")
+            return std::unexpected(denied + "fragment not authorized");
+        return std::unexpected(unavailable + "authorizer unavailable");
+    };
+    auto r2 = store.install(kTwoFragments, mixed);
+    REQUIRE_FALSE(r2.has_value());
+    CHECK(r2.error().starts_with(unavailable));
+}
+
+TEST_CASE("ProductPackStore::install (D5): a partial install records no idempotency key, so a "
+          "retry is not answered as a clean success",
+          "[product_pack_store][pg][d5]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, product_pack_store_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    ProductPackStore store{pool};
+    REQUIRE(store.is_open());
+    store.set_require_signed_packs(false);
+
+    int calls = 0;
+    auto install_fn = [&calls](const std::string&, const std::string& yaml)
+        -> std::expected<std::string, std::string> {
+        ++calls;
+        const auto name = ProductPackStore::extract_yaml_value(yaml, "name");
+        if (name == "item-bad-a" || name == "item-bad-b")
+            return std::unexpected("reason: refused");
+        return name + "-" + std::to_string(calls); // a distinct item id per call
+    };
+
+    yuzu::server::InstallPartialResult partial1;
+    auto first = store.install(kThreeItemPartialFailureYaml, install_fn, {}, "key-partial", &partial1);
+    REQUIRE(first.has_value());
+    CHECK(partial1.errors.size() == 2); // genuinely partial: one installed, two refused
+    const int calls_after_first = calls;
+
+    yuzu::server::InstallPartialResult partial2;
+    auto second = store.install(kThreeItemPartialFailureYaml, install_fn, {}, "key-partial", &partial2);
+    REQUIRE(second.has_value());
+    // Not answered from the key: the install ran again and made a new pack.
+    CHECK(calls > calls_after_first);
+    CHECK(*second != *first);
+}

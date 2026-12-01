@@ -1,18 +1,22 @@
 #!/usr/bin/env python3
 """Lexical gate for the WP06 F4 authorised-pair snapshot (runs without a build).
 
-Two properties, both about what a storing path is allowed to say:
+Three properties, all about what a storing path is allowed to say:
 
 1. Every PRODUCTION caller of `PolicyStore::create_fragment` passes a snapshot it derived, never
    an empty literal. `create_fragment` has no default for the snapshot, so a new storing path
-   cannot omit it; this closes the other door, writing `""` to satisfy the compiler. The two
-   production callers (the fragment route and pack install) pass `""` only in the interim commits
-   before their authorisation lands, so this test is RED until then.
+   cannot omit it; this closes the other door, writing `""` to satisfy the compiler. A fragment
+   that names no instruction legitimately stores no snapshot, but that is decided from the YAML
+   (`pairs.empty() ? std::string{} : ...`), never a literal at the call.
 2. `policy_fragments` has exactly the writers this change knows about: `create_fragment`'s INSERT,
    the migration steps, and (once it exists) the re-approve UPDATE. Anything else is a new way to
    store or rewrite a snapshot and needs a decision, not a silent addition.
 
-Run: python3 -I tests/test_policy_snapshot_wiring_lexical.py
+3. The wiring that gives those callers an authoriser is still there: server.cpp hands the one
+   closure to BOTH storing surfaces (an unwired authoriser refuses every create, which no unit
+   test of the routes would notice), and each surface asks it before it stores.
+
+Run: python3 -I tests/test_policy_snapshot_wiring_lexical.py [--src DIR]   (DIR = server/core/src)
 """
 import pathlib
 import re
@@ -20,6 +24,20 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SRC = ROOT / "server" / "core" / "src"
+if len(sys.argv) == 3 and sys.argv[1] == "--src":
+    SRC = pathlib.Path(sys.argv[2])  # the mutation check runs the gate over an edited copy
+
+# (file, text that must be present, what it pins)
+REQUIRED = [
+    ("server.cpp", "wf_deps.authorize_instruction_fn = authorize_instruction;",
+     "pack install is handed the authoriser"),
+    ("server.cpp", "set_authorize_instruction_fn(authorize_instruction)",
+     "the fragment route is handed the authoriser"),
+    ("policy_admin_routes.cpp", "authorize_fragment_instructions(req, res, yaml_source, instruction_pairs)",
+     "the fragment route authorises before it stores"),
+    ("workflow_routes.cpp", "authorize_instruction_fn(req, n.id)",
+     "pack install authorises each instruction a fragment names"),
+]
 
 CALL = re.compile(r"create_fragment\s*\(")
 EMPTY_SNAPSHOT = re.compile(r'""\s*\)|/\*\s*instruction_pairs\s*=\s*\*/\s*""')
@@ -80,6 +98,11 @@ def main():
         allowed = ALLOWED_WRITERS.get(name, 0)
         if n > allowed:
             failures.append(f"{name}: {n} write(s) to policy_fragments, {allowed} allowed")
+
+    for name, needle, what in REQUIRED:
+        path = SRC / name
+        if not path.exists() or needle not in path.read_text(encoding="utf-8"):
+            failures.append(f"{name}: missing `{needle}` ({what})")
 
     if failures:
         print("policy snapshot wiring: FAIL")

@@ -165,6 +165,11 @@ struct ExecHarness {
     yuzu::server::detail::StreamBudget* stream_budget{nullptr};
     /// The server's draining state, read by the synchronous workflow-run routes (unset = never).
     std::function<bool()> draining;
+    /// WP06 F4: the authorise-an-instruction closure a pack's PolicyFragment install asks, set by a
+    /// test after construction. Only reached when the harness was built with
+    /// `wire_authorize_instruction`; left unwired (the default) the route refuses a pack whose
+    /// fragment names an instruction, as production does without the closure.
+    yuzu::server::AuthorizeInstructionFn authorize_instruction_fn;
 
     fs::path instr_db, wf_db;
     std::unique_ptr<ExecutionTracker> tracker;
@@ -382,7 +387,10 @@ struct ExecHarness {
                          // #7110: opt-in real ApprovalManager so a `role-gated` definition
                          // reaches the legacy execute handler's post-row approval-mode recheck
                          // (with none wired, any non-auto definition is 503 at entry).
-                         bool with_approval_manager = false)
+                         bool with_approval_manager = false,
+                         // WP06 F4: hand the route the authorise-an-instruction closure (the
+                         // member `authorize_instruction_fn`, which a test sets).
+                         bool wire_authorize_instruction = false)
         : stream_budget(budget),
           instr_db(uniq("wf-routes-inst")),
           wf_db(uniq("wf-routes-wf")) {
@@ -620,6 +628,18 @@ struct ExecHarness {
         wf_deps.metrics = &metrics;            // #2500 targeting-refusal counter
         wf_deps.capability_registry = &capability_registry; // BR-001 targeting gate
         wf_deps.param_validators = std::move(param_validators_override);
+        if (wire_authorize_instruction) {
+            wf_deps.authorize_instruction_fn =
+                [this](const httplib::Request& req,
+                       const std::string& id) -> yuzu::server::InstructionAuthority {
+                if (authorize_instruction_fn)
+                    return authorize_instruction_fn(req, id);
+                yuzu::server::InstructionAuthority unset;
+                unset.status = 503;
+                unset.message = "test authoriser not set";
+                return unset;
+            };
+        }
         routes.register_routes(sink, std::move(wf_deps));
         // A browser sends these on every same-origin write; execute refuses a cookie-session
         // dispatch without them (the cross-site tests clear or override them).
@@ -8843,4 +8863,185 @@ TEST_CASE("POST /api/instructions/:id/execute: a params key with a NUL or contro
               .counter("yuzu_server_dispatch_target_rejected_total",
                        {{"route", "instruction_execute"}, {"reason", "param_key_invalid"}})
               .value() == 2.0);
+}
+
+// ── WP06 F4 on G01 (D5, D8): pack install authorises a fragment's instructions ───────────────────
+//
+// A pack's PolicyFragment is stored through the same authoriser as POST /api/policy-fragments: the
+// installing principal must be authorised for every instruction it names, and the answers are
+// stored as the snapshot (two fields each). Unwired refuses (503). The refusal keeps its class
+// through the pack's string-typed error: 403 refused, 503 unavailable, and an UNKNOWN instruction
+// stays a plain 400 (a validation error, not an authorisation one).
+
+namespace {
+
+constexpr const char* kPackFragmentNamingPreExisting =
+    "apiVersion: yuzu.io/v1alpha1\n"
+    "kind: ProductPack\n"
+    "name: pack-fragment-only\n"
+    "version: 1.0.0\n"
+    "description: pack containing one policy fragment\n"
+    "---\n"
+    "apiVersion: yuzu.io/v1alpha1\n"
+    "kind: PolicyFragment\n"
+    "id: pack-frag\n"
+    "displayName: pack-frag\n"
+    "spec:\n"
+    "  check:\n"
+    "    instruction: pre.existing\n"
+    "    compliance: \"true\"\n";
+
+constexpr const char* kPackFragmentNamingNothing =
+    "apiVersion: yuzu.io/v1alpha1\n"
+    "kind: ProductPack\n"
+    "name: pack-fragment-none\n"
+    "version: 1.0.0\n"
+    "description: pack containing a fragment that names no instruction\n"
+    "---\n"
+    "apiVersion: yuzu.io/v1alpha1\n"
+    "kind: PolicyFragment\n"
+    "id: pack-frag-none\n"
+    "displayName: pack-frag-none\n";
+
+// An instruction that exists before the pack: a pack cannot name its OWN definition (the pack's
+// InstructionDefinition arm never sets an id, so the store generates one).
+void define_pre_existing(ExecHarness& h) {
+    InstructionDefinition d;
+    d.id = "pre.existing";
+    d.name = d.id;
+    d.version = "1.0.0";
+    d.type = "question";
+    d.plugin = "os_info";
+    d.action = "os_name";
+    d.enabled = true;
+    REQUIRE(h.instructions->create_definition(d).has_value());
+}
+
+yuzu::server::InstructionAuthority pack_authority_refused(int status, std::string message) {
+    yuzu::server::InstructionAuthority a;
+    a.ok = false;
+    a.status = status;
+    a.message = std::move(message);
+    return a;
+}
+
+} // namespace
+
+#define WP06_PACK_FRAGMENT_HARNESS(h, policies)                                                   \
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);                                                \
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};                                               \
+    PolicyStore policies{pool};                                                                   \
+    REQUIRE(policies.is_open());                                                                  \
+    ExecHarness h(pool, true, nullptr, true, /*with_workflow_engine=*/false, true,                \
+                  /*with_product_pack_store=*/true, {}, {}, false, {}, {}, {}, {}, {}, &policies, \
+                  false, /*wire_authorize_instruction=*/true);                                    \
+    define_pre_existing(h)
+
+TEST_CASE("POST /api/product-packs (D5): a fragment naming an unknown instruction is a 400, not a "
+          "403, and nothing is stored",
+          "[pg][workflow][product_pack][authoring][d5]") {
+    WP06_PACK_FRAGMENT_HARNESS(h, policies);
+    h.authorize_instruction_fn = [](const httplib::Request&, const std::string& id) {
+        return pack_authority_refused(400, "unknown instruction (or one with no plugin.action): " + id);
+    };
+    auto res = h.sink.Post("/api/product-packs", kPackFragmentNamingPreExisting, "text/x-yaml");
+    REQUIRE(res);
+    CHECK(res->status == 400);
+    CHECK(res->body.find("unknown instruction") != std::string::npos);
+    auto frag = policies.get_fragment("pack-frag");
+    REQUIRE(frag.has_value());
+    CHECK_FALSE(frag->has_value());
+}
+
+TEST_CASE("POST /api/product-packs (D5): a principal the authoriser refuses gets 403 and nothing "
+          "is stored",
+          "[pg][workflow][product_pack][authoring][d5]") {
+    WP06_PACK_FRAGMENT_HARNESS(h, policies);
+    h.authorize_instruction_fn = [](const httplib::Request&, const std::string&) {
+        return pack_authority_refused(403, "instruction pre.existing (os_info.os_name): refused");
+    };
+    auto res = h.sink.Post("/api/product-packs", kPackFragmentNamingPreExisting, "text/x-yaml");
+    REQUIRE(res);
+    CHECK(res->status == 403);
+    CHECK(res->body.find("refused") != std::string::npos);
+    CHECK(res->body.find("authz_denied") == std::string::npos); // the marker is never shown
+    auto frag = policies.get_fragment("pack-frag");
+    REQUIRE(frag.has_value());
+    CHECK_FALSE(frag->has_value());
+}
+
+TEST_CASE("POST /api/product-packs (D5): an authoriser that cannot answer is a 503",
+          "[pg][workflow][product_pack][authoring][d5]") {
+    WP06_PACK_FRAGMENT_HARNESS(h, policies);
+    h.authorize_instruction_fn = [](const httplib::Request&, const std::string&) {
+        return pack_authority_refused(503, "instruction store degraded, try again");
+    };
+    auto res = h.sink.Post("/api/product-packs", kPackFragmentNamingPreExisting, "text/x-yaml");
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    CHECK(res->body.find("authz_unavailable") == std::string::npos);
+}
+
+TEST_CASE("POST /api/product-packs (D5): with no authoriser wired, a fragment that names an "
+          "instruction is refused 503, never admitted",
+          "[pg][workflow][product_pack][authoring][d5]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    PolicyStore policies{pool};
+    REQUIRE(policies.is_open());
+    ExecHarness h(pool, true, nullptr, true, false, true, /*with_product_pack_store=*/true, {}, {},
+                  false, {}, {}, {}, {}, {}, &policies, false,
+                  /*wire_authorize_instruction=*/false);
+    define_pre_existing(h);
+    auto res = h.sink.Post("/api/product-packs", kPackFragmentNamingPreExisting, "text/x-yaml");
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    auto frag = policies.get_fragment("pack-frag");
+    REQUIRE(frag.has_value());
+    CHECK_FALSE(frag->has_value());
+}
+
+TEST_CASE("POST /api/product-packs (D5, D8): an authorised fragment installs and its snapshot is "
+          "the pair the instruction resolves to, two fields",
+          "[pg][workflow][product_pack][authoring][d5][d8]") {
+    WP06_PACK_FRAGMENT_HARNESS(h, policies);
+    h.authorize_instruction_fn = [&h](const httplib::Request&, const std::string& id) {
+        yuzu::server::InstructionAuthority a;
+        auto def = h.instructions->get_definition(id);
+        if (!def || !*def)
+            return pack_authority_refused(400, "unknown instruction: " + id);
+        a.ok = true;
+        a.status = 200;
+        a.plugin = (*def)->plugin;
+        a.action = (*def)->action;
+        return a;
+    };
+    auto res = h.sink.Post("/api/product-packs", kPackFragmentNamingPreExisting, "text/x-yaml");
+    REQUIRE(res);
+    REQUIRE(res->status == 201);
+    auto frag = policies.get_fragment("pack-frag");
+    REQUIRE(frag.has_value());
+    REQUIRE(frag->has_value());
+    const auto snapshot = nlohmann::json::parse((*frag)->instruction_pairs, nullptr, false);
+    CHECK(snapshot ==
+          nlohmann::json{{"pre.existing", {{"plugin", "os_info"}, {"action", "os_name"}}}});
+}
+
+TEST_CASE("POST /api/product-packs (D5): a fragment that names no instruction installs with no "
+          "authoriser and no snapshot",
+          "[pg][workflow][product_pack][authoring][d5]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    PolicyStore policies{pool};
+    REQUIRE(policies.is_open());
+    ExecHarness h(pool, true, nullptr, true, false, true, /*with_product_pack_store=*/true, {}, {},
+                  false, {}, {}, {}, {}, {}, &policies, false,
+                  /*wire_authorize_instruction=*/false);
+    auto res = h.sink.Post("/api/product-packs", kPackFragmentNamingNothing, "text/x-yaml");
+    REQUIRE(res);
+    CHECK(res->status == 201);
+    auto frag = policies.get_fragment("pack-frag-none");
+    REQUIRE(frag.has_value());
+    REQUIRE(frag->has_value());
+    CHECK((*frag)->instruction_pairs.empty());
 }

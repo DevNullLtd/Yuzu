@@ -23966,6 +23966,8 @@ private:
             out.action = (*def)->action;
             return out;
         };
+        // ONE closure, every storing surface (policy fragments AND product packs).
+        wf_deps.authorize_instruction_fn = authorize_instruction;
         if (policy_admin_routes_)
             policy_admin_routes_->set_authorize_instruction_fn(authorize_instruction);
         // The per-step credential liveness check of the v1 execute run: the SAME function MCP's
