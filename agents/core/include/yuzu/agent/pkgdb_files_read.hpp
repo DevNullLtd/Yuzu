@@ -46,7 +46,7 @@ struct PackageFilesRead {
     std::vector<PackageFilesInstance> instances;
 };
 
-/// The longest read a caller waits for.
+/// The longest read_package_files_bounded waits, whatever deadline it is given.
 inline constexpr std::chrono::milliseconds kPackageFilesDeadline{9500};
 
 /// Reads the instances of package `name` and their file lists from the databases under "/", in one

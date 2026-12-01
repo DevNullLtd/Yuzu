@@ -5,6 +5,7 @@
 
 #include <yuzu/agent/bounded_single_flight.hpp>
 
+#include <algorithm>
 #include <utility>
 
 #if !defined(_WIN32)
@@ -80,7 +81,7 @@ PackageFilesRead read_live(const std::string&, const std::function<bool()>&) {
 
 PackageFilesRead read_package_files_bounded(const std::string& name,
                                             std::chrono::milliseconds deadline) {
-    return bounded_read(name, deadline, read_live);
+    return bounded_read(name, (std::min)(deadline, kPackageFilesDeadline), read_live);
 }
 
 PackageFilesRead read_package_files_bounded_for_test(const std::string& name,
