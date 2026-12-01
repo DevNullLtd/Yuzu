@@ -18,7 +18,9 @@
  * YUZU_TEST_POSTGRES_DSN is unset and FAILs when it is set but broken.
  */
 
+#include "access_review_grant_owner.hpp"
 #include "management_group_store.hpp"
+#include "mgmt_group_cascade_grants.hpp"
 #include "mgmt_group_error.hpp"
 #include "rest_api_v1.hpp"
 #include "test_auth_db_pg_helper.hpp" // AuthDbPg: a real AuthDB for the agent-known flag
@@ -28,7 +30,9 @@
 #include "../test_helpers.hpp"
 #include "../test_log_capture.hpp"
 
+#include "pg/pg_pool.hpp"
 #include "pg/pg_raii.hpp"
+#include "rbac_store.hpp"
 
 #include <yuzu/metrics.hpp>
 #include <yuzu/server/auth.hpp>
@@ -40,6 +44,7 @@
 
 #include <chrono>
 #include <cstddef>
+#include <cstdio>
 #include <functional>
 #include <optional>
 #include <set>
@@ -54,6 +59,7 @@ constexpr const char* kCreate = "management_group.create";
 constexpr const char* kAdd = "management_group.add_member";
 constexpr const char* kRemove = "management_group.remove_member";
 constexpr const char* kDelete = "management_group.delete";
+constexpr const char* kUpdate = "management_group.update";
 
 struct AuditFirstHarness {
     // Declared FIRST: the store borrows it via set_metrics(), so it must outlive the store.
@@ -62,6 +68,12 @@ struct AuditFirstHarness {
     /// A real AuthDB (its own database), wired as `auth_db` only when the harness is built with
     /// `with_auth_db`; otherwise `auth_db` is null (the "no lookup source" case).
     std::optional<yuzu::test::AuthDbPg> auth_db_pg;
+    /// The group delete reads the grants it removes through the access-review grant owner, whose
+    /// one statement joins rbac_store.principal_roles: the RbacStore on the same database creates
+    /// that schema. Declared before `api`, which borrows the owner (so it outlives the routes).
+    std::optional<yuzu::server::pg::PgPool> grant_pool;
+    std::optional<RbacStore> grant_rbac;
+    std::optional<AccessReviewGrantOwner> grant_owner;
     RestApiV1 api;
     yuzu::server::test::TestRouteSink sink;
 
@@ -150,10 +162,18 @@ struct AuditFirstHarness {
         return false;
     }
 
-    explicit AuditFirstHarness(bool with_auth_db = false) {
+    explicit AuditFirstHarness(bool with_auth_db = false, bool wire_grant_owner = true) {
         mgmt_bundle->set_metrics(&metrics);
         if (with_auth_db)
             auth_db_pg.emplace();
+        grant_pool.emplace(
+            yuzu::server::pg::PgPool::Options{.conninfo = mgmt_bundle.dsn(), .size = 3});
+        REQUIRE(grant_pool->valid());
+        grant_rbac.emplace(*grant_pool);
+        REQUIRE(grant_rbac->is_open());
+        grant_owner.emplace(*grant_pool, &metrics);
+        if (wire_grant_owner)
+            api.set_access_review_grant_owner(&*grant_owner); // before register_routes (captured)
 
         auto auth_fn = [this](const httplib::Request&,
                               httplib::Response& res) -> std::optional<auth::Session> {
@@ -266,6 +286,9 @@ struct AuditFirstHarness {
     auto delete_group(const std::string& gid) {
         return sink.Delete("/api/v1/management-groups/" + gid);
     }
+    auto update_group(const std::string& gid, const std::string& body) {
+        return sink.Put("/api/v1/management-groups/" + gid, body);
+    }
     [[nodiscard]] bool group_id_exists(const std::string& gid) const {
         return mgmt_bundle->get_group(gid).has_value();
     }
@@ -292,6 +315,13 @@ std::string make_group(AuditFirstHarness& h, const std::string& name,
     auto id = h.mgmt_bundle->create_group(g);
     REQUIRE(id.has_value());
     return *id;
+}
+
+/// The stored group as the store now holds it.
+ManagementGroup stored_group(AuditFirstHarness& h, const std::string& gid) {
+    auto g = h.mgmt_bundle->get_group(gid);
+    REQUIRE(g.has_value());
+    return *g;
 }
 
 /// Drop one table (CASCADE) of the per-test management-group schema so the next write fails.
@@ -1842,8 +1872,8 @@ TEST_CASE("POST and DELETE members: a different principal at the post-attempted 
 // DELETE /management-groups/{id} is audit-first: the docs name this route as the remedy for a
 // leftover `Service:` group, so a delete that leaves no record is not acceptable. The `attempted`
 // row is stored BEFORE the delete and a row that cannot be stored refuses it (503 +
-// Sec-Audit-Failed). The row detail is `members=<n> descendants=<n> roles=<n> name=<group name>`
-// (the delete cascades; the counts are read just before it); target_id is the group.
+// Sec-Audit-Failed). The row detail is `members=<n> descendants=<n> name=<group name>` (the
+// delete cascades; the counts are read just before it); target_id is the group.
 // ---------------------------------------------------------------------------------------------
 
 TEST_CASE("DELETE /management-groups/{id}: an unstorable attempted row refuses the delete (503 + "
@@ -1888,12 +1918,12 @@ TEST_CASE("DELETE /management-groups/{id}: a stored attempted row then a success
     CHECK(rows[0].result == "attempted");
     CHECK(rows[0].target_type == "ManagementGroup");
     CHECK(rows[0].target_id == parent);
-    CHECK(rows[0].detail == "members=1 descendants=1 roles=0 name=delete parent");
+    CHECK(rows[0].detail == "members=1 descendants=1 name=delete parent");
     CHECK(rows[0].bound);
     CHECK(rows[0].principal == "tester");
     CHECK(rows[1].result == "success");
     CHECK(rows[1].target_id == parent);
-    CHECK(rows[1].detail == "members=1 descendants=1 roles=0 name=delete parent");
+    CHECK(rows[1].detail == "members=1 descendants=1 name=delete parent");
     CHECK(rows[1].bound);
 }
 
@@ -1971,8 +2001,8 @@ TEST_CASE("DELETE /management-groups/{id}: refusals that need no write leave no 
     CHECK(h.rows_of(kDelete).empty());
 }
 
-TEST_CASE("DELETE /management-groups/{id}: the row carries the direct member count, the "
-          "descendant count and the role count read just before the delete",
+TEST_CASE("DELETE /management-groups/{id}: the row carries the direct member count and the "
+          "descendant count read just before the delete, and no role count",
           "[pg][rest][mgmt_group][mgmt-audit-first]") {
     AuditFirstHarness h;
     const std::string parent = make_group(h, "counted parent");
@@ -1989,7 +2019,7 @@ TEST_CASE("DELETE /management-groups/{id}: the row carries the direct member cou
     grant.principal_id = "bob";
     grant.role_name = "Viewer";
     REQUIRE(h.mgmt_bundle->assign_role(grant).has_value());
-    grant.group_id = child; // a grant on a descendant is not counted
+    grant.group_id = child;
     REQUIRE(h.mgmt_bundle->assign_role(grant).has_value());
 
     auto res = h.delete_group(parent);
@@ -1997,7 +2027,10 @@ TEST_CASE("DELETE /management-groups/{id}: the row carries the direct member cou
     CHECK(res->status == 200);
     const auto rows = h.rows_of(kDelete);
     REQUIRE(rows.size() == 2);
-    CHECK(rows[0].detail == "members=2 descendants=1 roles=2 name=counted parent");
+    // The cascaded role grants are deliberately not part of the key (the only read of them is
+    // fail-soft): the key holds exactly the two checked counts and the name.
+    CHECK(rows[0].detail == "members=2 descendants=1 name=counted parent");
+    CHECK(rows[0].detail.find("roles") == std::string::npos);
     CHECK(rows[1].detail == rows[0].detail);
     CHECK_FALSE(h.group_id_exists(child));
 }
@@ -2019,10 +2052,8 @@ TEST_CASE("DELETE /management-groups/{id}: a member count that cannot be read is
 
     const auto rows = h.rows_of(kDelete);
     REQUIRE(rows.size() == 2);
-    // A failed count is never rendered as 0, and the role read (which cannot report its own
-    // failure) is `unreadable` whenever a checked read of the same store failed.
-    CHECK(rows[0].detail ==
-          "members=unreadable descendants=0 roles=unreadable name=unreadable-members");
+    // A failed count is never rendered as 0.
+    CHECK(rows[0].detail == "members=unreadable descendants=0 name=unreadable-members");
     CHECK(rows[1].detail == rows[0].detail);
 }
 
@@ -2050,7 +2081,7 @@ TEST_CASE("DELETE /management-groups/{id}: a name the audit trail cannot carry i
     CHECK_FALSE(h.group_id_exists(gid));
     const auto rows = h.rows_of(kDelete);
     REQUIRE(rows.size() == 2);
-    CHECK(rows[0].detail == "members=0 descendants=0 roles=0 name=(not recordable)");
+    CHECK(rows[0].detail == "members=0 descendants=0 name=(not recordable)");
     CHECK(rows[1].detail == rows[0].detail);
     CHECK(rows[0].detail.find('\n') == std::string::npos);
 }
@@ -2082,7 +2113,7 @@ TEST_CASE("DELETE /management-groups/{id}: a store fault on the delete answers 5
     CHECK(rows[0].result == "attempted");
     CHECK(rows[1].result == "failure");
     CHECK(rows[1].target_id == gid);
-    CHECK(rows[1].detail == "store_error members=0 descendants=0 roles=0 name=delete-store-fault");
+    CHECK(rows[1].detail == "store_error members=0 descendants=0 name=delete-store-fault");
     CHECK(h.audit_count(kDelete, "success") == 0);
 }
 
@@ -2103,7 +2134,7 @@ TEST_CASE("DELETE /management-groups/{id}: a group removed between the read and 
     REQUIRE(rows.size() == 2);
     CHECK(rows[0].result == "attempted");
     CHECK(rows[1].result == "failure");
-    CHECK(rows[1].detail == "group_not_found members=0 descendants=0 roles=0 name=delete-raced");
+    CHECK(rows[1].detail == "group_not_found members=0 descendants=0 name=delete-raced");
     CHECK(h.audit_count(kDelete, "success") == 0);
 }
 
@@ -2141,8 +2172,558 @@ TEST_CASE("DELETE /management-groups/{id}: a session, a different principal or a
     CHECK(rows[0].result == "attempted");
     CHECK(rows[1].result == "failure");
     CHECK(rows[1].target_id == gid);
-    CHECK(rows[1].detail == token + " members=0 descendants=0 roles=0 name=delete-revoked");
+    CHECK(rows[1].detail == token + " members=0 descendants=0 name=delete-revoked");
     CHECK(rows[1].bound);
     CHECK(rows[1].principal == "tester");
     CHECK(h.audit_count(kDelete, "success") == 0);
+}
+
+// ---------------------------------------------------------------------------------------------
+// PUT /management-groups/{id} is audit-first. A re-parent changes the reach every role granted on
+// an ancestor group extends to, so an update that leaves no record is not acceptable. The order
+// is the create and delete routes': refusals that need no write answer first and burn no row; the
+// `attempted` row (503 + Sec-Audit-Failed when it cannot be stored, and nothing changes); the
+// session and permission again; the update; the outcome row. Every row's detail is the group name
+// the update leaves, and target_id is the group.
+// ---------------------------------------------------------------------------------------------
+
+TEST_CASE("PUT /management-groups/{id}: an unstorable attempted row refuses the update (503 + "
+          "Sec-Audit-Failed) and the group, its name and its parent are unchanged",
+          "[pg][rest][mgmt_group][mgmt-audit-first]") {
+    AuditFirstHarness h;
+    const std::string old_parent = make_group(h, "update-old-parent");
+    const std::string new_parent = make_group(h, "update-new-parent");
+    const std::string gid = make_group(h, "update-audit-down", old_parent);
+    h.fail_audit.insert(std::string(kUpdate) + "|attempted");
+
+    auto res = h.update_group(gid, R"({"name":"renamed","parent_id":")" + new_parent + R"("})");
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    CHECK(res->has_header("Sec-Audit-Failed"));
+    CHECK(nlohmann::json::parse(res->body)["error"]["retry_after_ms"].is_number());
+
+    const auto g = stored_group(h, gid);
+    CHECK(g.name == "update-audit-down");
+    CHECK(g.parent_id == old_parent);
+    CHECK(h.rows_of(kUpdate).empty());
+}
+
+TEST_CASE("PUT /management-groups/{id}: a stored attempted row then a success row naming the "
+          "group, and a re-parent takes effect",
+          "[pg][rest][mgmt_group][mgmt-audit-first]") {
+    AuditFirstHarness h;
+    const std::string old_parent = make_group(h, "update-old-parent");
+    const std::string new_parent = make_group(h, "update-new-parent");
+    const std::string gid = make_group(h, "update-me", old_parent);
+
+    auto res = h.update_group(gid, R"({"name":"update renamed","parent_id":")" + new_parent +
+                                       R"("})");
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    CHECK_FALSE(res->has_header("Sec-Audit-Failed"));
+    CHECK(nlohmann::json::parse(res->body).at("data") == nlohmann::json{{"updated", true}});
+
+    const auto g = stored_group(h, gid);
+    CHECK(g.name == "update renamed");
+    CHECK(g.parent_id == new_parent);
+
+    const auto rows = h.rows_of(kUpdate);
+    REQUIRE(rows.size() == 2);
+    CHECK(rows[0].result == "attempted");
+    CHECK(rows[0].target_type == "ManagementGroup");
+    CHECK(rows[0].target_id == gid);
+    CHECK(rows[0].detail == "update renamed");
+    CHECK(rows[0].bound);
+    CHECK(rows[0].principal == "tester");
+    CHECK(rows[1].result == "success");
+    CHECK(rows[1].target_id == gid);
+    CHECK(rows[1].detail == "update renamed");
+    CHECK(rows[1].bound);
+    CHECK(rows[1].principal == "tester");
+}
+
+TEST_CASE("PUT /management-groups/{id}: a lost outcome row keeps the update and marks the "
+          "response Sec-Audit-Failed",
+          "[pg][rest][mgmt_group][mgmt-audit-first]") {
+    AuditFirstHarness h;
+    const std::string gid = make_group(h, "update-outcome-lost");
+    h.fail_audit.insert(std::string(kUpdate) + "|success");
+
+    auto res = h.update_group(gid, R"({"description":"changed"})");
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    CHECK(res->has_header("Sec-Audit-Failed"));
+    CHECK(stored_group(h, gid).description == "changed");
+
+    const auto rows = h.rows_of(kUpdate);
+    REQUIRE(rows.size() == 1);
+    CHECK(rows[0].result == "attempted");
+}
+
+TEST_CASE("PUT /management-groups/{id}: refusals that need no write leave no audit row and "
+          "change nothing",
+          "[pg][rest][mgmt_group][mgmt-audit-first]") {
+    AuditFirstHarness h;
+    const std::string parent = make_group(h, "update-refused-parent");
+    const std::string gid = make_group(h, "update-refused", parent);
+    const std::string other = make_group(h, "update-refused-other");
+    std::string body = R"({"name":"never"})";
+    std::string target = gid;
+    int status = 0;
+    std::string text;
+    bool table_dropped = false;
+
+    SECTION("a caller without ManagementGroup:Write is a 403") {
+        h.perm_override = [](const std::string& type, const std::string& op) {
+            return !(type == "ManagementGroup" && op == "Write");
+        };
+        status = 403;
+    }
+    SECTION("an unknown group is a 404") {
+        target = "deadbeef0000";
+        status = 404;
+        text = "group not found";
+    }
+    SECTION("a group id over 256 bytes is a 404") {
+        target = std::string(257, 'a');
+        status = 404;
+        text = "group not found";
+    }
+    SECTION("an unreadable group is a 503, never a 404") {
+        drop_mgmt_table(h, "management_group_store.management_groups");
+        table_dropped = true; // the group table is gone, so its content cannot be asserted
+        status = 503;
+        text = "management group store unavailable";
+    }
+    SECTION("malformed JSON is a 400") {
+        body = "{not json";
+        status = 400;
+        text = "invalid JSON";
+    }
+    SECTION("a body that is not an object is a 400") {
+        body = "[1,2]";
+        status = 400;
+    }
+    SECTION("a non-string field is a 400, not a bare 500") {
+        body = R"({"name":42})";
+        status = 400;
+    }
+    SECTION("an over-long name is a 400") {
+        body = R"({"name":")" + std::string(257, 'n') + R"("})";
+        status = 400;
+        text = "group name must be at most 256 bytes";
+    }
+    SECTION("a name with a control byte is a 400") {
+        body = "{\"name\":\"bad\\nname\"}";
+        status = 400;
+        text = "group name must be at most 256 bytes";
+    }
+    SECTION("the root group cannot be re-parented") {
+        ManagementGroup root; // the harness store starts without the boot-time root group
+        root.id = ManagementGroupStore::kRootGroupId;
+        root.name = "All Devices";
+        root.membership_type = "dynamic";
+        root.scope_expression = "*";
+        root.created_by = "system";
+        REQUIRE(h.mgmt_bundle->create_group(root).has_value());
+        target = ManagementGroupStore::kRootGroupId;
+        body = R"({"parent_id":")" + other + R"("})";
+        status = 400;
+        text = "cannot re-parent root group";
+    }
+    SECTION("a re-parent under its own descendant is a cycle") {
+        const std::string child = make_group(h, "update-refused-child", gid);
+        body = R"({"parent_id":")" + child + R"("})";
+        status = 400;
+        text = "re-parenting would create a cycle";
+    }
+    SECTION("no session on the first resolution is a 401 before any row") {
+        h.no_session_on_first_auth_call = true;
+        status = 401;
+    }
+    SECTION("an unknown parent is a 400 before any row") {
+        body = R"({"parent_id":"deadbeef0000"})";
+        status = 400;
+        text = "parent group not found";
+    }
+    SECTION("an over-long parent id is a 400") {
+        body = R"({"parent_id":")" + std::string(257, 'a') + R"("})";
+        status = 400;
+        text = "parent group not found";
+    }
+
+    auto res = h.update_group(target, body);
+    REQUIRE(res);
+    CHECK(res->status == status);
+    if (!text.empty())
+        CHECK(res->body.find(text) != std::string::npos);
+    CHECK(h.rows_of(kUpdate).empty());
+    if (!table_dropped) {
+        CHECK(h.group_id_exists(gid));
+        const auto g = stored_group(h, gid);
+        CHECK(g.name == "update-refused");
+        CHECK(g.parent_id == parent);
+    }
+}
+
+TEST_CASE("PUT /management-groups/{id}: a group made its own parent is a 400 with a "
+          "validation_refused failure row",
+          "[pg][rest][mgmt_group][mgmt-audit-first]") {
+    AuditFirstHarness h;
+    const std::string gid = make_group(h, "update-self-parent");
+
+    auto res = h.update_group(gid, R"({"parent_id":")" + gid + R"("})");
+    REQUIRE(res);
+    CHECK(res->status == 400);
+    CHECK(stored_group(h, gid).parent_id.empty());
+
+    const auto rows = h.rows_of(kUpdate);
+    REQUIRE(rows.size() == 2);
+    CHECK(rows[0].result == "attempted");
+    CHECK(rows[1].result == "failure");
+    CHECK(rows[1].detail == "validation_refused update-self-parent");
+}
+
+TEST_CASE("PUT /management-groups/{id}: a name another group holds is a 400 with a name_conflict "
+          "failure row",
+          "[pg][rest][mgmt_group][mgmt-audit-first]") {
+    AuditFirstHarness h;
+    make_group(h, "update-taken");
+    const std::string gid = make_group(h, "update-conflict");
+
+    auto res = h.update_group(gid, R"({"name":"update-taken"})");
+    REQUIRE(res);
+    CHECK(res->status == 400);
+    CHECK(res->body.find("a group with that name already exists") != std::string::npos);
+    CHECK(stored_group(h, gid).name == "update-conflict");
+
+    const auto rows = h.rows_of(kUpdate);
+    REQUIRE(rows.size() == 2);
+    CHECK(rows[0].result == "attempted");
+    CHECK(rows[0].detail == "update-taken");
+    CHECK(rows[1].result == "failure");
+    CHECK(rows[1].target_id == gid);
+    CHECK(rows[1].detail == "name_conflict update-taken");
+    CHECK(h.audit_count(kUpdate, "success") == 0);
+}
+
+TEST_CASE("PUT /management-groups/{id}: a store fault on the update answers 503 with a "
+          "store_error failure row, never the database text",
+          "[pg][rest][mgmt_group][mgmt-audit-first][security]") {
+    AuditFirstHarness h;
+    const std::string gid = make_group(h, "update-store-fault");
+    // Between the attempted row and the update: make the update itself fail.
+    h.after_attempted_hook = [&h] {
+        yuzu::server::pg::PgConn conn{PQconnectdb(h.mgmt_bundle.dsn().c_str())};
+        CHECK(PQstatus(conn.get()) == CONNECTION_OK);
+        yuzu::server::pg::PgResult d{
+            PQexec(conn.get(),
+                   "ALTER TABLE management_group_store.management_groups RENAME TO mg_renamed")};
+        CHECK(d.ok());
+    };
+
+    yuzu::test::LogCapture cap;
+    auto res = h.update_group(gid, R"({"description":"x"})");
+    cap.stop();
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    CHECK(res->body.find("management group store unavailable") != std::string::npos);
+    for (const char* leak : {"management_groups", "does not exist", "ERROR", "update failed"})
+        CHECK(res->body.find(leak) == std::string::npos);
+    // The cause is logged, never returned or audited.
+    CHECK(cap.text().find("management_group.update store failure: update failed") !=
+          std::string::npos);
+
+    const auto rows = h.rows_of(kUpdate);
+    REQUIRE(rows.size() == 2);
+    CHECK(rows[0].result == "attempted");
+    CHECK(rows[1].result == "failure");
+    CHECK(rows[1].target_id == gid);
+    CHECK(rows[1].detail == "store_error update-store-fault");
+    for (const auto& r : rows)
+        for (const char* leak : {"management_groups", "does not exist", "ERROR", "update failed"})
+            CHECK(r.detail.find(leak) == std::string::npos);
+    CHECK(h.audit_count(kUpdate, "success") == 0);
+}
+
+TEST_CASE("PUT /management-groups/{id}: a group removed between the read and the update is a 404 "
+          "with a group_not_found failure row",
+          "[pg][rest][mgmt_group][mgmt-audit-first]") {
+    AuditFirstHarness h;
+    const std::string gid = make_group(h, "update-raced");
+    h.after_attempted_hook = [&h, gid] {
+        CHECK(h.mgmt_bundle->delete_group(gid).has_value());
+    };
+
+    auto res = h.update_group(gid, R"({"description":"x"})");
+    REQUIRE(res);
+    CHECK(res->status == 404);
+
+    const auto rows = h.rows_of(kUpdate);
+    REQUIRE(rows.size() == 2);
+    CHECK(rows[0].result == "attempted");
+    CHECK(rows[1].result == "failure");
+    CHECK(rows[1].detail == "group_not_found update-raced");
+    CHECK(h.audit_count(kUpdate, "success") == 0);
+}
+
+TEST_CASE("PUT /management-groups/{id}: a session, a different principal or a grant gone after "
+          "the attempted row changes nothing and writes a revoked failure row",
+          "[pg][rest][mgmt_group][mgmt-audit-first][security]") {
+    AuditFirstHarness h;
+    const std::string old_parent = make_group(h, "update-rv-old");
+    const std::string new_parent = make_group(h, "update-rv-new");
+    const std::string gid = make_group(h, "update-revoked", old_parent);
+    std::string token;
+    int status = 0;
+
+    SECTION("session gone") {
+        h.session_gone_after_attempted = true;
+        token = "session_revoked";
+        status = 401;
+    }
+    SECTION("a different principal") {
+        h.other_principal_after_attempted = true;
+        token = "session_revoked";
+        status = 401;
+    }
+    SECTION("permission revoked") {
+        h.perm_revoked_after_attempted = true;
+        token = "permission_revoked";
+        status = 403;
+    }
+
+    auto res = h.update_group(gid, R"({"parent_id":")" + new_parent + R"("})");
+    REQUIRE(res);
+    CHECK(res->status == status);
+    CHECK(stored_group(h, gid).parent_id == old_parent); // the re-parent did not happen
+
+    const auto rows = h.rows_of(kUpdate);
+    REQUIRE(rows.size() == 2);
+    CHECK(rows[0].result == "attempted");
+    CHECK(rows[1].result == "failure");
+    CHECK(rows[1].target_id == gid);
+    CHECK(rows[1].detail == token + " update-revoked");
+    CHECK(rows[1].bound);
+    CHECK(rows[1].principal == "tester");
+    CHECK(h.audit_count(kUpdate, "success") == 0);
+}
+
+TEST_CASE("PUT /management-groups/{id}: a stored name the audit trail cannot carry does not block "
+          "another field and is recorded as (not recordable)",
+          "[pg][rest][mgmt_group][mgmt-audit-first]") {
+    AuditFirstHarness h;
+    const std::string gid = make_group(h, "update-corrupt");
+    {
+        yuzu::server::pg::PgConn conn{PQconnectdb(h.mgmt_bundle.dsn().c_str())};
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        yuzu::server::pg::PgResult d{PQexec(
+            conn.get(), ("UPDATE management_group_store.management_groups SET name = E'bad\\nname' "
+                         "WHERE id = '" +
+                         gid + "'")
+                            .c_str())};
+        REQUIRE(d.ok());
+    }
+
+    auto res = h.update_group(gid, R"({"description":"still editable"})");
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    const auto rows = h.rows_of(kUpdate);
+    REQUIRE(rows.size() == 2);
+    CHECK(rows[0].detail == "(not recordable)");
+    CHECK(rows[1].detail == "(not recordable)");
+}
+
+// ---------------------------------------------------------------------------------------------
+// The delete takes the group's role grants (and every descendant's) with it, so it records ONE
+// `management_group.unassign_role` row per grant (the verb and detail shape of the route that
+// unassigns one grant), after the delete's own success row. The grants are read CHECKED before
+// the `attempted` row: a read that cannot be completed refuses the delete (503, no row, nothing
+// deleted). The same rows are written by the Settings delete
+// (test_settings_routes_management_groups.cpp).
+// ---------------------------------------------------------------------------------------------
+
+namespace {
+constexpr const char* kUnassign = "management_group.unassign_role";
+
+void grant(AuditFirstHarness& h, const std::string& group, const std::string& principal,
+           const std::string& role) {
+    GroupRoleAssignment a;
+    a.group_id = group;
+    a.principal_type = "user";
+    a.principal_id = principal;
+    a.role_name = role;
+    REQUIRE(h.mgmt_bundle->assign_role(a).has_value());
+}
+} // namespace
+
+TEST_CASE("DELETE /management-groups/{id}: one unassign row per cascaded grant, in the deleted "
+          "group and below it, after the delete's own success row",
+          "[pg][rest][mgmt_group][mgmt-audit-first]") {
+    AuditFirstHarness h;
+    const std::string parent = make_group(h, "grant parent");
+    const std::string child = make_group(h, "grant child", parent);
+    const std::string other = make_group(h, "grant other");
+    grant(h, parent, "alice", "Operator");
+    grant(h, parent, "bob", "Viewer");
+    grant(h, child, "carol", "Operator");
+    grant(h, other, "dave", "Viewer"); // not below the deleted group: not touched, not recorded
+
+    auto res = h.delete_group(parent);
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    CHECK_FALSE(res->has_header("Sec-Audit-Failed"));
+    CHECK_FALSE(h.group_id_exists(parent));
+    CHECK_FALSE(h.group_id_exists(child));
+    CHECK(h.mgmt_bundle->get_group_roles(other).size() == 1);
+
+    const auto rows = h.rows_of(kUnassign);
+    REQUIRE(rows.size() == 3);
+    // Ordered by principal; each row names the group the grant was held on.
+    CHECK(rows[0].detail == "alice:Operator; removed=true");
+    CHECK(rows[0].target_id == parent);
+    CHECK(rows[1].detail == "bob:Viewer; removed=true");
+    CHECK(rows[1].target_id == parent);
+    CHECK(rows[2].detail == "carol:Operator; removed=true");
+    CHECK(rows[2].target_id == child);
+    for (const auto& r : rows) {
+        CHECK(r.result == "success");
+        CHECK(r.target_type == "ManagementGroup");
+        CHECK(r.bound);
+        CHECK(r.principal == "tester");
+    }
+    // After the delete's own attempted and success rows.
+    REQUIRE(h.audits.size() == 5);
+    CHECK(h.audits[0].action == kDelete);
+    CHECK(h.audits[0].result == "attempted");
+    CHECK(h.audits[1].action == kDelete);
+    CHECK(h.audits[1].result == "success");
+    CHECK(h.audits[2].action == kUnassign);
+}
+
+TEST_CASE("DELETE /management-groups/{id}: a group with no grants writes no unassign row",
+          "[pg][rest][mgmt_group][mgmt-audit-first]") {
+    AuditFirstHarness h;
+    const std::string gid = make_group(h, "no grants");
+
+    auto res = h.delete_group(gid);
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    CHECK(h.rows_of(kUnassign).empty());
+}
+
+TEST_CASE("DELETE /management-groups/{id}: grants past the row cap are named in ONE "
+          "roles_truncated row, never dropped silently",
+          "[pg][rest][mgmt_group][mgmt-audit-first]") {
+    AuditFirstHarness h;
+    const std::string gid = make_group(h, "many grants");
+    const std::size_t total = kMgmtGroupDeleteGrantRowCap + 2;
+    for (std::size_t i = 0; i < total; ++i) {
+        char who[16];
+        std::snprintf(who, sizeof who, "user%04zu", i);
+        grant(h, gid, who, "Viewer");
+    }
+
+    auto res = h.delete_group(gid);
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    const auto rows = h.rows_of(kUnassign);
+    REQUIRE(rows.size() == kMgmtGroupDeleteGrantRowCap + 1);
+    CHECK(rows.front().detail == "user0000:Viewer; removed=true");
+    CHECK(rows[kMgmtGroupDeleteGrantRowCap - 1].detail == "user0499:Viewer; removed=true");
+    CHECK(rows.back().detail == "roles_truncated=2");
+    CHECK(rows.back().target_id == gid);
+    CHECK_FALSE(h.group_id_exists(gid));
+}
+
+TEST_CASE("mgmt_group_role_audit_key: the key of the unassign route and of the cascade rows, each "
+          "value cut at its own cap on a character boundary",
+          "[mgmt_group][mgmt-audit-first]") {
+    CHECK(mgmt_group_role_audit_key("alice", "Operator") == "alice:Operator");
+    CHECK(mgmt_group_role_audit_key(std::string(kMgmtGroupPrincipalIdMaxBytes, 'a'), "R") ==
+          std::string(kMgmtGroupPrincipalIdMaxBytes, 'a') + ":R");
+    CHECK(mgmt_group_role_audit_key(std::string(kMgmtGroupPrincipalIdMaxBytes + 1, 'a'), "R") ==
+          std::string(kMgmtGroupPrincipalIdMaxBytes, 'a') + "~:R");
+    // A two-byte character straddling the cap is dropped whole, never cut in half.
+    std::string straddle(kMgmtGroupRoleNameMaxBytes - 1, 'r');
+    straddle += "\xC3\xA9"; // e-acute, bytes 1023 and 1024 (0-based): over the cap
+    CHECK(mgmt_group_role_audit_key("p", straddle) ==
+          "p:" + std::string(kMgmtGroupRoleNameMaxBytes - 1, 'r') + "~");
+}
+
+TEST_CASE("DELETE /management-groups/{id}: a grant read that cannot be completed refuses the "
+          "delete with 503 before any row and deletes nothing",
+          "[pg][rest][mgmt_group][mgmt-audit-first][security]") {
+    SECTION("the role table cannot be read") {
+        AuditFirstHarness h;
+        const std::string gid = make_group(h, "grants-unreadable");
+        grant(h, gid, "alice", "Operator");
+        // The group table, the member table and the descendant walk still answer; only the grant
+        // read fails, and it fails closed rather than reading as "no grants".
+        yuzu::server::pg::PgConn conn{PQconnectdb(h.mgmt_bundle.dsn().c_str())};
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        yuzu::server::pg::PgResult d{PQexec(
+            conn.get(), "ALTER TABLE management_group_store.management_group_roles RENAME TO "
+                        "mg_roles_renamed")};
+        REQUIRE(d.ok());
+
+        auto res = h.delete_group(gid);
+        REQUIRE(res);
+        CHECK(res->status == 503);
+        CHECK(res->body.find("management group store unavailable") != std::string::npos);
+        for (const char* leak : {"management_group_roles", "does not exist", "ERROR", "query failed"})
+            CHECK(res->body.find(leak) == std::string::npos);
+        CHECK(nlohmann::json::parse(res->body)["error"]["retry_after_ms"].is_number());
+        CHECK_FALSE(res->has_header("Sec-Audit-Failed"));
+        CHECK(h.group_id_exists(gid));
+        CHECK(h.audits.empty());
+    }
+    SECTION("no grant owner is wired") {
+        AuditFirstHarness h(/*with_auth_db=*/false, /*wire_grant_owner=*/false);
+        const std::string gid = make_group(h, "grants-unwired");
+
+        auto res = h.delete_group(gid);
+        REQUIRE(res);
+        CHECK(res->status == 503);
+        CHECK(h.group_id_exists(gid));
+        CHECK(h.audits.empty());
+    }
+    SECTION("the read budget is spent") {
+        AuditFirstHarness h;
+        const std::string gid = make_group(h, "grants-busy");
+        std::vector<decltype(h.grant_owner->begin_population_build())> held;
+        for (int i = 0; i < AccessReviewGrantOwner::kDefaultMaxInflight; ++i) {
+            held.push_back(h.grant_owner->begin_population_build());
+            REQUIRE(held.back().has_value());
+        }
+
+        auto res = h.delete_group(gid);
+        REQUIRE(res);
+        CHECK(res->status == 503);
+        CHECK(h.group_id_exists(gid));
+        CHECK(h.audits.empty());
+
+        held.clear(); // the slots are released: the same delete now goes through
+        auto again = h.delete_group(gid);
+        REQUIRE(again);
+        CHECK(again->status == 200);
+    }
+}
+
+TEST_CASE("DELETE /management-groups/{id}: a lost per-grant row keeps the delete and marks the "
+          "response Sec-Audit-Failed",
+          "[pg][rest][mgmt_group][mgmt-audit-first]") {
+    AuditFirstHarness h;
+    const std::string gid = make_group(h, "grant-row-lost");
+    grant(h, gid, "alice", "Operator");
+    grant(h, gid, "bob", "Viewer");
+    h.fail_audit.insert(std::string(kUnassign) + "|success");
+
+    auto res = h.delete_group(gid);
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    CHECK(res->has_header("Sec-Audit-Failed"));
+    CHECK_FALSE(h.group_id_exists(gid));
+    CHECK(h.rows_of(kDelete).size() == 2); // attempted + success
+    CHECK(h.rows_of(kUnassign).empty());
 }
