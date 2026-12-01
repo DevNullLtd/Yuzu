@@ -28030,6 +28030,43 @@ McpServer::HandlerFn McpServer::build_handler(
                 // pair set that dispatches; there is nothing an editor can repoint in between.
                 if (approval_ticket_just_consumed)
                     caller.approval_provenance = yuzu::server::ApprovalProvenance::Ticket;
+                // #9162: a service-scoped token is held to its ITServiceOwner ceiling twice. Here,
+                // for Execution:Execute itself (the REST twin's scoped gate runs it; this handler
+                // has no permission gate of its own), and per step at the dispatch chokepoint,
+                // which decides each pair on the MINTER's grant and reads `caller.service_scoped`
+                // to add the ceiling. Both fail closed: an unwired ceiling function or an
+                // unreadable ceiling refuses the call, nothing is sent.
+                caller.service_scoped = !session->token_scope_service.empty();
+                if (caller.service_scoped) {
+                    const auto exec_ceiling =
+                        service_ceiling_fn_
+                            ? service_ceiling_fn_(req, res, *session, "Execution", "Execute",
+                                                  live::CeilingWrite::kWriteResponse)
+                            : ScopedGateOutcome::Unavailable;
+                    if (exec_ceiling != ScopedGateOutcome::Admitted) {
+                        mcp_audit("denied", "service-scoped token blocked: Execution:Execute "
+                                            "ceiling not admitted");
+                        // The ceiling's own refusal wrote the response; an unwired function wrote
+                        // nothing, and a refusal always answers.
+                        if (res.status < 400) {
+                            const bool denied = exec_ceiling == ScopedGateOutcome::Denied;
+                            res.status = denied ? 403 : 503;
+                            res.set_content(
+                                denied ? a4_error(kPermissionDenied,
+                                                  "service-token ceiling does not grant this call; "
+                                                  "nothing was sent",
+                                                  "ask an administrator to change the "
+                                                  "ITServiceOwner role") // retry-hint-exempt: a refusal of this token's authority, not a store fault
+                                       : a4_error(kInternalError,
+                                                  "service-token ceiling unavailable; nothing was "
+                                                  "sent",
+                                                  "retry the request",
+                                                  mcp::kMcpStoreFaultRetryMs),
+                                "application/json");
+                        }
+                        return;
+                    }
+                }
                 if (!yuzu::server::authz::in_scope(caller.exec_visible, agent_id)) {
                     mcp_audit("failure", "agent_id=" + agent_id + " out_of_scope");
                     res.set_content(
@@ -28097,7 +28134,8 @@ McpServer::HandlerFn McpServer::build_handler(
                         agent_id, *specs, session->username, bundle_audit, caller.exec_visible,
                         caller.principal_is_admin,
                         approval_ticket_just_consumed ? yuzu::server::ApprovalProvenance::Ticket
-                                                       : yuzu::server::ApprovalProvenance::None);
+                                                       : yuzu::server::ApprovalProvenance::None,
+                        caller.service_scoped);
                 } catch (const std::exception& e) {
                     spdlog::error("MCP execute_bundle: dispatch failed: {}", e.what());
                     mcp_audit("failure", std::string("dispatch_exception: ") + e.what());

@@ -15451,9 +15451,12 @@ private:
     /// legacy-open it is refused, never admitted (#6204).
     [[nodiscard]] bool dispatch_has_permission(std::string_view principal,
                                                std::string_view securable,
-                                               yuzu::server::authz::Operation op) const {
-        return yuzu::server::visibility::dispatch_permission(rbac_store_.get(), principal,
-                                                             securable, op);
+                                               yuzu::server::authz::Operation op,
+                                               bool service_scoped) const {
+        // #9162: a service-scoped caller (`DispatchCaller::service_scoped`, stamped by the bundle
+        // surfaces) also clears the ITServiceOwner ceiling; every other caller is unchanged.
+        return yuzu::server::visibility::dispatch_permission_for_caller(
+            rbac_store_.get(), principal, securable, op, service_scoped);
     }
 
     std::expected<detail::ClassifiedCommand, detail::DispatchDenial> build_classified_command(
@@ -15465,9 +15468,9 @@ private:
         yuzu::server::DispatchRecordLatch* record_latch = nullptr) {
         auto decision = yuzu::server::detail::classify_and_authorize_dispatch(
             capability_registry_, caller, plugin, action,
-            [this](std::string_view principal, std::string_view securable,
-                   yuzu::server::authz::Operation op) {
-                return dispatch_has_permission(principal, securable, op);
+            [this, &caller](std::string_view principal, std::string_view securable,
+                            yuzu::server::authz::Operation op) {
+                return dispatch_has_permission(principal, securable, op, caller.service_scoped);
             },
             &parameters); // sg10: the send path always passes the parameters (param-escalated securable)
 
@@ -23839,9 +23842,10 @@ private:
                                  yuzu::server::detail::DispatchDenial> {
                 auto decision = yuzu::server::detail::classify_and_authorize_dispatch(
                     capability_registry_, caller, plugin, action,
-                    [this](std::string_view principal, std::string_view securable,
-                           yuzu::server::authz::Operation op) {
-                        return dispatch_has_permission(principal, securable, op);
+                    [this, &caller](std::string_view principal, std::string_view securable,
+                                    yuzu::server::authz::Operation op) {
+                        return dispatch_has_permission(principal, securable, op,
+                                                       caller.service_scoped);
                     });
                 if (!decision)
                     return decision;

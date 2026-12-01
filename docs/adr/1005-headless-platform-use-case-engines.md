@@ -2475,12 +2475,11 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
        chokepoint refusal, which also writes the chokepoint's denial token into
        the `partial` row as `denial=`). A service-scoped token is still refused
        outright while RBAC is off. The ceiling is enforced for the per-device
-       live read (REST, MCP and the dashboard cards). It is NOT enforced on
-       `POST /api/v1/bundles` and the MCP tool `execute_bundle`, which dispatch
-       caller-chosen pairs on the minter's grant for a service-scoped token: a
-       known gap, accepted by Dave Rae on 2026-11-30. A follow-up issue for a
-       service-scope field in the shared dispatch check is to be filed at push
-       time.
+       live read (REST, MCP and the dashboard cards). It is also enforced on
+       every step of `POST /api/v1/bundles` and the MCP tool `execute_bundle`
+       (a `service_scoped` field on the dispatch caller, #9162; MCP also checks
+       `Execution:Execute`). That closes the gap this ruling accepted on
+       2026-11-30, in this change instead of a follow-up.
      - **Owner ruling 6 (2026-11-30): the `process_tree` join limits are
        accepted residuals, extending ruling 2.** The tree and the connections
        are two reads taken a moment apart and matched on pid. (a)

@@ -49,6 +49,7 @@ struct FakeDispatch {
         bool principal_is_admin = false;
         yuzu::server::ApprovalProvenance approval_provenance =
             yuzu::server::ApprovalProvenance::None;
+        bool service_scoped = false; // #9162
     };
     std::vector<Call> calls;
     int sent = 1; // agents_reached returned for every step
@@ -62,7 +63,7 @@ struct FakeDispatch {
             -> yuzu::server::ConfinedDispatchOutcome {
             calls.push_back(Call{plugin, action, correlation, agent_ids, caller.exec_visible,
                                  caller.principal, caller.principal_is_admin,
-                                 caller.approval_provenance});
+                                 caller.approval_provenance, caller.service_scoped});
             return {.sent = sent, .command_id = "cmd-" + plugin + "-" + action};
         };
     }
@@ -211,6 +212,23 @@ TEST_CASE("orchestrator threads principal_is_admin and approval_provenance into 
             CHECK_FALSE(call.principal_is_admin);
             CHECK(call.approval_provenance == yuzu::server::ApprovalProvenance::Ticket);
         }
+    }
+    SECTION("a service-scoped caller reaches every step flagged (#9162)") {
+        auto res = orch.dispatch("agent-1", two_steps(), "alice", null_audit(), std::nullopt,
+                                 /*principal_is_admin=*/false,
+                                 yuzu::server::ApprovalProvenance::None,
+                                 /*service_scoped=*/true);
+        CHECK(res.expected == 2);
+        REQUIRE(fd.calls.size() == 2);
+        for (const auto& call : fd.calls)
+            CHECK(call.service_scoped);
+    }
+    SECTION("the default leaves the flag off") {
+        auto res = orch.dispatch("agent-1", two_steps(), "alice", null_audit(), std::nullopt);
+        CHECK(res.expected == 2);
+        REQUIRE(fd.calls.size() == 2);
+        for (const auto& call : fd.calls)
+            CHECK_FALSE(call.service_scoped);
     }
     SECTION("neither admin nor ticket — defaults preserved, matching pre-#1398 behavior for an "
             "ungated pair") {

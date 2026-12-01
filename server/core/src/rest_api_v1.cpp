@@ -4547,8 +4547,12 @@ void RestApiV1::register_routes(
                       // MCP-tier-specific mechanism); a non-admin REST caller
                       // reaches a gated pair only via the governed instruction-
                       // execute path, same as before this diff.
+                      // #9162: a service-scoped token's steps are also held to its ITServiceOwner
+                      // ceiling at the dispatch chokepoint (the minter's grant alone is not the limit).
                       r = bundle_orch->dispatch(agent_id, *specs, principal, audit, exec_visible,
-                                                principal_is_admin);
+                                                principal_is_admin,
+                                                yuzu::server::ApprovalProvenance::None,
+                                                session && !session->token_scope_service.empty());
                   } catch (const std::exception& e) {
                       audit_fn(req, "bundle.dispatch", "failure", "Execution", "",
                                std::string("agent=") + agent_id + " error=" + e.what());

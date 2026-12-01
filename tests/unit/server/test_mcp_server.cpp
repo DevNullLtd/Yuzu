@@ -30812,6 +30812,114 @@ TEST_CASE("MCP execute_bundle threads the caller's principal_is_admin into Dispa
     CHECK(captured_admin);
 }
 
+// ── #9162: execute_bundle holds a service-scoped token to its ITServiceOwner ceiling ────────────
+TEST_CASE("MCP execute_bundle: a service-scoped token clears the Execution:Execute ceiling and "
+          "its steps carry service_scoped (#9162)",
+          "[pg][mcp][bundle][9162]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    yuzu::server::ResponseStore store(pool);
+    REQUIRE(store.is_open());
+    const auto call_bundle = R"({"jsonrpc":"2.0","method":"tools/call","id":9162,"params":{"name":"execute_bundle","arguments":{"agent_id":"agent-A","steps":[{"plugin":"os_info","action":"uptime"}]}}})";
+    const auto configure = [&](McpTestServer& ts) {
+        ts.response_store_for_test = &store;
+        ts.mock_token_scope_service = "payments";
+        ts.caller_fn_for_test = [](const auth::Session&) -> yuzu::server::DispatchCaller {
+            std::unordered_set<std::string> s{"agent-A"};
+            return yuzu::server::DispatchCaller{.exec_visible = yuzu::server::authz::VisibleSet{s},
+                                                .principal_is_admin = true};
+        };
+    };
+    SECTION("admitted: the steps reach dispatch flagged, and the ceiling was asked for the call") {
+        McpTestServer ts;
+        configure(ts);
+        std::vector<std::string> asked;
+        ts.service_ceiling_fn_for_test =
+            [&](const httplib::Request&, httplib::Response&, const auth::Session&,
+                const std::string& securable, const std::string& op,
+                yuzu::server::live::CeilingWrite) {
+                asked.push_back(securable + ":" + op);
+                return yuzu::server::ScopedGateOutcome::Admitted;
+            };
+        bool flagged = false;
+        ts.start_with_dispatch([&](const std::string&, const std::string&,
+                                   const std::vector<std::string>&, const std::string&,
+                                   const std::unordered_map<std::string, std::string>&,
+                                   const std::string&, const yuzu::server::DispatchCaller& caller)
+                                   -> yuzu::server::ConfinedDispatchOutcome {
+            flagged = caller.service_scoped;
+            return {.sent = 1, .command_id = "cmd"};
+        });
+        auto res = ts.call(call_bundle);
+        REQUIRE(res);
+        CHECK(flagged);
+        CHECK(asked == std::vector<std::string>{"Execution:Execute"});
+    }
+    SECTION("a ceiling that refuses Execution:Execute sends nothing") {
+        McpTestServer ts;
+        configure(ts);
+        ts.service_ceiling_fn_for_test =
+            [&](const httplib::Request&, httplib::Response& res, const auth::Session&,
+                const std::string&, const std::string&, yuzu::server::live::CeilingWrite) {
+                res.status = 403;
+                return yuzu::server::ScopedGateOutcome::Denied;
+            };
+        int dispatched = 0;
+        ts.start_with_dispatch([&](const std::string&, const std::string&,
+                                   const std::vector<std::string>&, const std::string&,
+                                   const std::unordered_map<std::string, std::string>&,
+                                   const std::string&, const yuzu::server::DispatchCaller&)
+                                   -> yuzu::server::ConfinedDispatchOutcome {
+            ++dispatched;
+            return {.sent = 1, .command_id = "cmd"};
+        });
+        auto res = ts.call(call_bundle);
+        REQUIRE(res);
+        CHECK(dispatched == 0);
+    }
+    SECTION("an unwired ceiling function refuses a service-scoped token (fail closed)") {
+        McpTestServer ts;
+        configure(ts); // service_ceiling_fn_for_test left empty
+        int dispatched = 0;
+        ts.start_with_dispatch([&](const std::string&, const std::string&,
+                                   const std::vector<std::string>&, const std::string&,
+                                   const std::unordered_map<std::string, std::string>&,
+                                   const std::string&, const yuzu::server::DispatchCaller&)
+                                   -> yuzu::server::ConfinedDispatchOutcome {
+            ++dispatched;
+            return {.sent = 1, .command_id = "cmd"};
+        });
+        auto res = ts.call(call_bundle);
+        REQUIRE(res);
+        CHECK(dispatched == 0);
+    }
+    SECTION("an ordinary session never asks the ceiling and its steps are not flagged") {
+        McpTestServer ts;
+        configure(ts);
+        ts.mock_token_scope_service.clear();
+        int asked = 0;
+        ts.service_ceiling_fn_for_test =
+            [&](const httplib::Request&, httplib::Response&, const auth::Session&,
+                const std::string&, const std::string&, yuzu::server::live::CeilingWrite) {
+                ++asked;
+                return yuzu::server::ScopedGateOutcome::Admitted;
+            };
+        bool flagged = true;
+        ts.start_with_dispatch([&](const std::string&, const std::string&,
+                                   const std::vector<std::string>&, const std::string&,
+                                   const std::unordered_map<std::string, std::string>&,
+                                   const std::string&, const yuzu::server::DispatchCaller& caller)
+                                   -> yuzu::server::ConfinedDispatchOutcome {
+            flagged = caller.service_scoped;
+            return {.sent = 1, .command_id = "cmd"};
+        });
+        auto res = ts.call(call_bundle);
+        REQUIRE(res);
+        CHECK_FALSE(flagged);
+        CHECK(asked == 0);
+    }
+}
+
 // ── #3893 fix round (Doomgoose review, blocking finding 1) ────────────────
 //
 // Before this fix, BundleOrchestrator::DispatchResult carried only

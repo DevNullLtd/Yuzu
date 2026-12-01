@@ -476,3 +476,60 @@ TEST_CASE("live process_tree: the second pair is decided by its own grant, apart
         CHECK(conns.error().securable == "Infrastructure");
     }
 }
+
+// ── #9162: a service-scoped caller is held to the ITServiceOwner ceiling at the chokepoint ──────
+//
+// Bundle steps dispatch caller-chosen pairs on the MINTER's grant, and the chokepoint never saw the
+// token's scope. `DispatchCaller::service_scoped` (stamped by the bundle surfaces) makes the binder
+// require the ceiling too. Decided through the REAL chokepoint decision over the shipped catalogue:
+// an Administrator minter holds every pair, ITServiceOwner holds Infrastructure:Read but not
+// UserManagement:Read, so a service-scoped token minted by that Administrator reads the first and is
+// refused the second, while the same Administrator without the flag reads both.
+TEST_CASE("service-scoped caller: the dispatch binder adds the ITServiceOwner ceiling (#9162)",
+          "[pg][9162][dispatch][service_scope]") {
+    VisRig r;
+    const CommandCapabilityRegistry registry{YUZU_ALL_CAPABILITY_FRAGMENTS};
+    r.grant_user("admin-9162", "Administrator");
+    const auto decide = [&](bool service_scoped, std::string_view plugin, std::string_view action) {
+        DispatchCaller caller;
+        caller.principal = "admin-9162";
+        caller.principal_is_admin = true;
+        caller.service_scoped = service_scoped;
+        return detail::classify_and_authorize_dispatch(
+            registry, caller, plugin, action,
+            [&](std::string_view principal, std::string_view securable, authz::Operation op) {
+                return vis::dispatch_permission_for_caller(&r.rbac, principal, securable, op,
+                                                           caller.service_scoped);
+            });
+    };
+    SECTION("without the flag the minter's grant decides, as before") {
+        CHECK(decide(false, "users", "logged_on").has_value());
+        CHECK(decide(false, "network_diag", "connections").has_value());
+    }
+    SECTION("with the flag a pair outside the ceiling is refused whatever the minter holds") {
+        const auto users = decide(true, "users", "logged_on");
+        REQUIRE_FALSE(users.has_value());
+        CHECK(users.error().reason == detail::DispatchDenialReason::Forbidden);
+        CHECK(users.error().securable == "UserManagement");
+    }
+    SECTION("with the flag a pair inside the ceiling still needs the minter's grant") {
+        CHECK(decide(true, "network_diag", "connections").has_value());
+        // The ceiling is a ceiling, not a grant: a minter without the pair is still refused.
+        REQUIRE(r.rbac.create_role({"ExecOnly9162", "", false, 0}).has_value());
+        REQUIRE(r.rbac.set_permission({"ExecOnly9162", "Execution", "Execute", "allow"}).has_value());
+        r.grant_user("exec-9162", "ExecOnly9162");
+        DispatchCaller caller;
+        caller.principal = "exec-9162";
+        caller.service_scoped = true;
+        const auto refused = detail::classify_and_authorize_dispatch(
+            registry, caller, "network_diag", "connections",
+            [&](std::string_view principal, std::string_view securable, authz::Operation op) {
+                return vis::dispatch_permission_for_caller(&r.rbac, principal, securable, op, true);
+            });
+        CHECK_FALSE(refused.has_value());
+    }
+    SECTION("an unavailable store refuses a service-scoped caller (fail closed)") {
+        CHECK_FALSE(vis::dispatch_permission_for_caller(nullptr, "admin-9162", "Infrastructure",
+                                                        authz::Operation::Read, true));
+    }
+}

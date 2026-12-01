@@ -72,6 +72,8 @@ struct BundleHarness {
     std::string fail_audit_verb;
     std::string principal = "alice";
     bool is_admin = true;
+    /// #9162: non-empty makes the harness session a service-scoped API token.
+    std::string token_scope_service;
     int dispatch_sent = 1;
     bool wire_dispatch = true;
     // K-R6-01: the REST bundle route now gates per-target on scoped_perm_fn.
@@ -103,6 +105,7 @@ struct BundleHarness {
             auth::Session s;
             s.username = principal;
             s.role = is_admin ? auth::Role::admin : auth::Role::user;
+            s.token_scope_service = token_scope_service;
             return s;
         };
         auto perm_fn = [](const httplib::Request&, httplib::Response&, const std::string&,
@@ -290,6 +293,31 @@ TEST_CASE("POST /api/v1/bundles: a non-admin caller's principal_is_admin stays f
     REQUIRE(h.calls.size() == 1);
     CHECK_FALSE(h.calls[0].caller.principal_is_admin);
     (void)j;
+}
+
+TEST_CASE("POST /api/v1/bundles stamps service_scoped on every step of a service-scoped token (#9162)",
+          "[pg][bundle][rest][9162]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    SECTION("a service-scoped token's steps carry the flag, so the chokepoint adds the ceiling") {
+        BundleHarness h(pool);
+        h.token_scope_service = "payments";
+        int status = 0;
+        h.post("/api/v1/bundles",
+               R"({"agent_id":"agent-1","steps":[{"plugin":"os_info","action":"uptime"}]})", status);
+        REQUIRE(status == 202);
+        REQUIRE(h.calls.size() == 1);
+        CHECK(h.calls[0].caller.service_scoped);
+    }
+    SECTION("an ordinary session's steps do not") {
+        BundleHarness h(pool);
+        int status = 0;
+        h.post("/api/v1/bundles",
+               R"({"agent_id":"agent-1","steps":[{"plugin":"os_info","action":"uptime"}]})", status);
+        REQUIRE(status == 202);
+        REQUIRE(h.calls.size() == 1);
+        CHECK_FALSE(h.calls[0].caller.service_scoped);
+    }
 }
 
 TEST_CASE("POST /api/v1/bundles denies an out-of-scope target agent, no dispatch (K-R6-01)",

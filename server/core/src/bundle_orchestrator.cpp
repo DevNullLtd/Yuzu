@@ -64,7 +64,8 @@ BundleOrchestrator::dispatch(const std::string& agent_id, const std::vector<Bund
                              const std::string& principal, const AuditSink& audit,
                              const yuzu::server::authz::VisibleSet& exec_visible,
                              bool principal_is_admin,
-                             yuzu::server::ApprovalProvenance approval_provenance) {
+                             yuzu::server::ApprovalProvenance approval_provenance,
+                             bool service_scoped) {
     const std::string correlation = std::string(kCorrelationPrefix) + mint_();
     // Time the synchronous fan-out so the cost of holding the HTTP worker through
     // N gRPC writes is observable BEFORE it becomes a thread-pool-starvation
@@ -117,7 +118,8 @@ BundleOrchestrator::dispatch(const std::string& agent_id, const std::vector<Bund
                           yuzu::server::DispatchCaller{.principal = principal,
                                                        .exec_visible = exec_visible,
                                                        .principal_is_admin = principal_is_admin,
-                                                       .approval_provenance = approval_provenance});
+                                                       .approval_provenance = approval_provenance,
+                                                       .service_scoped = service_scoped});
             command_id = outcome.command_id;
             ok = outcome.sent > 0 && !command_id.empty();
         } catch (const std::exception& e) {
