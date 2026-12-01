@@ -795,10 +795,12 @@ ComponentSweepRead parse_component_sweep_output(const std::string& captured,
             c.size = component_count(tok[6]);
             c.mtime = component_count(tok[7]);
             c.anchor_app = text(8);
-            // One past the cap is enough for the planner to cut; the parse goes on, so a later
-            // kind's status row is still read.
+            // One past the cap is enough for the planner to cut; a row past that is counted as
+            // dropped, and the parse goes on, so a later kind's status row is still read.
             if (kept++ <= kV3MaxComponents)
                 read.kinds[*kind].rows.push_back(std::move(c));
+            else
+                ++read.kinds[*kind].dropped;
             return true;
         }
         if (kind && requested[*kind]) {

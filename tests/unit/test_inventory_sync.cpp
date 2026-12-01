@@ -7653,7 +7653,8 @@ TEST_CASE("component facet: rows over the cap in an earlier kind leave the later
     Collector c(component_plugins(), must_complete_tuning());
     release_hold(c);
     // Each kind's status row follows the rows of the kind before it, and java alone is past the
-    // cap: the read goes on, so every status row is found and the planner cuts the section.
+    // cap: the read goes on, so every status row is found and the planner cuts the section. The
+    // native row stands past what the parser keeps, so native is partial.
     std::string out = sweep_text({kOkRow, kScanOk});
     for (std::size_t i = 0; i <= yuzu::agent::kV3MaxComponents; ++i)
         out += CompFix{"java", "n" + std::to_string(i)}.line() + "\n";
@@ -7664,8 +7665,24 @@ TEST_CASE("component facet: rows over the cap in an earlier kind leave the later
     const auto run = run_cycle(c, true);
     REQUIRE(run.comp.has_value());
     CHECK(run.comp->status == "full");
-    CHECK(run.comp->token == "cut=rows");
+    CHECK(run.comp->token == "native=part,cut=rows");
     CHECK(run.comp->comps.size() == yuzu::agent::kV3MaxComponents);
+}
+
+TEST_CASE("component facet: a row past the parser cap marks its kind partial when duplicates keep "
+          "the section under the cap",
+          "[sync][collector][component]") {
+    fake_all_supported();
+    Collector c(component_plugins(), must_complete_tuning());
+    release_hold(c);
+    auto& rows = g_comp.by_kind["java"].rows;
+    rows.assign(yuzu::agent::kV3MaxComponents + 1, kJar.line());
+    rows.push_back(kJar2.line()); // distinct, and past what the parser keeps
+    const auto run = run_cycle(c, true);
+    REQUIRE(run.comp.has_value());
+    CHECK(run.comp->status == "full");
+    CHECK(run.comp->token == "java=part"); // and no cut=: one row is left after the duplicates go
+    CHECK(run.comp->comps == std::vector<std::string>{kJar.body()});
 }
 
 TEST_CASE("component facet: a restart reloads acked, need_full and the known token", "[sync][collector][component]") {

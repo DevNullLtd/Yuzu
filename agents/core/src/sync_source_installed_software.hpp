@@ -310,8 +310,8 @@ struct ComponentAnswer {
 /// version_source|path|size|mtime|anchor_app`; a size or mtime that is not a number, `-` included,
 /// reads 0). Any other `comp` row is dropped and counted against its kind when that is a requested
 /// one, else against every requested kind. At most kV3MaxComponents + 1 rows are kept, so the
-/// planner sees an over-cap host and cuts it; the read goes on to the end of the capture, so a
-/// status row is read wherever it stands.
+/// planner sees an over-cap host and cuts it; a row past that is counted as dropped against its
+/// kind. The read goes on to the end of the capture, so a status row is read wherever it stands.
 YUZU_EXPORT ComponentSweepRead parse_component_sweep_output(const std::string& captured,
                                                             const ComponentKindSet& requested);
 
