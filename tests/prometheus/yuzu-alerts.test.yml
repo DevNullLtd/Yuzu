@@ -12853,3 +12853,53 @@ tests:
         exp_samples:
           - labels: 'ALERTS{alertname="YuzuPgServerEncodingNotUtf8", alertstate="firing", job="yuzu", severity="warning"}'
             value: 1
+
+  # -- HA WS-13 slice 13.7 (#7062): commands that never reached the gateway
+  #    management plane. Behind a dead `--gateway-command-addr` node the
+  #    only server-side signal was this counter rising (spike finding 5). ------
+
+  # CASE 13.7-A -- the counter is pre-seeded at 0, then 3 forwards drop after their
+  # third attempt at t = 6m. The rule is pending for its 2 m hold and fires from 8m.
+  - interval: 1m
+    name: gateway forward unavailable - a dropped forward fires after the hold
+    input_series:
+      - series: 'yuzu_server_gateway_forward_total{job="yuzu",instance="s1",cluster_id="default",status="unavailable"}'
+        values: "0x5 3x30"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuGatewayForwardUnavailable", alertstate="firing"}'
+        eval_time: 5m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuGatewayForwardUnavailable", alertstate="pending"}'
+        eval_time: 7m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGatewayForwardUnavailable", alertstate="pending", cluster_id="default", instance="s1", job="yuzu", severity="warning", status="unavailable"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuGatewayForwardUnavailable", alertstate="firing"}'
+        eval_time: 9m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuGatewayForwardUnavailable", alertstate="firing", cluster_id="default", instance="s1", job="yuzu", severity="warning", status="unavailable"}'
+            value: 1
+
+  # CASE 13.7-B -- a healthy server (series pre-seeded at 0, never moving) never alerts,
+  # and neither does an old total that stopped rising: the rule reads the increase over
+  # the last 10 m, so it resolves once the drops are 10 m old.
+  - interval: 1m
+    name: gateway forward unavailable - flat zero and an old stopped total stay quiet
+    input_series:
+      - series: 'yuzu_server_gateway_forward_total{job="yuzu",instance="s1",cluster_id="default",status="unavailable"}'
+        values: "0x40"
+      - series: 'yuzu_server_gateway_forward_total{job="yuzu",instance="s2",cluster_id="default",status="unavailable"}'
+        values: "0x2 3x40"
+      # a different status rising (here a forward that succeeded) is not this alert
+      - series: 'yuzu_server_gateway_forward_total{job="yuzu",instance="s3",cluster_id="default",status="ok"}'
+        values: "0+3x40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuGatewayForwardUnavailable", instance="s3"}'
+        eval_time: 30m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuGatewayForwardUnavailable", instance="s1"}'
+        eval_time: 30m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuGatewayForwardUnavailable", instance="s2"}'
+        eval_time: 30m
+        exp_samples: []

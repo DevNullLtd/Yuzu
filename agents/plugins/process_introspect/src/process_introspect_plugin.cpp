@@ -32,9 +32,11 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "constrained: six facets (resource_limits, sigmasks, caps, seccomp, oom, sched), one "
          "facet per dispatch; numbers, masks and fixed tokens only; a supplied start_time that "
          "no longer matches is refused as pid_reused and a process that changed during the read "
-         "as torn_read; on a /proc mounted with hidepid 2 or above another account's process "
-         "answers no_such_process_or_hidden (the mount table is read only when the pid is not "
-         "found); a thread id reads that thread; an exec during the read is not detected"},
+         "as torn_read; on a /proc mounted with hidepid 2 or above a pid that is not found "
+         "answers no_such_process_or_hidden (the mount table is read only then), and another "
+         "account's process is hidden there only from an agent without CAP_SYS_PTRACE, which "
+         "the packaged unit holds; a thread id reads that thread; an exec during the read is "
+         "not detected"},
         /* .macos_leg   = */
         {YUZU_SUPPORT_CONSTRAINED, 1,
          "libproc proc_pidinfo(PROC_PIDTBSDINFO) and the kern.bootsessionuuid sysctl; no task port",

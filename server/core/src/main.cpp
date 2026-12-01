@@ -353,8 +353,9 @@ int main(int argc, char* argv[]) {
         ->check(CLI::PositiveNumber)
         ->envname("YUZU_POSTGRES_POOL_SIZE");
     app.add_option("--hardware-ci-read-concurrency", cfg.hardware_ci_read_concurrency,
-                   "Max bulk device-CI reads (GET /api/v1/hardware-ci and the MCP "
-                   "list_hardware_ci_records tool) that may hold a PostgreSQL connection at once on "
+                   "Max bulk device-CI reads (GET /api/v1/hardware-ci, GET /api/v1/inventory/removals "
+                   "and the MCP list_hardware_ci_records and list_device_removals tools) that may "
+                   "hold a PostgreSQL connection at once on "
                    "this server (1-8). Default: min(2, max(1, pool/4)) for the effective "
                    "--postgres-pool-size, logged at boot. Capped at half the pool "
                    "(rounded down, minimum 1; a higher explicit value refuses boot). A read "

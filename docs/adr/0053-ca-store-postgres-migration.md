@@ -315,7 +315,7 @@ is replaced by a bounded `std::timed_mutex` taken before the lease, so one proce
 one pool connection on the lock. `record_crl()` became `record_crl_for_test()` (test seeding
 only), and `next_crl_number()` is a read-only peek. The method runs one transaction that sets a
 transaction-scoped `lock_timeout`/`statement_timeout` (so the bound survives a DSN whose
-`options=` suppresses the pool's), takes `LOCK TABLE ca_store.ca_crl_versions IN SHARE ROW
+`options=` names its own), takes `LOCK TABLE ca_store.ca_crl_versions IN SHARE ROW
 EXCLUSIVE MODE`, re-checks `ca_root`'s fingerprint against the one the caller loaded (a
 subordinate import in between returns `RootChanged`; the caller retries once), reads
 `MAX(version)+1` and the revoked set on the same connection, signs, inserts and commits. The lock

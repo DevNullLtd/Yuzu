@@ -17,6 +17,7 @@
 #include "bulk_read_slots.hpp"
 #include "device_ci_kinds.hpp"
 #include "device_ci_section_digest.hpp"
+#include "device_removals_page_model.hpp"
 #include "hardware_list_model.hpp"
 #include "hardware_section_integrity.hpp"
 #include "hardware_routes.hpp"
@@ -30,6 +31,7 @@
 #include "pg/pg_raii.hpp"
 #include "rbac_store.hpp"
 #include "test_fake_ci_keyset_store.hpp"
+#include "test_fake_removals_store.hpp"
 #include "test_json_schema_subset.hpp"
 #include "test_route_sink.hpp"
 #include "../test_helpers.hpp"
@@ -51,6 +53,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <regex>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -158,6 +161,9 @@ struct Twin {
     std::vector<std::string> dex_calls_for;
     // The keyset store behind GET /api/v1/hardware-ci and list_hardware_ci_records.
     yuzu::server::test::FakeCiKeysetStore ci_store;
+    // The keyset store behind GET /api/v1/inventory/removals and list_device_removals (the device
+    // removals feed): its page read, `removals_complete_since` and `removals_watermark` answers.
+    yuzu::server::test::FakeRemovalsStore removals_store;
     // The `changed_since` watermark provider both transports share (production binds
     // DeviceInventoryStore::device_ci_watermark): the value it answers (nullopt = the read failed)
     // and how often it was asked. Opts::wire_ci_watermark = false leaves it unwired (empty).
@@ -210,6 +216,10 @@ struct Twin {
         bool wire_ci_page = true;
         bool wire_ci_gate = true;
         bool wire_ci_watermark = true;
+        bool wire_removals = true;           // the removals page reader (false = unwired)
+        bool wire_removals_since = true;     // the complete_since provider
+        bool wire_removals_watermark = true; // the next_removed_since provider
+        bool wire_removals_epoch = true;     // the database epoch provider
         int ci_slot_cap = 0; // > 0 wires a BulkReadSlots of this cap (30 ms wait) into both transports
     };
 
@@ -309,6 +319,14 @@ struct Twin {
         };
         if (o.wire_ci_watermark)
             deps.ci_watermark_fn = watermark_fn;
+        if (o.wire_removals)
+            deps.removals_reader = removals_store.reader();
+        if (o.wire_removals_since)
+            deps.removals_complete_since_fn = removals_store.complete_since_fn();
+        if (o.wire_removals_watermark)
+            deps.removals_watermark_fn = removals_store.watermark_fn();
+        if (o.wire_removals_epoch)
+            deps.removals_epoch_fn = removals_store.epoch_fn();
         deps.dex_score_fn = dex_fn;
         sink.default_headers = {{"Host", "yuzu.test"}, {"Origin", "https://yuzu.test"}};
         routes.register_routes(sink, deps);
@@ -331,6 +349,14 @@ struct Twin {
         td.ci_read_busy_fn = busy_fn;
         if (o.wire_ci_watermark)
             td.ci_watermark_fn = watermark_fn;
+        if (o.wire_removals)
+            td.removals_reader = removals_store.reader();
+        if (o.wire_removals_since)
+            td.removals_complete_since_fn = removals_store.complete_since_fn();
+        if (o.wire_removals_watermark)
+            td.removals_watermark_fn = removals_store.watermark_fn();
+        if (o.wire_removals_epoch)
+            td.removals_epoch_fn = removals_store.epoch_fn();
         if (o.wire_dex)
             td.dex_score_fn = dex_fn;
         server.set_tool_deps(std::move(td));
@@ -3632,4 +3658,1039 @@ TEST_CASE("mcp list_hardware_ci_records: the watermark is read while the bulk-re
     t.ci_watermark = Twin::kWatermark;
     CHECK_FALSE(t.call("list_hardware_ci_records").contains("error"));
     CHECK(t.busy_seen.empty());
+}
+
+// ═════════════════════ the device removals feed (GET /api/v1/inventory/removals + list_device_removals) ═════
+
+namespace {
+
+namespace drp = yuzu::server::device_removals_page;
+
+constexpr std::int64_t kRemovalsSince = 1'699'000'000;
+constexpr const char* kRemovalsPath = "/api/v1/inventory/removals";
+constexpr const char* kRemovalsBusyMessage = "device removals bulk read capacity in use; retry after the hint";
+
+// `n` tombstones for devices r1..rn, removed_at = kRemovalsSince + i, so they all sit at or after
+// kRemovalsSince.
+void seed_removals(Twin& t, int n) {
+    for (int i = 1; i <= n; ++i)
+        t.removals_store.add("r" + std::to_string(i), kRemovalsSince + i);
+    t.removals_store.complete_since = kRemovalsSince - 1000;
+}
+
+std::vector<std::string> removal_ids(const json& data) {
+    std::vector<std::string> out;
+    for (const auto& r : data["removals"])
+        out.push_back(r["agent_id"].get<std::string>());
+    return out;
+}
+
+std::string since_query(std::int64_t since = kRemovalsSince, const std::string& extra = {}) {
+    return "?removed_since=" + std::to_string(since) + extra;
+}
+
+json removals_output_schema(Twin& t) {
+    auto res = t.post(R"({"jsonrpc":"2.0","method":"tools/list","id":1})");
+    REQUIRE(res);
+    return tool_entry(json::parse(res->body), "list_device_removals")["outputSchema"];
+}
+
+} // namespace
+
+// ───────────────────────── REST ──────────────────────────────────────────────
+
+TEST_CASE("removals REST: a served page is the tombstones, the watermark rides the first page only",
+          "[hardware][route][rest][removals]") {
+    Twin t;
+    seed_removals(t, 3);
+    auto res = t.sink.Get(std::string(kRemovalsPath) + since_query(kRemovalsSince, "&limit=2"));
+    REQUIRE(res);
+    REQUIRE(res->status == 200);
+    CHECK(res->get_header_value("Cache-Control") == "no-store");
+    const json body = json::parse(res->body);
+    CHECK(body["meta"]["api_version"] == "v1");
+    const json& data = body["data"];
+    CHECK(removal_ids(data) == std::vector<std::string>{"r1", "r2"});
+    CHECK(data["removals"][0] == json({{"agent_id", "r1"}, {"removed_at", kRemovalsSince + 1}}));
+    CHECK(data["complete_since"] == kRemovalsSince - 1000);
+    REQUIRE(data["next_cursor"].is_string());
+    REQUIRE(data.contains("next_removed_since"));
+    CHECK(data["next_removed_since"] == Twin::kWatermark);
+    CHECK(t.removals_store.watermark_calls == 1);
+    // Exactly one fail-closed domain row for the served page; the gate was the only authz check.
+    REQUIRE(t.domain_rows.size() == 1);
+    CHECK(t.domain_rows[0] == "inventory.devices.removals|success|Inventory|fleet");
+    CHECK(t.domain_details[0] == "device removals (REST): rows=2");
+    CHECK(t.gate_calls == std::vector<std::string>{"Inventory:Read"});
+    CHECK(t.generic_rows.empty()); // REST writes no generic mcp.* row
+    CHECK(res->body.find("r1") != std::string::npos);
+    CHECK(t.domain_details[0].find("r1") == std::string::npos); // never lists device ids
+
+    // The cursor page: no watermark key (absent, not null), no watermark read, the continuation
+    // marker, and the last page carries a null cursor.
+    t.clear_audit();
+    const std::string cursor = data["next_cursor"];
+    res = t.sink.Get(std::string(kRemovalsPath) + since_query(kRemovalsSince, "&limit=2&cursor=" + cursor));
+    REQUIRE(res);
+    REQUIRE(res->status == 200);
+    const json second = json::parse(res->body)["data"];
+    CHECK(removal_ids(second) == std::vector<std::string>{"r3"});
+    CHECK_FALSE(second.contains("next_removed_since"));
+    CHECK(second["next_cursor"].is_null());
+    CHECK(second["complete_since"] == kRemovalsSince - 1000);
+    CHECK(t.removals_store.watermark_calls == 1);
+    REQUIRE(t.domain_details.size() == 1);
+    CHECK(t.domain_details[0] == "device removals (REST): rows=1 page=continuation");
+}
+
+TEST_CASE("removals REST: an empty feed is a served empty page, with the watermark",
+          "[hardware][route][rest][removals]") {
+    Twin t;
+    t.removals_store.complete_since = 0;
+    auto res = t.sink.Get(std::string(kRemovalsPath) + since_query());
+    REQUIRE(res);
+    REQUIRE(res->status == 200);
+    const json data = json::parse(res->body)["data"];
+    CHECK(data["removals"].is_array());
+    CHECK(data["removals"].empty());
+    CHECK(data["next_cursor"].is_null());
+    CHECK(data.contains("next_removed_since"));
+    REQUIRE(t.domain_details.size() == 1);
+    CHECK(t.domain_details[0] == "device removals (REST): rows=0");
+}
+
+TEST_CASE("removals REST: argument errors are 400s that read nothing and write no audit row",
+          "[hardware][route][rest][removals]") {
+    Twin t;
+    seed_removals(t, 2);
+    for (const std::string& q : {std::string(""), std::string("?removed_since="), std::string("?removed_since=abc"),
+                                 std::string("?removed_since=-5"), std::string("?removed_since=1.5"),
+                                 std::string("?removed_since=99999999999999999999"),
+                                 std::string("?removed_since=9999999999999"), // far in the future
+                                 since_query(kRemovalsSince, "&limit=abc"),
+                                 since_query(kRemovalsSince, "&cursor=garbage"),
+                                 since_query(kRemovalsSince, "&cursor=" + std::string(2049, 'a'))}) {
+        INFO(q);
+        t.clear_audit();
+        t.removals_store.queries.clear();
+        auto res = t.sink.Get(std::string(kRemovalsPath) + q);
+        REQUIRE(res);
+        CHECK(res->status == 400);
+        const json body = json::parse(res->body);
+        CHECK(body["error"]["retry_after_ms"].is_null()); // terminal
+        CHECK(res->body.find("r1") == std::string::npos);
+        CHECK(t.removals_store.queries.empty());
+        CHECK(t.domain_rows.empty());
+        CHECK(res->get_header_value("Sec-Audit-Failed").empty());
+        CHECK(res->get_header_value("Cache-Control") == "no-store"); // every response, refusals included
+    }
+    // The messages are the model's (one spelling for REST and MCP).
+    auto missing = t.sink.Get(kRemovalsPath);
+    CHECK(json::parse(missing->body)["error"]["message"] == std::string(drp::kRemovedSinceMissingMessage));
+}
+
+TEST_CASE("removals REST: a removed_since older than complete_since is the terminal 400",
+          "[hardware][route][rest][removals][complete_since]") {
+    Twin t;
+    seed_removals(t, 2);
+    t.removals_store.complete_since = kRemovalsSince + 10;
+    auto res = t.sink.Get(std::string(kRemovalsPath) + since_query());
+    REQUIRE(res);
+    CHECK(res->status == 400);
+    const json err = json::parse(res->body)["error"];
+    CHECK(err["message"] ==
+          "removed_since is older than this server's removal history (complete_since=" +
+              std::to_string(kRemovalsSince + 10) +
+              "): keep next_removed_since from a first page requested with removed_since set to the "
+              "current time, then run a full walk of GET /api/v1/hardware-ci and of the "
+              "installed-software inventory, reconcile, and continue from the kept value");
+    CHECK(err["retry_after_ms"].is_null());
+    CHECK(err.contains("remediation"));
+    CHECK(t.removals_store.queries.size() == 1); // the rows were read first and then discarded
+    CHECK(t.domain_rows.empty());
+    CHECK(res->body.find("r1") == std::string::npos);
+    // At complete_since exactly it is served.
+    res = t.sink.Get(std::string(kRemovalsPath) + since_query(kRemovalsSince + 10));
+    CHECK(res->status == 200);
+}
+
+TEST_CASE("removals REST: a first page whose watermark is below complete_since is a retryable 503 with Retry-After",
+          "[hardware][route][rest][removals][complete_since][claim-warming]") {
+    Twin t;
+    seed_removals(t, 2);
+    // The claim was repaired to the clock a moment ago: it is 119 s above the watermark.
+    const std::int64_t claim = t.removals_store.watermark.value() + 119;
+    t.removals_store.complete_since = claim;
+    t.clear_audit();
+    auto res = t.sink.Get(std::string(kRemovalsPath) + since_query(claim));
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    CHECK(res->get_header_value("Retry-After") == "120");
+    const json err = json::parse(res->body)["error"];
+    CHECK(err["retry_after_ms"] == 120000);
+    CHECK(err.contains("remediation"));
+    CHECK(t.removals_store.queries.size() == 1); // the rows were read first and then discarded
+    CHECK(res->body.find("\"removals\":") == std::string::npos); // nothing served
+    CHECK(t.domain_rows.empty());                           // no domain row; REST writes no row at all
+    CHECK(res->get_header_value("Sec-Audit-Failed").empty());
+    // Not the busy refusal: the cap was not hit.
+    CHECK(t.busy_seen.empty());
+    // Once the watermark has caught up with the claim the first page is served.
+    t.removals_store.watermark = claim;
+    const auto ok = t.sink.Get(std::string(kRemovalsPath) + since_query(claim));
+    REQUIRE(ok);
+    CHECK(ok->status == 200);
+    // Positive control for the nothing-served check above: a served body spells the key this way.
+    CHECK(ok->body.find("\"removals\":") != std::string::npos);
+}
+
+TEST_CASE("removals REST: a scope-confined caller is refused with a remediation and nothing is read",
+          "[hardware][route][rest][removals][security]") {
+    Twin t;
+    seed_removals(t, 2);
+    for (const authz::VisibleSet& scope : {authz::VisibleSet{std::unordered_set<std::string>{"r1"}},
+                                           authz::VisibleSet{std::unordered_set<std::string>{}}}) {
+        t.scope = scope;
+        t.clear_audit();
+        t.removals_store.queries.clear();
+        auto res = t.sink.Get(std::string(kRemovalsPath) + since_query());
+        REQUIRE(res);
+        CHECK(res->status == 400);
+        const json err = json::parse(res->body)["error"];
+        CHECK(err["retry_after_ms"].is_null()); // terminal
+        CHECK(err["remediation"].get<std::string>().find("fleet-wide Inventory:Read grant") != std::string::npos);
+        // The body names no device and carries no count.
+        CHECK(res->body.find("r1") == std::string::npos);
+        CHECK(res->body.find("r2") == std::string::npos);
+        CHECK(t.removals_store.queries.empty());
+        CHECK(t.removals_store.complete_since_calls == 0);
+        CHECK(res->get_header_value("Cache-Control") == "no-store");
+        // Audited as a refusal like the hardware CI delta's scope refusal: one `denied` domain row,
+        // no device and no count in it.
+        REQUIRE(t.domain_rows.size() == 1);
+        CHECK(t.domain_rows[0] == "inventory.devices.removals|denied|Inventory|fleet");
+        CHECK(t.domain_details[0] == "device removals (REST) state=needs global read");
+        CHECK(res->get_header_value("Sec-Audit-Failed").empty());
+    }
+    // A refusal row that does not persist is best effort: the 400 stands and is marked.
+    t.scope = authz::VisibleSet{std::unordered_set<std::string>{"r1"}};
+    t.domain_audit_ok = false;
+    {
+        auto res = t.sink.Get(std::string(kRemovalsPath) + since_query());
+        CHECK(res->status == 400);
+        CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
+    }
+    t.domain_audit_ok = true;
+    // Global read serves the whole feed, so the refusal is the scope and nothing else.
+    t.scope = std::nullopt;
+    CHECK(t.sink.Get(std::string(kRemovalsPath) + since_query())->status == 200);
+}
+
+TEST_CASE("removals REST: a gate refusal is the gate's own body and nothing is read or audited",
+          "[hardware][route][rest][removals][security]") {
+    Twin t;
+    seed_removals(t, 2);
+    t.allow_fleet_read = false;
+    auto res = t.sink.Get(std::string(kRemovalsPath) + since_query());
+    REQUIRE(res);
+    CHECK(res->status == 403);
+    CHECK(res->body == R"({"error":"forbidden"})");
+    CHECK(res->get_header_value("Cache-Control") == "no-store"); // set before the gate runs
+    CHECK(t.removals_store.reads == 0);
+    CHECK(t.domain_rows.empty());
+    CHECK(t.gate_calls == std::vector<std::string>{"Inventory:Read"}); // the SOLE gate, never stacked
+}
+
+TEST_CASE("removals REST: a failed store read is a 503 with a hint and a failure row, never an empty page",
+          "[hardware][route][rest][removals][degraded]") {
+    SECTION("the page read fails") {
+        Twin t;
+        seed_removals(t, 2);
+        t.removals_store.degraded = true;
+        auto res = t.sink.Get(std::string(kRemovalsPath) + since_query());
+        REQUIRE(res);
+        CHECK(res->status == 503);
+        CHECK(json::parse(res->body)["error"]["retry_after_ms"] == 5000);
+        CHECK(res->get_header_value("Cache-Control") == "no-store"); // every response, refusals included
+        CHECK_FALSE(json::parse(res->body).contains("data"));
+        REQUIRE(t.domain_rows.size() == 1);
+        CHECK(t.domain_rows[0] == "inventory.devices.removals|failure|Inventory|fleet");
+        CHECK(t.domain_details[0] == "device removals (REST) state=store unreadable");
+        CHECK(res->get_header_value("Sec-Audit-Failed").empty());
+        // The failure row is best effort: a row that does not persist marks the 503.
+        t.domain_audit_ok = false;
+        res = t.sink.Get(std::string(kRemovalsPath) + since_query());
+        CHECK(res->status == 503);
+        CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
+    }
+    SECTION("complete_since cannot be read") {
+        Twin t;
+        seed_removals(t, 2);
+        t.removals_store.complete_since = std::nullopt;
+        auto res = t.sink.Get(std::string(kRemovalsPath) + since_query());
+        CHECK(res->status == 503);
+        CHECK(json::parse(res->body)["error"]["retry_after_ms"] == 5000);
+        CHECK(t.removals_store.queries.size() == 1); // the rows are read first, then dropped
+        CHECK(res->body.find("r1") == std::string::npos);
+    }
+    SECTION("the watermark of a first page cannot be read: no page without it") {
+        Twin t;
+        seed_removals(t, 2);
+        t.removals_store.watermark = std::nullopt;
+        auto res = t.sink.Get(std::string(kRemovalsPath) + since_query());
+        CHECK(res->status == 503);
+        CHECK(json::parse(res->body)["error"]["retry_after_ms"] == 5000);
+        CHECK(res->body.find("r1") == std::string::npos);
+        // A cursor page makes no watermark read, so it is still served with the watermark down.
+        t.removals_store.watermark = Twin::kWatermark;
+        const std::string cursor =
+            json::parse(t.sink.Get(std::string(kRemovalsPath) + since_query(kRemovalsSince, "&limit=1"))->body)
+                ["data"]["next_cursor"];
+        t.removals_store.watermark = std::nullopt;
+        CHECK(t.sink.Get(std::string(kRemovalsPath) + since_query(kRemovalsSince, "&limit=1&cursor=" + cursor))
+                  ->status == 200);
+    }
+}
+
+TEST_CASE("removals REST: unwired providers answer 503, never an empty page",
+          "[hardware][route][rest][removals][degraded]") {
+    SECTION("no reader") {
+        Twin::Opts o;
+        o.wire_removals = false;
+        Twin t(o);
+        auto res = t.sink.Get(std::string(kRemovalsPath) + since_query());
+        REQUIRE(res);
+        CHECK(res->status == 503);
+        REQUIRE(t.domain_rows.size() == 1);
+        CHECK(t.domain_rows[0] == "inventory.devices.removals|failure|Inventory|fleet");
+        CHECK(t.domain_details[0] == "device removals provider unwired");
+    }
+    SECTION("no complete_since provider") {
+        Twin::Opts o;
+        o.wire_removals_since = false;
+        Twin t(o);
+        seed_removals(t, 1);
+        CHECK(t.sink.Get(std::string(kRemovalsPath) + since_query())->status == 503);
+        CHECK(t.removals_store.queries.size() == 1); // the rows are read first, then dropped
+    }
+    SECTION("no watermark provider") {
+        Twin::Opts o;
+        o.wire_removals_watermark = false;
+        Twin t(o);
+        seed_removals(t, 1);
+        CHECK(t.sink.Get(std::string(kRemovalsPath) + since_query())->status == 503);
+    }
+}
+
+TEST_CASE("removals REST: a page whose audit row is not persisted is withheld, fail closed",
+          "[hardware][route][rest][removals][security]") {
+    Twin t;
+    seed_removals(t, 2);
+    t.domain_audit_ok = false;
+    auto res = t.sink.Get(std::string(kRemovalsPath) + since_query());
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
+    CHECK(json::parse(res->body)["error"]["retry_after_ms"] == 5000);
+    CHECK(res->body.find("r1") == std::string::npos); // no tombstone in the body
+    CHECK(res->get_header_value("Cache-Control") == "no-store"); // every response, refusals included
+    CHECK(t.removals_store.reads >= 1); // it was read, then discarded
+}
+
+TEST_CASE("removals REST: a saturated bulk-read cap is a retryable 503, reads nothing and writes no row",
+          "[hardware][route][rest][removals][bulk_read_slots]") {
+    Twin t(capped(1));
+    seed_removals(t, 2);
+    auto held = t.ci_slots->try_acquire(); // a walk (of either feed) holds the only slot
+    REQUIRE(held.has_value());
+
+    auto res = t.sink.Get(std::string(kRemovalsPath) + since_query());
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    CHECK(res->get_header_value("Retry-After") == "2");
+    const json body = json::parse(res->body);
+    CHECK(body["error"]["retry_after_ms"] == 2000);
+    CHECK(body["error"]["message"] == kRemovalsBusyMessage);
+    CHECK_FALSE(body.contains("data"));
+    CHECK(t.removals_store.queries.empty());
+    CHECK(t.domain_rows.empty()); // a busy refusal is not an audit writer
+    CHECK(res->get_header_value("Sec-Audit-Failed").empty());
+    REQUIRE(t.busy_seen.size() == 1); // the SHARED busy counter hook
+    CHECK(t.busy_seen[0] == hardware_ci_page::Surface::kRest);
+
+    held.reset();
+    CHECK(t.sink.Get(std::string(kRemovalsPath) + since_query())->status == 200);
+    CHECK(t.ci_slots->in_use() == 0); // the slot was freed after the audit write
+}
+
+TEST_CASE("removals REST: the removals feed and the hardware CI read draw on ONE slot object",
+          "[hardware][route][rest][removals][bulk_read_slots]") {
+    Twin t(capped(1));
+    seed(t, {"a"});
+    seed_removals(t, 1);
+    // A slot held by either feed starves the other: one cap across both, not one each.
+    auto held = t.ci_slots->try_acquire();
+    REQUIRE(held.has_value());
+    CHECK(t.sink.Get("/api/v1/hardware-ci")->status == 503);
+    CHECK(t.sink.Get(std::string(kRemovalsPath) + since_query())->status == 503);
+    held.reset();
+    CHECK(t.sink.Get("/api/v1/hardware-ci")->status == 200);
+    CHECK(t.sink.Get(std::string(kRemovalsPath) + since_query())->status == 200);
+}
+
+// ───────────────────────── MCP ───────────────────────────────────────────────
+
+TEST_CASE("mcp list_device_removals: served, confined Inventory:Read, read-only, with typed bounded schemas",
+          "[mcp][hardware][removals][registry_seam]") {
+    Twin t;
+    const auto rows = mcp::tool_security_rows_for_test();
+    const auto it = std::find_if(rows.begin(), rows.end(),
+                                 [](const auto& r) { return r.name == "list_device_removals"; });
+    REQUIRE(it != rows.end());
+    CHECK(it->securable == "Inventory");
+    CHECK(it->operation == "Read");
+    // Every service-scoped caller is refused for this tool (a removed device has left every group), so
+    // the honest declaration is `denied`, not `confined` (clause 3 of the service-scope row).
+    CHECK(it->service_scope == mcp::ServiceScopeClassForTest::kDenied);
+
+    auto res = t.post(R"({"jsonrpc":"2.0","method":"tools/list","id":1})");
+    REQUIRE(res);
+    const json listed = json::parse(res->body);
+    const json& tool = tool_entry(listed, "list_device_removals");
+    CHECK(tool["annotations"]["readOnlyHint"] == true);
+    CHECK(tool["annotations"]["idempotentHint"] == true);
+    CHECK(tool["annotations"]["destructiveHint"] == false);
+    CHECK(tool["outputSchema"]["type"] == "object");
+    CHECK(tool["outputSchema"]["required"] ==
+          json::array({"removals", "next_cursor", "complete_since", "epoch"})); // next_removed_since is first-page only
+    CHECK(tool["outputSchema"]["properties"]["epoch"]["pattern"] == "^e1:[0-9a-f]{16}$");
+    // Bounded, typed inputs; removed_since is the one required argument.
+    const auto& in = tool["inputSchema"];
+    CHECK(in["required"] == json::array({"removed_since"}));
+    CHECK(in["properties"]["removed_since"]["type"] == "integer");
+    CHECK(in["properties"]["removed_since"]["minimum"] == 0);
+    CHECK(in["properties"]["limit"]["minimum"] == 1);
+    CHECK(in["properties"]["limit"]["maximum"] == 1000);
+    CHECK(in["properties"]["limit"]["default"] == 20);
+    CHECK(in["properties"]["cursor"]["maxLength"] == 2048);
+    // The optional epoch: a bounded, patterned string, never required.
+    CHECK(in["properties"]["epoch"]["type"] == "string");
+    CHECK(in["properties"]["epoch"]["maxLength"] == 64);
+    CHECK(in["properties"]["epoch"]["pattern"] == "^e1:[0-9a-f]{16}$");
+    // The description is decision-grade: the recipe, the refusals and the retry hints.
+    const std::string d = tool["description"];
+    for (const char* needle :
+         {"erase the hardware CI AND the installed software", "removed_since is REQUIRED", "next_removed_since",
+          "UNLESS the device registered again after removed_at", "AT OR AFTER removed_at, compared with >=, so a same-second registration keeps the row", "a gap under 300 seconds means keep it and verify on the next full walk", "at-least-once", "complete_since",
+          "fleet-wide Inventory:Read grant", "retry_after_ms, 5000", "retry_after_ms 2000", "fails CLOSED",
+          "inventory.devices.removals", "never resume a saved cursor across runs",
+          "(1) call this tool with removed_since set to the current time",
+          "send it as epoch on every pull", "a restore goes undetected"}) {
+        INFO(needle);
+        CHECK(d.find(needle) != std::string::npos);
+    }
+    // The keep-test must never be served as a strict comparison again (chaos review 2026-11-29).
+    CHECK(d.find("newer than removed_at") == std::string::npos);
+    // The hardware tool's description points at the feed (a delta carries no removal signal).
+    const std::string hd = tool_entry(listed, "list_hardware_ci_records")["description"];
+    CHECK(hd.find("list_device_removals") != std::string::npos);
+}
+
+TEST_CASE("mcp list_device_removals: Read is admitted at every MCP tier", "[mcp][hardware][removals]") {
+    for (const char* tier : {"readonly", "operator", "supervised"}) {
+        INFO("tier " << tier);
+        Twin t;
+        t.tier = tier;
+        seed_removals(t, 1);
+        const json r = t.call("list_device_removals", {{"removed_since", kRemovalsSince}});
+        REQUIRE_FALSE(r.contains("error"));
+        CHECK(removal_ids(r["result"]["structuredContent"]) == std::vector<std::string>{"r1"});
+    }
+}
+
+TEST_CASE("mcp list_device_removals: a served page is REST's page byte for byte, with both audit rows",
+          "[mcp][hardware][removals]") {
+    Twin t;
+    seed_removals(t, 3);
+    const json rest = [&] {
+        auto res = t.sink.Get(std::string(kRemovalsPath) + since_query(kRemovalsSince, "&limit=2"));
+        REQUIRE(res);
+        REQUIRE(res->status == 200);
+        return json::parse(res->body)["data"];
+    }();
+    t.clear_audit();
+    const json r = t.call("list_device_removals", {{"removed_since", kRemovalsSince}, {"limit", 2}});
+    REQUIRE_FALSE(r.contains("error"));
+    CHECK(r["result"]["structuredContent"] == rest);
+    // The text copy is the same page (the payload is carried twice).
+    CHECK(json::parse(r["result"]["content"][0]["text"].get<std::string>()) == rest);
+    CHECK(schema_violation(removals_output_schema(t), r["result"]["structuredContent"]) == "");
+    // Both rows, written together, carrying the same detail; no device id in either.
+    REQUIRE(t.domain_rows.size() == 1);
+    CHECK(t.domain_rows[0] == "inventory.devices.removals|success|Inventory|fleet");
+    CHECK(t.domain_details[0] == "device removals (MCP): rows=2");
+    REQUIRE(t.generic_rows.size() == 1);
+    CHECK(t.generic_rows[0] == "mcp.list_device_removals|success");
+    CHECK(t.generic_details[0] == t.domain_details[0]);
+    CHECK(t.gate_calls == std::vector<std::string>{"Inventory:Read"});
+    CHECK(t.perm_calls == 0); // gated by fleet_read_fn alone, never stacked
+
+    // The cursor page: absent watermark key, continuation marker.
+    t.clear_audit();
+    const std::string cursor = r["result"]["structuredContent"]["next_cursor"];
+    const json next = t.call("list_device_removals",
+                             {{"removed_since", kRemovalsSince}, {"limit", 2}, {"cursor", cursor}});
+    REQUIRE_FALSE(next.contains("error"));
+    const json& sc = next["result"]["structuredContent"];
+    CHECK(removal_ids(sc) == std::vector<std::string>{"r3"});
+    CHECK_FALSE(sc.contains("next_removed_since"));
+    CHECK(sc["next_cursor"].is_null());
+    CHECK(schema_violation(removals_output_schema(t), sc) == "");
+    CHECK(t.domain_details[0] == "device removals (MCP): rows=1 page=continuation");
+}
+
+TEST_CASE("mcp list_device_removals: the default page is 20 rows",
+          "[mcp][hardware][removals]") {
+    Twin t;
+    seed_removals(t, 25);
+    const json r = t.call("list_device_removals", {{"removed_since", kRemovalsSince}});
+    REQUIRE_FALSE(r.contains("error"));
+    CHECK(r["result"]["structuredContent"]["removals"].size() == 20);
+    CHECK(r["result"]["structuredContent"]["next_cursor"].is_string());
+    CHECK(t.removals_store.queries.back().limit == 21);
+}
+
+TEST_CASE("mcp list_device_removals: argument errors are -32602 and write only the generic denied row",
+          "[mcp][hardware][removals][security]") {
+    Twin t;
+    seed_removals(t, 2);
+    const std::vector<std::pair<std::string, json>> bad = {
+        {"missing removed_since", json::object()},
+        {"string removed_since", {{"removed_since", "5"}}},
+        {"float removed_since", {{"removed_since", 5.5}}},
+        {"negative removed_since", {{"removed_since", -1}}},
+        {"future removed_since", {{"removed_since", 9'999'999'999'999LL}}},
+        {"limit zero", {{"removed_since", kRemovalsSince}, {"limit", 0}}},
+        {"limit too large", {{"removed_since", kRemovalsSince}, {"limit", 1001}}},
+        {"limit string", {{"removed_since", kRemovalsSince}, {"limit", "5"}}},
+        {"cursor number", {{"removed_since", kRemovalsSince}, {"cursor", 5}}},
+    };
+    for (const auto& [what, args] : bad) {
+        INFO(what);
+        t.clear_audit();
+        t.removals_store.queries.clear();
+        const json r = t.call("list_device_removals", args);
+        REQUIRE(r.contains("error"));
+        CHECK(r["error"]["code"] == mcp::kInvalidParams);
+        CHECK(r["error"]["data"]["retry_after_ms"].is_null()); // terminal
+        CHECK(t.removals_store.queries.empty());
+        CHECK(t.domain_rows.empty()); // no inventory.devices.removals row for a refused argument
+        REQUIRE(t.generic_rows.size() == 1);
+        CHECK(t.generic_rows[0] == "mcp.list_device_removals|denied");
+        CHECK(t.generic_details[0].starts_with("invalid arguments: "));
+    }
+    // A refused cursor (malformed, over-long, or issued for another removed_since) is the ONE
+    // message, one remediation and the one fixed audit detail.
+    const std::string good_cursor = [&] {
+        const json r = t.call("list_device_removals", {{"removed_since", kRemovalsSince}, {"limit", 1}});
+        return r["result"]["structuredContent"]["next_cursor"].get<std::string>();
+    }();
+    for (const json& args :
+         {json{{"removed_since", kRemovalsSince}, {"cursor", "garbage"}},
+          json{{"removed_since", kRemovalsSince}, {"cursor", std::string(2049, 'a')}},
+          json{{"removed_since", kRemovalsSince + 1}, {"cursor", good_cursor}}}) {
+        t.clear_audit();
+        const json r = t.call("list_device_removals", args);
+        REQUIRE(r.contains("error"));
+        CHECK(r["error"]["code"] == mcp::kInvalidParams);
+        CHECK(r["error"]["message"] == "invalid cursor; restart from the first page");
+        CHECK(r["error"]["data"]["remediation"] == "omit cursor to restart from the first page");
+        CHECK(t.domain_rows.empty());
+        REQUIRE(t.generic_details.size() == 1);
+        CHECK(t.generic_details[0] == "invalid arguments: cursor");
+    }
+}
+
+TEST_CASE("mcp list_device_removals: a removed_since older than complete_since is the terminal -32602",
+          "[mcp][hardware][removals][complete_since]") {
+    Twin t;
+    seed_removals(t, 2);
+    t.removals_store.complete_since = kRemovalsSince + 10;
+    t.removals_store.queries.clear();
+    const json r = t.call("list_device_removals", {{"removed_since", kRemovalsSince}});
+    REQUIRE(r.contains("error"));
+    CHECK(r["error"]["code"] == mcp::kInvalidParams);
+    CHECK(r["error"]["message"] == drp::removed_since_too_old_message(kRemovalsSince + 10));
+    CHECK(r["error"]["message"].get<std::string>().find("complete_since=" +
+                                                         std::to_string(kRemovalsSince + 10)) !=
+          std::string::npos);
+    CHECK(r["error"]["data"]["retry_after_ms"].is_null());
+    CHECK(t.removals_store.queries.size() == 1); // the rows were read first and then discarded
+    CHECK(t.domain_rows.empty());
+    REQUIRE(t.generic_rows.size() == 1);
+    CHECK(t.generic_rows[0] == "mcp.list_device_removals|denied");
+    CHECK(r.dump().find("\"r1\"") == std::string::npos);
+}
+
+TEST_CASE("mcp list_device_removals: a first page whose watermark is below complete_since is a retryable error",
+          "[mcp][hardware][removals][complete_since][claim-warming]") {
+    Twin t;
+    seed_removals(t, 2);
+    const std::int64_t claim = t.removals_store.watermark.value() + 119;
+    t.removals_store.complete_since = claim;
+    t.clear_audit();
+    const json r = t.call("list_device_removals", {{"removed_since", claim}});
+    REQUIRE(r.contains("error"));
+    CHECK(r["error"]["code"] == mcp::kInternalError);
+    CHECK(r["error"]["data"]["retry_after_ms"] == 120000);
+    CHECK(r["error"]["data"]["remediation"].get<std::string>().find("retry after the hint") != std::string::npos);
+    CHECK(t.removals_store.queries.size() == 1); // the rows were read first and then discarded
+    CHECK(r.dump().find("\"removals\"") == std::string::npos); // nothing served
+    CHECK(t.domain_rows.empty());
+    // Every MCP call is logged: the generic call row only (no domain row, a failure outcome).
+    REQUIRE(t.generic_rows.size() == 1);
+    CHECK(t.generic_rows[0] == "mcp.list_device_removals|failure");
+    CHECK(t.busy_seen.empty());
+    CHECK_FALSE(r["error"]["data"].contains("audit_persisted")); // the row persisted: the envelope omits the flag
+    // A generic row that cannot be written is said so on the error, and nothing is served.
+    t.generic_audit_ok = false;
+    const json dropped = t.call("list_device_removals", {{"removed_since", claim}});
+    REQUIRE(dropped.contains("error"));
+    CHECK(dropped["error"]["data"]["audit_persisted"] == false);
+    CHECK(dropped.dump().find("\"removals\"") == std::string::npos);
+    t.generic_audit_ok = true;
+    t.removals_store.watermark = claim;
+    CHECK_FALSE(t.call("list_device_removals", {{"removed_since", claim}}).contains("error"));
+}
+
+TEST_CASE("mcp list_device_removals: a scope-confined caller gets a terminal -32602 and nothing is read",
+          "[mcp][hardware][removals][security]") {
+    Twin t;
+    seed_removals(t, 2);
+    for (const authz::VisibleSet& scope : {authz::VisibleSet{std::unordered_set<std::string>{"r1"}},
+                                           authz::VisibleSet{std::unordered_set<std::string>{}}}) {
+        t.scope = scope;
+        t.clear_audit();
+        t.removals_store.queries.clear();
+        const json r = t.call("list_device_removals", {{"removed_since", kRemovalsSince}});
+        REQUIRE(r.contains("error"));
+        CHECK(r["error"]["code"] == mcp::kInvalidParams);
+        CHECK(r["error"]["data"]["retry_after_ms"].is_null());
+        CHECK(r["error"]["data"]["remediation"].get<std::string>().find("fleet-wide Inventory:Read grant") !=
+              std::string::npos);
+        CHECK(r.dump().find("\"r1\"") == std::string::npos); // names no device
+        CHECK(t.removals_store.queries.empty());
+        // Audited as a refusal on BOTH rows, like the hardware CI delta's scope refusal.
+        REQUIRE(t.domain_rows.size() == 1);
+        CHECK(t.domain_rows[0] == "inventory.devices.removals|denied|Inventory|fleet");
+        CHECK(t.domain_details[0] == "device removals (MCP) state=needs global read");
+        REQUIRE(t.generic_rows.size() == 1);
+        CHECK(t.generic_rows[0] == "mcp.list_device_removals|denied");
+        CHECK(t.generic_details[0] == t.domain_details[0]);
+        CHECK_FALSE(r["error"]["data"].contains("audit_persisted"));
+    }
+    // A dropped refusal row is reported in the envelope, and the refusal stands.
+    t.scope = authz::VisibleSet{std::unordered_set<std::string>{"r1"}};
+    t.domain_audit_ok = false;
+    const json lost = t.call("list_device_removals", {{"removed_since", kRemovalsSince}});
+    CHECK(lost["error"]["code"] == mcp::kInvalidParams);
+    CHECK(lost["error"]["data"]["audit_persisted"] == false);
+}
+
+TEST_CASE("mcp list_device_removals: a fleet-read refusal is the gate's own body, and the handler audits nothing",
+          "[mcp][hardware][removals][security]") {
+    Twin t;
+    seed_removals(t, 1);
+    t.allow_fleet_read = false;
+    json params = {{"name", "list_device_removals"}, {"arguments", {{"removed_since", kRemovalsSince}}}};
+    auto res = t.post(json{{"jsonrpc", "2.0"}, {"method", "tools/call"}, {"id", 3}, {"params", params}}.dump());
+    REQUIRE(res);
+    CHECK(res->status == 403);
+    CHECK(res->body == R"({"error":"forbidden"})");
+    CHECK(t.domain_rows.empty());
+    CHECK(t.generic_rows.empty());
+    CHECK(t.removals_store.reads == 0);
+}
+
+TEST_CASE("mcp list_device_removals: a failed store read is a retryable error with failure rows, never an empty page",
+          "[mcp][hardware][removals][degraded]") {
+    Twin t;
+    seed_removals(t, 2);
+    t.removals_store.degraded = true;
+    const json r = t.call("list_device_removals", {{"removed_since", kRemovalsSince}});
+    REQUIRE(r.contains("error"));
+    CHECK_FALSE(r.contains("result"));
+    CHECK(r["error"]["code"] == mcp::kInternalError);
+    CHECK(r["error"]["data"]["retry_after_ms"] == 5000);
+    CHECK_FALSE(r["error"]["data"].contains("audit_persisted")); // both rows persisted: no flag
+    REQUIRE(t.domain_rows.size() == 1);
+    CHECK(t.domain_rows[0] == "inventory.devices.removals|failure|Inventory|fleet");
+    CHECK(t.domain_details[0] == "device removals (MCP) state=store unreadable");
+    REQUIRE(t.generic_rows.size() == 1);
+    CHECK(t.generic_rows[0] == "mcp.list_device_removals|failure");
+    // A dropped failure row surfaces as audit_persisted:false (best effort: nothing is served).
+    t.generic_audit_ok = false;
+    const json lost = t.call("list_device_removals", {{"removed_since", kRemovalsSince}});
+    CHECK(lost["error"]["data"]["audit_persisted"] == false);
+    CHECK(lost["error"]["data"]["retry_after_ms"] == 5000);
+
+    // complete_since and the watermark failing are the same retryable answer.
+    Twin u;
+    seed_removals(u, 2);
+    u.removals_store.complete_since = std::nullopt;
+    CHECK(u.call("list_device_removals", {{"removed_since", kRemovalsSince}})["error"]["data"]["retry_after_ms"] == 5000);
+    u.removals_store.complete_since = kRemovalsSince - 1000;
+    u.removals_store.watermark = std::nullopt;
+    const json nowm = u.call("list_device_removals", {{"removed_since", kRemovalsSince}});
+    CHECK(nowm["error"]["data"]["retry_after_ms"] == 5000);
+    CHECK(nowm.dump().find("\"r1\"") == std::string::npos);
+}
+
+TEST_CASE("mcp list_device_removals: unwired providers answer unavailable and serve nothing",
+          "[mcp][hardware][removals][degraded]") {
+    Twin::Opts o;
+    o.wire_removals = false;
+    Twin t(o);
+    const json r = t.call("list_device_removals", {{"removed_since", kRemovalsSince}});
+    REQUIRE(r.contains("error"));
+    CHECK(r["error"]["code"] == mcp::kInternalError);
+    CHECK_FALSE(r.contains("result"));
+}
+
+TEST_CASE("mcp list_device_removals: a dropped access row withholds the page, either row",
+          "[mcp][hardware][removals][security]") {
+    for (const bool domain_down : {true, false}) {
+        INFO(std::string(domain_down ? "domain row dropped" : "generic row dropped"));
+        Twin t;
+        seed_removals(t, 2);
+        (domain_down ? t.domain_audit_ok : t.generic_audit_ok) = false;
+        const json r = t.call("list_device_removals", {{"removed_since", kRemovalsSince}});
+        REQUIRE(r.contains("error"));
+        CHECK_FALSE(r.contains("result"));
+        CHECK(r["error"]["code"] == mcp::kInternalError);
+        CHECK(r["error"]["message"] == "audit subsystem unavailable, request not served");
+        CHECK(r["error"]["data"]["retry_after_ms"] == 5000);
+        CHECK(r.dump().find("\"r1\"") == std::string::npos);
+        // Both rows were attempted: a drop of one never hides the other.
+        CHECK(t.domain_rows.size() == 1);
+        CHECK(t.generic_rows.size() == 1);
+    }
+}
+
+TEST_CASE("mcp list_device_removals: a saturated cap is a retryable error with no audit row",
+          "[mcp][hardware][removals][bulk_read_slots]") {
+    Twin t(capped(1));
+    seed_removals(t, 2);
+    auto held = t.ci_slots->try_acquire();
+    REQUIRE(held.has_value());
+    const json r = t.call("list_device_removals", {{"removed_since", kRemovalsSince}});
+    REQUIRE(r.contains("error"));
+    CHECK(r["error"]["code"] == mcp::kInternalError);
+    CHECK(r["error"]["data"]["retry_after_ms"] == 2000);
+    CHECK(r["error"]["message"] == kRemovalsBusyMessage);
+    CHECK(r.dump().find("audit_persisted") == std::string::npos);
+    CHECK(t.removals_store.queries.empty());
+    CHECK(t.domain_rows.empty());
+    CHECK(t.generic_rows.empty());
+    REQUIRE(t.busy_seen.size() == 1);
+    CHECK(t.busy_seen[0] == hardware_ci_page::Surface::kMcp);
+    held.reset();
+    CHECK_FALSE(t.call("list_device_removals", {{"removed_since", kRemovalsSince}}).contains("error"));
+    CHECK(t.ci_slots->in_use() == 0);
+}
+
+TEST_CASE("removals REST: the slot is held through the audit write and freed after it",
+          "[hardware][route][rest][removals][bulk_read_slots]") {
+    Twin t(capped(1));
+    seed_removals(t, 1);
+    int in_use_during_audit = -1;
+    t.on_domain_audit = [&] { in_use_during_audit = t.ci_slots->in_use(); };
+    const auto res = t.sink.Get(std::string(kRemovalsPath) + since_query());
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    CHECK(in_use_during_audit == 1); // the read finished, the audit write still counts against the cap
+    CHECK(t.ci_slots->in_use() == 0);
+}
+
+TEST_CASE("removals: a page whose audit row is not persisted frees its slot, on REST and on MCP",
+          "[hardware][route][removals][bulk_read_slots][security]") {
+    SECTION("REST") {
+        Twin t(capped(1));
+        seed_removals(t, 2);
+        t.domain_audit_ok = false;
+        int in_use_during_audit = -1;
+        t.on_domain_audit = [&] { in_use_during_audit = t.ci_slots->in_use(); };
+        const auto res = t.sink.Get(std::string(kRemovalsPath) + since_query());
+        REQUIRE(res);
+        CHECK(res->status == 503);
+        CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
+        CHECK(in_use_during_audit == 1);
+        CHECK(t.ci_slots->in_use() == 0); // withheld, and the cap is whole again
+        // The next request is served (no slot leaked by the withheld one).
+        t.domain_audit_ok = true;
+        CHECK(t.sink.Get(std::string(kRemovalsPath) + since_query())->status == 200);
+        CHECK(t.ci_slots->in_use() == 0);
+    }
+    SECTION("MCP") {
+        Twin t(capped(1));
+        seed_removals(t, 2);
+        t.domain_audit_ok = false;
+        const json r = t.call("list_device_removals", {{"removed_since", kRemovalsSince}});
+        REQUIRE(r.contains("error"));
+        CHECK(r["error"]["message"] == "audit subsystem unavailable, request not served");
+        CHECK(t.ci_slots->in_use() == 0);
+        t.domain_audit_ok = true;
+        CHECK_FALSE(t.call("list_device_removals", {{"removed_since", kRemovalsSince}}).contains("error"));
+        CHECK(t.ci_slots->in_use() == 0);
+    }
+}
+
+TEST_CASE("mcp list_device_removals: the slot is held through both audit rows",
+          "[mcp][hardware][removals][bulk_read_slots]") {
+    Twin t(capped(1));
+    seed_removals(t, 1);
+    bool held_in_domain_row = false;
+    bool held_in_generic_row = false;
+    t.on_domain_audit = [&] { held_in_domain_row = t.ci_slots->in_use() == 1; };
+    t.on_generic_audit = [&] { held_in_generic_row = t.ci_slots->in_use() == 1; };
+    REQUIRE_FALSE(t.call("list_device_removals", {{"removed_since", kRemovalsSince}}).contains("error"));
+    CHECK(held_in_domain_row);
+    CHECK(held_in_generic_row);
+    CHECK(t.ci_slots->in_use() == 0);
+}
+
+// ───────────────────────── the database epoch ────────────────────────────────
+
+namespace {
+constexpr const char* kEpochA = "e1:0123456789abcdef"; // FakeRemovalsStore's default epoch
+constexpr const char* kEpochB = "e1:fedcba9876543210";
+} // namespace
+
+TEST_CASE("removals REST: every page names the epoch and a matching epoch parameter is served",
+          "[hardware][route][rest][removals][epoch]") {
+    Twin t;
+    seed_removals(t, 3);
+    auto res = t.sink.Get(std::string(kRemovalsPath) + since_query(kRemovalsSince, "&limit=2"));
+    REQUIRE(res);
+    REQUIRE(res->status == 200);
+    const json first = json::parse(res->body)["data"];
+    CHECK(first["epoch"] == kEpochA);
+    // The cursor page names it too, and the parameter is accepted on it.
+    const std::string cursor = first["next_cursor"];
+    t.clear_audit();
+    res = t.sink.Get(std::string(kRemovalsPath) +
+                     since_query(kRemovalsSince, "&limit=2&epoch=" + std::string(kEpochA) + "&cursor=" + cursor));
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    CHECK(json::parse(res->body)["data"]["epoch"] == kEpochA);
+    // The first page with the parameter.
+    res = t.sink.Get(std::string(kRemovalsPath) + since_query(kRemovalsSince, "&epoch=" + std::string(kEpochA)));
+    CHECK(res->status == 200);
+}
+
+TEST_CASE("removals REST: a wrong epoch parameter is the terminal 400, reads no rows and writes no audit row",
+          "[hardware][route][rest][removals][epoch]") {
+    Twin t;
+    seed_removals(t, 3);
+    t.clear_audit();
+    t.removals_store.queries.clear();
+    const auto res = t.sink.Get(std::string(kRemovalsPath) +
+                                since_query(kRemovalsSince, "&epoch=" + std::string(kEpochB)));
+    REQUIRE(res);
+    CHECK(res->status == 400);
+    const json err = json::parse(res->body)["error"];
+    CHECK(err["message"] == std::string(drp::kEpochMismatchMessage));
+    CHECK(err["remediation"] == std::string(drp::kEpochMismatchRemediation));
+    CHECK(err["retry_after_ms"].is_null()); // terminal
+    CHECK(t.removals_store.queries.empty()); // nothing read
+    CHECK(t.removals_store.watermark_calls == 0);
+    CHECK(t.domain_rows.empty());
+    CHECK(res->get_header_value("Sec-Audit-Failed").empty());
+    CHECK(res->get_header_value("Cache-Control") == "no-store");
+    CHECK(res->body.find("r1") == std::string::npos);
+}
+
+TEST_CASE("removals REST: a cursor from another epoch is the epoch 400 even with no epoch parameter",
+          "[hardware][route][rest][removals][epoch]") {
+    Twin t;
+    seed_removals(t, 3);
+    auto res = t.sink.Get(std::string(kRemovalsPath) + since_query(kRemovalsSince, "&limit=1"));
+    REQUIRE(res);
+    const std::string cursor = json::parse(res->body)["data"]["next_cursor"];
+    t.removals_store.epoch = kEpochB; // the database was restored between two pages
+    t.clear_audit();
+    t.removals_store.queries.clear();
+    res = t.sink.Get(std::string(kRemovalsPath) + since_query(kRemovalsSince, "&limit=1&cursor=" + cursor));
+    REQUIRE(res);
+    CHECK(res->status == 400);
+    CHECK(json::parse(res->body)["error"]["message"] == std::string(drp::kEpochMismatchMessage)); // not "invalid cursor"
+    CHECK(t.removals_store.queries.empty());
+    CHECK(t.domain_rows.empty());
+    // A consumer that sends no epoch and no cursor is served (documented as unprotected).
+    CHECK(t.sink.Get(std::string(kRemovalsPath) + since_query())->status == 200);
+}
+
+TEST_CASE("removals REST: a malformed epoch parameter is a 400 with its own message, never read as absent",
+          "[hardware][route][rest][removals][epoch]") {
+    Twin t;
+    seed_removals(t, 2);
+    for (const std::string q : {"&epoch=", "&epoch=garbage", "&epoch=E1:0123456789ABCDEF",
+                                "&epoch=e1:0123456789abcdef0"}) {
+        INFO(q);
+        t.clear_audit();
+        t.removals_store.queries.clear();
+        const auto res = t.sink.Get(std::string(kRemovalsPath) + since_query(kRemovalsSince, q));
+        REQUIRE(res);
+        CHECK(res->status == 400);
+        CHECK(json::parse(res->body)["error"]["message"] == std::string(drp::kEpochInvalidMessage));
+        CHECK(t.removals_store.queries.empty());
+        CHECK(t.domain_rows.empty());
+    }
+}
+
+TEST_CASE("removals REST: a failed or unwired epoch provider is a 503, never a page without an epoch",
+          "[hardware][route][rest][removals][epoch][degraded]") {
+    SECTION("the read fails") {
+        Twin t;
+        seed_removals(t, 2);
+        t.removals_store.epoch = std::nullopt;
+        t.clear_audit();
+        t.removals_store.queries.clear();
+        const auto res = t.sink.Get(std::string(kRemovalsPath) + since_query());
+        REQUIRE(res);
+        CHECK(res->status == 503);
+        CHECK(json::parse(res->body)["error"]["retry_after_ms"] == 5000);
+        CHECK(t.removals_store.queries.empty()); // no rows were read
+        REQUIRE(t.domain_rows.size() == 1);
+        CHECK(t.domain_rows[0] == "inventory.devices.removals|failure|Inventory|fleet");
+        CHECK(res->body.find("r1") == std::string::npos);
+    }
+    SECTION("the provider is unwired") {
+        Twin::Opts o;
+        o.wire_removals_epoch = false;
+        Twin t(o);
+        seed_removals(t, 1);
+        const auto res = t.sink.Get(std::string(kRemovalsPath) + since_query());
+        REQUIRE(res);
+        CHECK(res->status == 503);
+        CHECK(t.removals_store.queries.empty());
+    }
+}
+
+TEST_CASE("mcp list_device_removals: epoch on every page, parity with REST, -32602 on a mismatch",
+          "[mcp][hardware][removals][epoch]") {
+    Twin t;
+    seed_removals(t, 3);
+    // The success body is REST's, byte for byte, epoch included.
+    const json rest = [&] {
+        auto res = t.sink.Get(std::string(kRemovalsPath) +
+                              since_query(kRemovalsSince, "&limit=2&epoch=" + std::string(kEpochA)));
+        REQUIRE(res);
+        REQUIRE(res->status == 200);
+        return json::parse(res->body)["data"];
+    }();
+    t.clear_audit();
+    const json r = t.call("list_device_removals",
+                          {{"removed_since", kRemovalsSince}, {"limit", 2}, {"epoch", kEpochA}});
+    REQUIRE_FALSE(r.contains("error"));
+    CHECK(r["result"]["structuredContent"] == rest);
+    CHECK(r["result"]["structuredContent"]["epoch"] == kEpochA);
+    CHECK(schema_violation(removals_output_schema(t), r["result"]["structuredContent"]) == "");
+    // The cursor page carries it as well.
+    const std::string cursor = r["result"]["structuredContent"]["next_cursor"];
+    const json next = t.call("list_device_removals", {{"removed_since", kRemovalsSince}, {"limit", 2},
+                                                      {"cursor", cursor}, {"epoch", kEpochA}});
+    REQUIRE_FALSE(next.contains("error"));
+    CHECK(next["result"]["structuredContent"]["epoch"] == kEpochA);
+
+    // A mismatch (parameter): -32602, the exact shared text, terminal, nothing read, only the generic row.
+    t.clear_audit();
+    t.removals_store.queries.clear();
+    const json bad = t.call("list_device_removals",
+                            {{"removed_since", kRemovalsSince}, {"epoch", kEpochB}});
+    REQUIRE(bad.contains("error"));
+    CHECK(bad["error"]["code"] == mcp::kInvalidParams);
+    CHECK(bad["error"]["message"] == std::string(drp::kEpochMismatchMessage));
+    CHECK(bad["error"]["data"]["remediation"] == std::string(drp::kEpochMismatchRemediation));
+    CHECK(bad["error"]["data"]["retry_after_ms"].is_null());
+    CHECK(t.removals_store.queries.empty());
+    CHECK(t.domain_rows.empty());
+    REQUIRE(t.generic_rows.size() == 1);
+    CHECK(t.generic_rows[0] == "mcp.list_device_removals|denied");
+    CHECK(t.generic_details[0] == "invalid arguments: epoch mismatch");
+    CHECK(bad.dump().find("\"r1\"") == std::string::npos);
+
+    // A cursor from another epoch is the same -32602 with no epoch argument.
+    t.removals_store.epoch = kEpochB;
+    t.clear_audit();
+    const json stale = t.call("list_device_removals",
+                              {{"removed_since", kRemovalsSince}, {"limit", 2}, {"cursor", cursor}});
+    REQUIRE(stale.contains("error"));
+    CHECK(stale["error"]["message"] == std::string(drp::kEpochMismatchMessage));
+    CHECK(t.domain_rows.empty());
+}
+
+TEST_CASE("mcp list_device_removals: a malformed epoch argument is -32602 and the schema pattern matches the parser",
+          "[mcp][hardware][removals][epoch]") {
+    Twin t;
+    seed_removals(t, 2);
+    for (const json& bad : {json(""), json("garbage"), json("e1:0123456789ABCDEF"), json(5), json(nullptr),
+                            json("e1:0123456789abcdef0")}) {
+        INFO(bad.dump());
+        t.clear_audit();
+        t.removals_store.queries.clear();
+        const json r = t.call("list_device_removals", {{"removed_since", kRemovalsSince}, {"epoch", bad}});
+        REQUIRE(r.contains("error"));
+        CHECK(r["error"]["code"] == mcp::kInvalidParams);
+        CHECK(r["error"]["message"] == std::string(drp::kEpochInvalidMessage));
+        CHECK(t.removals_store.queries.empty());
+        CHECK(t.domain_rows.empty());
+        REQUIRE(t.generic_rows.size() == 1);
+        CHECK(t.generic_rows[0] == "mcp.list_device_removals|denied");
+    }
+    // The tool's input pattern is the parser's: a token the parser accepts matches the pattern.
+    auto res = t.post(R"({"jsonrpc":"2.0","method":"tools/list","id":1})");
+    REQUIRE(res);
+    const std::string pattern =
+        tool_entry(json::parse(res->body), "list_device_removals")["inputSchema"]["properties"]["epoch"]["pattern"];
+    CHECK(pattern == "^e1:[0-9a-f]{16}$");
+    // Differential: the schema's own pattern string, compiled, agrees with the parser's `is_epoch_token`
+    // on every token of a table, so the two cannot drift apart. (std::regex_match anchors the whole
+    // string; the pattern's own anchors are redundant under it and harmless.)
+    const std::regex schema_re(pattern);
+    for (const std::string tok : {"e1:0123456789abcdef", "e1:0000000000000000", "e1:ffffffffffffffff",
+                                  "", "e1:", "e1:0123456789abcde", "e1:0123456789abcdef0", "e1:0123456789ABCDEF",
+                                  "e2:0123456789abcdef", "E1:0123456789abcdef", "0123456789abcdef",
+                                  "e1:0123456789abcdeg", " e1:0123456789abcdef", "e1:0123456789abcdef ",
+                                  "e1:0123456789abcdef\n", "e1:0123456789abcdé"}) {
+        INFO("token: '" << tok << "'");
+        CHECK(std::regex_match(tok, schema_re) == drp::is_epoch_token(tok));
+    }
+}
+
+TEST_CASE("mcp list_device_removals: a failed or unwired epoch provider is a retryable error, nothing is read",
+          "[mcp][hardware][removals][epoch][degraded]") {
+    SECTION("the read fails") {
+        Twin t;
+        seed_removals(t, 2);
+        t.removals_store.epoch = std::nullopt;
+        t.removals_store.queries.clear();
+        const json r = t.call("list_device_removals", {{"removed_since", kRemovalsSince}});
+        REQUIRE(r.contains("error"));
+        CHECK_FALSE(r.contains("result"));
+        CHECK(r["error"]["code"] == mcp::kInternalError);
+        CHECK(r["error"]["data"]["retry_after_ms"] == 5000);
+        CHECK(t.removals_store.queries.empty());
+        CHECK(r.dump().find("\"r1\"") == std::string::npos);
+    }
+    SECTION("the provider is unwired") {
+        Twin::Opts o;
+        o.wire_removals_epoch = false;
+        Twin t(o);
+        seed_removals(t, 1);
+        const json r = t.call("list_device_removals", {{"removed_since", kRemovalsSince}});
+        REQUIRE(r.contains("error"));
+        CHECK_FALSE(r.contains("result"));
+        CHECK(t.removals_store.queries.empty());
+    }
 }

@@ -294,6 +294,7 @@
 #include "preflight_run_store.hpp"
 #include "vuln_finding_store.hpp"
 #include "access_review_store.hpp" // Periodic Access Reviews (SOC 2 CC6.2) — campaign persistence
+#include "access_review_grant_owner.hpp" // #6969: fleet + management-group grant spine, one statement
 #include "clock_drift_monitor.hpp" // HA WS-1/1a — backward wall-clock drift detector (ADR-2002 §4)
 #include "session_store.hpp"       // HA WS-1/1a — durable operator sessions (ADR-2002 §4)
 #include "preflight_runner.hpp"
@@ -1073,6 +1074,14 @@ public:
         for (auto decision : {"attested", "flagged_revoke"}) {
             metrics_.counter("yuzu_access_review_attestations_total", {{"decision", decision}});
         }
+        // Failed reads of the grant population (the AccessReviewGrantOwner read behind the export,
+        // the campaign open and both grants tables), and requests refused past the in-flight
+        // budget. Pre-seeded at zero by the owner's constructor.
+        metrics_.describe("yuzu_access_review_grant_read_degrade_total",
+                          "Failed or refused reads of the access-review grant population "
+                          "(fleet-wide and management-group role grants), by reason "
+                          "(pool_acquire_timeout|query_error|concurrency_budget)",
+                          "counter");
         // Attestations refused by the reviewer-differs-from-the-subject rule, on BOTH surfaces
         // (counted inside the shared gate in access_review_attest_gate.hpp, so the MCP twin is
         // counted here, unlike the four counters above). `surface` and `reason` are closed sets,
@@ -2070,7 +2079,8 @@ public:
         // Seeded so the first refusal reads as an increase from 0.
         metrics_.describe("yuzu_hardware_ci_read_busy_total",
                           "Bulk device-CI reads (GET /api/v1/hardware-ci and MCP "
-                          "list_hardware_ci_records) refused with a retryable 503 because every "
+                          "list_hardware_ci_records) and device removals reads (GET "
+                          "/api/v1/inventory/removals and MCP list_device_removals) refused with a retryable 503 because every "
                           "read slot on this replica was taken, by surface (rest/mcp)",
                           "counter");
         for (const char* surface : {"rest", "mcp"})
@@ -8263,6 +8273,15 @@ public:
                     {"management_groups", "management_group_members", "management_group_roles"});
             }
         }
+        // #6969: the access-review grant owner reads rbac_store.principal_roles and
+        // management_group_store.management_group_roles in ONE statement, so both stores must be
+        // open on this one pool. Borrows the pool like every store; counts its faults on
+        // metrics_. A null owner fails the export, the campaign open and the pages closed.
+        if (pg_pool_ && rbac_store_ && mgmt_group_store_ && mgmt_group_store_->is_open() &&
+            !startup_failed_) {
+            access_review_grant_owner_ =
+                std::make_unique<AccessReviewGrantOwner>(*pg_pool_, &metrics_);
+        }
         if (mgmt_group_store_ && mgmt_group_store_->is_open() && !startup_failed_) {
             // #1453 — make device visibility honor the RBAC-disabled posture.
             // When RBAC is globally off there are no per-user
@@ -12904,9 +12923,11 @@ public:
             gateway_service_->set_gateway_route_store(nullptr);
         gateway_route_store_.reset();
         // AccessReviewStore borrows pg_pool_ — drop before the pool. No background
-        // thread borrows it (only rest_api_v1_/mcp_server_ hold a raw pointer, and
-        // every HTTP/MCP handler thread is already quiesced by the drain above);
+        // thread borrows it (the REST, MCP and Settings route modules and the Access
+        // page's grants_fn hold a raw pointer to the grant owner, and every HTTP/MCP
+        // handler thread is already quiesced by the drain above);
         // keep the ADR-0012 teardown discipline so a future consumer can't UAF.
+        access_review_grant_owner_.reset(); // #6969: borrows pg_pool_, drop before the pool
         access_review_store_.reset();
         // ApiTokenStore borrows pg_pool_ — drop before the pool. No background
         // thread borrows it (only auth_routes_/settings_routes_/rest_api_v1_
@@ -19083,15 +19104,21 @@ private:
                 },
                 .grants_fn = [this]()
                     -> std::expected<yuzu::server::access_reviews::GrantsView, std::string> {
-                    // The same read as GET /api/v1/access-reviews/export (the grant TABLE,
-                    // never a roster walk, so orphan grants are kept).
+                    // The same read as GET /api/v1/access-reviews/export (the grant TABLES,
+                    // fleet and management-group scope in one statement, never a roster walk,
+                    // so orphan grants are kept).
                     auto rows = build_access_review(auth_mgr_.auth_db_ptr(), rbac_store_.get(),
                                                     engine_principal_store_.get(),
-                                                    api_token_store_.get(), directory_sync_.get());
+                                                    api_token_store_.get(), directory_sync_.get(),
+                                                    access_review_grant_owner_.get());
                     if (!rows)
                         return std::unexpected(rows.error());
+                    // Copy the slot BEFORE the rows move: the view outlives `rows`, and the move
+                    // below slices only the vector part, never the lease.
+                    auto lease = rows->lease();
                     return yuzu::server::access_reviews::GrantsView{
-                        std::move(*rows), access_review_rbac_enforcement(rbac_store_.get())};
+                        std::move(*rows), access_review_rbac_enforcement(rbac_store_.get()),
+                        std::move(lease)};
                 },
             });
 
@@ -19781,6 +19808,8 @@ private:
         if (engine_principal_store_) {
             settings_routes_->set_engine_principal_store(engine_principal_store_.get());
         }
+        // #6969: the Access Reviews grants fragment reads through the owner; null = "unavailable".
+        settings_routes_->set_access_review_grant_owner(access_review_grant_owner_.get());
         // Access-review (CC6.2) Settings fragment deps — nullable, same
         // deferred-wiring posture as set_engine_principal_store above: an
         // unwired store leaves the fragment rendering an "unavailable" notice
@@ -20286,6 +20315,40 @@ private:
                                       e.what());
                     } catch (...) {
                         spdlog::error("software change ledger prune threw unknown exception — "
+                                      "continuing");
+                    }
+                }
+                // Device removal feed retention (90 days), beside the SAM-14 prune above and on the same
+                // hourly cadence. Its own tick constant, so each prune's lexical gate sees exactly one
+                // use of its tick condition. Same drain: a pass that hit the cap re-arms immediately
+                // (bounded to 12 passes), any other result stops the drain until the next hour.
+                // ReplicaSafe, no leader_gate call: the guard's advisory lock lets one replica win a
+                // tick.
+                constexpr int kDeviceRemovalPruneEveryNTicks = 60; // ~1h at 60s/tick
+                if (device_inventory_store_ && device_inventory_store_->is_open() &&
+                    !stop_requested_.load(std::memory_order_acquire) &&
+                    tick % kDeviceRemovalPruneEveryNTicks == 1) {
+                    try {
+                        YUZU_ASSERT_BACKGROUND_JOB(
+                            "device_inventory_store.run_retention_prune_removals");
+                        for (int drain = 0;
+                             drain < 12 && !stop_requested_.load(std::memory_order_acquire);
+                             ++drain) {
+                            const int pruned =
+                                device_inventory_store_->run_retention_prune_removals();
+                            if (pruned < 0)
+                                spdlog::warn("device removal feed prune did not run (store not "
+                                             "open, or the pass failed with nothing deleted "
+                                             "or raised, or no connection/transaction); "
+                                             "retrying next hour");
+                            if (pruned != DeviceInventoryStore::kRemovalsPruneCapPerPass)
+                                break;
+                        }
+                    } catch (const std::exception& e) {
+                        spdlog::error("device removal feed prune threw ({}); thread continuing",
+                                      e.what());
+                    } catch (...) {
+                        spdlog::error("device removal feed prune threw unknown exception; "
                                       "continuing");
                     }
                 }
@@ -22383,6 +22446,32 @@ private:
                 return std::nullopt;
             return device_inventory_store_->device_ci_watermark();
         };
+        // The device removals feed behind GET /api/v1/inventory/removals and the MCP list_device_removals
+        // twin: ONE closure per provider for both. An unwired store reads as a degrade (nullopt),
+        // never an empty page or a guessed value. No collation gate: the read never orders by agent_id.
+        auto dev_removals_reader =
+            [this](const DeviceRemovalQuery& q) -> std::optional<std::vector<DeviceRemovalRow>> {
+            if (!device_inventory_store_)
+                return std::nullopt;
+            return device_inventory_store_->list_device_removals(q);
+        };
+        auto dev_removals_complete_since_fn = [this]() -> std::optional<std::int64_t> {
+            if (!device_inventory_store_)
+                return std::nullopt;
+            return device_inventory_store_->removals_complete_since();
+        };
+        auto dev_removals_watermark_fn = [this]() -> std::optional<std::int64_t> {
+            if (!device_inventory_store_)
+                return std::nullopt;
+            return device_inventory_store_->removals_watermark();
+        };
+        // The database epoch (restore / failover detector): read on every removals request, by REST and
+        // MCP through this ONE closure. An unwired store reads as a degrade, never a guessed token.
+        auto dev_removals_epoch_fn = [this]() -> std::optional<std::string> {
+            if (!device_inventory_store_)
+                return std::nullopt;
+            return device_inventory_store_->database_epoch();
+        };
         // Counts a bulk read refused as busy. The label is chosen here from the closed Surface
         // enum, never from request text.
         auto hw_ci_read_busy_fn = [this](hardware_ci_page::Surface surface) {
@@ -22666,6 +22755,10 @@ private:
                              .ci_read_slots = hardware_ci_read_slots_.get(),
                              .ci_read_busy_fn = hw_ci_read_busy_fn,
                              .ci_watermark_fn = hw_ci_watermark_fn,
+                             .removals_reader = dev_removals_reader,
+                             .removals_complete_since_fn = dev_removals_complete_since_fn,
+                             .removals_watermark_fn = dev_removals_watermark_fn,
+                             .removals_epoch_fn = dev_removals_epoch_fn,
                              // Actions lens (generic action runner): the connected
                              // agent's advertised plugins/actions, copied into the
                              // gRPC-free HwPluginActions shape.
@@ -24780,6 +24873,9 @@ private:
             rest_api_v1_->set_engine_principal_store(engine_principal_store_.get());
             rest_api_v1_->set_user_exists_fn(engine_owner_exists_fn);
         }
+        // #6969: the access-review export and open read through the owner (captured at
+        // registration, so before register_routes); null = both answer 503.
+        rest_api_v1_->set_access_review_grant_owner(access_review_grant_owner_.get());
         // #4981 PR-2 — see scope_evaluate_fn's own comment above. MUST run
         // BEFORE register_routes(), same timing contract as the two setters
         // immediately above.
@@ -25683,6 +25779,10 @@ private:
             tool_deps.ci_read_slots = hardware_ci_read_slots_.get();
             tool_deps.ci_read_busy_fn = hw_ci_read_busy_fn;
             tool_deps.ci_watermark_fn = hw_ci_watermark_fn;
+            tool_deps.removals_reader = dev_removals_reader;
+            tool_deps.removals_complete_since_fn = dev_removals_complete_since_fn;
+            tool_deps.removals_watermark_fn = dev_removals_watermark_fn;
+            tool_deps.removals_epoch_fn = dev_removals_epoch_fn;
             tool_deps.dex_score_fn = hw_dex_score_fn;
             tool_deps.quarantine_list_fn = hw_quarantine_list_fn;
             // #7624: records an operator ended by force whose device still owes a release, for
@@ -25997,6 +26097,9 @@ private:
                     }
                     return out;
                 });
+            // #6969: export_access_review / open_access_review read through the owner; null = both
+            // tools answer kInternalError with a retry hint.
+            mcp_server_->set_access_review_grant_owner(access_review_grant_owner_.get());
             if (engine_principal_store_) {
                 mcp_server_->set_engine_principal_store(engine_principal_store_.get());
                 mcp_server_->set_engine_credential_store(api_token_store_.get());
@@ -26842,6 +26945,9 @@ private:
     // during shutdown. Do not reorder these two.
     std::unique_ptr<RbacStore> rbac_store_;
     std::unique_ptr<ManagementGroupStore> mgmt_group_store_;
+    // #6969: reads the RBAC and management-group grant tables in one statement; declared AFTER
+    // both stores (it borrows only `pg_pool_`, but is meaningful only while both are open).
+    std::unique_ptr<AccessReviewGrantOwner> access_review_grant_owner_;
     // F5 (Hermes pass-2 MEDIUM M3): engine_principal_store_ MUST be declared
     // BEFORE api_token_store_ — order is load-bearing, same pattern as the
     // rbac_store_/mgmt_group_store_ note above. api_token_store_'s

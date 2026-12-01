@@ -1304,16 +1304,20 @@ flip, with a red-first test each:
     the remaining cases below (the known cases; the same eight are listed in the user
     manual and design s24): (1) a crash came before the capture landed (the crash
     window, which includes captures an `apply_rules` pass left for the worker); (2) a
-    stop lost waiting captures, in one of five ways: its single allowed write failed (a
+    shutdown lost waiting captures (it usually makes two or three stop calls, and the limits here
+    are per call: what one call fails to write, leaves over its wall, is cut short on or cannot
+    stage is lost only if no later call saves it, while a flush skipped as late stays skipped),
+    in one of five ways: its single allowed write failed (a
     failing local KV store; error-logged and added to
     `yuzu.guardian_baseline_persist_failures`, a count that dies with the exiting process,
-    and not tried again), or its one second of wall between writes ran out before every capture was
+    and can be tried again only by the later stop calls of the same shutdown), or its one second of wall
+    between writes ran out before every capture was
     written (a slow store, or more than roughly 2,000 to 3,000 waiting captures on a
     healthy one; logged, not counted), or the flush was skipped because it could not
-    start within 18 s of the start of that stop after that stop had shown a slow store: an
+    start within 18 s of the start of the first stop call, on a shutdown with slow-store evidence at that point: an
     earlier shutdown step that ran slow, taking at least 750 ms (the 1 s stop busy budget
-    minus a 250 ms measurement slack), or a persist pass whose failed write took that
-    long and ended during that stop (a step that failed quickly is not such a sign, and a
+    minus a 250 ms measurement slack), or the latest persist pass that recorded a result (it attempted a write, or found nothing staged), if its failed write took that
+    long and ended during that shutdown (a step that failed quickly is not such a sign, and a
     slow failure with an earlier start does not skip; logged, not counted), or an allocation
     or lock failure cut the flush, or the staging of captures the agent could not note,
     short (logged; any count dies with the process), or the 20 s shutdown watchdog ended
@@ -1323,10 +1327,10 @@ flip, with a red-first test each:
     merely failing during normal operation is NOT lost to a re-arm, because the new arm
     inherits the waiting capture from memory; (3) an allocation failure while staging a
     capture: the baseline stays live (a later change is still drift against it) and
-    staging is retried at every later evaluation, at a re-push, at a withdrawal and once
-    more at shutdown before the final flush, so this is a window only until a retry
-    succeeds; a crash or hard kill in it loses the capture (case 1), a shutdown whose own
-    retry also fails loses it (logged), and a re-push in it (a delta push, which retries
+    staging is retried at every later evaluation, at a re-push, at a withdrawal and again
+    at each stop call of a shutdown before that call's flush, so this is a window only until a retry
+    succeeds; a crash or hard kill in it loses the capture (case 1), a shutdown in which no
+    stop call stages and saves it loses it (logged), and a re-push in it (a delta push, which retries
     twice, or a full_sync, which used to withdraw every rule first and retry once; since #4415
     it withdraws only the rules the push omits, and a rule it keeps and rebuilds goes through
     the same attach path as a delta push) recaptures
@@ -3691,16 +3695,18 @@ since they're hardening ON TOP OF an already-correct #2818 fix, not a defect in 
   `kBaselineStopLatestStart` is now 18 s (grace less the Stop pass's 1 s wall and one 1 s
   busy budget; it has no slack, and the retry-sleep overshoot lands on top), and
   `kBaselineStopTroubleThreshold` is 750 ms (the stop budget less a 250 ms measurement slack).
-  The Stop pass is skipped only when it would start at or after 18 s AND this stop has shown
-  a slow store: an earlier stage (the two journal flushes, the loss-ledger write; not the
-  worker join, which is a thread join) that took at least the threshold, or a persist
-  pass whose failed write took at least the threshold and ended at or after the stop mark.
+  The Stop pass is skipped only when it would start at or after 18 s from the start of the first
+  stop call AND this shutdown has shown
+  a slow store: an earlier stage of any stop call so far (the two journal flushes, the loss-ledger write; not the
+  worker join, which is a thread join) that took at least the threshold, or the
+  latest persist pass that recorded a result, if its failed write took at least the threshold and ended
+  at or after the first call's stop mark.
   A slow failed worker write alone does not skip an early Stop pass (it used to: that
   discarded the capture of a store that had healed after the worker's write was cut; the
   regression test is `#5604 A1`, which fails against the code without the lateness gate).
   A `static_assert` requires seven stop budgets to fit in half the grace (a margin rule, not
   a derived bound; it does not count callers queued on `KvStore::mu_` behind the lowering).
-  **Target (AC1)**: at most seven stop budgets (7 s): six enumerated waits plus one budget
+  **Target (AC1)**, per stop call: at most seven stop budgets (7 s): six enumerated waits plus one budget
   of allowance for sleep overshoot and a queued caller. The six are journal flush 1, the
   loss-ledger write, journal flush 2, the Stop pass (its wall is checked only from the
   second tuple on, so it can make two writes, a slow success followed by a failing one,
@@ -3770,7 +3776,7 @@ since they're hardening ON TOP OF an already-correct #2818 fix, not a defect in 
   **Trade-off (journal-record loss is an F14 precondition, accepted below)**: an external
   process that holds the kv store locked for 1 to 5 s at the shutdown instant now fails the
   stop-time writes that a 5 s budget would have survived.
-  The cost is one recapture of the affected baselines at the next boot (a file that drifted
+  The cost is one recapture at the next boot of each affected baseline that no stop call saves (a file that drifted
   between a lost capture and that boot is accepted as the baseline), a stale (never
   corrupt) loss ledger, and, with `prefer_spark_` true, **lifecycle-journal audit records
   still pending after the last stop-time flush**: they are held only in memory and are
@@ -3849,10 +3855,17 @@ since they're hardening ON TOP OF an already-correct #2818 fix, not a defect in 
   unbounded by this change. A stop
   queued behind an `apply_rules` is not cut by the lowering for a Forced drain (up to two
   failures of 1 s: its 2 s wall ends it) or a hung `watch()` (pre-existing). The stage
-  evidence is still sampled. The Stop pass runs once per engine: a second `stop()` call
-  (`run()`'s exit teardown, the destructor) returns before it, so a store that heals between
-  the two calls does not get back a capture the first call skipped or failed (pre-existing
-  from #4045; pinned by a test, not changed here; tracked as #5641).
+  evidence is still sampled. Every `stop()` call runs the staging sweep and a Stop pass
+  (changed by #5641; before it only the first call did). A later call is another chance, not a
+  guarantee, for what an earlier one failed to write, did not reach before its wall ran out, or
+  could not stage. A pass skipped as late is skipped again by every later call. Lateness is
+  judged only when a pass starts: a later pass that would start 18 s or more after the first
+  call's mark, on a shutdown with slow-store evidence at that point, is skipped whole, and one that starts
+  earlier runs to its own budget (the same between-tuple budget and SQLite busy budget as the
+  first). The sweep, lock waits, logging, slow successful writes and a stalled disk are not
+  bounded, and the destructor's call arms no shutdown deadline of its own (under a Windows
+  service, the 20 s wait for `service_main`, `kServiceMainDrainGrace`, counted from the SCM
+  dispatcher's return, can still hard-exit the process).
   Supervisor stop timeouts are implicit and may be shorter than the 20 s grace (Docker
   agent services stop at 10 s, so exit code 4 never appears there; tracked as #5643). A remaining-deadline
   wall threaded through every stage was considered and not done.

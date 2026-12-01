@@ -9250,6 +9250,17 @@ TEST_CASE("#4045 E35: stop() persists EVERY staged capture on a healthy store (t
     CHECK(rt->staged_baseline_count_for_test() == 0);
     CHECK(baseline_record_4045(*f.kv, "r0").has_value());
     CHECK(baseline_record_4045(*f.kv, "r199").has_value());
+
+    // A further stop() runs a pass again, over empty staging: no write is attempted (#5641).
+    std::atomic<int> again{0};
+    HookGuard4045 hooks{*f.engine};
+    persister->set_post_write_hook_for_test([&] { ++again; });
+    const auto infos = persister->info_logs_for_test();
+    f.engine->stop();
+    CHECK(again.load() == 0);
+    CHECK(persister->info_logs_for_test() == infos);
+    CHECK(persister->persist_refusals() == 0);
+    CHECK(rt->staged_baseline_count_for_test() == 0);
 }
 
 TEST_CASE("#4045 E36: a pass that attempted nothing (stop predicate true at the first tuple) "
@@ -9463,8 +9474,8 @@ TEST_CASE("#4045 E38: apply_rules holds the ApplyScope for its whole run, and a 
     CHECK(baseline_record_4045(*f.kv, "r9").has_value());
 }
 
-TEST_CASE("#4045 E39: engine stop() runs the Stop pass once, apply_rules runs a Forced pass, and "
-          "a second stop() makes no further attempt",
+TEST_CASE("#4045 E39: engine stop() runs the Stop pass, apply_rules runs a Forced pass, and each "
+          "further stop() makes exactly one more attempt",
           "[spark][guardian][baseline][reconcile]") {
     // Write attempts tell the triggers apart on a failing (fast) store: Forced stops after 3
     // failures, Stop after 1 and a worker pass would be deferred by its backoff.
@@ -9475,6 +9486,7 @@ TEST_CASE("#4045 E39: engine stop() runs the Stop pass once, apply_rules runs a 
     auto* rt = f.engine->spark_runtime_for_test();
     REQUIRE(persister != nullptr);
     REQUIRE(rt != nullptr);
+    FakeClock4045 clock{*persister}; // frozen: no real delay can make a later stop() late
     std::atomic<int> writes{0};
     HookGuard4045 hooks{*f.engine};
     persister->set_post_write_hook_for_test([&] { ++writes; });
@@ -9488,7 +9500,11 @@ TEST_CASE("#4045 E39: engine stop() runs the Stop pass once, apply_rules runs a 
     CHECK(writes.load() == 1); // stop(): Stop (RED if it used Forced: 3)
     writes.store(0);
     f.engine->stop(); // what ~GuardianEngine does after an explicit stop()
-    CHECK(writes.load() == 0);
+    CHECK(writes.load() == 1);
+    writes.store(0);
+    f.engine->stop();
+    CHECK(writes.load() == 1);
+    CHECK(persister->persist_failures() == 4); // apply_rules' pass and one per stop()
     CHECK(rt->staged_baseline_count_for_test() == 5);
 }
 
@@ -9588,7 +9604,8 @@ TEST_CASE("#4045 E42: engine stop() marks its start before joining the worker, s
     CHECK(rt->staged_baseline_count_for_test() == 3);
     // The operator-visible ERROR line was emitted from the real stop(), once.
     CHECK(persister->stop_skip_logs_for_test(GuardianBaselinePersister::StopSkip::Stalled) == 1);
-    f.engine->stop(); // what ~GuardianEngine does: no second line
+    f.engine->stop(); // the later pass is late too: no write and no second line
+    CHECK(attempts.load() == 1);
     CHECK(persister->stop_skip_logs_for_test(GuardianBaselinePersister::StopSkip::Stalled) == 1);
 }
 
@@ -9671,18 +9688,39 @@ TEST_CASE("#4045 E44: a clean stop() stages a capture whose staging failed, so t
         CHECK(rt->staged_baseline_count_for_test() == 0);
         CHECK(rt->staged_baseline_drops() == 1); // the stop-time stage succeeded: no new drop
     }
-    SECTION("a second staging failure at stop is counted, not thrown, and loses only that capture") {
+    SECTION("a second staging failure at stop is counted, not thrown, and the next stop() stages "
+            "and saves the capture") {
+        auto* persister = f.engine->baseline_persister_for_test();
+        REQUIRE(persister != nullptr);
+        FakeClock4045 clock{*persister};          // frozen: the second stop() cannot be late
         rt->fail_next_stage_baseline_for_test(2); // the arm-time stage and the stop-time one
         f.apply(make_file_hash_rule("r1", target.string()));
         REQUIRE(yuzu::test::spin_until([&] { return rt->staged_baseline_drops() == 1; }));
         f.engine->stop();
         CHECK(rt->staged_baseline_drops() == 2);
         CHECK_FALSE(baseline_record_4045(*f.kv, "r1").has_value());
-        // The loss has a log line (the drop counter dies with the process): one ERROR line from
-        // the real stop(), and none from the destructor's second stop().
+        // The failure has a log line (the drop counter dies with the process).
         CHECK(f.engine->baseline_stop_unstaged_logs_for_test() == 1);
+        // The next stop() sweeps again and saves the hash committed at arm, not the content the
+        // file holds now. The line is not repeated.
+        Spark4045Target::write(target, "content B, longer");
         f.engine->stop();
         CHECK(f.engine->baseline_stop_unstaged_logs_for_test() == 1);
+        CHECK(rt->staged_baseline_drops() == 2);
+        CHECK(rt->staged_baseline_count_for_test() == 0);
+        const auto rec = baseline_record_4045(*f.kv, "r1");
+        REQUIRE(rec.has_value());
+        CHECK(rec->value("hash", std::string{}) == h_a);
+    }
+    SECTION("a staging failure at every stop() counts each attempt and logs the line once") {
+        rt->fail_next_stage_baseline_for_test(3); // the arm-time stage and two stop-time ones
+        f.apply(make_file_hash_rule("r1", target.string()));
+        REQUIRE(yuzu::test::spin_until([&] { return rt->staged_baseline_drops() == 1; }));
+        f.engine->stop();
+        f.engine->stop();
+        CHECK(rt->staged_baseline_drops() == 3);
+        CHECK(f.engine->baseline_stop_unstaged_logs_for_test() == 1);
+        CHECK_FALSE(baseline_record_4045(*f.kv, "r1").has_value());
     }
     SECTION("a capture that did stage normally is not staged again (no extra drop, one record)") {
         f.apply(make_file_hash_rule("r1", target.string()));
@@ -9816,6 +9854,10 @@ TEST_CASE("#4045 E46: a Stop pass that cannot start inside kBaselineStopLatestSt
         CHECK(rt->staged_baseline_count_for_test() == 3);
         CHECK(persister->stop_skip_logs_for_test(Skip::LateStart) == 1);
         CHECK(persister->stop_skip_logs_for_test(Skip::Stalled) == 0);
+        // A second Stop pass is judged from the same mark: skipped again, and no second line.
+        CHECK(persister->persist_staged(*rt, Trig::Stop).skipped_late_start);
+        CHECK(writes.load() == 0);
+        CHECK(persister->stop_skip_logs_for_test(Skip::LateStart) == 1);
         CHECK(persister->persist_staged(*rt, Trig::Forced).written == 3);
     }
     SECTION("a skipped pass with nothing staged is silent") {
@@ -9867,7 +9909,8 @@ TEST_CASE("#4045 E48: the operator-visible stop-time lines are emitted at their 
     // that each CALL SITE is reached exactly when it should be (a counter beside the log call).
     // spdlog output itself cannot be captured across the agent-core / test-binary image
     // boundary (the same reason as info_logs_for_test), so deleting only the spdlog::error call
-    // inside a site, keeping its counter, is not detected.
+    // inside a site, keeping its counter, is not detected. The counters of the six stop-time loss
+    // lines are also their once-only latches, so each reads 0 or 1.
     using Skip = GuardianBaselinePersister::StopSkip;
     using Trig = GuardianBaselinePersister::Trigger;
     const auto skip_stalled = GuardianBaselinePersister::stop_skip_log_line(Skip::Stalled);
@@ -9876,9 +9919,19 @@ TEST_CASE("#4045 E48: the operator-visible stop-time lines are emitted at their 
     CHECK(skip_stalled != skip_late);
     CHECK(incomplete ==
           "Guardian: the final Spark baseline flush at stop was incomplete (failed=2, "
-          "budget_exhausted=true); staged captures are lost to this process (#4045)");
+          "budget_exhausted=true); staged captures are still unpersisted and are lost if no later "
+          "stop pass saves them (#4045)");
     for (const auto& line : {skip_stalled, skip_late, incomplete})
         CHECK(line.find('\n') == std::string::npos);
+    // A later stop() tries again, so these four do not state a loss as done.
+    for (const auto& line : {incomplete, GuardianBaselinePersister::stop_unstaged_log_line(1),
+                             GuardianBaselinePersister::stop_flush_threw_log_line(),
+                             GuardianBaselinePersister::stop_sweep_threw_log_line()})
+        CHECK(line.find("lost if no later stop pass") != std::string::npos);
+    // A pass skipped as late is skipped again by every later stop(), so the two skip lines do.
+    for (const auto& line : {skip_stalled, skip_late})
+        CHECK(line.find("captures not already saved are lost to this process") !=
+              std::string::npos);
 
     CHECK(skip_stalled.find("skipped the final Spark baseline flush at stop") != std::string::npos);
     CHECK(skip_late.find("skipped the final Spark baseline flush at stop") != std::string::npos);
@@ -9886,17 +9939,19 @@ TEST_CASE("#4045 E48: the operator-visible stop-time lines are emitted at their 
           std::string::npos);
     CHECK(GuardianBaselinePersister::stop_unstaged_log_line(2) ==
           "Guardian: 2 committed Spark baseline capture(s) could not be staged for the final "
-          "flush at stop; they are lost to this process (#4045)");
+          "flush at stop; they are still unpersisted and are lost if no later stop pass stages and "
+          "saves them (#4045)");
     CHECK(GuardianBaselinePersister::stop_unstaged_log_line(1).find('\n') == std::string::npos);
     const auto flush_threw = GuardianBaselinePersister::stop_flush_threw_log_line();
     const auto sweep_threw = GuardianBaselinePersister::stop_sweep_threw_log_line();
     CHECK(flush_threw ==
           "Guardian: the final Spark baseline flush at stop was cut short by an allocation or "
-          "lock failure; captures it had not written are lost to this process (#4045)");
+          "lock failure; captures it had not written are still unpersisted and are lost if no "
+          "later stop pass saves them (#4045)");
     CHECK(sweep_threw ==
           "Guardian: staging the committed Spark baseline captures for the final flush at stop "
-          "failed (an allocation or lock failure); captures that were never staged are lost to "
-          "this process (#4045)");
+          "failed (an allocation or lock failure); captures that were never staged are still "
+          "unpersisted and are lost if no later stop pass stages and saves them (#4045)");
     for (const auto& line : {flush_threw, sweep_threw})
         CHECK(line.find('\n') == std::string::npos);
 
@@ -9918,8 +9973,9 @@ TEST_CASE("#4045 E48: the operator-visible stop-time lines are emitted at their 
         CHECK(persister->stop_skip_logs_for_test(Skip::LateStart) == 0);
         CHECK(persister->info_logs_for_test() == 2);
     }
-    SECTION("a stop whose pass fails logs the incomplete line once, and not again on the "
-            "destructor's second stop()") {
+    SECTION("a stop whose pass fails logs the incomplete line once, although a second stop() runs "
+            "the pass and fails again") {
+        FakeClock4045 clock{*persister}; // frozen: the second stop() cannot be late
         stage_n_4045(*rt, 2, "e48i");
         fail_baseline_writes_4045(f.db_.path);
         f.engine->stop();
@@ -9927,8 +9983,11 @@ TEST_CASE("#4045 E48: the operator-visible stop-time lines are emitted at their 
         CHECK(persister->stop_skip_logs_for_test(Skip::Stalled) == 0);
         f.engine->stop();
         CHECK(f.engine->baseline_stop_incomplete_logs_for_test() == 1);
+        CHECK(persister->persist_failures() == 2);
     }
-    SECTION("a Stop pass cut short by a throw logs the flush-threw line once") {
+    SECTION("a Stop pass cut short by a throw logs the flush-threw line once, and the next stop() "
+            "saves the captures") {
+        FakeClock4045 clock{*persister};
         stage_n_4045(*rt, 2, "e48t");
         const auto before = persister->firewalled_exceptions();
         rt->fail_next_snapshot_for_test();
@@ -9939,6 +9998,34 @@ TEST_CASE("#4045 E48: the operator-visible stop-time lines are emitted at their 
         CHECK(f.engine->baseline_stop_incomplete_logs_for_test() == 0);
         f.engine->stop();
         CHECK(f.engine->baseline_stop_flush_threw_logs_for_test() == 1);
+        CHECK(persister->firewalled_exceptions() == before + 1);
+        CHECK(rt->staged_baseline_count_for_test() == 0);
+        CHECK(baseline_record_4045(*f.kv, "r0").has_value());
+        CHECK(baseline_record_4045(*f.kv, "r1").has_value());
+    }
+    SECTION("a Stop pass that throws at every stop() counts each throw and logs the flush-threw "
+            "line once") {
+        FakeClock4045 clock{*persister};
+        stage_n_4045(*rt, 2, "e48t2");
+        const auto before = persister->firewalled_exceptions();
+        rt->fail_next_snapshot_for_test();
+        f.engine->stop();
+        rt->fail_next_snapshot_for_test();
+        f.engine->stop();
+        CHECK(f.engine->baseline_stop_flush_threw_logs_for_test() == 1);
+        CHECK(persister->firewalled_exceptions() == before + 2);
+        CHECK(rt->staged_baseline_count_for_test() == 2);
+    }
+    SECTION("a staging sweep that throws at every stop() counts each throw and logs the "
+            "sweep-threw line once") {
+        FakeClock4045 clock{*persister};
+        const auto before = persister->firewalled_exceptions();
+        rt->fail_next_unstaged_sweep_for_test();
+        f.engine->stop();
+        rt->fail_next_unstaged_sweep_for_test();
+        f.engine->stop();
+        CHECK(f.engine->baseline_stop_sweep_threw_logs_for_test() == 1);
+        CHECK(persister->firewalled_exceptions() == before + 2);
     }
     SECTION("a staging sweep that throws from its lock logs the sweep-threw line once and the "
             "Stop pass still runs") {
@@ -10692,15 +10779,14 @@ TEST_CASE("#5604 stop(): under real SQLITE_BUSY every KV stage is cut at the sto
     // A second connection holds the write lock for the whole stop(): every KV write inside
     // stop() (the loss-ledger write and the Stop pass's baseline write) really waits on a
     // locked database and fails with SQLITE_BUSY.
-    sqlite3* holder = nullptr;
-    REQUIRE(sqlite3_open(f.db_.path.string().c_str(), &holder) == SQLITE_OK);
-    yuzu::test::ScopeExit close_holder{[&] { sqlite3_close(holder); }};
-    REQUIRE(sqlite3_exec(holder, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) == SQLITE_OK);
+    ScopedTestSqlite3 holder;
+    REQUIRE(sqlite3_open(f.db_.path.string().c_str(), &holder.raw) == SQLITE_OK);
+    REQUIRE(sqlite3_exec(holder.raw, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) == SQLITE_OK);
 
     const auto t0 = Clock::now();
     f.engine->stop();
     const auto t1 = Clock::now();
-    sqlite3_exec(holder, "ROLLBACK", nullptr, nullptr, nullptr);
+    sqlite3_exec(holder.raw, "ROLLBACK", nullptr, nullptr, nullptr);
 
     const auto ms = [](Clock::time_point a, Clock::time_point b) {
         return std::chrono::duration<double, std::milli>(b - a).count();
@@ -10861,12 +10947,11 @@ TEST_CASE("#5604 A1: a worker baseline write cut by stop()'s lowered budget does
         expect_stall_skip = true;
     }
 
-    sqlite3* holder = nullptr;
-    REQUIRE(sqlite3_open(f.db_.path.string().c_str(), &holder) == SQLITE_OK);
-    yuzu::test::ScopeExit close_holder{[&] { sqlite3_close(holder); }};
-    REQUIRE(sqlite3_exec(holder, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) == SQLITE_OK);
+    ScopedTestSqlite3 holder;
+    REQUIRE(sqlite3_open(f.db_.path.string().c_str(), &holder.raw) == SQLITE_OK);
+    REQUIRE(sqlite3_exec(holder.raw, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) == SQLITE_OK);
     const auto release_holder = [&] {
-        sqlite3_exec(holder, "ROLLBACK", nullptr, nullptr, nullptr);
+        sqlite3_exec(holder.raw, "ROLLBACK", nullptr, nullptr, nullptr);
     };
 
     std::atomic<bool> in_pass{false};
@@ -10967,6 +11052,7 @@ TEST_CASE("#5604 stop(): a lifecycle-journal record that real SQLITE_BUSY keeps 
     REQUIRE(yuzu::test::spin_until([&] { return f.engine->spark_armed_rule_count() == 1; }));
     REQUIRE(yuzu::test::spin_until([&] { return !rt->snapshot_pending().records.empty(); }));
     f.engine->drain_worker_for_test()->stop();
+    FakeClock4045 clock{*persister}; // frozen: the second stop() cannot be late
     HookGuard4045 hooks{*f.engine};
     f.kv->set_busy_timeout(2000ms);
     f.engine->set_stop_busy_timeout_for_test(100ms);
@@ -10978,10 +11064,9 @@ TEST_CASE("#5604 stop(): a lifecycle-journal record that real SQLITE_BUSY keeps 
     Clock::time_point pass_start{};
     persister->set_post_snapshot_hook_for_test([&] { pass_start = Clock::now(); });
 
-    sqlite3* holder = nullptr;
-    REQUIRE(sqlite3_open(f.db_.path.string().c_str(), &holder) == SQLITE_OK);
-    yuzu::test::ScopeExit close_holder{[&] { sqlite3_close(holder); }};
-    REQUIRE(sqlite3_exec(holder, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) == SQLITE_OK);
+    ScopedTestSqlite3 holder;
+    REQUIRE(sqlite3_open(f.db_.path.string().c_str(), &holder.raw) == SQLITE_OK);
+    REQUIRE(sqlite3_exec(holder.raw, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) == SQLITE_OK);
 
     const auto t0 = Clock::now();
     f.engine->stop();
@@ -11007,16 +11092,18 @@ TEST_CASE("#5604 stop(): a lifecycle-journal record that real SQLITE_BUSY keeps 
     }
     CHECK(ms(t0, t1) < 3000.0);
 
-    // The loss is visible: one ERROR line for the pending record(s), the incomplete-flush line
-    // for the lost capture; the destructor's second stop() adds no second journal line.
+    // Both are visible: one ERROR line for the pending record(s) and the incomplete-flush line
+    // for the capture still unpersisted. A second stop() adds no second journal line.
     CHECK(f.engine->journal_stop_pending_logs_for_test() == 1);
     CHECK(rt->pending_journal_depth() >= 1);
     CHECK(f.engine->baseline_stop_incomplete_logs_for_test() == 1);
     CHECK(rt->staged_baseline_count_for_test() == 1);
-    // Released first, so the destructor-style second stop() does not spend four more waits.
-    sqlite3_exec(holder, "ROLLBACK", nullptr, nullptr, nullptr);
+    // Released first, so the second stop() does not wait on the lock again. Its Stop pass saves
+    // the capture the first one could not (#5641).
+    REQUIRE(sqlite3_exec(holder.raw, "ROLLBACK", nullptr, nullptr, nullptr) == SQLITE_OK);
     f.engine->stop();
     CHECK(f.engine->journal_stop_pending_logs_for_test() == 1);
+    CHECK(rt->staged_baseline_count_for_test() == 0);
 }
 
 TEST_CASE("#5604 the stop-time journal-loss ERROR line names the count and the stage, nothing else",
@@ -11027,16 +11114,15 @@ TEST_CASE("#5604 the stop-time journal-loss ERROR line names the count and the s
     CHECK(line.find("lost when this process exits") != std::string::npos);
 }
 
-TEST_CASE("#5604 stop(): a second stop() after the store healed currently does NOT persist the "
-          "capture the first stop() skipped or failed (the Stop pass runs once per engine, so the "
-          "lateness rule is never consulted again)",
+TEST_CASE("#5641 stop(): a later stop() retries the Stop pass: it saves what an early pass failed "
+          "to write once the store has healed, and a late pass stays skipped (judged from the "
+          "first call's mark)",
           "[spark][guardian][baseline][reconcile][busy]") {
     // run()'s exit ScopeExit calls guardian_->stop() again after AgentImpl::stop() did, and so
-    // does the destructor. begin_stop() is first-call-wins, so a second call would be judged
-    // from the FIRST call's mark if it reached the lateness rule at all; it does not, because
-    // persist_staged_baselines_locked(at_stop) returns at once once baseline_stop_flush_done_
-    // is set. This case pins that outcome, not a design goal: a capture whose first Stop pass
-    // was skipped (or failed) stays unpersisted although the store healed before the second call.
+    // does the destructor. Every call runs the stop-time sweep and a Stop pass. begin_stop() is
+    // first-call-wins, so each later pass is judged for lateness from the FIRST call's mark: a
+    // pass that is late with slow-store evidence makes no write, even on a store that has healed
+    // since.
     using namespace std::chrono_literals;
     using Skip = GuardianBaselinePersister::StopSkip;
     SparkReconcileFixture f{3'600'000, std::nullopt, SparkType::File};
@@ -11046,15 +11132,17 @@ TEST_CASE("#5604 stop(): a second stop() after the store healed currently does N
     REQUIRE(persister != nullptr);
     REQUIRE(rt != nullptr);
     FakeClock4045 clock{*persister};
-    HookGuard4045 hooks{*f.engine};
     f.engine->set_stop_busy_timeout_for_test(100ms); // scaled from 1 s: the lock is real
     stage_n_4045(*rt, 1, "5604b");
 
     // The first stop(): the loss-ledger stage is a real BUSY write that the injected clock
     // counts as one stop busy budget (store trouble), and for the late section the second
-    // journal flush moves the clock to the 18 s latest start.
+    // journal flush moves the clock to the 18 s latest start. The retry_late section moves it
+    // there between the two calls instead.
     bool late_first_stop = false;
+    bool retry_late = false;
     std::atomic<bool> first_stop_running{true};
+    HookGuard4045 hooks{*f.engine}; // after the locals the stage hook captures
     f.engine->set_stop_stage_hook_for_test([&](const char* stage) {
         if (!first_stop_running.load())
             return;
@@ -11066,14 +11154,16 @@ TEST_CASE("#5604 stop(): a second stop() after the store healed currently does N
     SECTION("the first Stop pass was skipped as late with trouble evidence") {
         late_first_stop = true;
     }
+    SECTION("the first Stop pass started early and failed, and the second stop() is late") {
+        retry_late = true;
+    }
     SECTION("control: the first Stop pass started early, ran and failed on the locked store") {
         late_first_stop = false;
     }
 
-    sqlite3* holder = nullptr;
-    REQUIRE(sqlite3_open(f.db_.path.string().c_str(), &holder) == SQLITE_OK);
-    yuzu::test::ScopeExit close_holder{[&] { sqlite3_close(holder); }};
-    REQUIRE(sqlite3_exec(holder, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) == SQLITE_OK);
+    ScopedTestSqlite3 holder;
+    REQUIRE(sqlite3_open(f.db_.path.string().c_str(), &holder.raw) == SQLITE_OK);
+    REQUIRE(sqlite3_exec(holder.raw, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) == SQLITE_OK);
 
     f.engine->stop();
     first_stop_running.store(false);
@@ -11089,19 +11179,299 @@ TEST_CASE("#5604 stop(): a second stop() after the store healed currently does N
     CHECK(rt->staged_baseline_count_for_test() == 1);
     CHECK_FALSE(baseline_record_4045(*f.kv, "r0").has_value());
 
-    // The store heals, and the second stop() (ScopeExit / destructor) runs.
-    REQUIRE(sqlite3_exec(holder, "ROLLBACK", nullptr, nullptr, nullptr) == SQLITE_OK);
-    const auto skips_late = persister->stop_skip_logs_for_test(Skip::LateStart);
+    // The store heals, and a second stop() runs (in production: run()'s ScopeExit or the destructor).
+    REQUIRE(sqlite3_exec(holder.raw, "ROLLBACK", nullptr, nullptr, nullptr) == SQLITE_OK);
     const auto failures = persister->persist_failures();
+    if (retry_late) // the first call left the clock 1 s past its mark: this reaches 18 s
+        clock.advance(yuzu::agent::kBaselineStopLatestStart.count() - 1'000);
     f.engine->stop();
 
-    // Currently: the second stop() makes no Stop pass at all. No skip is counted, no write is
-    // attempted, the capture stays staged and unpersisted although the store is healthy.
-    CHECK(persister->stop_skip_logs_for_test(Skip::LateStart) == skips_late);
     CHECK(persister->stop_skip_logs_for_test(Skip::Stalled) == 0);
-    CHECK(persister->persist_failures() == failures);
+    CHECK(persister->persist_failures() == failures); // no new failed pass in any section
+    if (late_first_stop || retry_late) {
+        // Skipped as late. The line is logged once: by the first call in the late section (the
+        // second adds none), by the second call in the retry_late section.
+        CHECK(persister->stop_skip_logs_for_test(Skip::LateStart) == 1);
+        CHECK(f.engine->baseline_stop_incomplete_logs_for_test() == (retry_late ? 1 : 0));
+        CHECK(rt->staged_baseline_count_for_test() == 1);
+        CHECK_FALSE(baseline_record_4045(*f.kv, "r0").has_value());
+    } else {
+        CHECK(persister->stop_skip_logs_for_test(Skip::LateStart) == 0);
+        CHECK(rt->staged_baseline_count_for_test() == 0);
+        const auto saved = baseline_record_4045(*f.kv, "r0");
+        REQUIRE(saved.has_value());
+        CHECK(saved->value("hash", std::string{}) == std::string(64, 'a'));
+        CHECK(persister->info_logs_for_test() == 1);
+        CHECK(f.engine->baseline_stop_incomplete_logs_for_test() == 1);
+    }
+}
+
+// ── #5641: every stop() call runs the stop-time sweep and a Stop pass ─────────────────────
+TEST_CASE("#5641 stop(): on a store that stays locked each stop() makes one more write attempt, "
+          "keeps the captures staged and logs the incomplete line once",
+          "[spark][guardian][baseline][reconcile][busy]") {
+    using namespace std::chrono_literals;
+    SparkReconcileFixture f{3'600'000, std::nullopt, SparkType::File};
+    f.engine->drain_worker_for_test()->stop();
+    auto* persister = f.engine->baseline_persister_for_test();
+    auto* rt = f.engine->spark_runtime_for_test();
+    REQUIRE(persister != nullptr);
+    REQUIRE(rt != nullptr);
+    FakeClock4045 clock{*persister}; // frozen: no later stop() can be late
+    std::atomic<int> writes{0};
+    HookGuard4045 hooks{*f.engine};
+    f.engine->set_stop_busy_timeout_for_test(100ms); // scaled from 1 s: the lock is real
+    persister->set_post_write_hook_for_test([&] { ++writes; });
+    stage_n_4045(*rt, 3, "5641n1");
+
+    // Declared after the fixture, so a failing REQUIRE releases the lock before the fixture's
+    // teardown calls stop() again.
+    ScopedTestSqlite3 holder;
+    REQUIRE(sqlite3_open(f.db_.path.string().c_str(), &holder.raw) == SQLITE_OK);
+    REQUIRE(sqlite3_exec(holder.raw, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) == SQLITE_OK);
+
+    for (int call = 1; call <= 3; ++call) {
+        INFO("stop() call " << call);
+        f.engine->stop();
+        CHECK(writes.load() == call);
+        CHECK(persister->persist_failures() == static_cast<std::uint64_t>(call));
+        CHECK(rt->staged_baseline_count_for_test() == 3);
+        CHECK(f.engine->baseline_stop_incomplete_logs_for_test() == 1);
+    }
+    REQUIRE(sqlite3_exec(holder.raw, "ROLLBACK", nullptr, nullptr, nullptr) == SQLITE_OK);
+}
+
+TEST_CASE("#5641 stop(): an early Stop pass's own slow failed write makes later late stop() "
+          "calls skip as stalled",
+          "[spark][guardian][baseline][reconcile]") {
+    // The only slow-store evidence here is the Stop pass's own failed write: the clock moves in
+    // the write hook and by the jump below, so no stop stage is ever slow.
+    using Skip = GuardianBaselinePersister::StopSkip;
+    SparkReconcileFixture f{3'600'000, std::nullopt, SparkType::File};
+    f.engine->drain_worker_for_test()->stop();
+    auto* persister = f.engine->baseline_persister_for_test();
+    auto* rt = f.engine->spark_runtime_for_test();
+    REQUIRE(persister != nullptr);
+    REQUIRE(rt != nullptr);
+    FakeClock4045 clock{*persister};
+    std::atomic<int> writes{0};
+    HookGuard4045 hooks{*f.engine};
+    persister->set_post_write_hook_for_test([&] {
+        ++writes;
+        clock.advance(1'000); // the failed write "took" 1 s, over the 750 ms trouble threshold
+    });
+    fail_baseline_writes_4045(f.db_.path);
+    stage_n_4045(*rt, 1, "5641n8");
+
+    f.engine->stop();
+    f.engine->stop(); // still early: 1 s after the first call's mark
+    CHECK(writes.load() == 2);
+
+    clock.advance(yuzu::agent::kBaselineStopLatestStart.count());
+    heal_baseline_writes_4045(f.db_.path); // a pass that ran now would save the capture
+    f.engine->stop();
+    f.engine->stop();
+
+    CHECK(writes.load() == 2);
+    CHECK(persister->stop_skip_logs_for_test(Skip::Stalled) == 1);
+    CHECK(persister->stop_skip_logs_for_test(Skip::LateStart) == 0);
+    CHECK_FALSE(persister->stop_store_trouble_for_test());
+    CHECK(f.engine->baseline_stop_incomplete_logs_for_test() == 1);
+    CHECK(persister->persist_failures() == 2);
     CHECK(rt->staged_baseline_count_for_test() == 1);
     CHECK_FALSE(baseline_record_4045(*f.kv, "r0").has_value());
+}
+
+TEST_CASE("#5641 stop(): captures a Stop pass left over its wall budget are written by later "
+          "stop() calls",
+          "[spark][guardian][baseline][reconcile]") {
+    SparkReconcileFixture f{3'600'000, std::nullopt, SparkType::File};
+    f.engine->drain_worker_for_test()->stop();
+    auto* persister = f.engine->baseline_persister_for_test();
+    auto* rt = f.engine->spark_runtime_for_test();
+    REQUIRE(persister != nullptr);
+    REQUIRE(rt != nullptr);
+    FakeClock4045 clock{*persister};
+    HookGuard4045 hooks{*f.engine};
+    // Each write takes 600 ms of the injected clock, so the 1 s stop wall ends a pass after two.
+    persister->set_post_write_hook_for_test([&] { clock.advance(600); });
+    stage_n_4045(*rt, 5, "5641n2");
+    const auto saved = [&] {
+        std::string ids;
+        for (int i = 0; i < 5; ++i) {
+            const std::string id = "r" + std::to_string(i);
+            if (baseline_record_4045(*f.kv, id))
+                ids += id + " ";
+        }
+        return ids;
+    };
+
+    f.engine->stop();
+    CHECK(saved() == "r0 r1 ");
+    CHECK(rt->staged_baseline_count_for_test() == 3);
+    CHECK(f.engine->baseline_stop_incomplete_logs_for_test() == 1);
+    f.engine->stop();
+    CHECK(saved() == "r0 r1 r2 r3 ");
+    CHECK(rt->staged_baseline_count_for_test() == 1);
+    CHECK(f.engine->baseline_stop_incomplete_logs_for_test() == 1);
+    f.engine->stop();
+    CHECK(saved() == "r0 r1 r2 r3 r4 ");
+    CHECK(rt->staged_baseline_count_for_test() == 0);
+    CHECK(f.engine->baseline_stop_incomplete_logs_for_test() == 1);
+    CHECK(persister->persist_failures() == 0);
+}
+
+TEST_CASE("#5641 stop(): a capture that fails every time does not starve the others across stop() "
+          "calls",
+          "[spark][guardian][baseline][reconcile]") {
+    SparkReconcileFixture f{3'600'000, std::nullopt, SparkType::File};
+    f.engine->drain_worker_for_test()->stop();
+    auto* persister = f.engine->baseline_persister_for_test();
+    auto* rt = f.engine->spark_runtime_for_test();
+    REQUIRE(persister != nullptr);
+    REQUIRE(rt != nullptr);
+    FakeClock4045 clock{*persister};
+    fail_baseline_writes_4045(f.db_.path, "baseline:r0");
+    stage_n_4045(*rt, 3, "5641n3");
+
+    f.engine->stop(); // r0 fails and the pass ends on its one failure
+    CHECK(rt->staged_baseline_count_for_test() == 3);
+    CHECK(persister->persist_failures() == 1);
+    f.engine->stop(); // the rotating cursor starts after r0: r1, r2, then r0 again
+    CHECK(rt->staged_baseline_count_for_test() == 1);
+    CHECK_FALSE(baseline_record_4045(*f.kv, "r0").has_value());
+    CHECK(baseline_record_4045(*f.kv, "r1").has_value());
+    CHECK(baseline_record_4045(*f.kv, "r2").has_value());
+    CHECK(persister->persist_failures() == 2);
+    heal_baseline_writes_4045(f.db_.path);
+}
+
+TEST_CASE("#5641 ~GuardianEngine: the destructor's stop() saves a capture an earlier stop() could "
+          "not write",
+          "[spark][guardian][baseline][reconcile]") {
+    SparkReconcileFixture f{3'600'000, std::nullopt, SparkType::File};
+    // Parked first: a live worker would save the staged capture on its own.
+    f.engine->drain_worker_for_test()->stop();
+    auto* persister = f.engine->baseline_persister_for_test();
+    auto* rt = f.engine->spark_runtime_for_test();
+    REQUIRE(persister != nullptr);
+    REQUIRE(rt != nullptr);
+    // A frozen clock that owns its state and has no cleanup object: the persister is destroyed
+    // with the engine below, so nothing may touch it afterwards (FakeClock4045 would).
+    persister->set_clock_for_test(
+        [] { return std::chrono::steady_clock::time_point{} + std::chrono::seconds{1'000}; });
+    fail_baseline_writes_4045(f.db_.path);
+    stage_n_4045(*rt, 1, "5641n4");
+
+    f.engine->stop();
+    heal_baseline_writes_4045(f.db_.path);
+    CHECK(rt->staged_baseline_count_for_test() == 1);
+    CHECK_FALSE(baseline_record_4045(*f.kv, "r0").has_value());
+
+    // A test that resets the engine itself skips the fixture destructor's wait for workers.
+    REQUIRE(yuzu::test::spin_until([&] { return f.engine->active_io_workers() == 0; },
+                                   std::chrono::seconds{10}));
+    f.engine.reset(); // ~GuardianEngine calls stop(); the fixture's store outlives the engine
+    CHECK(baseline_record_4045(*f.kv, "r0").has_value());
+}
+
+TEST_CASE("#5641 stop(): two concurrent stop() calls write each staged capture once",
+          "[spark][guardian][baseline][reconcile]") {
+    // A safety case, not a retry check: it also passes when only the first stop() runs the pass.
+    // The threads share only a start flag, so one stop() may finish before the other begins; it
+    // does not prove the two calls overlapped, only that two threads calling stop() write each
+    // capture once and leave nothing staged.
+    SparkReconcileFixture f{3'600'000, std::nullopt, SparkType::File};
+    f.engine->drain_worker_for_test()->stop();
+    auto* persister = f.engine->baseline_persister_for_test();
+    auto* rt = f.engine->spark_runtime_for_test();
+    REQUIRE(persister != nullptr);
+    REQUIRE(rt != nullptr);
+    std::atomic<int> writes{0};
+    HookGuard4045 hooks{*f.engine};
+    persister->set_post_write_hook_for_test([&] { ++writes; });
+    stage_n_4045(*rt, 3, "5641n5");
+
+    std::atomic<bool> go{false};
+    const auto body = [&] {
+        while (!go.load())
+            std::this_thread::yield();
+        f.engine->stop();
+    };
+    {
+        // Leaving this block releases both threads, then joins them. The order of the
+        // declarations also releases and joins the first one if the second cannot be started.
+        std::thread a;
+        std::thread b;
+        Join4045 join_a{a};
+        Join4045 join_b{b};
+        yuzu::test::ScopeExit start{[&] { go.store(true); }};
+        a = std::thread{body};
+        b = std::thread{body};
+    }
+
+    CHECK(writes.load() == 3);
+    CHECK(persister->info_logs_for_test() == 3);
+    CHECK(persister->persist_refusals() == 0);
+    CHECK(rt->staged_baseline_count_for_test() == 0);
+}
+
+TEST_CASE("#5641 stop(): after a fast failure and no slow-store evidence, a stop() long past the "
+          "latest start still saves the capture",
+          "[spark][guardian][baseline][reconcile]") {
+    // Elapsed time alone does not skip a later pass: the lateness rule needs evidence too.
+    using Skip = GuardianBaselinePersister::StopSkip;
+    SparkReconcileFixture f{3'600'000, std::nullopt, SparkType::File};
+    f.engine->drain_worker_for_test()->stop();
+    auto* persister = f.engine->baseline_persister_for_test();
+    auto* rt = f.engine->spark_runtime_for_test();
+    REQUIRE(persister != nullptr);
+    REQUIRE(rt != nullptr);
+    FakeClock4045 clock{*persister}; // frozen: the failing write takes no time
+    fail_baseline_writes_4045(f.db_.path);
+    stage_n_4045(*rt, 1, "5641n6");
+
+    f.engine->stop();
+    CHECK(persister->persist_failures() == 1);
+    heal_baseline_writes_4045(f.db_.path);
+    clock.advance(60'000);
+    f.engine->stop();
+
+    CHECK_FALSE(persister->stop_store_trouble_for_test());
+    CHECK(persister->stop_skip_logs_for_test(Skip::LateStart) == 0);
+    CHECK(persister->stop_skip_logs_for_test(Skip::Stalled) == 0);
+    CHECK(rt->staged_baseline_count_for_test() == 0);
+    CHECK(baseline_record_4045(*f.kv, "r0").has_value());
+}
+
+TEST_CASE("#5641 stop(): a staged capture whose record is already on file is refused, not "
+          "rewritten",
+          "[spark][guardian][baseline][reconcile]") {
+    // A capture can be saved and still staged (the erase can throw after the write), and a later
+    // stop() pass then meets it. There is no seam for that throw, so this stages the same rule
+    // and path again after the first stop() saved them. The hash differs, so a rewrite would show
+    // in the record.
+    SparkReconcileFixture f{3'600'000, std::nullopt, SparkType::File};
+    f.engine->drain_worker_for_test()->stop();
+    auto* persister = f.engine->baseline_persister_for_test();
+    auto* rt = f.engine->spark_runtime_for_test();
+    REQUIRE(persister != nullptr);
+    REQUIRE(rt != nullptr);
+    const std::string path = "/yuzu_test_4045_5641n7/0";
+    rt->stage_baseline_for_test("r0", path, std::string(64, 'a'));
+    f.engine->stop();
+    REQUIRE(baseline_record_4045(*f.kv, "r0").has_value());
+    REQUIRE(rt->staged_baseline_count_for_test() == 0);
+    const auto refusals = persister->persist_refusals();
+    rt->stage_baseline_for_test("r0", path, std::string(64, 'b'));
+
+    f.engine->stop();
+
+    CHECK(persister->persist_refusals() == refusals + 1);
+    CHECK(rt->staged_baseline_count_for_test() == 0);
+    const auto rec = baseline_record_4045(*f.kv, "r0");
+    REQUIRE(rec.has_value());
+    CHECK(rec->value("hash", std::string{}) == std::string(64, 'a'));
 }
 
 // ---------------------------------------------------------------------------
@@ -11505,21 +11875,27 @@ TEST_CASE("#5605 T12b: a poller reading the heartbeat getters while a wiring fai
     CHECK_FALSE(engine.baseline_unpersisted().has_value()); // rolled back: dormant, not a live 0
 }
 
-TEST_CASE("#5605 T13: after stop() the residual a failed Stop pass left is still reported",
+TEST_CASE("#5605 T13: after stop() the residual a failed Stop pass left is still reported, until a "
+          "later stop() saves it",
           "[spark][guardian][baseline][5605]") {
     SparkReconcileFixture f{3'600'000, std::nullopt, SparkType::File};
     f.engine->drain_worker_for_test()->stop();
+    auto* persister = f.engine->baseline_persister_for_test();
     auto* rt = f.engine->spark_runtime_for_test();
+    REQUIRE(persister != nullptr);
     REQUIRE(rt != nullptr);
+    FakeClock4045 clock{*persister}; // frozen: the second stop() cannot be late
     fail_baseline_writes_4045(f.db_.path);
     rt->stage_baseline_for_test("r1", "/yuzu_test_5605_t13", kHash5605);
     REQUIRE(f.engine->baseline_unpersisted() == std::optional<std::uint64_t>{1});
 
-    f.engine->stop(); // the Stop pass fails to write it: the process will lose this capture
+    f.engine->stop(); // the Stop pass fails to write it
     // The persister stays published past stop(), so a heartbeat tick before the thread joins
-    // truthfully reports what is about to be lost.
+    // reports what is still unpersisted.
     CHECK(f.engine->baseline_unpersisted() == std::optional<std::uint64_t>{1});
     heal_baseline_writes_4045(f.db_.path);
+    f.engine->stop(); // the later Stop pass saves it (#5641)
+    CHECK(f.engine->baseline_unpersisted() == std::optional<std::uint64_t>{0});
 }
 
 TEST_CASE("#5605 T13b: baseline_unpersisted() never waits on mtx_",

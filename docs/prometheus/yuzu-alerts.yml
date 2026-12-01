@@ -1374,6 +1374,49 @@ groups:
             Caveat: an occurrence in the ~1h window right after this
             process started may be missed (increase() startup-window gap).
 
+      # HA WS-13 slice 13.7 (#7062) — the server could not deliver a command to a
+      # gateway's management plane. The spike (docs/ha-spikes/ws13-0-gateway-failover.md,
+      # finding 5) showed that behind a dead `--gateway-command-addr` node no probe was
+      # delivered and the only server-side signal was this counter rising: the
+      # execution row records `gateway_unavailable` after the command was audited
+      # as sent (about six seconds for a refused connection; up to about two
+      # minutes for a node that goes silent, 3 attempts of about 40 s each), so an
+      # operator sees "sent" first.
+      - alert: YuzuGatewayForwardUnavailable
+        expr: |
+          increase(yuzu_server_gateway_forward_total{status="unavailable"}[10m]) > 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Commands to gateway-connected agents are not being delivered ({{ $value }} in 10m, cluster {{ $labels.cluster_id }}, server {{ $labels.instance }})"
+          description: >-
+            SendCommand to the gateway management plane failed UNAVAILABLE on
+            every one of its 3 attempts, or the forwarding pool is configured
+            but unusable (cluster_id="unknown"). The command was not confirmed
+            delivered (its outcome is recorded as undetermined) and is not
+            retried by the outbox: its execution row ends
+            `gateway_unavailable`, a missed scheduled occurrence does not run
+            again, and a protective command (quarantine, release) is among
+            them. The quarantine reconciler runs only on the current leader
+            server and re-drives a stored quarantine once that server's
+            management address reaches a live node (it may not be able to
+            while the address is unreachable), and also re-drives a pending
+            release after a status read; if the device still shows contained
+            once the address is healthy, re-issue the release by hand. Most often the node behind `--gateway-command-addr` is down
+            or silently dropping traffic, or the one name in front of the
+            gateway nodes resolves to a dead node (HA WS-13 slice 13.7, #7062;
+            the keepalive finds a silent node in about 40 s per attempt). Check the
+            management address, then the gateway nodes behind it (for
+            cluster_id="unknown" the pool is configured but unusable: check the
+            server's gateway flags and certificates first; a connection flood
+            on :50063 also counts here, see "Connection ceilings and the unauthenticated ports" in gateway.md). On the device
+            page only "Confirmed on device at the last status read" is evidence
+            that a quarantine applied. See docs/user-manual/gateway.md
+            "Management address" and ADR-2002 §7f (f).
+            Caveat: an occurrence in the ~10m window right after this process
+            started may be missed (increase() startup-window gap).
+
       # HA WS-4 #4555 — gateway multi-node cluster FORMATION (ADR-2002 §7b).
       # Fail-open boot semantics (a node that resolves zero peers still boots
       # and serves its own agents fine) mean a misconfigured seed name fails
@@ -5956,7 +5999,7 @@ groups:
             yuzu_server_audit_emit_failed_total is rising. The REST routes that use
             fail-closed audit-on-open (guardian.device.view, dex.device.view,
             dex.signal.view, dex.perf.device.view, network.device.view, inventory.devices,
-            inventory.device.ci, inventory.devices.ci, plus
+            inventory.device.ci, inventory.devices.ci, inventory.devices.removals, plus
             response.read on the v1 query, aggregate and export routes and on the
             legacy get, aggregate and export routes, plus response.forensics.read (written
             only when the rows served include a Forensics-tier plugin's) on the v1
@@ -5971,6 +6014,8 @@ groups:
             fragments set the Sec-Audit-Failed header, their MCP tools set audit_persisted:false
             (the hardware CI tools list_hardware_ci, get_hardware_ci and list_hardware_ci_records,
             which audit as inventory.devices, inventory.device.ci and inventory.devices.ci,
+            and the device removals tool list_device_removals, which audits as
+            inventory.devices.removals,
             fail closed instead: they withhold the data and answer a retryable -32603), and only the /crypto (crypto.libraries.*) pages
             also show an on-page "Audit not recorded" notice.
             The Settings MFA disable (mfa.disabled) answers 503 with Sec-Audit-Failed
