@@ -135,7 +135,8 @@ spec:
           components given, so 10.0 matches 10.0.19041.1 and not 10.1; the ordered operators
           compare after zero-padding. The version is the fixed file version of a PE (read on
           every OS), a Mach-O dylib's current version or its source version, or the dotted
-          numeric tail of an ELF's SONAME (libssl.so.3 declares 3), so an ELF matches only
+          numeric tail of an ELF's SONAME (libssl.so.3 declares 3; 1 to 5 components of
+          at most nine digits each, any other tail declares none), so an ELF matches only
           through a versioned SONAME and one without it (every ordinary ELF executable)
           declares none. A PE or Mach-O version of all zeros counts as none declared; an ELF
           SONAME tail of 0 (libfoo.so.0) is the version 0. What a
