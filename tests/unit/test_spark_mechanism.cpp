@@ -19116,9 +19116,12 @@ TEST_CASE("File spark (real mechanism): a parent-watch overflow owes every membe
     // The worker is parked at the top of a pass (under its lock) while the siblings are made,
     // so no read is outstanding and the kernel's 512-byte buffer must overflow.
     auto park = std::make_shared<F2Gate>();
-    F2GateRelease release_at_exit{park};
     Collector got;
     SparkEngine engine;
+    // Declared AFTER the engine so it is destroyed BEFORE it: the parked worker is the File
+    // mechanism's own pass worker, which ~SparkEngine's stop() joins, so a failed REQUIRE while
+    // it is parked would otherwise hang the case until the test timeout instead of failing.
+    F2GateRelease release_at_exit{park};
     auto mech = make_file_mechanism(nullptr, 0ms);
     ISparkMechanism* raw = mech.get();
     REQUIRE(engine.register_mechanism(SparkType::File, std::move(mech)).has_value());
