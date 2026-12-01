@@ -1610,46 +1610,46 @@ TEST_CASE("ResultSetStore: PostgreSQL authors TTLs and alternating sweepers reco
     CHECK(unpinned->ttl_at <= db_now() + ResultSetStore::kDefaultTtlSeconds);
 }
 
-TEST_CASE("ResultSetStore: GC preserves a concurrently pinned or extended set",
+TEST_CASE("ResultSetStore: GC drains past an older locked row and revisits it after release",
           "[pg][result_set][gc][concurrent_keep]") {
     YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
-    PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    PgPool pool{{.conninfo = db.dsn(), .size = 1}};
     ResultSetStore store{pool};
+    {
+        auto lease = pool.acquire();
+        REQUIRE(lease);
+        REQUIRE(PgResult{PQexec(lease.get(), "SET lock_timeout = '2s'")}.ok());
+    }
     auto candidate = store.create_materialized(req("alice"), {"a"});
+    auto other = store.create_materialized(req("alice"), {"b"});
     REQUIRE(candidate.has_value());
-    REQUIRE(store.create_materialized(req("alice"), {"b"}).has_value());
+    REQUIRE(other.has_value());
+    REQUIRE(store.create_materialized(req("alice"), {"live"}).has_value());
     const std::string where = " WHERE id='" + candidate->id + "'";
     exec_sql(db.dsn(), "UPDATE result_set_store.result_sets SET created_at=1, ttl_at=2" + where);
+    exec_sql(db.dsn(), "UPDATE result_set_store.result_sets SET created_at=1, ttl_at=3 WHERE id='" +
+                       other->id + "'");
     PgConn writer{PQconnectdb(db.dsn().c_str())};
     REQUIRE(PQstatus(writer.get()) == CONNECTION_OK);
+    bool rollback = false;
     std::string update;
-    SECTION("pin") { update = "pinned=true, ttl_at=9223372036854775807"; }
-    SECTION("extend TTL") {
+    SECTION("pin commits") { update = "pinned=true, ttl_at=9223372036854775807"; }
+    SECTION("TTL extension commits") {
         update = "ttl_at=floor(extract(epoch FROM statement_timestamp()))::bigint+3600";
+    }
+    SECTION("pin rolls back") {
+        update = "pinned=true, ttl_at=9223372036854775807";
+        rollback = true;
     }
     PgResult locked{PQexec(writer.get(), ("BEGIN; UPDATE result_set_store.result_sets SET " +
                                           update + where).c_str())};
     REQUIRE(locked.ok());
-    int removed = -1;
-    std::jthread sweep([&] { removed = store.gc_sweep(); });
-    bool blocked = false;
-    for (int attempt = 0; attempt < 500; ++attempt) {
-        PgResult wait{PQexec(writer.get(),
-            "SELECT EXISTS (SELECT FROM pg_stat_activity WHERE datname=current_database() "
-            "AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))")};
-        if (wait.status() == PGRES_TUPLES_OK && PQntuples(wait.get()) == 1 &&
-            std::string_view(PQgetvalue(wait.get(), 0, 0)) == "t") {
-            blocked = true;
-            break;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
-    PgResult committed{PQexec(writer.get(), "COMMIT")};
-    sweep.join();
-    REQUIRE(committed.ok());
-    REQUIRE(blocked);
-    CHECK(removed == 0);
-    CHECK(store.member_set_owned(candidate->id, "alice").has_value());
+    CHECK(store.gc_sweep() == 1);
+    CHECK_FALSE(get_ok(store, other->id).has_value());
+    CHECK(get_ok(store, candidate->id).has_value());
+    REQUIRE(PgResult{PQexec(writer.get(), rollback ? "ROLLBACK" : "COMMIT")}.ok());
+    CHECK(store.gc_sweep() == (rollback ? 1 : 0));
+    CHECK(store.member_set_owned(candidate->id, "alice").has_value() == !rollback);
 }
 
 TEST_CASE("ResultSetStore: quota preflight and admission both use PostgreSQL expiry",

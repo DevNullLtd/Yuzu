@@ -1754,13 +1754,14 @@ int ResultSetStore::gc_sweep() {
         // the FK.
         pg::PgResult res = pg::exec_params(
             conn,
-            // Recheck the locked row after a concurrent pin or TTL extension commits.
+            // Skip rows held by another transaction so one stalled writer cannot stop GC.
+            // Keep the pin and expiry predicates on the DELETE itself.
             "DELETE FROM result_set_store.result_sets WHERE NOT pinned AND ttl_at < $1::bigint AND id IN ("
             "SELECT id FROM ("
             "SELECT id, row_number() OVER w AS n, sum(GREATEST(device_count, 0)) OVER w AS rows_through "
             "FROM (SELECT id, ttl_at, device_count FROM result_set_store.result_sets "
             "WHERE pinned = false AND ttl_at < $1::bigint "
-            "ORDER BY ttl_at ASC, id ASC LIMIT $2) cohort "
+            "ORDER BY ttl_at ASC, id ASC LIMIT $2 FOR UPDATE SKIP LOCKED) cohort "
             "WINDOW w AS (ORDER BY ttl_at ASC, id ASC ROWS UNBOUNDED PRECEDING)) ranked "
             "WHERE n = 1 OR rows_through <= $3::bigint) RETURNING id",
             std::vector<std::string>{std::to_string(now), std::to_string(kGcSweepCapPerPass),

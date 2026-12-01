@@ -417,7 +417,7 @@ the header once per change of set in a bulk load that interleaves sets. A cascad
 `result_sets` delete writes nothing, because the header is gone: one key probe per set and one
 expression per row (about 0.55 s instead of 0.45 s for a 1M-row cascade, measured once on
 PostgreSQL 16). Because the trigger adds that cost to every cascaded row, `gc_sweep` now also
-bounds each pass by member rows: within its 5,000-set cap it deletes only the oldest-first prefix
+bounds each pass by member rows: within its 5,000-set cap it deletes only the oldest-first prefix of unlocked sets
 whose summed `device_count` stays within 5,000,000 (the first set always goes; a 5M-row pass with
 the trigger took 3.13 to 3.35 s, and 3.65 s in a second reviewer's run, in Gate 8 measurements on
 scratch PostgreSQL 16 on 2026-11-21), so a backlog of sets the server filled can no longer make a
@@ -454,4 +454,4 @@ continue to return an expired, unswept set.
 
 ### Clock authority and collection, 1 December 2026
 
-PostgreSQL statement time governs result-set creation, expiry, quota, and the age of pending work used by the asynchronous producer. A sweep samples the database time in the statement that acquires its advisory lock and uses that reading for its cutoff and persisted clock observation. A database failover can expose a different wall clock. The existing anomaly guard evaluates that change against the persisted observation. The delete checks pin state and expiry again on the locked row so a concurrent pin or TTL extension can preserve the set. [Issue #2914](https://github.com/DevNullLtd/Yuzu/issues/2914)
+PostgreSQL statement time governs result-set creation, expiry, quota, and the age of pending work used by the asynchronous producer. A sweep samples the database time in the statement that acquires its advisory lock and uses that reading for its cutoff and persisted clock observation. A database failover can expose a different wall clock. The existing anomaly guard evaluates that change against the persisted observation. The sweep skips locked rows and revisits them on later ticks. The delete checks pin state and expiry again on the locked row so a concurrent pin or TTL extension can preserve the set. [Issue #2914](https://github.com/DevNullLtd/Yuzu/issues/2914)
