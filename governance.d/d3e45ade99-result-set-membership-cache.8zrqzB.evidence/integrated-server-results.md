@@ -170,3 +170,12 @@ all three cases. The log is
 `/var/tmp/yuzu-p12-a43d970565/clock-required-cases.log`. Synthetic JUnit reports
 with a missing required case, skipped cases, and zero cases each exited 1. A
 complete three-case report exited 0.
+
+The private PostgreSQL integration run caught a stale Echo migration fixture.
+Reconstructing schema v2 requires dropping the v8 header trigger function and
+its dependencies before dropping the generation column. The test now checks
+that the v3 rename survives the subsequent migrations through v8. It passed
+30 assertions, and the result-set group passed 6,571 assertions in 316 cases
+in `echo-v8.log` and `focused-echo-v8.log` under
+`/var/tmp/yuzu-p12-7c82529aef`. That binary predates the header-only restore
+section. Meson could not start the full suite while its binary was relinking.
