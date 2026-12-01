@@ -2245,9 +2245,13 @@ static const ToolDef kTools[] = {
      "the outcome row cannot be stored after the bump took effect, the result carries "
      "audit_persisted false. Failures: a -32603 with retry_after_ms 5000 means nothing changed "
      "(the current epoch could not be read, the database was unavailable, or the bump was rolled "
-     "back) and the call may be repeated after the delay; a -32603 with NO retry_after_ms means the "
+     "back, or it waited more than 5 seconds behind another bump) and the call may be repeated after "
+     "the delay with a fresh approval ticket; a -32603 with NO retry_after_ms means the "
      "commit did not confirm and the outcome is unconfirmed, so read the epoch from a "
-     "list_device_removals page before repeating.",
+     "list_device_removals page before repeating; a -32603 with NO retry_after_ms whose message says "
+     "the removals store is closed changed nothing and needs a server restart. The result's "
+     "previous_epoch is read inside the bump's own transaction under a lock that serialises bumps, so it "
+     "is exact even when two administrators bump at once.",
      R"j({"type":"object","properties":{)j"
      R"j("acknowledge_consumers_rebaseline":{"type":"boolean","enum":[true],"description":"Must be true: confirms every removals consumer holding the current epoch, or a cursor issued under it, is refused and re-baselines with a full walk"},)j"
      R"j("approval_id":{"type":"string","maxLength":128,"description":"Approval ticket id from a prior kApprovalRequired response; supply after administrator approval to execute"})j"

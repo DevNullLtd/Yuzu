@@ -229,6 +229,13 @@ TEST_CASE("epoch bump failures: ONE retry classifier, shared by REST and MCP",
     CHECK(eb::retry_after_ms(EpochBumpError::kRolledBack) == 5000);
     CHECK(eb::retry_after_ms(EpochBumpError::kFailed) == -1);
     CHECK(eb::retry_after_ms(EpochBumpError::kNotOpen) == -1);
+    // The texts: a closed store does not claim a retryable outage, and only a rollback or a closed
+    // store say the epoch was not changed in their own words.
+    CHECK(eb::failure_message(EpochBumpError::kNotOpen).find("store is closed") != std::string::npos);
+    CHECK(eb::failure_message(EpochBumpError::kNotOpen).find("unavailable") == std::string::npos);
+    CHECK(eb::failure_message(EpochBumpError::kPoolTimeout).find("database is unavailable") !=
+          std::string::npos);
+    CHECK(eb::failure_message(EpochBumpError::kFailed).find("unconfirmed") != std::string::npos);
     // A closed store lasts until a restart: the remediation does not promise it will come back.
     const std::string closed = eb::failure_remediation(EpochBumpError::kNotOpen);
     CHECK(closed.find("restart") != std::string::npos);
@@ -293,7 +300,8 @@ TEST_CASE("bump_removals_epoch: concurrent bumps form one chain, each previous_e
     std::map<std::string, std::string> next; // previous_epoch -> epoch
     for (const auto& r : results) {
         CHECK(r.epoch != r.previous_epoch);
-        CHECK(next.emplace(r.previous_epoch, r.epoch).second); // no two bumps replaced the same epoch
+        const bool first_to_replace = next.emplace(r.previous_epoch, r.epoch).second;
+        CHECK(first_to_replace); // no two bumps replaced the same epoch
     }
     std::string cursor = base;
     std::size_t steps = 0;
@@ -327,16 +335,40 @@ TEST_CASE("bump_removals_epoch: a bump whose statement fails changes neither the
     CHECK(h.store.database_epoch() == good->epoch);
 }
 
-TEST_CASE("bump_removals_epoch: a bump that cannot name its new epoch is rolled back",
+TEST_CASE("bump_removals_epoch: a bump that cannot read the epoch it replaces writes nothing",
           "[pg][removals][epoch-bump][store]") {
     BumpHarness h;
     // No removal table: the epoch is NULL (a standby's WAL function raising reads the same way), so
-    // the nonce this transaction wrote must not survive it.
+    // the previous-epoch read fails before the nonce is written.
     h.run_sql("DROP TABLE device_inventory_store.device_removal");
     const auto failed = h.store.bump_removals_epoch();
     REQUIRE_FALSE(failed.has_value());
     CHECK(failed.error() == EpochBumpError::kRolledBack);
     CHECK_FALSE(h.nonce().has_value());
+}
+
+TEST_CASE("bump_removals_epoch: a bump that cannot name its NEW epoch rolls the nonce back",
+          "[pg][removals][epoch-bump][store]") {
+    BumpHarness h;
+    const auto good = h.store.bump_removals_epoch();
+    REQUIRE(good.has_value());
+    const auto nonce_before = h.nonce();
+    REQUIRE(nonce_before.has_value());
+    // The previous-epoch read succeeds; a trigger on the nonce upsert then drops the removal table
+    // (DDL is transactional), so the NEW epoch reads NULL and the whole transaction, nonce included,
+    // must roll back, table drop included.
+    h.run_sql("CREATE FUNCTION device_inventory_store.yuzu_test_drop_removal() RETURNS trigger "
+              "LANGUAGE plpgsql AS $$ BEGIN DROP TABLE device_inventory_store.device_removal; "
+              "RETURN NEW; END $$");
+    h.run_sql("CREATE TRIGGER yuzu_test_drop_removal AFTER INSERT OR UPDATE ON "
+              "device_inventory_store.retention_meta FOR EACH ROW EXECUTE FUNCTION "
+              "device_inventory_store.yuzu_test_drop_removal()");
+    const auto failed = h.store.bump_removals_epoch();
+    REQUIRE_FALSE(failed.has_value());
+    CHECK(failed.error() == EpochBumpError::kRolledBack);
+    h.run_sql("DROP TRIGGER yuzu_test_drop_removal ON device_inventory_store.retention_meta");
+    CHECK(h.nonce() == nonce_before);
+    CHECK(h.store.database_epoch() == good->epoch); // the table is back and the epoch is unchanged
 }
 
 TEST_CASE("bump_removals_epoch: the production statement text is the one the method runs",
@@ -405,18 +437,25 @@ TEST_CASE("epoch bump REST: the response and the outcome row name the epoch the 
     h.admin();
     const std::string before = h.epoch();
     // Another bump lands between the pre-read and this bump: the pre-read goes stale.
+    bool fired = false;
+    std::string interloper_epoch;
     h.epoch_override = [&]() -> std::optional<std::string> {
         const auto e = h.store.database_epoch();
         REQUIRE(e.has_value());
-        h.epoch_override = nullptr;
-        const auto interloper = h.store.bump_removals_epoch();
-        REQUIRE(interloper.has_value());
+        if (!fired) {
+            fired = true;
+            const auto interloper = h.store.bump_removals_epoch();
+            REQUIRE(interloper.has_value());
+            interloper_epoch = interloper->epoch;
+        }
         return e;
     };
     const auto res = h.bump_rest();
     REQUIRE(res);
     CHECK(res->status == 200);
     const auto data = json::parse(res->body)["data"];
+    CHECK(fired);
+    CHECK(data["previous_epoch"] == interloper_epoch); // the epoch this bump replaced, not the pre-read
     CHECK(data["previous_epoch"] != before);
     CHECK(data["epoch"] == h.epoch());
     const auto rows = h.bump_rows();
@@ -725,6 +764,42 @@ TEST_CASE("MCP bump_device_removals_epoch: an administrator with an approved tic
     CHECK(rows[1].result == "success");
     CHECK(rows[1].detail == eb::success_detail(before, sc["epoch"].get<std::string>()));
     CHECK(h.bump_calls == 1);
+}
+
+TEST_CASE("MCP bump_device_removals_epoch: the result and the success row name the epoch the bump "
+          "replaced, not the pre-read",
+          "[pg][removals][epoch-bump][mcp]") {
+    BumpHarness h;
+    h.admin();
+    const std::string before = h.epoch();
+    // Another bump lands between the pre-read and this bump: the pre-read goes stale.
+    bool fired = false;
+    std::string interloper_epoch;
+    h.epoch_override = [&]() -> std::optional<std::string> {
+        const auto e = h.store.database_epoch();
+        REQUIRE(e.has_value());
+        if (!fired) {
+            fired = true;
+            const auto interloper = h.store.bump_removals_epoch();
+            REQUIRE(interloper.has_value());
+            interloper_epoch = interloper->epoch;
+        }
+        return e;
+    };
+    const auto res = h.mcp_call_tool_approved(kTool, ack_body());
+    REQUIRE(res);
+    const auto body = json::parse(res->body);
+    REQUIRE_FALSE(body.contains("error"));
+    const auto sc = body["result"]["structuredContent"];
+    CHECK(fired);
+    CHECK(sc["previous_epoch"] == interloper_epoch);
+    CHECK(sc["previous_epoch"] != before);
+    CHECK(sc["epoch"] == h.epoch());
+    const auto rows = h.bump_rows();
+    REQUIRE(rows.size() == 2);
+    CHECK(rows[0].detail == eb::attempted_detail(before));
+    CHECK(rows[1].detail ==
+          eb::success_detail(sc["previous_epoch"].get<std::string>(), sc["epoch"].get<std::string>()));
 }
 
 TEST_CASE("MCP bump_device_removals_epoch: a non-administrator, an engine session, a service-scoped "
