@@ -18241,6 +18241,44 @@ struct F2Tree {
     F2Tree& operator=(const F2Tree&) = delete;
 };
 
+/// True when the volume holding `dir` accepts the extended directory read the parent watch
+/// asks for (ReadDirectoryChangesExW, information class 2). A volume that refuses it (the CI
+/// runner's volume answered error 1, ERROR_INVALID_FUNCTION, to every arm) makes every slot read
+/// names only, so a case that injects a resource-class refusal and then expects the REAL
+/// extended read to be issued and accepted cannot be run there: the slot downgrades for a reason
+/// the case did not inject. Such a case skips, saying so, exactly as the alias case does.
+inline bool f2_volume_accepts_extended_read(const std::filesystem::path& dir) {
+    using Fn = BOOL(WINAPI*)(HANDLE, LPVOID, DWORD, BOOL, DWORD, LPDWORD, LPOVERLAPPED,
+                             LPOVERLAPPED_COMPLETION_ROUTINE, int);
+    const auto fn = reinterpret_cast<Fn>(reinterpret_cast<void*>(
+        ::GetProcAddress(::GetModuleHandleW(L"kernel32.dll"), "ReadDirectoryChangesExW")));
+    if (fn == nullptr)
+        return false;
+    HANDLE h = ::CreateFileW(dir.c_str(), FILE_LIST_DIRECTORY,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                             OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
+                             nullptr);
+    if (h == INVALID_HANDLE_VALUE)
+        return false;
+    alignas(DWORD) unsigned char buf[4096] = {};
+    OVERLAPPED ov{};
+    ov.hEvent = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    bool accepted = false;
+    if (ov.hEvent != nullptr) {
+        const BOOL r = fn(h, buf, static_cast<DWORD>(sizeof buf), FALSE,
+                          FILE_NOTIFY_CHANGE_DIR_NAME, nullptr, &ov, nullptr, 2);
+        accepted = r != 0 || ::GetLastError() == ERROR_IO_PENDING;
+        if (accepted) {
+            ::CancelIoEx(h, &ov);
+            DWORD n = 0;
+            ::GetOverlappedResult(h, &ov, &n, TRUE);
+        }
+        ::CloseHandle(ov.hEvent);
+    }
+    ::CloseHandle(h);
+    return accepted;
+}
+
 /// Short grace, sweep and retry values, the periodic check left as the factory built it, and
 /// the sentinel floor shortened to 300 ms.
 FileMechanismTestControls f2_controls() {
@@ -18469,13 +18507,25 @@ TEST_CASE("File spark (real mechanism): the parent watch reads directory-name re
     const auto base2 = f2_counters(*raw);
     std::filesystem::rename(tree.watched, tree.p / "WATCHED", ec);
     REQUIRE_FALSE(ec);
-    CHECK(eventually(
-        [&] {
-            return f2_counters(*raw).sentinel_records_matched >= base2.sentinel_records_matched + 2;
-        },
-        kDeafBound));
+    // A case-only rename is reported as three records on NTFS and as none on ReFS (measured on a
+    // Dev Drive and on the CI runner's volume). When the volume reports no record at all there is
+    // nothing for the fold to match, so this leg is not covered there; the legs above are.
+    const bool volume_reports_case_rename = eventually(
+        [&] { return f2_counters(*raw).sentinel_records > base2.sentinel_records; }, kDeafBound);
+    if (volume_reports_case_rename) {
+        CHECK(eventually(
+            [&] {
+                return f2_counters(*raw).sentinel_records_matched >=
+                       base2.sentinel_records_matched + 2;
+            },
+            kDeafBound));
+    }
     engine.disarm(*sub);
     engine.stop();
+    if (!volume_reports_case_rename) {
+        SKIP("this volume reports no record for a case-only rename (ReFS does not): the "
+             "case-folded name match is NOT covered by this run");
+    }
 }
 
 TEST_CASE("File spark (real mechanism): watches under one parent share one parent watch, "
@@ -20520,6 +20570,11 @@ TEST_CASE("File spark (real mechanism): a resource-class refusal of the extended
     // slot cannot see a rename made through a directory's 8.3 short name for its whole life, so
     // this must be an ordinary failed arm: the member is unarmed with that error, and the timed
     // retry asks for the extended read again and gets it.
+    if (!f2_volume_accepts_extended_read(F2Tree("ext_probe").p)) {
+        SKIP("this volume refuses the extended directory read itself: the slot downgrades to names "
+             "only for that reason, so the injected refusal cannot be told apart and the retry "
+             "to an accepted extended read is NOT covered by this run");
+    }
     auto ctl = f2_controls();
     ctl.backend_retry_base = 100ms;
     ctl.sentinel_extended_read_fail = 1450;
@@ -20615,6 +20670,11 @@ TEST_CASE("File spark (real mechanism): three resource-class refusals then succe
           "[spark][mechanism][windows][5719][f2sentinel]") {
     // SG-G8-3, the boundary: exactly the bound's worth of refusals, then the real extended read
     // is issued and accepted, so the slot is NOT downgraded.
+    if (!f2_volume_accepts_extended_read(F2Tree("ext_probe").p)) {
+        SKIP("this volume refuses the extended directory read itself: the slot downgrades to names "
+             "only for that reason, so the boundary of the strike bound cannot be observed and "
+             "the accepted extended read after it is NOT covered by this run");
+    }
     auto ctl = f2_controls();
     ctl.backend_retry_base = 100ms;
     ctl.sentinel_extended_read_fail = 1450;
