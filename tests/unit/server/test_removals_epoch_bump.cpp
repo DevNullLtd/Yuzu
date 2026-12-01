@@ -31,6 +31,8 @@
 
 #include <libpq-fe.h>
 
+#include <chrono>
+#include <cstdlib>
 #include <expected>
 #include <functional>
 #include <map>
@@ -172,6 +174,30 @@ bool has_denied_detail(const BumpHarness& h, const std::string& prefix) {
             return true;
     return false;
 }
+
+// Follows previous_epoch -> epoch from `base` through `results` and returns how many bumps the chain
+// visits, or -1 when two bumps claim to have replaced the same epoch. `last` is where the chain ends.
+int chain_steps(const std::string& base, const std::vector<RemovalsEpochBump>& results,
+                std::string& last) {
+    std::map<std::string, std::string> next; // previous_epoch -> epoch
+    for (const auto& r : results)
+        if (!next.emplace(r.previous_epoch, r.epoch).second)
+            return -1;
+    std::string cursor = base;
+    int steps = 0;
+    while (next.count(cursor) != 0 && steps <= static_cast<int>(results.size())) {
+        cursor = next[cursor];
+        ++steps;
+    }
+    last = cursor;
+    return steps;
+}
+
+// The bump's advisory lock as pg_locks shows it: a granted holder or an ungranted waiter.
+constexpr const char* kBumpLockRowsSql =
+    "SELECT count(*) FROM pg_locks l WHERE l.locktype = 'advisory' AND l.objsubid = 1 AND "
+    "((l.classid::bigint << 32) | l.objid::bigint) = hashtextextended('device_removals_epoch_bump', 0) "
+    "AND l.granted = $1::boolean";
 
 } // namespace
 
@@ -381,6 +407,147 @@ TEST_CASE("bump_removals_epoch: the production statement text is the one the met
     const std::string before = h.epoch();
     h.run_sql(DeviceInventoryStore::removals_epoch_bump_sql());
     CHECK(h.epoch() != before);
+}
+
+// -- chaos scenarios (Gate 5) -------------------------------------------------------------
+
+TEST_CASE("chaos CH-1: killing the lock holder with waiters queued drains them as one exact chain",
+          "[pg][removals][epoch-bump][store][chaos]") {
+    BumpHarness h;
+    const std::string base = h.epoch();
+    constexpr int kWaiters = 6;
+    // A pool big enough for every waiter plus the monitor, on the same database.
+    pg::PgPool pool(pg::PgPool::Options{.conninfo = h.auth_db.dsn(), .size = kWaiters + 4});
+    REQUIRE(pool.valid());
+    DeviceInventoryStore store(pool);
+    REQUIRE(store.is_open());
+
+    // The holder: a raw connection that takes the bump lock and never commits.
+    pg::PgConn holder{PQconnectdb(h.auth_db.dsn().c_str())};
+    REQUIRE(PQstatus(holder.get()) == CONNECTION_OK);
+    {
+        pg::PgResult b = pg::exec_params(holder.get(), "BEGIN", std::vector<std::string>{});
+        REQUIRE(b.status() == PGRES_COMMAND_OK);
+        pg::PgResult l = pg::exec_params(
+            holder.get(), "SELECT pg_advisory_xact_lock(hashtextextended('device_removals_epoch_bump', 0))",
+            std::vector<std::string>{});
+        REQUIRE(l.status() == PGRES_TUPLES_OK);
+    }
+    const int holder_pid = PQbackendPID(holder.get());
+
+    const auto lock_rows = [&](bool granted) -> int {
+        auto lease = h.auth_db.pool().acquire();
+        if (!lease)
+            return -1;
+        pg::PgResult r = pg::exec_params(lease.get(), kBumpLockRowsSql,
+                                         std::vector<std::string>{granted ? "true" : "false"});
+        if (r.status() != PGRES_TUPLES_OK || PQntuples(r.get()) != 1)
+            return -1;
+        return std::atoi(PQgetvalue(r.get(), 0, 0));
+    };
+    CHECK(lock_rows(true) == 1); // the holder
+
+    std::vector<RemovalsEpochBump> results(kWaiters);
+    std::vector<char> ok(kWaiters, 0);
+    std::vector<std::thread> workers;
+    for (int i = 0; i < kWaiters; ++i) {
+        workers.emplace_back([&, i] {
+            const auto r = store.bump_removals_epoch();
+            if (r) {
+                results[i] = *r;
+                ok[i] = 1;
+            }
+        });
+    }
+    // Wait (no assertion, so the workers are always joined) until every waiter is queued behind the
+    // holder, well inside the 5 s statement timeout.
+    bool all_queued = false;
+    for (int i = 0; i < 200 && !all_queued; ++i) {
+        all_queued = lock_rows(false) == kWaiters;
+        if (!all_queued)
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+    // Kill the holder from another connection: its transaction ends and the lock goes to the queue.
+    {
+        auto lease = h.auth_db.pool().acquire();
+        if (lease) {
+            pg::PgResult k = pg::exec_params(lease.get(), "SELECT pg_terminate_backend($1::int)",
+                                             std::vector<std::string>{std::to_string(holder_pid)});
+            (void)k;
+        }
+    }
+    for (auto& w : workers)
+        w.join();
+
+    CHECK(all_queued);
+    for (char c : ok)
+        CHECK(c == 1);
+    std::string last;
+    CHECK(chain_steps(base, results, last) == kWaiters);
+    CHECK(last == h.epoch());
+    CHECK(pool.in_use() == 0);
+    CHECK(lock_rows(true) == 0);
+    CHECK(lock_rows(false) == 0);
+    REQUIRE(h.nonce().has_value());
+    CHECK(h.nonce()->size() == 36);
+}
+
+TEST_CASE("chaos CH-5: under a repeatable read default a concurrent bump fails loud and never reports a "
+          "stale previous_epoch",
+          "[pg][removals][epoch-bump][store][chaos]") {
+    BumpHarness h;
+    const std::string base = h.epoch();
+    // New connections of this database default to REPEATABLE READ; a fresh pool picks that up.
+    h.run_sql("DO $$ BEGIN EXECUTE format('ALTER DATABASE %I SET default_transaction_isolation = "
+              "''repeatable read''', current_database()); END $$");
+    pg::PgPool pool(pg::PgPool::Options{.conninfo = h.auth_db.dsn(), .size = 8});
+    REQUIRE(pool.valid());
+    DeviceInventoryStore store(pool);
+    REQUIRE(store.is_open());
+
+    constexpr int kThreads = 4;
+    constexpr int kPerThread = 3;
+    constexpr int kTotal = kThreads * kPerThread;
+    std::vector<RemovalsEpochBump> results(kTotal);
+    std::vector<char> state(kTotal, 0); // 1 = ok, 2 = failed
+    std::vector<EpochBumpError> errors(kTotal, EpochBumpError::kFailed);
+    std::vector<std::thread> workers;
+    for (int t = 0; t < kThreads; ++t) {
+        workers.emplace_back([&, t] {
+            for (int i = 0; i < kPerThread; ++i) {
+                const int slot = t * kPerThread + i;
+                const auto r = store.bump_removals_epoch();
+                if (r) {
+                    results[slot] = *r;
+                    state[slot] = 1;
+                } else {
+                    errors[slot] = r.error();
+                    state[slot] = 2;
+                }
+            }
+        });
+    }
+    for (auto& w : workers)
+        w.join();
+
+    std::vector<RemovalsEpochBump> succeeded;
+    int failed = 0;
+    for (int i = 0; i < kTotal; ++i) {
+        REQUIRE(state[i] != 0);
+        if (state[i] == 1) {
+            succeeded.push_back(results[i]);
+        } else {
+            ++failed;
+            // Loud and clean: a serialization failure rolls back, it is never an unconfirmed commit.
+            CHECK(errors[i] == EpochBumpError::kRolledBack);
+        }
+    }
+    INFO("succeeded=" << succeeded.size() << " failed=" << failed);
+    CHECK_FALSE(succeeded.empty());
+    // Whatever succeeded is one exact chain: no stale previous_epoch is ever reported.
+    std::string last;
+    CHECK(chain_steps(base, succeeded, last) == static_cast<int>(succeeded.size()));
+    CHECK(last == h.epoch());
 }
 
 // -- the REST route -----------------------------------------------------------------------
