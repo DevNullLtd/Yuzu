@@ -136,3 +136,13 @@ The focused build with the 48abfa10d8 GC changes passed 220 assertions in nine G
 On 1 December the `7c82529aef` archive passed 1,700 assertions in all 62 store cases and 6,495 assertions in all 314 cases tagged `[result_set]`. At each of the +2 day and −2 day process-clock offsets, 73 assertions in three cases passed against PostgreSQL's native clock. These server and test sources match `55bad594c8`. Logs on Big Tam are under `/var/tmp/yuzu-p12-7c82529aef` in `store.log`, `all-result-set.log`, `clock-+2d.log` and `clock--2d.log`.
 
 The negative control at `e8e681e4b8` removed the outer deletion guard in the scratch fixture and recorded four failed assertions (the collector removed a retained row in both transaction variants). The later focused cohort build recorded nine failed assertions when `SKIP LOCKED` was removed: the second eligible row failed to drain in every transaction variant. Both fixtures were restored and rebuilt. Logs are `/var/tmp/yuzu-p12-e8e681e4b8/negative-pin.log` and `/var/tmp/yuzu-p12-a43d970565/negative-skip.log`. After restoration, the latter fixture's store implementation and store test matched the published head by SHA-256.
+
+## Materialized sweep cohort and clock-step verification, 1 December 2026
+
+At `3e54252c37`, a PostgreSQL 18.4 transaction used the production sweep SQL against a temporary table with hash and merge joins disabled. EXPLAIN ANALYZE showed the nested loop and its materialized cohort limit each ran once. Exactly 5,000 of 5,001 expired headers were removed. In a second case, 20 headers each represented two members and a budget of seven admitted the three oldest headers. The transaction rolled back. The captured plan is in `/var/tmp/yuzu-p12-7c82529aef/materialized-plan.log` on Big Tam.
+
+The scratch Linux fixture at `/var/tmp/yuzu-p12-a43d970565` used the published sweep implementation and the store tests from `7b44ef2d04`. All ten GC cases passed (256 assertions). With the only expired header locked, two passes recorded wipe-only facts without deleting the header. After inserting an unlocked expired witness and moving the previous clock anchor back two days, the next pass logged `step facts=ews-`, declined deletion and preserved the witness. After lock release and stable clock readings both rows drained. See `clock-step-locked.log`. The in-tree command below passed 73 assertions in three cases at each of the +2 day and −2 day process offsets (`clock-harness.log`). Use a separate PostgreSQL test server and export `YUZU_TEST_POSTGRES_DSN` before running it.
+
+```sh
+bash scripts/test/result-set-clock-skew.sh build-linux /absolute/path/to/libfaketime.so.1
+```
