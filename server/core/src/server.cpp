@@ -20906,7 +20906,7 @@ private:
                                 responded = sum.agents_responded;
                                 terminal = targeted > 0 && responded >= targeted;
                             }
-                            const bool timed_out = now - p.created_at > kPendingTimeoutSeconds;
+                            const bool timed_out = p.age_seconds > kPendingTimeoutSeconds;
                             if (!terminal && !timed_out)
                                 continue;
                             // Only a set about to be filled pays for the dropped-answer count. A
@@ -20917,7 +20917,7 @@ private:
                                 const auto lost =
                                     execution_tracker_->count_response_dropped(p.source_execution_id);
                                 const auto use = rs_matcher::fill_count_decision(
-                                    lost, now - p.created_at, kPendingTimeoutSeconds * 3);
+                                    lost, p.age_seconds, kPendingTimeoutSeconds * 3);
                                 if (!lost) {
                                     static RefusalLogThrottle unreadable_log(
                                         std::chrono::seconds(30));

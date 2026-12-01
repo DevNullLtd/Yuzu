@@ -1329,7 +1329,9 @@ std::vector<PendingSet> ResultSetStore::list_pending() {
     }
     pg::PgResult res = pg::exec_params(
         lease.get(),
-        "SELECT id, owner_principal, source_kind, source_execution_id, matcher, created_at "
+        "SELECT id, owner_principal, source_kind, source_execution_id, matcher, "
+        "LEAST(9223372036854775807, GREATEST(0, "
+        "floor(extract(epoch FROM statement_timestamp())) - created_at))::bigint "
         "FROM result_set_store.result_sets WHERE status = 'pending' ORDER BY created_at ASC",
         std::vector<std::string>{});
     if (res.status() != PGRES_TUPLES_OK) {
@@ -1345,7 +1347,7 @@ std::vector<PendingSet> ResultSetStore::list_pending() {
         p.source_kind = PQgetvalue(res.get(), i, 2);
         p.source_execution_id = PQgetvalue(res.get(), i, 3);
         p.matcher = PQgetvalue(res.get(), i, 4);
-        p.created_at = to_i64(PQgetvalue(res.get(), i, 5));
+        p.age_seconds = to_i64(PQgetvalue(res.get(), i, 5));
         result.push_back(std::move(p));
     }
     return result;
@@ -1752,7 +1754,8 @@ int ResultSetStore::gc_sweep() {
         // the FK.
         pg::PgResult res = pg::exec_params(
             conn,
-            "DELETE FROM result_set_store.result_sets WHERE id IN ("
+            // Recheck the locked row after a concurrent pin or TTL extension commits.
+            "DELETE FROM result_set_store.result_sets WHERE NOT pinned AND ttl_at < $1::bigint AND id IN ("
             "SELECT id FROM ("
             "SELECT id, row_number() OVER w AS n, sum(GREATEST(device_count, 0)) OVER w AS rows_through "
             "FROM (SELECT id, ttl_at, device_count FROM result_set_store.result_sets "

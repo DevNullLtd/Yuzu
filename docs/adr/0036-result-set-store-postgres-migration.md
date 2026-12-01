@@ -451,3 +451,7 @@ takes effect before physical deletion. A large step in the database clock still 
 the existing sweep anomaly guard. The quota remains a soft admission guard.
 `get`, `members`, `list_by_owner` and `resolve_alias`
 continue to return an expired, unswept set.
+
+### Clock authority and collection, 1 December 2026
+
+PostgreSQL statement time governs result-set creation, expiry, quota, and the age of pending work used by the asynchronous producer. A sweep samples the database time in the statement that acquires its advisory lock and uses that reading for its cutoff and persisted clock observation. A database failover can expose a different wall clock. The existing anomaly guard evaluates that change against the persisted observation. The delete checks pin state and expiry again on the locked row so a concurrent pin or TTL extension can preserve the set. [Issue #2914](https://github.com/DevNullLtd/Yuzu/issues/2914)

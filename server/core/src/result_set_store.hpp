@@ -243,7 +243,7 @@ struct PendingSet {
     std::string source_kind;
     std::string source_execution_id;
     std::string matcher;
-    int64_t created_at{0};
+    int64_t age_seconds{0}; // PostgreSQL time elapsed since creation, sampled by list_pending().
 };
 
 /// Typed failure surface; the REST layer maps these to the error taxonomy
