@@ -14,7 +14,8 @@
 // ToolDeps holds provider closures and no store instance. The closures are not
 // all reads: audit_fn and audit_as_session_fn write audit rows,
 // `crypto_set_dashboard_layout_fn` writes the CALLER'S OWN /crypto dashboard layout,
-// `dex_score_policy_apply_fn` writes the fleet-wide DEX score policy, and the others
+// `dex_score_policy_apply_fn` writes the fleet-wide DEX score policy,
+// `removals_epoch_bump_fn` bumps the removals feed's database epoch (shape (i)), and the others
 // compose read-only views. A
 // write-capable closure is admitted only when it is a pure forward of the very same
 // code the REST twin calls (so the two cannot drift), the gate stays central (the
@@ -66,6 +67,7 @@
 #include "dex_api.hpp"            // DexApi's usage types (the abstract seam, no store)
 #include "dex_score_policy_writer.hpp"  // DexScorePolicyProvider::ReadFn, the write request / result / audit hook
 #include "hardware_ci_page_model.hpp" // hardware_ci_page::Reader
+#include "device_removals_epoch_bump.hpp" // device_removals_epoch_bump::EpochBumpFn (store-free)
 #include "device_removals_page_model.hpp" // device_removals_page::Reader (the removals feed)
 #include "hardware_list_model.hpp" // HardwareCiDetail
 #include "inventory_types.hpp"    // InventoryDevicesResult
@@ -127,6 +129,14 @@ struct ToolDeps {
     // `DeviceInventoryStore::database_epoch`, the SAME closure as REST's `Deps::removals_epoch_fn`.
     // Empty (unwired) answers every page request unavailable (device_removals_page::EpochProvider).
     device_removals_page::EpochProvider removals_epoch_fn;
+    // `DeviceInventoryStore::bump_removals_epoch`, the SAME closure as REST's
+    // `Deps::removals_epoch_bump_fn`: the operator epoch bump (bump_device_removals_epoch). A write
+    // closure of shape (i) above: the tool is a LEGACY-path tool in mcp_server.cpp (the registry record
+    // cannot reach AuthDB or RbacStore, which the administrator predicate needs), its handler writes
+    // the "attempted" audit row BEFORE calling this and refuses to run without an audit sink, and the
+    // gate (tier, approval ticket, the administrator predicate) stays in the handler. Empty (unwired)
+    // answers unavailable.
+    device_removals_epoch_bump::EpochBumpFn removals_epoch_bump_fn;
     DexScoreFn dex_score_fn; // page rows only, never the whole roster (one query per call)
     QuarantineListFn quarantine_list_fn;
     // Records ended by force whose device still owes a release (include=release_owed, #7624);

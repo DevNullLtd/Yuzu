@@ -102,17 +102,24 @@ TEST_CASE("removals page model: REST parameters, removed_since is required and s
         REQUIRE(r);
         CHECK(r->removed_since == 0);
     }
-    SECTION("limit: clamped when an integer, refused otherwise") {
+    SECTION("limit: accepted inside 1..1000, refused outside it and for a non-integer") {
         const auto base = std::pair<const std::string, std::string>{"removed_since", "5"};
         const auto lim = [&](const char* v) {
             return drp::parse_params(params({base, {"limit", v}}), kNow);
         };
         CHECK(lim("7")->limit == 7);
-        CHECK(lim("0")->limit == 1);
-        CHECK(lim("-5")->limit == 1);
-        CHECK(lim("5000")->limit == 1000);
-        CHECK(lim("99999999999999999999")->limit == 1000);
-        CHECK(lim("-99999999999999999999")->limit == 1);
+        CHECK(lim("1")->limit == 1);
+        CHECK(lim("1000")->limit == 1000);
+        // Rejected, never clamped: the MCP twin's rule and its text.
+        for (const char* bad : {"0", "-5", "1001", "5000", "99999999999999999999",
+                                "-99999999999999999999", "-0"}) {
+            INFO(bad);
+            const auto r = lim(bad);
+            REQUIRE_FALSE(r);
+            CHECK(r.error() == "limit must be between 1 and 1000");
+        }
+        // An empty limit= is "not given": the REST default.
+        CHECK(lim("")->limit == 100);
         for (const char* bad : {"abc", "1.5", "1e2", "--1", "+3", "- 1"}) {
             INFO(bad);
             const auto r = lim(bad);
@@ -517,7 +524,9 @@ TEST_CASE("removals page model: a failed or unwired read is kDegraded, never an 
     }
 }
 
-TEST_CASE("removals page model: a limit outside 1..1000 is clamped before the store sees it",
+// Defence in depth only: both parsers refuse a limit outside 1..1000, so a hand-built Request is the
+// only way to reach read_page with one. The store still never sees zero or more than 1001.
+TEST_CASE("removals page model: a hand-built limit outside 1..1000 is clamped before the store sees it",
           "[removals][page_model][page]") {
     auto s = store_of(3);
     for (const int bad : {0, -4, 100000, 1'000'000}) {
@@ -836,8 +845,9 @@ TEST_CASE("removals page model: describe_read_error answers every enumerator, on
     CHECK(drp::describe_read_error(E::kCursorMalformed, drp::Surface::kRest).remediation.empty());
     CHECK(drp::describe_read_error(E::kCursorMalformed, drp::Surface::kMcp).remediation ==
           "omit cursor to restart from the first page");
-    CHECK(drp::describe_read_error(E::kCursorFilterMismatch, drp::Surface::kMcp).audit_detail ==
-          "invalid arguments: cursor");
+    // An argument refusal decided before any store read: no audit detail on either surface.
+    CHECK(drp::describe_read_error(E::kCursorFilterMismatch, drp::Surface::kMcp).audit_detail.empty());
+    CHECK(drp::describe_read_error(E::kCursorMalformed, drp::Surface::kRest).audit_detail.empty());
 }
 
 // ───────────────────────── JSON and audit text ───────────────────────────────
