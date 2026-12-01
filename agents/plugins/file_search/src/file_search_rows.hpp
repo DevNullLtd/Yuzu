@@ -6,8 +6,7 @@
  * file_search::encode_name, so a column never holds the delimiter):
  *   match|<path>|<file|directory>|<dev:id>|<size|->|<mtime|->|<system|user>
  *   extents|<dev:id>|<state>|<total>|<list>              (file_search_extents.hpp)
- *   volume|<mount>|<fstype>|<state>|<reason>|extents=<..>|entries=<n>[|source=ntfs_enum]
- *     (file_search_coverage.hpp; the last column only on a unit searched through its NTFS file records)
+ *   volume|<mount>|<fstype>|<state>|<reason>|extents=<..>|entries=<n>   (file_search_coverage.hpp)
  *   gap|<path>|<cause>                                   (file_search_coverage.hpp)
  *   gaps_dropped|<n>, volumes_dropped|<n>                (file_search_coverage.hpp)
  *   coverage|<complete|partial>|slices=<n>|prior_gaps=<n>|consistency=<..>|load_busy=<set>
