@@ -2113,7 +2113,12 @@ is `SsoOnlyGateResult::admits_password_evaluation()` (open or armed), and `kTran
 refusal for every caller except the MFA step's second check; (2) a failed, stale or
 in-flight read is never recorded as "not armed" and never cached, and an "armed" snapshot whose read
 started at or before a "not armed" read this server holds is never served from the cache, and the first MFA
-check refuses such an answer as a disarm before anything is verified or spent; (3) no "armed" read is
+check refuses such an answer as a disarm before anything is verified or spent; the second check applies the
+same test to its own read, so an "armed" own read is refused as a disarm when the "not armed" time this server
+holds is at or after that read started. That time only moves forward (`bg_last_not_armed_at_`): an own read
+records when it ENDED, a shared refresh when it STARTED (recording the end there would refuse re-armed logins
+after their recovery code is spent). The residual, pinned by a test: a shared "not armed" read that started
+before the own read, but finished during it, does not refuse that own read's "armed" answer; (3) no "armed" read is
 honoured more than `kArmSnapshotMaxAge` (4.5 s) after it started, one comparison
 (`arm_observation_fresh`, on the steady clock) at every site; (4) the first MFA check uses the cached
 single-flight mode (its snapshot is what the second check's bounded rule relies on) and puts
@@ -3281,7 +3286,7 @@ any of these `503`s (the trail is the `ERROR` log plus the counter, and a bearer
 audited); a lookup `503` whose audit write fails moves `yuzu_scim_audit_write_failures_total`,
 so `YuzuScimAuditWriteFailures` can fire for a request that changed nothing. The
 `YuzuScimGuardStoreUnavailable` rule needs a working scrape, as do the Postgres alerts, so
-the backstops for a TOTAL outage are `/readyz` and an operator-defined `up == 0` alert. The
+the backstops for a TOTAL outage are `/readyz` and the shipped `YuzuServerMetricsScrapeDown` alert (`up == 0` on a job named `yuzu-server`). The
 operator-facing matrix of every case, including what is not covered, is in
 `docs/user-manual/scim-provisioning.md` "SCIM failure-mode matrix".
 
@@ -3319,7 +3324,7 @@ Prometheus counters (all in the `yuzu_scim_*` namespace):
 | `yuzu_scim_auth_failures_total` | — | Bearer-auth failures (a missing, malformed or wrong token) on any `/scim/v2/*` route; pairs with `scim.auth.denied` audit rows. (#6835) A store fault while checking the token is a `503` and does not move it: the credential was not checked. |
 | `yuzu_scim_audit_write_failures_total` | — | An audit-log write itself failed. All lifecycle actions (provision, update, deactivate, reactivate, delete, group create/update/delete, role change) are set-and-proceed on this failure mode — the SCIM call still succeeded and the bump is the only record that the evidence row is missing; alert on this counter rather than expecting a `500` (see "All lifecycle audit writes are set-and-proceed" above). |
 | `yuzu_scim_provenance_denied_total` | — | Provenance- or role-guard refusals; pairs with `scim.user.provenance_denied` audit rows. Not moved by a store fault in a deactivate, delete, reactivate, update or a `POST` that revives a removed account (#6836); the `POST` create reads (the provisioning-source read and the duplicate/race reads) are tracked in #6837; the tombstone-role `500` in the revive pre-check (`POST` revive and `PATCH`/`PUT` `active:true`; the grant-read fault in the same pre-check already answers `503`) and the `500` when the reactivation's own post-commit re-read fails (`failed to revive the underlying account`, no undo) are not covered by this change either (same defect class as #6837, which does not list them). |
-| `yuzu_scim_guard_store_unavailable_total` | `guard` (`provenance`\|`role`\|`bearer`\|`resource`) | (#6836) The provenance or role re-check before a SCIM deactivate, delete, reactivate or update (and the role re-check after a `POST` revive's reactivation) could not be answered by the user store, so the request answered a retryable `503` instead of `404`. Pre-seeded at 0; the `YuzuScimGuardStoreUnavailable` alert fires on any increase over an hour. Distinct from `yuzu_scim_provenance_denied_total`, which counts only real refusals. (#6835) Two more guards use the same counter and the same retryable `503` + `Retry-After: 2`: `bearer` (the SCIM bearer-token check could not read the store; was a false `401`) and `resource` (a User or Group lookup, duplicate check or filter query could not read the store; was a false `404`/`409`/empty result). Both are pre-seeded at 0 and are also covered by the `YuzuScimGuardStoreUnavailable` alert. `bearer` and the `GET`/list-filter `resource` faults write no audit row; a mutating request's `resource` fault writes a best-effort `failure` row on its own verb (see the audit-policy paragraph above). The counter is in memory, so it moves during an outage, but the rule fires only when Prometheus manages to scrape `/metrics`: a remote scrape of the authenticated `/metrics` resolves its session or API token against Postgres and the handler reads Postgres, so it can fail during a full outage (a localhost scrape, `--metrics-no-auth` or a still-cached token works). `YuzuServerPostgresUnreachable` (`yuzu_server_pg_reachable`) and `YuzuPgConnectFailing` need a working scrape too, so they are not an honest backstop for a total outage: the backstops are the `/readyz` probe and an operator-defined `up == 0` alert (none ships). The SCIM alert then fires after recovery (from the increase over the gap) or at once for a partial fault. |
+| `yuzu_scim_guard_store_unavailable_total` | `guard` (`provenance`\|`role`\|`bearer`\|`resource`) | (#6836) The provenance or role re-check before a SCIM deactivate, delete, reactivate or update (and the role re-check after a `POST` revive's reactivation) could not be answered by the user store, so the request answered a retryable `503` instead of `404`. Pre-seeded at 0; the `YuzuScimGuardStoreUnavailable` alert fires on any increase over an hour. Distinct from `yuzu_scim_provenance_denied_total`, which counts only real refusals. (#6835) Two more guards use the same counter and the same retryable `503` + `Retry-After: 2`: `bearer` (the SCIM bearer-token check could not read the store; was a false `401`) and `resource` (a User or Group lookup, duplicate check or filter query could not read the store; was a false `404`/`409`/empty result). Both are pre-seeded at 0 and are also covered by the `YuzuScimGuardStoreUnavailable` alert. `bearer` and the `GET`/list-filter `resource` faults write no audit row; a mutating request's `resource` fault writes a best-effort `failure` row on its own verb (see the audit-policy paragraph above). The counter is in memory, so it moves during an outage, but the rule fires only when Prometheus manages to scrape `/metrics`: a scrape of the authenticated `/metrics` resolves its session or API token against Postgres and the handler reads Postgres, so it can fail during a full outage (`--metrics-no-auth`, a direct loopback scrape under `--metrics-trust-loopback`, or a still-cached token works). `YuzuServerPostgresUnreachable` (`yuzu_server_pg_reachable`) and `YuzuPgConnectFailing` need a working scrape too, so they are not an honest backstop for a total outage: the backstops are the `/readyz` probe and the shipped `YuzuServerMetricsScrapeDown` alert (`up == 0` on a job named `yuzu-server`). The SCIM alert then fires after recovery (from the increase over the gap) or at once for a partial fault. |
 | `yuzu_scim_role_changes_total` | — | A user's role was recomputed to a new value via Groups → role mapping; pairs with `scim.user.role_changed` audit rows (`success`). |
 | `yuzu_scim_group_recompute_skipped_total` | `cause` | (#4966) Group role-recompute members not applied in one request: `promotion` (skipped after the first failed guarded write; demotions are always attempted) or `undetermined` (a read the decision needed failed, so the role was left untouched); pairs with one `scim.group.recompute_incomplete` audit row per request. |
 | `yuzu_scim_role_change_failures_total` | - | `recompute_scim_user_role`'s `AuthManager::update_role_checked` call reported a genuine AuthDB write failure, a role change that was decided but did not complete: the guarded write failed (the role may not have changed), or the role did change but its durable session wipe failed; pairs with `scim.user.role_changed` audit rows (`failure`). A sustained non-zero rate means role changes are silently not taking effect, alert on it distinctly from `yuzu_scim_audit_write_failures_total` (that counter covers a lost *evidence row* for an otherwise-successful mutation; this one covers the mutation itself failing). |
@@ -4517,7 +4522,8 @@ topology floor" above); `AccessReview:Attest` is admin-only through the legacy r
    `docs/enterprise-readiness-soc2-first-customer.md`).
 5. **The reviewer must differ from the subject of the grant (#4752).** The rules, the window and the residuals
    are under "Separation of duties" below. Every decision is appended with the value it replaced, never
-   overwritten, and REST and MCP share one refusal helper, `server/core/src/access_review_attest_gate.hpp`.
+   overwritten, per grant, where a grant is the five-part key `(campaign_id, principal_type, principal_id,
+   role_name, scope_group_id)`; REST and MCP share one refusal helper, `server/core/src/access_review_attest_gate.hpp`.
    Extend that header; do not write a second per-surface copy.
 
 **Separation of duties.** `evaluate_attestation_sod` runs as the last call before the store, after the
@@ -4643,9 +4649,12 @@ still commit it (the same window as the engine and group reads above, and the do
 cannot decide their own user grant or a group they belong to, so the campaign can only close with those
 grants `pending`.
 
-**The decision history.** The current-state row in `access_review_attestation` keeps its four-part key and
-holds the latest decision plus `decision_seq` (0 while pending). The new table
-`access_review_attestation_history` holds one row per recorded decision, keyed by the same four parts and
+**The decision history.** The current-state row in `access_review_attestation` is keyed by the five-part grant
+identity `(campaign_id, principal_type, principal_id, role_name, scope_group_id)` (schema v4 added
+`scope_group_id TEXT NOT NULL DEFAULT ''` to both tables; `''` is fleet-wide, and every
+grant frozen by this build is fleet-wide) and
+holds the latest decision plus `decision_seq` (0 while pending). The table
+`access_review_attestation_history` holds one row per recorded decision, keyed by the same five parts and
 `seq`, with the decision it replaced (`previous_decision`; empty means "not recorded", for a decision
 backfilled by the schema v3 migration, and is never read as pending). Ordering is by `seq`, never by time.
 The store writes the history row in the same transaction as the state change; the database only guards:
@@ -4694,7 +4703,7 @@ are under "Obtaining the full justification of a superseded decision" below. The
 **Obtaining the full justification of a superseded decision.** The API and the Access page return a 64-character
 preview of a superseded entry, never the full record. The full text is in the table
 `access_review_store.access_review_attestation_history` (schema-qualified), one row per decision, with the key columns
-`campaign_id`, `principal_type`, `principal_id`, `role_name` and `seq`, and the columns `decision`,
+`campaign_id`, `principal_type`, `principal_id`, `role_name`, `scope_group_id` and `seq`, and the columns `decision`,
 `previous_decision`, `reviewer`, `justification` and `decided_at_ms`. For one grant, in decision order:
 
 ```sql
@@ -4702,6 +4711,7 @@ SELECT seq, decision, previous_decision, reviewer, decided_at_ms, justification
   FROM access_review_store.access_review_attestation_history
  WHERE campaign_id = '<campaign id>' AND principal_type = 'user'
    AND principal_id = '<principal id>' AND role_name = '<role name>'
+   AND scope_group_id = ''
  ORDER BY seq;
 ```
 
@@ -4709,14 +4719,15 @@ To reconcile a campaign, list every grant whose `decision_seq` does not equal it
 highest `seq` is not its `decision_seq`); an empty result is the expected answer:
 
 ```sql
-SELECT a.principal_type, a.principal_id, a.role_name, a.decision_seq,
+SELECT a.principal_type, a.principal_id, a.role_name, a.scope_group_id, a.decision_seq,
        count(h.seq) AS history_rows, coalesce(max(h.seq), 0) AS highest_seq
   FROM access_review_store.access_review_attestation a
   LEFT JOIN access_review_store.access_review_attestation_history h
     ON h.campaign_id = a.campaign_id AND h.principal_type = a.principal_type
    AND h.principal_id = a.principal_id AND h.role_name = a.role_name
+   AND h.scope_group_id = a.scope_group_id
  WHERE a.campaign_id = '<campaign id>'
- GROUP BY a.principal_type, a.principal_id, a.role_name, a.decision_seq
+ GROUP BY a.principal_type, a.principal_id, a.role_name, a.scope_group_id, a.decision_seq
 HAVING count(h.seq) <> a.decision_seq OR coalesce(max(h.seq), 0) <> a.decision_seq;
 ```
 
@@ -4726,13 +4737,20 @@ The audit side of the comparison is the `access_review.attested` and `access_rev
 1000 rows per request; page with `offset` or narrow with `since`/`until`). The `detail` of a success row carries
 `seq=<n>` and the grant, so a grant's `seq` values can be matched against its history rows; rows written before the
 build that introduced the history carry the earlier `target_id` shape and are not matched by that filter. Both
-queries were run for syntax and result against a throwaway PostgreSQL 18 database built from the schema DDL of
-migrations v1 to v3 (they returned the expected rows, and the reconciliation returned the grant after a history row was
-deleted with the guard trigger disabled); they were not run against a populated production database. Three caveats.
+queries were run for syntax and result, in their earlier form without `scope_group_id`, against a throwaway PostgreSQL 18
+database built from the schema DDL of migrations v1 to v3 (they returned the expected rows, and the reconciliation
+returned the grant after a history row was deleted with the guard trigger disabled). The forms shown here name
+`scope_group_id`, which exists only from schema v4 (migrations v1 to v4); that is the only difference, and this page does
+not claim a run of the scope-aware forms. Neither form was run against a populated production database. Three caveats.
 This read is outside the product, and Yuzu does not audit it. It needs a database credential, the same trust class that
 could edit these rows, so it shows what the tables hold, not that they were never altered; the audit rows exported off
 the database and the reconciliation are the independent comparison. And the API and the Access page do not return the
 full text of a superseded decision at all: only this database read does.
+
+**Scope.** An attestation request must name the scope of the grant: `scope` is `fleet` or `management_group`, and
+`scope_group_id` is `""` (or absent) for `fleet` and a nonempty string of at most 256 bytes without a NUL byte
+(the management-group id limit) for `management_group`. A missing, mistyped or contradictory scope is a `400` / invalid-params before the gate. Every
+grant frozen by this build is fleet-wide.
 
 **Bounds.** `principal_type`, `principal_id` and `role_name` are 1 to 1024 bytes without a NUL byte (the
 longest ids the identity stores produce are about 520 bytes: `oidc:<iss>#<sub>` with each part capped at 255,
@@ -5925,7 +5943,7 @@ upgraded before `source_ip` is relied on. See `docs/user-manual/gateway.md`,
 
 - **HTTPS by default** — `https_enabled` defaults to `true`. Operators must provide `--https-cert` and `--https-key`, or use `--no-https` for development. The `--https` flag was replaced with `--no-https`.
 - **Secure bind default** — Web UI binds to `127.0.0.1` by default (not `0.0.0.0`). A startup warning is logged if overridden to all interfaces.
-- **Metrics auth** — `/metrics` allows unauthenticated access from localhost only. Remote access requires authentication. `--metrics-no-auth` overrides for monitoring infrastructure.
+- **Metrics auth** — `/metrics` requires authentication from every peer by default; a loopback peer is NOT exempt (a same-host proxy or sidecar makes remote callers look loopback). `--metrics-trust-loopback` is the explicit opt-in for a direct loopback peer (still refused when a forwarding header is present); `--metrics-no-auth` overrides for monitoring infrastructure. The one decision is `metrics_loopback_peer_exempt` in `web_utils.hpp`, called from the pre-routing handler.
 - **Private key permission validation** — Server refuses to start if TLS private key files are group/others-readable on Unix. Uses `std::filesystem::perms` check. Skipped on Windows.
 - **CORS on all API endpoints** — CORS headers applied via `set_post_routing_handler` for all `/api/` paths.
 - **JSON error envelope** — All error responses use structured `{"error":{"code":N,"message":"..."},"meta":{"api_version":"v1"}}` envelope. Health probes (`/livez`, `/readyz`) use `{"status":"..."}` contract.

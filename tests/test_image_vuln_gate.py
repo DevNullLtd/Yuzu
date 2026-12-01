@@ -273,8 +273,21 @@ GRYPE_STUB = textwrap.dedent(
     if mode == "os-erlang":  # an OS package of the same name is not the runtime
         # Same name AND the expected version: only the purl tells it apart.
         comps = [{"name": "erlang", "version": "28.5.0.8", "purl": "pkg:apk/alpine/erlang@28.5.0.8"}]
+    if mode != "no-os-pkgs":  # grype's own cataloguing of an OS package, from the dpkg database
+        comps.append({"name": "libc6", "version": "2.36", "purl": "pkg:deb/debian/libc6@2.36",
+                      "properties": [{"name": "syft:package:foundBy", "value": "dpkg-db-cataloger"}]})
+    if mode == "elf-note-only":  # a deb read from an ELF note is not a database package
+        comps = [{"name": "busybox", "version": "1.36", "purl": "pkg:deb/ubuntu/busybox@1.36",
+                  "properties": [{"name": "syft:package:foundBy", "value": "elf-binary-package-cataloger"}]}]
+    if mode == "cdx-unreadable":
+        comps = None
+    if mode == "cdx-no-components-key":
+        comps = False
     if "cyclonedx-json" in outs:
-        open(outs["cyclonedx-json"], "w").write(json.dumps({"bomFormat": "CycloneDX", "components": comps}))
+        cdx = {"bomFormat": "CycloneDX"}
+        if comps is not False:
+            cdx["components"] = comps
+        open(outs["cyclonedx-json"], "w").write(json.dumps(cdx))
     sys.exit(0)
     """
 )
@@ -642,21 +655,59 @@ class GateBehaviour(unittest.TestCase):
         r = self.run_gate("sha256:" + "d" * 64, os_pkgs="0")
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
 
+    def listed_gate(self, *names):
+        """A copy of the gate in a scratch tree whose not-covered list names `names`.
+
+        The repository list is empty (the chiselled images carry status.d records), so
+        a test of the listing mechanism supplies its own list, hermetically."""
+        ci = self.tmp / "listed" / "scripts" / "ci"
+        ci.mkdir(parents=True, exist_ok=True)
+        for f in (GATE, CHECKS):
+            shutil.copy2(f, ci / f.name)
+        (ci / NOT_COVERED.name).write_text("".join(nc_line(n) for n in names), encoding="utf-8")
+        return ci / GATE.name
+
     def test_listed_image_with_zero_packages_passes_as_not_covered(self):
         rep = self.tmp / "rep"
         for arg in ("yuzu-server-chisel=sha256:" + "e" * 64,
                     "ghcr.io/devnullltd/yuzu-gateway-chisel:9.9.9"):
             with self.subTest(arg=arg):
-                r = self.run_gate(arg, os_pkgs="0", extra=("--report-dir", str(rep)))
+                r = self.run_gate(arg, os_pkgs="0", extra=("--report-dir", str(rep)),
+                                  gate=self.listed_gate("yuzu-server-chisel", "yuzu-gateway-chisel"))
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
                 self.assertIn("NOT COVERED by OS package scanning", r.stdout)
         self.assertIn("coverage: not-covered",
                       (rep / "trivy-yuzu-server-chisel.gate.txt").read_text(encoding="utf-8"))
 
+    def test_grype_os_package_count_is_not_judged_on_a_not_covered_image(self):
+        r = self.run_gate("yuzu-server-chisel=img:1", os_pkgs="0", grype_mode="no-os-pkgs",
+                          gate=self.listed_gate("yuzu-server-chisel"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
     def test_listed_image_that_has_packages_warns_but_passes(self):
-        r = self.run_gate("yuzu-server-chisel=img:1", os_pkgs="3")
+        r = self.run_gate("yuzu-server-chisel=img:1", os_pkgs="3", gate=self.listed_gate("yuzu-server-chisel"))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("remove it from the list", r.stdout)
+
+    def test_a_chisel_image_that_is_no_longer_listed_fails_at_zero_packages(self):
+        # The repository list is empty: this is the regression the removal closes.
+        for name in ("yuzu-server-chisel", "yuzu-gateway-chisel", "yuzu-agent-chisel", "yuzu-agent-bundle-chisel"):
+            with self.subTest(name=name):
+                r = self.run_gate(f"{name}=img:1", os_pkgs="0")
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn("Trivy found no OS package", r.stderr)
+                self.assertNotIn("NOT COVERED", r.stdout)
+
+    def test_a_chisel_image_with_packages_is_covered_on_ubuntu(self):
+        # The path the next release takes: no listing, N>0 packages, Ubuntu 26.04.
+        rep = self.tmp / "rep"
+        for name in ("yuzu-server-chisel", "yuzu-gateway-chisel", "yuzu-agent-chisel", "yuzu-agent-bundle-chisel"):
+            with self.subTest(name=name):
+                r = self.run_gate(f"{name}=img:1", os_pkgs="3", env_extra={"STUB_OS": "ubuntu:26.04"},
+                                  extra=("--report-dir", str(rep)))
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertNotIn("NOT COVERED", r.stdout)
+                self.assertIn("coverage: covered", (rep / f"trivy-{name}.gate.txt").read_text(encoding="utf-8"))
 
     def test_package_count_is_printed(self):
         r = self.run_gate("img:1", os_pkgs="7")
@@ -830,13 +881,13 @@ class GateBehaviour(unittest.TestCase):
                            capture_output=True, text=True, timeout=30)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
-    def test_not_covered_list_names_only_published_chisel_images(self):
+    def test_not_covered_list_is_empty(self):
+        # The four chiselled images carry dpkg status.d records (chisel-emit-status.py),
+        # so none is listed: a regression to zero OS packages fails the gate instead of
+        # passing as NOT COVERED. Listing an image again means changing this test.
         names = [ln.split(":", 1)[0].strip() for ln in NOT_COVERED.read_text(encoding="utf-8").splitlines()
                  if ln.strip() and not ln.lstrip().startswith("#")]
-        self.assertTrue(names)
-        for n in names:
-            self.assertIn(n, PUBLISHED, n)
-            self.assertTrue(n.endswith("-chisel"), f"{n}: only FROM-scratch chisel images are expected here")
+        self.assertEqual(names, [], "an image is listed as not covered again: remove it or justify it in the PR")
 
 
     # ── G8-SG-1: an acceptance's scope must be concrete ──
@@ -983,7 +1034,7 @@ class GateBehaviour(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(len(self.canaries()), 1, self.calls())
         self.log.unlink()
-        r = self.run_gate("yuzu-server-chisel=img:3", os_pkgs="0")
+        r = self.run_gate("yuzu-server-chisel=img:3", os_pkgs="0", gate=self.listed_gate("yuzu-server-chisel"))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.canaries(), [])
 
@@ -1296,6 +1347,60 @@ class GateBehaviour(unittest.TestCase):
         # An image with no required component is not held to it.
         r = self.run_gate("yuzu-server=img:1", grype_mode="no-erlang")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_every_required_component_key_is_a_published_image_name(self):
+        """GRYPE_REQUIRED_COMPONENTS is keyed on the NAME the workflows pass; a renamed leg
+        would silently skip the requirement (#8415, UP2-4). Checked against the image loops of
+        the pre-release `security-scan` job and the image names release.yml's matrices publish."""
+        gate = GATE.read_text(encoding="utf-8")
+        body = re.search(r"GRYPE_REQUIRED_COMPONENTS=\((.*?)\n\)", gate, re.S).group(1)
+        keys = re.findall(r"\[([a-z0-9-]+)\]=", body)
+        self.assertTrue(keys)
+        pre = PRE_RELEASE.read_text(encoding="utf-8")
+        job = re.search(r"\n  security-scan:\n(.*?)\n  [a-z][a-z0-9-]*:\n", pre, re.S)
+        self.assertIsNotNone(job, "no security-scan job in pre-release.yml")
+        loops = re.findall(r"for img in ((?:[^;]|\\\n)*?); do", job.group(1))
+        self.assertGreaterEqual(len(loops), 2, "expected the pull loop and the scan loop")
+        rel = RELEASE.read_text(encoding="utf-8")
+
+        def matrix_images(job_name):
+            j = re.search(r"\n  " + job_name + r":\n(.*?)\n  [a-z][a-z0-9-]*:\n", rel, re.S)
+            self.assertIsNotNone(j, job_name)
+            return re.findall(r"- image: ([a-z0-9-]+)", j.group(1))
+        released = {"yuzu-" + i for i in matrix_images("docker-publish")}
+        released |= {"yuzu-" + i + "-chisel" for i in matrix_images("docker-publish-chisel")}
+        for k in keys:
+            self.assertIn(k, PUBLISHED, k)
+            for loop in loops:
+                self.assertIn(k, loop.replace("\\", " ").split(), f"{k} not in a security-scan image loop")
+            self.assertIn(k, released, f"{k} is not an image release.yml publishes")
+
+    def test_grype_must_catalogue_os_packages_where_trivy_did(self):
+        rep = self.tmp / "rep-ospkgs"
+        r = self.run_gate("yuzu-server=img:1", extra=("--report-dir", str(rep)))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("os packages catalogued (grype): 1",
+                      (rep / "grype-yuzu-server.gate.txt").read_text(encoding="utf-8"))
+        rep = self.tmp / "rep-noospkgs"
+        r = self.run_gate("yuzu-server=img:1", grype_mode="no-os-pkgs", extra=("--report-dir", str(rep)))
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("gate: FAIL: grype catalogued no OS package",
+                      (rep / "grype-yuzu-server.gate.txt").read_text(encoding="utf-8"))
+        rep = self.tmp / "rep-elfonly"
+        r = self.run_gate("yuzu-server=img:1", grype_mode="elf-note-only", extra=("--report-dir", str(rep)))
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("gate: FAIL: grype catalogued no OS package",
+                      (rep / "grype-yuzu-server.gate.txt").read_text(encoding="utf-8"))
+        rep = self.tmp / "rep-nokey"
+        r = self.run_gate("yuzu-server=img:1", grype_mode="cdx-no-components-key", extra=("--report-dir", str(rep)))
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("gate: FAIL: grype catalogued no OS package",
+                      (rep / "grype-yuzu-server.gate.txt").read_text(encoding="utf-8"))
+        rep = self.tmp / "rep-cdxbad"
+        r = self.run_gate("yuzu-server=img:1", grype_mode="cdx-unreadable", extra=("--report-dir", str(rep)))
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("gate: FAIL: grype OS packages unreadable",
+                      (rep / "grype-yuzu-server.gate.txt").read_text(encoding="utf-8"))
 
     def test_a_stale_os_provider_refuses_only_images_on_that_os(self):
         rep = self.tmp / "rep-deb"
@@ -1664,7 +1769,9 @@ class ProviderWaiver(unittest.TestCase):
         self.assertIn("DEGRADED: provider waiver in force (nvd)", g)
         self.assertIn("1 provider waiver(s) in force", g)
         s = summ.read_text(encoding="utf-8")
-        self.assertIn("**DEGRADED: provider waiver in force** for grype DB provider(s) nvd", s)
+        self.assertIn("**Provider waiver in force** for grype DB provider(s) nvd", s)
+        self.assertIn("**DEGRADED: provider waiver in force** for grype DB provider(s) nvd (older than 72 hours): "
+                      "1 image(s) passed under it", s)
         self.assertIn("| pass (DEGRADED: provider waiver in force: nvd) |", s)
         self.assertIn("DEGRADED: provider waiver in force for grype DB provider(s) nvd", r.stdout)
         # Trivy's verdict is untouched, and the publish journal still opens on it.
@@ -1852,8 +1959,8 @@ class ProviderWaiver(unittest.TestCase):
         # Simulate the waiver lapsing after the run-wide nvd check (a run
         # crossing UTC midnight on its expiry day): the generated waivers file
         # is emptied once the run's nvd waiver has been read.
-        lapse = ('[ "${#GRYPE_DB_WAIVERS[@]}" -eq 0 ] || echo "    DEGRADED: provider waiver in force for $(waived_desc): '
-                 'every image judged while it is in force uses it"\n')
+        lapse = ('[ "${#GRYPE_DB_WAIVERS[@]}" -eq 0 ] || echo "    provider waiver in force for $(waived_desc): '
+                 'an image that passes while it is in force is marked in its report"\n')
         def gate_copy(label, extra_edits=()):
             return GrypeMutants.mutant(self, label, [(lapse, lapse + 'echo "[]" > "$GRYPE_WAIVERS"\n'),
                                                      *extra_edits], [])
@@ -1863,8 +1970,8 @@ class ProviderWaiver(unittest.TestCase):
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         g = (rep / "grype-img.gate.txt").read_text(encoding="utf-8")
         self.assertIn("gate: FAIL: provider waiver lapsed during the run", g)
-        self.assertIn("provider waiver: lapsed during this run (nvd)", g)
-        self.assertNotIn("DEGRADED", g)
+        self.assertIn("provider waiver: stale and not waived: the nvd waiver lapsed during this run", g)
+        self.assertNotIn("DEGRADED", g + r.stdout)
         # Without the per-image re-check, the lapsed waiver would still admit it.
         m = gate_copy("lapse-no-recheck", [('    if [ "${#GRYPE_DB_WAIVERS[@]}" -gt 0 ] && ! "${CHECKS[@]}" '
                                             'grype-db-providers "$WORK/grype-db-providers.json" \\',
@@ -1874,7 +1981,7 @@ class ProviderWaiver(unittest.TestCase):
                           gate=m)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         # With an OS-provider waiver too, only the nvd waiver is named as
-        # lapsed, the debian one the image used is still listed, and nothing
+        # lapsed (the OS check never runs on a lapsed image), and nothing
         # calls the failed image degraded.
         rep2 = self.tmp / "rep-lapse-os"
         r = self.run_gate("img:1", grype_ignore=self.waived(waiver(), waiver(provider="debian"), name="w3.yaml"),
@@ -1883,17 +1990,82 @@ class ProviderWaiver(unittest.TestCase):
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         g = (rep2 / "grype-img.gate.txt").read_text(encoding="utf-8")
         self.assertIn("gate: FAIL: provider waiver lapsed during the run", g)
-        self.assertIn("provider waiver: lapsed during this run (nvd), so it did not admit", g)
-        self.assertNotIn("DEGRADED", g)
-        self.assertNotIn("DEGRADED: provider waiver in force: grype DB provider debian", r.stdout)
+        self.assertIn("provider waiver: stale and not waived: the nvd waiver lapsed during this run, so it did not admit", g)
+        self.assertNotIn("DEGRADED", g + r.stdout)
+        self.assertNotIn("provider debian", g)
         # A waivers file that cannot be read again is not called a lapse.
         rep3 = self.tmp / "rep-unreadable"
         broken = GrypeMutants.mutant(self, "unreadable", [(lapse, lapse + 'echo "{" > "$GRYPE_WAIVERS"\n')], [])
         r = self.run_gate("img:1", grype_mode="provider-stale", grype_ignore=self.waived(waiver(), name="w4.yaml"),
                           gate=broken, extra=("--report-dir", str(rep3)))
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertIn("gate: FAIL: provider waivers unreadable",
-                      (rep3 / "grype-img.gate.txt").read_text(encoding="utf-8"))
+        g = (rep3 / "grype-img.gate.txt").read_text(encoding="utf-8")
+        self.assertIn("gate: FAIL: provider waivers unreadable", g)
+        # (p3-1) the report does not call an image it failed admitted or degraded
+        self.assertIn("provider waiver: not admitted: the waivers file could not be read again", g)
+        self.assertNotIn("DEGRADED", g + r.stdout)
+        self.assertNotIn("stale and not waived", g)
+
+    def test_a_failed_recheck_that_is_not_a_lapse_is_not_called_one(self):
+        # (p3-4) the re-check fails because the providers listing lost nvd, not
+        # because the waiver lapsed: it is a failed re-check, never "lapsed".
+        gate = GrypeMutants.mutant(self, "recheck-fails-not-lapse", [
+            ('    # A waivers file that cannot be read is told apart from a lapse, and a lapse\n',
+             '    echo "[]" > "$WORK/grype-db-providers.json"\n'
+             '    # A waivers file that cannot be read is told apart from a lapse, and a lapse\n')], [])
+        rep = self.tmp / "rep-recheck"
+        r = self.run_gate("img:1", grype_mode="provider-stale", grype_ignore=self.waived(waiver()),
+                          gate=gate, extra=("--report-dir", str(rep)))
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        g = (rep / "grype-img.gate.txt").read_text(encoding="utf-8")
+        self.assertIn("gate: FAIL: provider waiver re-check failed", g)
+        self.assertIn("provider waiver: not admitted: re-checking", g)
+        self.assertNotIn("stale and not waived", g)
+        self.assertNotIn("lapsed", g + r.stdout)
+        self.assertNotIn("DEGRADED", g + r.stdout)
+
+    def test_degraded_is_only_for_an_image_that_passed_under_the_waiver(self):
+        # (p3-3/p3-5) an image that failed for another reason, with the waiver
+        # in force, is not DEGRADED anywhere: report, summary, log, footer.
+        rep = self.tmp / "rep-failed"
+        summ = self.tmp / "summary-failed.md"
+        stale = {"STUB_GRYPE_PROVIDERS": "provider-stale,provider-os-stale"}
+        r = self.run_gate("img:1", grype_mode="findings", grype_ignore=self.waived(waiver()),
+                          extra=("--report-dir", str(rep)),
+                          env_extra={**stale, "GITHUB_STEP_SUMMARY": str(summ)})
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        g = (rep / "grype-img.gate.txt").read_text(encoding="utf-8")
+        self.assertIn("gate: FAIL: fixable CRITICAL", g)
+        self.assertIn("but the image did not pass, so nothing was admitted by it", g)
+        self.assertNotIn("DEGRADED", g + r.stdout + summ.read_text(encoding="utf-8"))
+
+    def test_the_end_of_run_line_counts_only_the_images_that_passed_under_a_waiver(self):
+        # Image a passes under the nvd waiver; the waiver then lapses (the
+        # waivers file is emptied after a), so b is refused as stale and not
+        # waived. The footer counts a alone, and b's report has no DEGRADED.
+        rep = self.tmp / "rep-mixed"
+        done = '    grype_reported[$n]=1\n    IMAGE_WAIVERS=()\n'
+        gate = GrypeMutants.mutant(self, "waiver-lapses-after-a", [
+            (done, '    grype_reported[$n]=1\n    [ "$n" != a ] || echo "[]" > "$GRYPE_WAIVERS"\n    IMAGE_WAIVERS=()\n')], [])
+        r = self.run_gate("a=img:1", "b=img:2", grype_mode="provider-stale", grype_ignore=self.waived(waiver()),
+                          gate=gate, extra=("--report-dir", str(rep)))
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        ga = (rep / "grype-a.gate.txt").read_text(encoding="utf-8")
+        gb = (rep / "grype-b.gate.txt").read_text(encoding="utf-8")
+        self.assertIn("DEGRADED: provider waiver in force (nvd)", ga)
+        self.assertIn("provider waiver: stale and not waived", gb)
+        self.assertNotIn("DEGRADED", gb)
+        self.assertIn("(older than 72 hours): 1 image(s) passed under it", r.stdout)
+        # Every image lapsed before any passed: no DEGRADED line at the end.
+        rep2 = self.tmp / "rep-all-lapsed"
+        lapse = ('[ "${#GRYPE_DB_WAIVERS[@]}" -eq 0 ] || echo "    provider waiver in force for $(waived_desc): '
+                 'an image that passes while it is in force is marked in its report"\n')
+        gate2 = GrypeMutants.mutant(self, "waiver-lapses-at-start", [(lapse, lapse + 'echo "[]" > "$GRYPE_WAIVERS"\n')], [])
+        r = self.run_gate("a=img:1", "b=img:2", grype_mode="provider-stale",
+                          grype_ignore=self.waived(waiver(), name="w5.yaml"), gate=gate2,
+                          extra=("--report-dir", str(rep2)))
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertNotIn("DEGRADED", r.stdout)
 
     def test_an_image_never_judged_is_not_reported_degraded(self):
         import subprocess as sp
@@ -2073,15 +2245,46 @@ class ProviderWaiverMutants(unittest.TestCase):
         self.assertIn("DEGRADED: provider waiver in force (nvd)", g)
         self.assertIn("DEGRADED: provider waiver in force", s)
         g, _ = degraded_reports(self.mutant("waiver not in the report", [
-            ('        echo "grype db: $GRYPE_DB_REF"\n        waiver_lines\n', '        echo "grype db: $GRYPE_DB_REF"\n')]))
+            ('        echo "grype db: $GRYPE_DB_REF"\n        waiver_lines "$res"\n', '        echo "grype db: $GRYPE_DB_REF"\n')]))
         self.assertNotIn("DEGRADED", g)
         _, s = degraded_reports(self.mutant("waiver not in the summary", [
-            ('    if [ "${#GRYPE_DB_WAIVERS[@]}" -gt 0 ]; then\n        summary "**DEGRADED',
-             '    if false; then\n        summary "**DEGRADED'),
             ('        summary "| $n (grype) | - | distro ${distro:-none} | $gres (DEGRADED: provider waiver in force: '
              '$wdesc) |"', '        summary "| $n (grype) | - | distro ${distro:-none} | $gres |"'),
             ('    summary "**DEGRADED: provider waiver in force** for grype DB provider(s) $wsum', '    summary "x $wsum')]))
         self.assertNotIn("DEGRADED", s)
+        # DEGRADED only on a PASS: the same waiver-in-force run, with a finding
+        # that fails the image, must read DEGRADED nowhere.
+        def failed_reports(gate):
+            rep = self.tmp / ("rep-" + str(len(list(self.tmp.glob("rep-*")))))
+            summ = rep.with_suffix(".md")
+            r = self.run_gate("img:1", grype_mode="findings", grype_ignore=self.waived(waiver()), gate=gate,
+                              extra=("--report-dir", str(rep)),
+                              env_extra={"STUB_GRYPE_PROVIDERS": "provider-stale,provider-os-stale",
+                                         "GITHUB_STEP_SUMMARY": str(summ)})
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            return (rep / "grype-img.gate.txt").read_text(encoding="utf-8") + summ.read_text(encoding="utf-8") + r.stdout
+        self.assertNotIn("DEGRADED", failed_reports(GATE))
+        self.assertIn("DEGRADED", failed_reports(self.mutant("failed image reads degraded", [
+            ('    if [ "$res" != pass ]; then\n', '    if false; then\n')])))
+        self.assertIn("DEGRADED", failed_reports(self.mutant("failed image counted degraded", [
+            ('    if [ "$gres" = pass ]; then\n', '    if true; then\n')])))
+        # A re-check failure that is not the checker's stale-and-not-waived answer is no lapse.
+        def recheck(gate):
+            rep = self.tmp / ("rep-" + str(len(list(self.tmp.glob("rep-*")))))
+            self.run_gate("img:1", grype_mode="provider-stale", grype_ignore=self.waived(waiver(), name="rc.yaml"),
+                          gate=gate, extra=("--report-dir", str(rep)))
+            return (rep / "grype-img.gate.txt").read_text(encoding="utf-8")
+        broken = self.mutant("recheck fails", [
+            ('    # A waivers file that cannot be read is told apart from a lapse, and a lapse\n',
+             '    echo "[]" > "$WORK/grype-db-providers.json"\n'
+             '    # A waivers file that cannot be read is told apart from a lapse, and a lapse\n')])
+        self.assertNotIn("stale and not waived", recheck(broken))
+        self.assertIn("stale and not waived", recheck(self.mutant("any recheck failure is a lapse 2", [
+            ('    # A waivers file that cannot be read is told apart from a lapse, and a lapse\n',
+             '    echo "[]" > "$WORK/grype-db-providers.json"\n'
+             '    # A waivers file that cannot be read is told apart from a lapse, and a lapse\n'),
+            ('        elif grep -q \'only a reviewed provider waiver for\' "$WORK/grype-recheck.err"; then',
+             '        elif true; then')])))
         # The Actions-only refusal of another acceptance file.
         def actions(gate):
             return self.run_gate("img:1", grype_ignore=self.waived(waiver(), name="act.yaml"), gate=gate,

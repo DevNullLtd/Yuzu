@@ -139,16 +139,11 @@ inline constexpr std::array<RequirementEdge, 2> kRequirements{{
     {"app_usage.last_used", "echo"},
 }};
 
-// matrix: docs/os-capability-matrix.md generated block (2026-10-06; shares.list,
-// pkg_inventory.store_packages, msi_packages.list_inventory and remote_access_audit.list added
-// 2026-10-17/19; registry set_user_value, delete_user_value and apply added in registry 2.1.0;
-// hardware chassis/baseboard/swap/machine_id and disk_actions partitions/topology added as planned;
-// middleware ibm_mq added by SAM.2; runtimes python added 2026-10-28; hardware drivers_inventory
-// added by SAM-32; virtualization host added by PR12.1-a, virtualization wsl added 2026-11-08,
-// virtualization runtime_posture added by PR12.1-b2; firewall quarantine, release, quarantine_status
-// and quarantine_allow added by PRQ.1; PRQ.2 removed the old containment plugin's four rows; component_inventory scan added by SAM-16 and native by SAM-22, Windows leg
-// planned for both; process_introspect inspect added by PR13.1-a, Windows and macOS legs planned so applicable on all three), 251 rows.
-inline constexpr std::array<UnitOsRow, 251> kUnitOs{{
+// matrix: docs/os-capability-matrix.md generated block. No row count or change
+// history here: every PR adding a row edited both, so they conflicted. Add a row
+// next to its plugin's other rows (a new plugin: near its alphabetical
+// neighbours). Two PRs adding at the same spot, such as the end, still conflict.
+inline constexpr auto kUnitOs = std::to_array<UnitOsRow>({
     {"agent_actions", "set_log_level", kWin | kLin | kMac},
     {"agent_actions", "info", kWin | kLin | kMac},
     {"agent_logging", "get_log", kWin | kLin | kMac},
@@ -178,6 +173,9 @@ inline constexpr std::array<UnitOsRow, 251> kUnitOs{{
     {"chargen", "chargen_stop", kWin | kLin | kMac},
     {"component_inventory", "scan", kWin | kLin | kMac},
     {"component_inventory", "native", kWin | kLin | kMac},
+    {"component_inventory", "python", kWin | kLin | kMac},
+    {"component_inventory", "node", kWin | kLin | kMac},
+    {"component_inventory", "sweep", kWin | kLin | kMac},
     {"content_dist", "stage", kWin | kLin | kMac},
     {"content_dist", "execute_staged", kWin | kLin | kMac},
     {"content_dist", "list_staged", kWin | kLin | kMac},
@@ -267,6 +265,7 @@ inline constexpr std::array<UnitOsRow, 251> kUnitOs{{
     {"msi_packages", "list", kWin | kMac},
     {"msi_packages", "product_codes", kWin | kMac},
     {"msi_packages", "list_inventory", kWin},
+    {"msi_packages", "installer_records", kWin},
     {"netprobe", "icmp", kWin | kLin | kMac},
     {"netprobe", "tcp", kWin | kLin | kMac},
     {"netprobe", "dns", kWin | kLin | kMac},
@@ -337,8 +336,10 @@ inline constexpr std::array<UnitOsRow, 251> kUnitOs{{
     {"services", "set_start_mode", kWin | kLin | kMac},
     // remote_access_audit: Linux is constrained, macOS supported, Windows `planned` (applicable).
     {"remote_access_audit", "list", kWin | kLin | kMac},
-    // process_introspect: Linux is constrained, macOS and Windows `planned` (applicable).
+    // process_introspect: Linux and macOS are constrained, Windows `planned` (applicable).
     {"process_introspect", "inspect", kWin | kLin | kMac},
+    // file_search: constrained on Linux, macOS and Windows (applicable on all three).
+    {"file_search", "search", kWin | kLin | kMac},
     // shares: Linux, Windows and macOS are all supported.
     {"shares", "list", kWin | kLin | kMac},
     {"software_actions", "list_upgradable", kWin | kLin | kMac},
@@ -406,7 +407,7 @@ inline constexpr std::array<UnitOsRow, 251> kUnitOs{{
     {"wmi", "get_instance", kWin},
     {"wol", "wake", kWin | kLin | kMac},
     {"wol", "check", kWin | kLin | kMac},
-}};
+});
 
 /// The derived overlay: units + recorded non-units (sorted by name) and the
 /// validated requirement edges as (unit, required) name pairs.

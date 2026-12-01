@@ -42,7 +42,7 @@ Every API response (versioned and legacy) carries the standard Yuzu HTTP securit
 
 An authenticated dynamic route (every `/api/v1/` route, every dashboard fragment and page, `/metrics`) answers `HEAD` with `405 Method Not Allowed` and `Allow: GET`, **without running the handler**: a `HEAD` used to run the whole handler (a database read, a render) only to discard the body. These keep answering `HEAD`: the four health probes (`/livez`, `/readyz`, `/health`, `/api/health`), static assets (`/static/`), the sign-in pages, the OIDC and SAML sign-in endpoints, the SCIM prefix, and the public CA files (`/api/v1/ca/root`, `/api/v1/ca/crl`). Only a route registered for `GET` answers `HEAD`: a `POST`-only route in that set (`/saml/acs`, the `/login` form posts) has no `HEAD` handler and does not gain one. Two limits to know. RFC 9110 section 9.1 says a general-purpose server MUST support `HEAD`; this server declines it on dynamic routes on purpose, and an external monitor that sends `HEAD` to an authenticated route must send `GET` instead. And RFC 9110 section 15.5.6 says a 405's `Allow` header lists the methods the resource supports; this one names `GET` only, even where the same path also accepts `POST`, `PUT`, `PATCH` or `DELETE`, because listing the others would mean reading the route table from inside the request chokepoint for a rarely hit answer.
 
-The `405` applies only to an authenticated request that the same-site check has already admitted. An unauthenticated `HEAD` is answered by the same pre-routing authentication step as a `GET` (`401` for an API path, a redirect to the sign-in page for a page) and never reaches the `405`. The one exception is `/metrics`: it is served without a session when requested from loopback or under `--metrics-no-auth`, so a `HEAD` to it answers `405` directly.
+The `405` applies only to an authenticated request that the same-site check has already admitted. An unauthenticated `HEAD` is answered by the same pre-routing authentication step as a `GET` (`401` for an API path, a redirect to the sign-in page for a page) and never reaches the `405`. The one exception is `/metrics`: it is served without a session only under `--metrics-no-auth` (any source) or `--metrics-trust-loopback` (a direct loopback peer), so a `HEAD` to it in either mode answers `405` directly; otherwise it is answered `401` like any other unauthenticated request.
 
 **Compression.** A dynamic text or JSON response sent to a client that accepts `br` (brotli) is encoded at a fixed quality (5, not the library maximum of 11, which costs seconds of one worker for a multi-megabyte body) and carries `Content-Encoding: br` and `Vary: Accept-Encoding`; the `Vary` field is added beside any `Vary` a handler set, never in place of it. Which responses are compressed is unchanged. A response a handler already encoded, a chunked or ranged response and a file are not touched. See [Server Administration](server-admin.md) (`--http-worker-threads`) for the measured worker time.
 
@@ -228,6 +228,7 @@ HTTP status codes follow standard conventions: `200` for success, `201` for reso
 | `retry_after_ms` | yes (nullable), except as noted | `null` unless the condition is retryable, in which case it advises how many milliseconds to back off (e.g. a `503` warm-up returns `5000`). The `401` answered before routing carries only `code` and `message` (so neither `correlation_id` nor `retry_after_ms`), and a refusal of the central [step-up check](#step-up-envelope-on-high-risk-endpoints) carries no `retry_after_ms`; both depart from this table, and the served schema's `required` list still names `correlation_id` and `retry_after_ms`. |
 | `remediation` | when a hint exists | Natural-language self-recovery hint. Key is **omitted** when there is no hint (absence carries the same "no recovery available" meaning). |
 | `permission` | on permission denials | The `"SecurableType:Operation"` the caller was denied (e.g. `"Tag:Write"`) — the §A4 *kPermissionDenied* specialisation. Absent on whole-route admin gates that are not tied to a single securable, and absent on most service-scoped-token confinement denials even where the route IS tied to one — the caller is denied regardless of grant, so naming one would be a false self-remediation claim (`docs/adr/1006-service-scope-default-deny.md`). One documented exception: a confinement denial that fires *after* the route's own permission gate already confirmed the caller holds that exact grant still names it — there `.permission` is informational, not a remediation hint (`.claude/routed-concerns-access-control.md`, "Service-scoped API token confinement" clause 5(a)). `GET /api/v1/inventory/software` no longer illustrates this — its after-gate deny was retired (#3290, provably dead: it fired after `perm_fn`, and the route migrated onto `require_fleet_read` entirely). No live example currently exists: an exhaustive check of every remaining `deny_fleet_wide_service_scoped` call site (20 in `rest_api_v1.cpp`, 5 in `mcp_server.cpp` as of #3290 Phase 2 bucket 1a) found none currently match this exception's shape (`.claude/routed-concerns-access-control.md`, "Service-scoped API token confinement" clause 5) — `deny_service_scoped_schedule` and the one MCP site that did fire after its gate (`get_dex_group_app_perf`) were retired outright, not left as non-matching candidates. The exception clause still governs the next one that appears. |
+| `reason` | when a closed cause exists | A closed machine token inside `error` that names the cause, so a client can branch without parsing `message` (for example `quarantined`, `plugin_not_found`, `per_principal_stream_cap`, `timeout`). Key is **omitted** when there is none. Used today by the per-device live read, the dispatch-denial `403` of the Echo purge route (`POST /api/v1/echo/retention-paused/purge`; the token also stays in the message) and the zero-reach answers of the command routes. For the live read, `POST /api/v1/dex/devices/{id}/live` and the MCP tool `get_device_live` answer from overlapping sets of words, not one identical set (see the route's Errors list); the REST route stamps it on a cap or shutdown refusal, a zero-reach cause, a dispatch denial, a gate outage it restates itself and every device or store outcome, including `output_too_large`, which only REST answers, and the MCP tool stamps the same words except that one, plus `permission_revoked`, `caller_unresolved`, `gate_unreadable` on its own paths and `exception` (the audit-failure answer and the bad-input answers carry none on either surface). |
 | `approval_id` + `status_url` | reserved | The §A4 *kApprovalRequired* specialisation. Reserved for the Phase-2 approval re-dispatch flow; not populated by current denials (an approval-gated operation is denied with `permission` + `remediation` today, because no pollable approval exists yet). `status_url` points at `GET /api/v1/approvals/{id}`. |
 
 **Service-scoped API tokens and `503`.** A service-scoped API token is checked against the `ITServiceOwner` role's permissions (its authority ceiling). On a route that can succeed on a retry, meaning one gated through the fleet-read gate or the scoped-permission gate, a token whose ceiling cannot be read (the permission store is degraded) receives `503` with `retry_after_ms` `5000` and no `permission` field: an outage is not a missing grant, and the request is still refused. On a route behind the plain permission gate a service-scoped token is refused by the default-deny allow-list whatever the ceiling read returns, so no retry hint is given there. A definitive deny, such as the role not holding the permission, is `403` on every gate.
@@ -664,16 +665,19 @@ The bulk CI read: one keyset page of every stored device-CI record, built for a 
 |---|---|
 | `limit` | Devices per page, `1` to `1000`, default `100`. An integer outside the range is clamped, including one too large for 64 bits (a huge positive value gives `1000`, a huge negative one `1`); text that is not a plain decimal integer (an optional leading `-` and digits) is a `400`. An empty `limit=` means "not given". |
 | `cursor` | The `next_cursor` of the previous page. Omit it for the first page. An empty `cursor=` (as the example below sends on the first page) means "not given", that is the first page. |
-| `agent_id` | Read only this device (at most 256 bytes, no byte below `0x20`). A device outside the caller's scope reads as an empty page, the same as a device with no record. A present-but-empty `agent_id=` is a `400` (`agent_id must be a non-empty string when given`), never a fleet page, so a client that takes `devices[0]` can never attach the wrong device's serial or UUID to the device it asked for; omit the parameter to read the whole fleet. The MCP tool refuses an empty `agent_id` with the same text. |
+| `agent_id` | Read only this device (at most 256 bytes, no byte below `0x20`). A device outside the caller's scope reads as an empty page, the same as a device with no record. Do NOT send `changed_since` with `agent_id`: a point read with `changed_since` returns an empty page for a device whose record has not changed since that value, which is not "no record" and not "not found" (see "Delta sync" below). A present-but-empty `agent_id=` is a `400` (`agent_id must be a non-empty string when given`), never a fleet page, so a client that takes `devices[0]` can never attach the wrong device's serial or UUID to the device it asked for; omit the parameter to read the whole fleet. The MCP tool refuses an empty `agent_id` with the same text. |
+| `changed_since` | Delta filter: only rows whose `changed_at` is at or after this value, in Unix epoch seconds (decimal digits only; the same unit as `ci.last_seen`). Pass the `next_changed_since` your previous walk kept (see "Delta sync" below). The accepted range is 0 up to the server's current time plus 60 seconds (the 60 seconds absorb clock skew between a client and a replica; the MCP input schema's static maximum is coarser, and the server's check is the one that applies). A value that is malformed or negative is a `400` with the message `invalid changed_since (expected epoch seconds as a non-negative integer)`; a value past the range is a `400` with the message `invalid changed_since (it is in the future, or this server's clock is behind the database clock)`. A caller whose read is confined to a scope is refused (a global-read credential is required; see "Credential for a delta account" below). It is bound to the cursor: a `cursor` issued for a different `agent_id` or a different `changed_since` (or none) is refused as `invalid cursor; restart from the first page`. An empty `changed_since=` means "not given". Do not send it on an `agent_id` confirm read. |
 
 A repeated parameter keeps its first value and an unknown parameter is ignored.
 
-**Response:** `{ "data": { "devices": [...], "next_cursor": "" }, "meta": { "api_version": "v1" } }`. A caller whose read is confined to a scope (a management-group or service-scoped caller) also gets `scope_basis: "authority_scoped"` inside `data`. `scope_basis` is a status, set whether or not any device lies outside the scope; a confined caller is never given a count of hidden devices, and never an out-of-scope row or id, in the body, in the cursor or in the audit row. Each device is `{ "agent_id", "hostname", "ci", "content_hash", "blob_version" }`:
+**Response:** `{ "data": { "devices": [...], "next_cursor": "", "next_changed_since": 1762689700 }, "meta": { "api_version": "v1" } }` (`next_changed_since` is on the first response of a walk only; see below). A caller whose read is confined to a scope (a management-group or service-scoped caller) also gets `scope_basis: "authority_scoped"` inside `data`. `scope_basis` is a status, set whether or not any device lies outside the scope; a confined caller is never given a count of hidden devices, and never an out-of-scope row or id, in the body, in the cursor or in the audit row. Each device is `{ "agent_id", "hostname", "ci", "content_hash", "blob_version", "changed_at" }`:
 
 - `hostname` is the hostname in the CI record, which is the last daily sync (up to about a day old), not the live roster's. It is `null` when empty or the literal `unknown`.
 - `ci` has the scalar fields of `GET /api/v1/hardware/{id}` (`manufacturer` through `machine_id_source`, with the same null rules, so a record from an agent that predates the v2 record has `null` chassis, board and machine-id values).
 - `content_hash` is the stored hash of the record (`null` when none is stored). Equal to your copy means the stored record is unchanged apart from `ci.first_seen` and `ci.last_seen`; unequal means re-read. It also covers section rows this route does not return, so it can change while every field you were given is the same, and it changes when an agent moves from the v1 to the v2 record with identical scalars. `ci.first_seen` and `ci.last_seen` can change without a hash change, so read `last_seen` even when the hash matches.
 - `blob_version` is `1` for the older record and `2` for the versioned one.
+- `changed_at` is when the stored record last changed content, in epoch seconds from the database clock (the same unit as `ci.last_seen`). It moves only when `content_hash` changes. It does not move on the daily sync that finds nothing new, which is why it, and not `ci.last_seen`, is the change signal. It is required on every row. It lives and dies with the `device_ci` row (and so does its index): a decommission deletes it.
+- `data.next_changed_since` is present on the FIRST response of a walk only: the response that carries no `cursor` and no `agent_id`. Cursor pages and `agent_id` point reads omit the key entirely (absent, not `null`, not `0`). It is the database clock when that first page is served, minus 300 seconds, in epoch seconds, and it is the value to keep for the next delta pull (see "Delta sync" below), not a property of the page. If a first response does not carry it, the filter was not applied: do not advance your watermark.
 
 An example `200` body for a page of one device (the `ci` object is shortened here: a real one carries all 34 scalar keys, and the keys are in alphabetical order on the wire):
 
@@ -684,6 +688,7 @@ An example `200` body for a page of one device (the `ci` object is shortened her
       {
         "agent_id": "pc-0042",
         "blob_version": 2,
+        "changed_at": 1762300000,
         "ci": {
           "first_seen": 1762300000,
           "last_seen": 1762690000,
@@ -696,15 +701,16 @@ An example `200` body for a page of one device (the `ci` object is shortened her
         "hostname": "pc-0042.example.test"
       }
     ],
+    "next_changed_since": 1762689700,
     "next_cursor": "h1:73f89ce57dce020f:NzpwYy0wMDQyHw"
   },
   "meta": { "api_version": "v1" }
 }
 ```
 
-Rows are ordered by the byte value of `agent_id` (a plain byte-wise comparison, independent of the database's locale collation: `PC-1` sorts before `agent-1`, and `10` before `2`). Every `agent_id` comparison in this route's reads is byte-ordered, the single-device read (`?agent_id=`) included, so a collation change cannot make the read skip or miss a device (see Paging below for rows that writes admitted through a stale primary key: they are served as stored, so a duplicated device can appear more than once, and a page boundary on a duplicated id can hide the extra copies; at least one row per device is always served). There is no server-side "changed since" filter yet: each run re-reads every row, so use `limit=1000` for a scheduled pull. A 1000-row page is about 1.2 MB of JSON: size client timeouts and proxy body limits for that, and prefer a smaller `limit` (the MCP tool defaults to 20) for agent use.
+Rows are ordered by the byte value of `agent_id` (a plain byte-wise comparison, independent of the database's locale collation: `PC-1` sorts before `agent-1`, and `10` before `2`). Every `agent_id` comparison in this route's reads is byte-ordered, the single-device read (`?agent_id=`) included, so a collation change cannot make the read skip or miss a device (see Paging below for rows that writes admitted through a stale primary key: they are served as stored, so a duplicated device can appear more than once, and a page boundary on a duplicated id can hide the extra copies; at least one row per device is always served). Without `changed_since` each run re-reads every row, so use `limit=1000` for a scheduled pull, and use the delta filter (see "Delta sync" below) to read only what changed. **Page size.** A page ends early at a byte bound: it holds device rows up to 4 MiB of JSON and no more, so a `limit=1000` page can be shorter than 1000 rows. The response body is at most that 4 MiB plus a few KB of framing (separators, envelope, cursor), whatever `limit` says; size client timeouts and proxy body limits for 4 MiB, and prefer a smaller `limit` (the MCP tool defaults to 20) for agent use. A page always holds at least one device (one row is at most about 180 KB, so a walk cannot wedge on a wide row) and a row is never truncated. When the byte bound, not `limit`, ended the page, `data.page_bytes_capped` is `true` and `data.next_cursor` is non-empty; the key is absent otherwise. The byte bound limits the RESPONSE only: a `limit=1000` request still reads 1001 rows from the store (about 30 MB raw in the worst case) before the page is cut, and only the concurrency bound below limits that read.
 
-**Paging:** follow `data.next_cursor` as `cursor` until it is empty. An empty `next_cursor` means there is nothing further to read. A non-empty one is an opaque token (it holds the last device served and nothing else): do not parse it, and do not reuse it with a different `agent_id`. A cursor is not authenticated: handing a forged one to the route can only change where the walk starts within what the caller may already read. The walk is a keyset walk ordered by byte value, and every `agent_id` comparison in the page query (the cursor bound, the scope membership test, the single-device filter and the order) is spelled byte-wise, so a change to the operating system's or libc's collation rules cannot make this READ skip or miss a device (an index on that byte order makes an index scan available for each page, and the plans measured on a representative table use it; the planner decides). That is the only thing this fix protects. Writes to the same table go through the primary key, which follows the database collation, and so do the per-device reads `GET /api/v1/hardware/{id}` and MCP `get_hardware_ci` and the CI columns of the device list `GET /api/v1/hardware`. If the collation changes under the database and the indexes are not rebuilt, the effects below were measured on an emulation of such a change (a catalogue update under an existing index, 20,000 devices, one run each; the rates are an upper bound for a real operating-system upgrade, the mechanisms are what to rely on): about 6 in 10 existing devices were not found by those per-device reads (a stored device reported as missing); every full report of a device inserted a new row instead of updating its record, so the table grew from 20,000 rows to about 38,000 in four rounds; from the third round some reports were refused outright (a failed ingest for that device); this walk then served duplicate records for one device, with different content, and for some devices not the newest one; and a decommission reported success while removing the record for only about 4 devices in 10, so most decommissioned devices stayed stored and kept being served. The stored data itself is not protected. This READ is not the problem: it stays byte-ordered and serves every stored device (it can still serve a stored copy twice, and a page boundary can hide one of two copies of the same device). The controls for the rest are the write pause and the read refusal below, and they apply only once the server has seen the mismatch (gauge `yuzu_pg_collation_version_mismatch`, up to about an hour after the drift begins, and per replica): while a replica's collation gate reads Mismatch it refuses device-CI ingest and decommission removal of this table, and this route is refused (see "Collation refusal" below). The pause does not repair rows that were duplicated before it began, and every other keyset read in the server follows the database collation too and is not gated. See the collation note in [server-admin.md](server-admin.md#postgresql-collation-version) and the evidence note `docs/security-reviews/hardware-ci-bulk-read-collation-drift-2026-11-15.md`. A complete walk is not a snapshot either: a device registered or removed while the walk runs, or a change of the caller's scope between pages, can be missed or can vanish from it (a device registered behind the cursor is returned by the next walk), so confirm each device with `GET /api/v1/hardware-ci?agent_id=<id>` before acting on its absence (that read is byte-exact, but it is refused like every other read of this route while the server's collation gate is not Trusted, see "Collation refusal" below: retire nothing while you cannot confirm). An empty confirm page means either that no record is stored for that device OR that the device is outside the credential's scope: the two are indistinguishable by design, so use a credential with global read and treat an empty confirm as "not found" (not as "deleted"). Do not use `GET /api/v1/devices/{id}` to settle it: that route reads the live session registry of the serving server process, so it answers only for a device with a live session, and a long-offline device is `404` although its record exists. Retire a configuration item only through your own decommission process, never from the absence of a device in a walk or from a `404` on `devices/{id}`. Start the walk again after a server upgrade instead of resuming a cursor from before it. Walk the pages one at a time, not in parallel, because each page leases one connection of the server's shared PostgreSQL pool (the one that also serves permission checks and audit writes), and run large walks off-peak.
+**Paging:** follow `data.next_cursor` as `cursor` until it is empty. An empty `next_cursor` means there is nothing further to read; a non-empty one means more remain, so never treat a page shorter than `limit` as the last (the byte bound above ends pages early, and the cursor then names the last device served). A non-empty one is an opaque token (it holds the last device served and nothing else): do not parse it, and do not reuse it with a different `agent_id` or a different `changed_since`. A cursor is not authenticated: handing a forged one to the route can only change where the walk starts within what the caller may already read. The walk is a keyset walk ordered by byte value, and every `agent_id` comparison in the page query (the cursor bound, the scope membership test, the single-device filter and the order) is spelled byte-wise, so a change to the operating system's or libc's collation rules cannot make this READ skip or miss a device (an index on that byte order makes an index scan available for each page, and the plans measured on a representative table use it; the planner decides). That is the only thing this fix protects. Writes to the same table go through the primary key, which follows the database collation, and so do the per-device reads `GET /api/v1/hardware/{id}` and MCP `get_hardware_ci` and the CI columns of the device list `GET /api/v1/hardware`. If the collation changes under the database and the indexes are not rebuilt, the effects below were measured on an emulation of such a change (a catalogue update under an existing index, 20,000 devices, one run each; the rates are an upper bound for a real operating-system upgrade, the mechanisms are what to rely on): about 6 in 10 existing devices were not found by those per-device reads (a stored device reported as missing); every full report of a device inserted a new row instead of updating its record, so the table grew from 20,000 rows to about 38,000 in four rounds; from the third round some reports were refused outright (a failed ingest for that device); this walk then served duplicate records for one device, with different content, and for some devices not the newest one; and a decommission reported success while removing the record for only about 4 devices in 10, so most decommissioned devices stayed stored and kept being served. The stored data itself is not protected. This READ is not the problem: it stays byte-ordered and serves every stored device (it can still serve a stored copy twice, and a page boundary can hide one of two copies of the same device). The controls for the rest are the write pause and the read refusal below, and they apply only once the server has seen the mismatch (gauge `yuzu_pg_collation_version_mismatch`, up to about an hour after the drift begins, and per replica): while a replica's collation gate reads Mismatch it refuses device-CI ingest and decommission removal of this table, and this route is refused (see "Collation refusal" below). The pause does not repair rows that were duplicated before it began, and every other keyset read in the server follows the database collation too and is not gated. See the collation note in [server-admin.md](server-admin.md#postgresql-collation-version) and the evidence note `docs/security-reviews/hardware-ci-bulk-read-collation-drift-2026-11-15.md`. A complete walk is not a snapshot either: a device registered or removed while the walk runs, or a change of the caller's scope between pages, can be missed or can vanish from it (a device registered behind the cursor is returned by the next walk), so confirm each device with `GET /api/v1/hardware-ci?agent_id=<id>` before acting on its absence (that read is byte-exact, but it is refused like every other read of this route while the server's collation gate is not Trusted, see "Collation refusal" below: retire nothing while you cannot confirm). An empty confirm page means either that no record is stored for that device OR that the device is outside the credential's scope: the two are indistinguishable by design, so use a credential with global read and treat an empty confirm as "not found" (not as "deleted"). Do not use `GET /api/v1/devices/{id}` to settle it: that route reads the live session registry of the serving server process, so it answers only for a device with a live session, and a long-offline device is `404` although its record exists. Retire a configuration item only through your own decommission process, never from the absence of a device in a walk or from a `404` on `devices/{id}`. Start each walk from the first page instead of resuming a cursor from an earlier walk. Walk the pages one at a time, not in parallel, because each page leases one connection of the server's shared PostgreSQL pool (the one that also serves permission checks and audit writes; the first page of a walk, the one with no `cursor` and no `agent_id`, takes one more lease after its page read, for the delta watermark, one connection at a time), and run large walks off-peak. What the server enforces is a cap on concurrent bulk reads, not the one-page-at-a-time walk: each replica runs at most `--hardware-ci-read-concurrency` bulk reads at once (1 to 8; unset, `min(2, max(1, pool/4))` for the Postgres pool size, see [server-admin.md](server-admin.md#bulk-device-ci-read-concurrency)). Walking one page at a time per client is still your side of the contract. A bulk read that finds every slot taken waits up to 500 ms (the cap bounds pool connections, not HTTP worker threads: a read waiting for a slot occupies a worker for up to 500 ms) and is then answered `503` with `retry_after_ms` 2000 and `Retry-After: 2`; nothing was read and no audit row is written. Total capacity is the number of replicas times the cap, and one caller can hold every slot (a recorded residual that this cap does not mitigate: the cap does not apportion connections per caller, and a per-principal limit is a follow-up; see `docs/security-reviews/hardware-ci-bulk-read-bounds-2026-11.md`). The cap bounds how many connections bulk reads hold; it does not bound the size of a read, because `limit=1000` still reads 1001 rows. A request with `agent_id` (the confirm read) takes no slot and is never refused for it.
 
 **Caching.** A served page (the `200`) is sent with `Cache-Control: no-store`, because the rows carry serials, UUIDs and MAC addresses; the error responses do not set it.
 
@@ -730,22 +736,60 @@ The limit is judged on every page, against the caller's scope at that moment. A 
 | Status | Meaning |
 |---|---|
 | `200` | A page. |
-| `400` | `limit` is not an integer; `agent_id` is empty (message `agent_id must be a non-empty string when given`), over 256 bytes or carries a byte below `0x20` (message `invalid agent_id`), or is not valid UTF-8 or carries a NUL (message `invalid parameter encoding`, which applies to `agent_id` only); `cursor` is malformed, over 2,048 bytes, is not valid UTF-8, carries a NUL, or was issued for a different `agent_id` (one message for all of these: `invalid cursor; restart from the first page`); or the caller's scope covers more than 10,000 devices and no agent_id was given (above). The scope refusal writes a best-effort `denied` audit row, so this one `400` can also carry `Sec-Audit-Failed: true` when that row did not persist; nothing is served on that path, so the `400` stands. |
+| `400` | `limit` is not an integer; `agent_id` is empty (message `agent_id must be a non-empty string when given`), over 256 bytes or carries a byte below `0x20` (message `invalid agent_id`), or is not valid UTF-8 or carries a NUL (message `invalid parameter encoding`, which applies to `agent_id` only); `cursor` is malformed, over 2,048 bytes, is not valid UTF-8, carries a NUL, or was issued for a different `agent_id` or a different `changed_since` (one message for all of these: `invalid cursor; restart from the first page`); or `changed_since` is malformed or negative (message `invalid changed_since (expected epoch seconds as a non-negative integer)`) or past the accepted range, 0 up to the server's current time plus 60 seconds (message `invalid changed_since (it is in the future, or this server's clock is behind the database clock)`; see "Delta sync" for the replica-clock case); or `changed_since` was sent by a caller whose read is confined to a scope (message `changed_since needs a credential with global read; a scope-confined credential cannot use a delta pull`, remediation `use a credential holding a fleet-wide Inventory:Read grant (a management-group or service-scoped token cannot), or omit changed_since and walk the full set`; terminal, `retry_after_ms` `null`, and the body names no device and no count); or the caller's scope covers more than 10,000 devices and no agent_id was given (above). The two scope refusals (the delta refusal and the scope over 10,000 devices) each write a best-effort `denied` audit row, so either of these `400`s can also carry `Sec-Audit-Failed: true` when that row did not persist; nothing is served on that path, so the `400` stands. |
 | `403` | Caller lacks `Inventory:Read`, or the caller is an engine principal without an explicit grant (an engine principal is refused while RBAC enforcement is off), or an MCP token whose tier does not allow `Inventory:Read`, or the caller is a service-scoped token while RBAC enforcement is off (message `service-scoped tokens require RBAC to be enabled`; the body names no `permission`, because granting `Inventory:Read` does not admit such a token), or a service-scoped token whose `ITServiceOwner` ceiling lacks `Inventory:Read`. |
 | `429` | The server's general per-source-address rate limit was exceeded (default 100 requests per second per source address with a burst of 100, `--rate-limit`; see [server-admin.md](server-admin.md)). The answer carries `Retry-After: 1` and `retry_after_ms` 1000. Wait and retry the same cursor. An engine principal is also held to its own per-principal limits, `--principal-rate-limit` (default 20 requests per second) and `--principal-max-concurrency` (default 16 requests in flight), which answer `429` as well; see [server-admin.md](server-admin.md). |
-| `503` | The CI provider is unwired, the CI store could not be read (`retry_after_ms` 5000), the authorization store is unavailable (`retry_after_ms` 5000), the audit row for the page could not be persisted (the page is withheld; the response carries `Sec-Audit-Failed: true` and `retry_after_ms` 5000), or the collation gate is not Trusted (`retry_after_ms` 60000, `Retry-After: 60`, no store read; see "Collation refusal" above). A failed store read is never a `200` with an empty page. |
+| `503` | The CI provider is unwired, the CI store could not be read (`retry_after_ms` 5000), the delta watermark could not be read on a first page (a response with no `cursor` and no `agent_id`; this is the same `503` with `retry_after_ms` 5000, and it is a definitive refusal, never a guessed value), the authorization store is unavailable (`retry_after_ms` 5000), the audit row for the page could not be persisted (the page is withheld; the response carries `Sec-Audit-Failed: true` and `retry_after_ms` 5000), the collation gate is not Trusted (`retry_after_ms` 60000, `Retry-After: 60`, no store read; see "Collation refusal" above), or every bulk-read slot on this replica is taken (`retry_after_ms` 2000, `Retry-After: 2`, nothing read, no audit row). A failed store read is never a `200` with an empty page. If the same delta page answers the generic `503` (`retry_after_ms` 5000, no `Sec-Audit-Failed`) at least 3 times over at least 60 s while unfiltered pages succeed, see "Delta sync" step 6 (one full walk, once; every other `503` keeps its own handling and never triggers it). |
 
-On a `503` other than the collation refusal, wait `retry_after_ms` and retry the SAME cursor; do not restart the walk. The collation refusal is the one `503` that is not a fault to retry past quickly, and it is the one after which you do restart the walk: its hint is 60 seconds, and with a Mismatch gate it clears only when an administrator has repaired the database. With an Unproven gate it normally clears at the first conclusive check, but it does not clear at all when the database records a collation version while the host reports none, when the catalog read is refused, or while an invalid index exists in the schema `device_inventory_store` and the versions are equal (it clears when that index is dropped or rebuilt) (there is no override flag; see [server-admin.md](server-admin.md#postgresql-collation-version)). A client that gives up after 5 consecutive `503` answers (the guidance below) will give up after about 5 minutes; alert an operator then, and when the pull is possible again restart the walk from the first page instead of resuming the old cursor. A `503` that carries `Sec-Audit-Failed: true` means the audit store is unavailable: the answer carries `retry_after_ms` 5000, so retry the same cursor after that delay, and escalate to an operator if it persists. Do not retry a `503` forever. As client guidance (the server does not enforce it), give up and raise an alert after 5 consecutive `503` answers on the same cursor.
+On a `503` other than the collation refusal, wait `retry_after_ms` and retry the SAME cursor; do not restart the walk (this includes the read-capacity `503`: it is load on the server, and one retry after the 2-second hint usually succeeds). The collation refusal is the one `503` that is not a fault to retry past quickly, and it is the one after which you do restart the walk: its hint is 60 seconds, and with a Mismatch gate it clears only when an administrator has repaired the database. With an Unproven gate it normally clears at the first conclusive check, but it does not clear at all when the database records a collation version while the host reports none, when the catalog read is refused, or while an invalid index exists in the schema `device_inventory_store` and the versions are equal (it clears when that index is dropped or rebuilt) (there is no override flag; see [server-admin.md](server-admin.md#postgresql-collation-version)). A client that follows the guidance below gives up after about 5 minutes of continuous `503` answers; alert an operator then, and when the pull is possible again restart the walk from the first page instead of resuming the old cursor. A `503` that carries `Sec-Audit-Failed: true` means the audit store is unavailable: the answer carries `retry_after_ms` 5000, so retry the same cursor after that delay, and escalate to an operator if it persists. Do not retry a `503` forever. As client guidance (the server does not enforce it, and the server adds no jitter to its hint): retry the same cursor after `retry_after_ms`, with jitter of about 20 percent, backing off on repeats. Give up and alert after about 5 minutes of continuous `503` answers, measured by elapsed time, not by count.
+
+**Client loop for a scheduled pull.**
+
+1. Request `GET /api/v1/hardware-ci?limit=1000` (no `cursor` on the first call).
+2. On `200`, process `data.devices`, then follow `data.next_cursor` as `cursor` until it is empty. A page shorter than `limit` is not the end (`page_bytes_capped` explains why); only an empty `next_cursor` is.
+3. On `503`, wait `Retry-After` / `retry_after_ms` (with the jitter and backoff rule above) and retry the same cursor; after about 5 minutes of continuous `503` answers, stop and alert. After a collation refusal, restart from the first page. Within a running walk a `503` retries the same cursor; once a walk was given up or interrupted, restart from page 1, and never resume a saved cursor in a later run. The exception to the 5-minute stop is the delta fallback: once the same delta page has answered the generic `503` at least 3 times over at least 60 s (step 6 of "Delta sync", `retry_after_ms` 5000, no `Sec-Audit-Failed`), fall back once to a full walk BEFORE the 5-minute stop is reached; the 5-minute stop then applies to that full walk.
+4. Run one walker per pull; more than one parallel walker will see occasional retryable `503` answers, which step 3 absorbs.
+5. Set a client request timeout of at least about 90 seconds and treat a timeout like a `503` (wait, then retry the same cursor). A request holds its slot through the read and then through the access-audit write. The read is a store call of up to about 18 s (3 s pool acquire, `kQueryAcquireTimeout` in `device_inventory_store.cpp`; 10 s connect and, for the page read, a 5 s statement, the pool defaults in `pg_pool.hpp`); the audit write is up to about 44 s (4 s acquire, `kWriteTimeout` in `audit_store.cpp`; 10 s connect and the pool's 30 s statement limit; about 24 s when it waits on a locked audit table, 4 + 10 + the 10 s lock wait). A cursor page against a stalled but answering database can therefore take about 62 seconds in all, and a FIRST page (no `cursor`, no `agent_id`) about 80 seconds, because it also reads the delta watermark on a second pool lease after its page read: another acquire of up to 3 s, 10 s connect and a statement capped at 5 s (the same 18 s as the page read). The request also spends the authorization read and up to 500 ms of slot wait before the slot is taken. The 90 seconds covers the 80 s first-page bound plus a typical authorization read (milliseconds) and the slot wait; it does not cover a stalled authorization read, and 120 seconds would not either, because the authorization read has its own bounds that are not part of this sum, so the figure is a floor, not a promise that no request outlasts it. These figures are sums of bounds taken from the source constants named above, not measurements, and they assume `BEGIN` and the `SET LOCAL statement_timeout` that opens each capped read answer promptly: those two statements run before the 5 s cap exists, under the pool's default 30 s statement limit, and are not separately capped (a connection that stalls on either adds up to that 30 s to its store call). Against a database that stops answering the limits can run past all of this, and a hung request is otherwise never counted toward the 5 minutes. (The audit-write part and the MCP figures are in the "Slot hold time" bullet of [server-admin.md](server-admin.md#bulk-device-ci-read-concurrency).)
+
+**Delta sync (`changed_since`).** A full walk re-reads every row on every run. For a CMDB that only needs what changed, pull a delta instead:
+
+1. On the first run, do a full walk (no `changed_since`) and keep `data.next_changed_since` from the FIRST response of that walk, the one with no `cursor`. Keep that value and nothing else: never derive it from `max(changed_at)`, from a later page (cursor pages do not carry it) or from your own clock. It is the database clock when the first page is served, minus a 300 second margin. The guarantee is that a record stamped within the 300 seconds before the clock that minted the value is returned by the next pull even when it became visible only after your walk had read past it; a write whose transaction stayed open longer than that is not covered (see the periodic full walk below). Run this first full walk under the SAME global credential that will run the deltas: a scope-confined credential's first-page `next_changed_since` is NOT valid for a later global delta, because that walk did not read the whole fleet, so a delta started from its value would never deliver the devices the walk did not cover.
+2. On each later run, walk with `changed_since=<the last value you kept>`, following `next_cursor` as usual, and again keep the first response's `next_changed_since` of this walk for the run after. Replace the kept value only after the walk reached an empty `next_cursor`; after a failed or partial walk, reuse the old value. If a first response does not carry `next_changed_since`, the filter was not applied: do not advance your watermark, and treat that walk as a full walk.
+3. Restart a failed walk from the first page (omit `cursor`). Never resume a saved cursor across runs or days: a cursor page carries no watermark, so a stale cursor cannot corrupt the value you keep, but resuming it gives a partial or outdated walk (the rows before its position are never read, and the rest may be stale), and a partial walk proves nothing about the devices it did not reach. Within a running walk a `503` retries the same cursor (see the client loop above); once a walk was given up or interrupted, start again from page 1.
+4. Upsert each row by `agent_id`. The filter is `changed_at >= changed_since`, so a row can be delivered again in the next run: delivery is at-least-once, and an idempotent upsert makes that harmless.
+5. Run a full walk on a schedule as the backstop (for example weekly). The 300 second margin is an estimate of how far a write can lag the page that missed it, not a proof, so the periodic full walk is what bounds the damage if it was too small. The same walk repairs two things the margin cannot: a database clock that was stepped backward (new stamps can land below a watermark already handed out) and a database restored from a backup (stamps older than your watermark).
+6. Fall back to a full walk only when the same delta page has answered the generic `503` (`retry_after_ms` 5000 and no `Sec-Audit-Failed` header) at least 3 times over at least 60 s, while unfiltered pages succeed. Honour every other hint and never fall back for it: `retry_after_ms` 2000 (read capacity: wait, retry the same cursor), 60000 (the collation refusal: restart from page 1 once it clears; it is not a delta fault) and a `503` carrying `Sec-Audit-Failed: true` (the audit store: retry the same cursor, escalate if it persists). When it does, drop `changed_since` and run ONE full walk, at most once per walk, and do not make the fallback the answer to every scheduled run. If that full walk's first page also fails (it reads the watermark too), the cause is not the delta plan: stop and alert, do not loop. If the fallback also fails, or fallbacks recur run after run, the delta plan is slow: raise it with the operator instead of falling back again. A delta whose query plan is too slow for the 5 s statement limit fails on the same page every time (see `docs/security-reviews/hardware-ci-changed-since-2026-11.md`), while a full walk does not run the delta filter and is not affected by that plan. The delta `503` carries `retry_after_ms` 5000 like any store fault, which is not honest advice for a deterministic failure, so do not retry the same delta page forever.
+8. A confirm read (`?agent_id=`) must NOT carry `changed_since`. With it, a device whose record has not changed since that value answers an empty page, which means "nothing changed at or after the value", not "no record" and not "not found". An empty page WITH `changed_since` never means no records exist (or that a device is gone); an empty fleet page with `changed_since` means nothing changed at or after the value.
+9. The replica clock must agree with the database clock. The server judges a `changed_since` against the replica's own clock (limit: now plus 60 seconds), while the value it hands out comes from the database clock minus 300 seconds. A replica whose clock is more than about 360 seconds behind the database can therefore answer `400` (`invalid changed_since (it is in the future, or this server's clock is behind the database clock)`) to a value another replica issued. Run NTP on every replica and on the database host. If you see that `400` on a value the server issued, fix the clock; do not mint a value yourself.
+
+**Credential for a delta account (ServiceNow or another CMDB).** A delta needs a credential with a fleet-wide `Inventory:Read` grant; a scope-confined credential is refused, however many devices its scope covers. Checklist for the account that will own the pull:
+
+- The caller must hold `Inventory:Read` as a GLOBAL grant, not through a management group. A caller holding only group-scoped grants is refused (terminal `400`) even when its groups together cover every device, because the scope is engaged either way.
+- The token must NOT be service-scoped and must NOT be confined to a management group: either is refused (terminal `400` with RBAC enforcement on).
+- Built-in roles that carry `Inventory:Read` and can be assigned fleet-wide (see [rbac.md](rbac.md#system-roles)): Administrator, PlatformEngineer, Operator, Viewer and ForensicsAnalyst. None of them holds `Inventory:Read` alone, and none is narrow. `Viewer` is read-only (no Execute, no write) but holds `Read` on 24 securable types fleet-wide, among them `AuditLog`, `UserManagement`, `Directory`, `ApiToken`, `DeviceToken`, `Security`, `EnginePrincipal`, `Response` and `Execution`. `ForensicsAnalyst` holds exactly four read pairs, `Forensics`, `Response`, `Execution` and `Inventory`: no audit log, but the stored responses of every plugin fleet-wide and the Forensics behavioural-PII tier. The right shape for a CMDB account is a custom role holding only `Inventory:Read`. That needs a direct database write today, both to create the role and to assign it (the assignment routes accept only the built-in roles; see "Custom Roles" and "Fleet-Wide Role Assignment" in rbac.md), and such a write does not pass through the server's audit log. A direct write does not bump the RBAC generation either, so restart every serving replica for it to take effect (see the `ForensicsAnalyst` section of rbac.md, which says the same of a hand `DELETE`). Until then the choice between the built-in roles is the CMDB owner's tradeoff: see the tradeoff paragraph under "Credentials" below, and record the choice.
+- Create the API token as a user who holds that fleet-wide role: a token carries its creator's authority.
+- Run the first full walk under this same credential. A scope-confined credential's first-page `next_changed_since` is NOT valid for a later global delta: that walk did not read the whole fleet, so a delta started from its value would never deliver the devices it did not cover (a scope-confined caller can read the watermark on a first page that carries no `changed_since`; the value is still not a safe starting point).
+- An engine principal needs an explicit fleet-wide `Inventory:Read` grant, and cannot be given a built-in role (see rbac.md).
+- With RBAC enforcement off, there is no confinement: any caller the route admits reads the whole fleet, so a delta works, and so does every other fleet read, for that caller.
+
+What a delta does not tell you:
+
+- **`last_seen` is not a change signal.** The daily sync that finds nothing new moves `ci.last_seen` but not `changed_at`, so on an unchanged device `last_seen` in your CMDB goes stale under a delta pull. If you use `last_seen` as a staleness signal for retirement, read it from a full walk or `?agent_id=`.
+- **There is still no removal signal.** A decommissioned device simply stops appearing; a delta never says that a device is gone. Confirm absence with `GET /api/v1/hardware-ci?agent_id=<id>` (without `changed_since`) and retire a configuration item only through your own decommission process. A removals feed (tombstones carrying `agent_id` and `removed_at`) is a planned follow-up, with no date promised. Erasure: `changed_at` and its index live and die with the `device_ci` row, so a decommission deletes them; a copy of a serial number, MAC address or system UUID that your CMDB already holds is NOT erased by a decommission, and until the removals feed exists a delta consumer receives no signal to erase it. The removals feed will need a retention rule under the clock-guarded retention rules and a data classification.
+- **A device entering the caller's scope does not change its record,** so it would not appear in a scoped delta. That is why `changed_since` needs a global-read credential, and a scope-confined caller who sends it is refused (`400`, terminal, naming no device and no count). Such a caller keeps using the full walk.
+- **The value is bound to the cursor.** A `cursor` issued for one `agent_id` or one `changed_since` is refused with another (`400`, `invalid cursor; restart from the first page`): restart from the first page (omit `cursor`) when you change either.
+
+A delta walk takes a bulk-read slot, is audited and is bounded exactly like a full walk (see the sections above).
 
 **Credentials.** Use a dedicated API token for the pull, not a personal one, and not a service-scoped token.
 
 > **Prerequisite: this recipe requires RBAC enforcement ON.** With enforcement off (the default) role assignments are not consulted. A non-administrator cannot mint a token at all (`403`), so the only token you can mint is an administrator's, which carries administrator-equivalent authority. `AuditLog:Read` is administrator-floored while enforcement is off, so that token reads the audit log and the audit check in step 5 shows `200` whatever role you assigned. Either turn enforcement on first (step 1) or record the administrator-equivalent token as an accepted risk in your change ticket.
 
-A token carries its creator's authority and the route does not narrow it, so with RBAC enforcement off a token minted by an administrator can do whatever an administrator can. No built-in role holds only `Inventory:Read`, and a role that does cannot be created through the product yet (see "Custom Roles" in [rbac.md](rbac.md)). `Viewer` is read-only but holds `Read` on 24 securable types fleet-wide (see "System Roles" in [rbac.md](rbac.md#system-roles)), among them the audit log, security data, user management and API tokens, so a CMDB token minted under it carries all of that read access. `ForensicsAnalyst` holds four reads (`Inventory`, `Execution`, `Response` and `Forensics`, the last being the stored rows of Forensics-tier plugins), which is no audit log but is behavioural data. The two are a tradeoff, and the choice is the CMDB owner's: `Viewer` reads more broadly (audit, security and user data) and has no Forensics tier, while `ForensicsAnalyst` reads four types but carries the Forensics behavioural-PII tier. `Operator` and `PlatformEngineer` also hold `Inventory:Read`, together with execute or write rights, so they are the wrong choice for a read-only pull. Pick the role whose extra read access you can accept, and record that choice. To give an external CMDB a token with that narrowest available authority:
+A token carries its creator's authority and the route does not narrow it, so with RBAC enforcement off a token minted by an administrator can do whatever an administrator can. No built-in role holds only `Inventory:Read`, and a role that does cannot be created through the product yet (see "Custom Roles" in [rbac.md](rbac.md)); a custom role written directly to the database does not bump the RBAC generation, so every serving replica must be restarted before it takes effect. `Viewer` is read-only but holds `Read` on 24 securable types fleet-wide (see "System Roles" in [rbac.md](rbac.md#system-roles)), among them `AuditLog`, `UserManagement`, `Directory`, `ApiToken`, `DeviceToken`, `Security`, `EnginePrincipal`, `Response` and `Execution`, so a CMDB token minted under it carries all of that read access. `ForensicsAnalyst` holds exactly four reads (`Inventory`, `Execution`, `Response` and `Forensics`, the last being the stored rows of Forensics-tier plugins), which is no audit log but is behavioural data, and `Response:Read` there covers the stored responses of every plugin fleet-wide. The two are a tradeoff, and the choice is the CMDB owner's: `Viewer` reads more broadly (audit, security and user data) and has no Forensics tier, while `ForensicsAnalyst` reads four types but carries the Forensics behavioural-PII tier. `Operator` and `PlatformEngineer` also hold `Inventory:Read`, together with execute or write rights, so they are the wrong choice for a read-only pull. Pick the role whose extra read access you can accept, and record that choice. To give an external CMDB a token under the role you chose:
 
 1. Turn RBAC enforcement on (the prerequisite above). It changes access for every operator, not only the CMDB account: a user with no management-group role sees no agents once it is on. Read the production caution under "Enabling RBAC" in [rbac.md](rbac.md#enabling-rbac) and give every operator who needs device visibility a role first; then enable it with `PUT /api/v1/rbac/enforcement`, or the **Enforce roles** switch on the Users and roles page.
 2. Create a dedicated local account for the CMDB (Settings, User Management, or **Add user** on the Users and roles page).
-3. Assign it a role fleet-wide with `POST /api/v1/rbac/roles/<role>/assignments` (`<role>` is `Viewer` or `ForensicsAnalyst`, per the paragraph above). The request body and the error answers are described under [`POST /api/v1/rbac/roles/{name}/assignments`](#post-apiv1rbacrolesnameassignments).
+3. Assign it a role fleet-wide with `POST /api/v1/rbac/roles/<role>/assignments` (`<role>` is `Viewer` or `ForensicsAnalyst`, per the tradeoff above). The request body and the error answers are described under [`POST /api/v1/rbac/roles/{name}/assignments`](#post-apiv1rbacrolesnameassignments).
 4. Sign in as that account and mint the token with `POST /api/v1/tokens`, which needs `ApiToken:Write`, so assign `ApiTokenManager` to the account for that one step and remove it again afterwards (`DELETE /api/v1/rbac/roles/ApiTokenManager/assignments/<account>`). A default token never expires: give it an `expires_at` (a Unix epoch in the future, for example `$(date -d '+90 days' +%s)`; macOS `date -v+90d +%s`) in the body, such as `{"name":"cmdb-hardware-ci-pull","expires_at":<epoch>}`, and put the renewal date in your change calendar (the mint route is described under `POST /api/v1/tokens`).
 5. Check the token: `GET /api/v1/me` shows who it acts as; `GET /api/v1/audit` shows how much it reads (`200` under `Viewer`, `403` under `ForensicsAnalyst`); and a call it must not make must be refused. Make that negative test with a well-formed request, so the refusal can only be the permission check: `curl -sS -o /dev/null -w '%{http_code}\n' -X POST -H "Authorization: Bearer $YUZU_TOKEN" -H 'Content-Type: application/json' -d '{"name":"probe","expires_at":'$(date -d '+1 day' +%s)'}' "$YUZU_URL/api/v1/tokens"` must print `403`. The permission check on this route runs before the body is parsed, so a `400` (a malformed or invalid body) means the token passed it, that is, it still holds `ApiToken:Write`: treat that as a failed test, not as a refusal. If the call is not refused (`201` or `400`), the minting right was not removed in step 4: if the answer was `201`, revoke the probe token it minted as well; then revoke the CMDB token (`DELETE /api/v1/tokens/{token_id}`, the id is in `GET /api/v1/tokens`), find the remaining grant with `GET /api/v1/rbac/roles/assignments` (needs `AccessReview:Read`, held by `Administrator` and `Reviewer`; look for rows whose `principal_id` is the CMDB account and whose `role_name` is not the role you chose in step 3), remove it with `DELETE /api/v1/rbac/roles/<role>/assignments/<account>`, and repeat steps 4 and 5, starting from a new temporary `ApiTokenManager` grant. Revoking and re-minting in this failure path is hygiene, because the token was minted while the minting right was still held; removing a role itself needs no new token: the token holds no copy of its creator's roles and each request resolves the creator's current roles, so a removal applies from the token's next request on that server; with more than one replica another replica follows when it next refreshes its RBAC view (see "RBAC store integrity" in [rbac.md](rbac.md)).
 
@@ -755,27 +799,70 @@ The steps that enable enforcement, assign or remove a role and mint a token are 
 
 ```bash
 set -euo pipefail
+hdr=$(mktemp); trap 'rm -f "$hdr"' EXIT      # mktemp creates the file readable by its owner only
+printf 'Authorization: Bearer %s\n' "$YUZU_TOKEN" > "$hdr"   # printf is a shell builtin: the token is in no argument list
 cursor=""
 while :; do
-  page=$(curl -sSf -H "Authorization: Bearer $YUZU_TOKEN" \
+  page=$(curl -sSf --connect-timeout 10 --max-time 120 -H @"$hdr" \
     --get "$YUZU_URL/api/v1/hardware-ci" \
     --data-urlencode "limit=1000" --data-urlencode "cursor=$cursor") \
     || { echo "page failed (cursor=$cursor)" >&2; exit 1; }
   prev=$cursor
   cursor=$(jq -er '.data.next_cursor | strings' <<<"$page") \
     || { echo "page body has no next_cursor" >&2; exit 1; }
-  jq -c '.data.devices | if type == "array" then .[] | {agent_id, hash: .content_hash, serial: .ci.serial} else error("not an array") end' <<<"$page" \
+  jq -e '.data.devices | type == "array"' <<<"$page" >/dev/null \
     || { echo "page body has no devices array" >&2; exit 1; }
+  jq -c '.data.devices[] | {agent_id, hash: .content_hash, serial: .ci.serial}' <<<"$page"   # replace with your own processing
   [ -z "$cursor" ] && break
   [ "$cursor" = "$prev" ] && { echo "cursor did not advance" >&2; exit 1; }
 done
 ```
 
-In the example, `$YUZU_TOKEN` is part of curl's argument list, so it is visible in `ps` and `/proc` to every local user on a shared host. Where that matters, put the header in a file and pass it with `curl -H @file`, or feed the options to curl on standard input with `--config -`; the token then never appears in the argument list. Keep that file readable by its owner only (mode `0600`), because a world-readable header file puts the token back within reach of every local user.
+The examples keep the token out of curl's argument list (which is visible in `ps` and `/proc` to every local user on a shared host) by putting the `Authorization` header in a file and passing it with `curl -H @file`; curl has supported `-H @filename` since version 7.55. Keep that file readable by its owner only (`mktemp` already does that), because a world-readable header file puts the token back within reach of every local user; `--config -` (options on standard input) is the other way. `--connect-timeout 10 --max-time 120` bounds each request: 120 seconds is above the roughly 80 second worst case of a first page (see client loop step 5); a request that exceeds it is a failed page like any other.
 
 The loop exits non-zero on any non-2xx answer (`curl -f`, with `-S` so the HTTP error is printed), and also on a `200` whose body is not a page: a body without a string `next_cursor` or without a `devices` array (an intercepting proxy's error page, a truncated body), or a `next_cursor` equal to the cursor just sent. Production code must honour `retry_after_ms` and retry the SAME cursor rather than stop, except after the collation refusal (the `503` with the collation message), after which it restarts the walk from the first page, as described above. Never retire or delete configuration items on the basis of a walk that did not reach an empty `next_cursor`; a partial walk proves nothing about the devices it did not reach, and even a complete walk is not a snapshot, so confirm a device with `?agent_id=<id>` before acting on its absence, and retire a configuration item only through your own decommission process (see Paging).
 
-**Audit:** `inventory.devices.ci`, one row per served page, written after the read and fail-closed: serial, system UUID, MAC and the chassis and board serials are personal data, so a page whose audit row does not persist is not served. The detail is `hardware CI records (REST): rows=<n>[ page=continuation] scope=<fleet|authority_scoped>`; it never lists device ids. The target is `Inventory`/`fleet`, or `Agent`/`<agent_id>` when `agent_id` was given. A failed store read writes the same verb with `result=failure`. A named `agent_id` outside the caller's scope writes ONE `result=denied` row (detail `hardware CI records (REST) state=agent_id outside the caller's scope`, target `Agent`/`<agent_id>`) and the answer is the same empty page as for a device with no record; a scope over 10,000 devices with no `agent_id` writes one `result=denied` row (detail `hardware CI records (REST) state=scope too wide`). Two kinds of row are fail-closed: the `success` row of a served page and the `denied` row of a named out-of-scope `agent_id` (if either does not persist, nothing is served). Two are best effort, because nothing is served on those paths and the answer is an error either way: the `denied` row of the scope refusal and the `failure` rows. A best-effort row that does not persist can mark the response `Sec-Audit-Failed: true` (the `400` of the scope refusal, or the `503` of an unreadable store; the row for an unwired provider never sets it), and the error stands. A request refused for a malformed parameter or cursor writes no row, because nothing was served. Field-level detail is in [audit-log.md](audit-log.md).
+**Delta example.** One scheduled delta run. It keeps `data.next_changed_since` from the FIRST response only (the request with no `cursor`), writes it to the state file only after the loop has reached an empty `next_cursor`, and passes it back with `--data-urlencode` on the next run. An empty `changed_since=` means "not given", so the first run (no state file) is a full walk. Run it under the same global credential every time (see "Credential for a delta account" above). A lock makes a second run that starts while the first is still going print a notice and exit 0 instead of walking in parallel, while any other lock failure is printed and fails the run with `flock`'s exit code (`flock` is from util-linux and is not on a stock macOS; use any equivalent single-instance lock there):
+
+```bash
+set -euo pipefail
+state=hwci_changed_since.txt              # holds the last COMPLETE walk's first-response value
+exec 9>"$state.lock"
+rc=0; flock -n 9 || rc=$?                 # 0 = lock taken, 1 = another run holds it, anything else = a real failure
+if [ "$rc" -eq 1 ]; then echo "previous run still active; skipping" >&2; exit 0
+elif [ "$rc" -ne 0 ]; then echo "flock failed (exit $rc)" >&2; exit "$rc"; fi
+hdr=$(mktemp); tmp=$(mktemp "$state.XXXXXX")
+trap 'rm -f "$hdr" "$tmp"' EXIT           # both files are owner-only; neither survives the run
+printf 'Authorization: Bearer %s\n' "$YUZU_TOKEN" > "$hdr"   # curl -H @file needs curl 7.55 or later
+saved=$(cat "$state" 2>/dev/null || true) # empty on the first run: a full walk
+cursor=""; first=""
+while :; do
+  page=$(curl -sSf --connect-timeout 10 --max-time 120 -H @"$hdr" \
+    --get "$YUZU_URL/api/v1/hardware-ci" \
+    --data-urlencode "limit=1000" --data-urlencode "cursor=$cursor" \
+    --data-urlencode "changed_since=$saved") \
+    || { echo "page failed (cursor=$cursor)" >&2; exit 1; }
+  if [ -z "$cursor" ]; then               # the first response of this walk, and no other
+    first=$(jq -er '.data.next_changed_since | numbers' <<<"$page") \
+      || { echo "no next_changed_since: the filter was not applied, do not advance" >&2; exit 1; }
+  fi
+  prev=$cursor
+  cursor=$(jq -er '.data.next_cursor | strings' <<<"$page") \
+    || { echo "page body has no next_cursor" >&2; exit 1; }
+  jq -e '.data.devices | type == "array"' <<<"$page" >/dev/null \
+    || { echo "page body has no devices array" >&2; exit 1; }
+  # The next line is the place for your idempotent upsert by agent_id. Its own failure stops the run
+  # (set -e) with the state file untouched, so a failed upsert is never reported as a missing array.
+  jq -c '.data.devices[] | {agent_id, changed_at, hash: .content_hash}' <<<"$page"
+  [ -z "$cursor" ] && break
+  [ "$cursor" = "$prev" ] && { echo "cursor did not advance" >&2; exit 1; }
+done
+printf '%s\n' "$first" > "$tmp" && mv "$tmp" "$state"   # only after an empty next_cursor
+```
+
+If the script exits early, the state file is untouched and the next run repeats the same delta from page 1 (it never resumes a cursor). Run the script under an overall `timeout` (for example `timeout 3600 ./delta.sh`) so that a hung consumer step, such as a stalled upsert, cannot hold the lock for ever and make every later run skip. A run that is skipped or stuck gives no other signal, so alert when the state file's modification time is older than twice the schedule interval (or the file is missing after the first full walk should have completed). A `SIGKILL` or an out-of-memory kill skips the `trap` and can leave two files behind: the token header file from `mktemp` (mode 600, it holds the token) and `$state.XXXXXX`; delete stale ones. The loop has no retry: production code retries a `503` on the same cursor as described above, and handles a persistent delta `503` as in "Delta sync" step 6.
+
+**Audit:** `inventory.devices.ci`, one row per served page, written after the read and fail-closed: serial, system UUID, MAC and the chassis and board serials are personal data, so a page whose audit row does not persist is not served. The detail is `hardware CI records (REST): rows=<n>[ page=continuation] scope=<fleet|authority_scoped>`; it never lists device ids. The target is `Inventory`/`fleet`, or `Agent`/`<agent_id>` when `agent_id` was given. A failed store read writes the same verb with `result=failure`. A named `agent_id` outside the caller's scope writes ONE `result=denied` row (detail `hardware CI records (REST) state=agent_id outside the caller's scope`, target `Agent`/`<agent_id>`) and the answer is the same empty page as for a device with no record; a scope over 10,000 devices with no `agent_id` writes one `result=denied` row (detail `hardware CI records (REST) state=scope too wide`), and a scope-confined caller that sends `changed_since` writes one `result=denied` row (detail `hardware CI records (REST) state=changed_since needs global read`; a served delta page carries the same `success` detail as a full page). Two kinds of row are fail-closed: the `success` row of a served page and the `denied` row of a named out-of-scope `agent_id` (if either does not persist, nothing is served). Two kinds are best effort, because nothing is served on those paths and the answer is an error either way: the `denied` rows of the two scope refusals (scope over 10,000 devices, and `changed_since` from a scope-confined caller) and the `failure` rows. A best-effort row that does not persist can mark the response `Sec-Audit-Failed: true` (the `400` of either scope refusal, or the `503` of an unreadable store; the row for an unwired provider never sets it), and the error stands. A served delta page writes the same `success` row as a full page: its detail carries no delta marker, so the audit trail cannot tell a delta read from a full read. A request refused for a malformed parameter or cursor writes no row, because nothing was served. Field-level detail is in [audit-log.md](audit-log.md).
 
 ---
 
@@ -799,7 +886,7 @@ The `202` body carries counts only (`requested`, `agents_reached`, `skipped_offl
 
 #### `GET /api/v1/hardware/sync/{execution_id}`
 
-Reports how an on-demand software sync run is going, by the `execution_id` that `POST /api/v1/hardware/sync` answered with. MCP twin: `get_software_sync_status` (see [mcp.md](mcp.md)). **Permission:** `Execution:Execute`, checked as a global grant, like the POST. A caller reads the runs it started, or any sync run when its `Execution:Execute` is unfiltered; an unknown id, another operator's run and an execution that is not a sync run all answer the same `404`, so the route does not reveal which ids exist. The `200` body carries `execution_id`, `state` (the execution record's state), `targeted` (the frames the server's sessions accepted), `acknowledged` (agents that armed the sync), `failed` (agents that answered with a failure, for example because their daily-sync scheduler is not running), `dispatched_at`, `delay_max_s` and `estimated_completion_at`. An agent answers when it **arms** the sync, not when its report lands, so `acknowledged` counts requests taken up, not reports received; a count of reports per run is not reported. `delay_max_s` and `estimated_completion_at` are estimates (see above). An execution record that cannot be read is a `503` with `retry_after_ms`, never an empty `200`; a server with no execution tracking answers `503` too. No audit row is written for a read.
+Reports how an on-demand software sync run is going, by the `execution_id` that `POST /api/v1/hardware/sync` answered with. MCP twin: `get_software_sync_status` (see [mcp.md](mcp.md)). **Permission:** `Execution:Execute`, checked as a global grant, like the POST. A caller reads the runs it started, or any sync run when its `Execution:Execute` is unfiltered; an unknown id, another operator's run and an execution that is not a sync run all answer the same `404`, so the route does not reveal which ids exist. The `200` body carries `execution_id`, `state` (the execution record's state), `targeted` (the frames the server's sessions accepted), `acknowledged` (agents that armed the sync), `failed` (agents that answered with a failure, for example because their daily-sync scheduler is not running), `dispatched_at`, `delay_max_s` and `estimated_completion_at`. When the run's coverage is recorded, `failed` counts device answers only (otherwise every unsuccessful result) and the body adds `timed_out`, `not_delivered`, `unknown` and `not_reached` (selected devices that were offline, not sent to or unable to run the sync, including agents too old for it; devices skipped as already fresh are not counted). An agent answers when it **arms** the sync, not when its report lands, so `acknowledged` counts requests taken up, not reports received; a count of reports per run is not reported. `delay_max_s` and `estimated_completion_at` are estimates (see above). An execution record that cannot be read is a `503` with `retry_after_ms`, never an empty `200`; a server with no execution tracking answers `503` too. No audit row is written for a read.
 
 ---
 
@@ -2267,8 +2354,53 @@ gate and the same `503` on a degraded read apply to them. **Any other value, an 
 > `docs/user-manual/security-hardening.md` "Reconnect re-application (#3425)" for the full trust
 > boundary. A device that was already contained under other operator exceptions keeps them: for a
 > record that was never confirmed, `last_confirmed_at` stays `0` (audit `quarantine.reapply`,
-> `allow_set_not_applied`), and the whitelist is not on the device until it is released and quarantined
-> again.
+> `allow_set_not_applied`), and the whitelist is not on the device until it is released and
+> quarantined again. Not where the apply was refused (the reply stored under the audit row's
+> `command_id` reads `status|refused|self_host` or `status|refused|own_addresses_unreadable`, see "A
+> device that refuses" below): there the release lifts the containment and a new quarantine cannot
+> put it back, so change the device's exceptions with `firewall.quarantine_allow` until they equal
+> the record's whitelist (the next apply then carries no note and the status read confirms).
+>
+> **A device that refuses (`refused|self_host`, `refused|own_addresses_unreadable`).** Every
+> `firewall.quarantine` apply that is not `repair=1` is checked, whoever sent it: an operator's
+> dispatch, the reconciler's apply (a record created over REST is only ever applied by the
+> reconciler) or an MCP re-apply, an apply to an already-contained device included. A device whose
+> control endpoint is one of its own addresses, loopback included, or whose own addresses it cannot
+> read, answers the apply with that refusal. The refusal changes nothing: no leg is built, no record
+> is stored, and an existing record and its containment are left as they were; it is in the apply's
+> stored reply (the `status|refused|<token>` row, `GET /api/v1/responses/{command_id}`; the
+> `command_id` is in the device's `quarantine.reapply` audit row) and in the agent log. So the token
+> alone does not say whether the device is contained; `firewall.quarantine_status` does. A device
+> that held no containment stays uncontained, so a record that was never confirmed never confirms
+> (`last_confirmed_at` stays `0`) and `YuzuQuarantineEndpointUnconfirmed` fires after 15 minutes. A
+> device that was already contained stays contained: its repair and its boot re-apply keep the
+> stored containment, and the server's re-apply is refused there. A time limit set on the device (by
+> a `firewall.quarantine` dispatch outside the quarantine routes; a server apply carries none) still
+> ends that containment, and the server cannot then contain it again. On a device whose own record
+> (the one the plugin keeps on the device) is active, the refusal carries
+> `note|allow_set_unchanged_use_quarantine_allow=1` when the request's exceptions differ as a set
+> from those in force (the same rule and text as a retry that is not refused), and a never-confirmed
+> record then stays unconfirmed (`allow_set_not_applied`); with equal exceptions there is no note
+> and the status read confirms. Do not release and quarantine again to change the whitelist on such
+> a device: the release lifts the containment and the new quarantine is refused, so the device ends
+> uncontained; use `firewall.quarantine_allow`. `own_addresses_unreadable` is permanent where the
+> agent cannot read its interfaces (for example a unit or seccomp profile that denies `AF_NETLINK`):
+> allow `AF_NETLINK` for the agent, the agent log names the errno. The record still refuses operator
+> commands to the device. The server keeps re-dispatching, so nothing ends the record by itself: end
+> it with `DELETE /api/v1/quarantine/{agent_id}`. A device that was never contained holds no rules,
+> so it answers a release with `status|inactive` and a plain `DELETE` ends the record; where the
+> device refuses the release (the packaged Linux unit, `privilege_unavailable`) the record stays
+> `releasing`: poll, do not repeat the `DELETE`, and use `?force=true` only if it is still
+> `releasing` (see the `DELETE` section below). A single-host stack (agent and server on one
+> machine) ends this way whenever the agent reaches the server at one of the host's own addresses,
+> loopback included. A server in a container or VM on the same host reached at a bridge address is
+> not refused: that host is contained with `forward` at policy drop and no rules, so forwarded
+> traffic is dropped and the server's published ports vanish for the whole fleet; a server apply
+> carries no time limit and the 60-second repair puts back a table removed by hand. A host that runs
+> the server while its agent reaches a remote gateway or VIP passes the check the same way. The
+> exits are the `DELETE` while the API is reachable, otherwise console recovery (the steps are in
+> `docs/user-manual/security-hardening.md` "A device that is its own server refuses new
+> containment").
 >
 > **`status`** is `active`, or `releasing` while a release the device has not yet confirmed is in
 > progress (the record stays listed and keeps the dispatch refusal). Ended records are not listed,
@@ -2284,6 +2416,8 @@ gate and the same `503` on a degraded read apply to them. **Any other value, an 
 Quarantine a device.
 
 **Permission:** `Security:Execute`, scoped per-device (see the note above)
+
+**Device id:** a device id over 256 bytes or with a byte below `0x20` answers `400` (`Invalid device id.`, A4 envelope) before the permission check and writes no audit row. Registration refuses such an id, so a registered device is not affected.
 
 > **Audit-before-change (ADR-0033 §9).** After authorisation and validation the
 > route writes a `quarantine.enable` row with `result=attempt` **before** it
@@ -2414,11 +2548,12 @@ Quarantine a device.
 >   call — a brand-new record isn't in the heartbeat fast path's cache until
 >   the next periodic tick populates it, so a heartbeat arriving in that
 >   narrow window doesn't shortcut the wait. A record created here for a
->   reachable device does not stay dormant — the one exception is a stored
->   `whitelist` the re-dispatch validator refuses. As of #3425 (`d1f71c58f`)
+>   reachable device does not stay dormant — the exceptions are a stored
+>   `whitelist` the re-dispatch validator refuses and a device that refuses the apply (see "A
+>   device that refuses" above). As of #3425 (`d1f71c58f`)
 >   this route validates `whitelist` at write time (`400` instead of `201`
 >   for a malformed value), the same rule MCP's `quarantine_device`
->   enforces — so a fresh write here cannot land in this state. A
+>   enforces — so a fresh write here cannot land in the first case. A
 >   `validation_failed` reconcile points at a record written under an
 >   earlier, looser rule, not a fresh call. Either way, every reconcile
 >   attempt then counts `validation_failed` and nothing is ever dispatched.
@@ -2470,28 +2605,43 @@ Quarantine a device.
 > MIXED partial dispatch the way this route's success body does — tracked as a
 > follow-up.
 >
-> **Its `503` now names the cause.** Several conditions previously shared one
-> body ("failed to send command to any agent"), and two of them are
+> **A zero-reach answer names its cause.** Several conditions previously shared one
+> `503` body ("failed to send command to any agent"), and two of them are
 > fleet-wide/request-wide states rather than a transport failure:
 >
 > | `error.reason` | Meaning | `retry_after_ms` |
 > |---|---|---|
+> | `target_resolution_failed` (#2673) | `503`. The target list could not be read (including an unreadable agent presence directory with nobody listed), so nobody was resolved. A server condition. | `5000` |
 > | `containment_unreadable` | The gate is failing closed: containment state cannot be read, so **every** target on **every** dispatch is refused. A server condition, not a device one. | `5000` |
 > | `quarantined` | Every target named is contained. The dispatch was withheld, not attempted. | `null` — retrying will not help until the device is released |
 > | `plugin_not_found` (#3511) | The dispatched plugin is absent from every target's reported inventory — a command guaranteed to fail, withheld before dispatch rather than reported as a false success. Permanent for the current plugin name. If the plugin name and spelling are correct and it genuinely is installed on the target, the agent's REPORTED inventory is stale: it is populated once at registration and does not refresh until the agent's management connection next re-registers (a reconnect — daemon restart, or any dropped/re-established connection) — this reason can persist until then even after installation completes. | `null` — retrying will not help; check the plugin name/spelling instead, or trigger a reconnect on the target agent if the plugin was only just installed |
 > | `kill_switched_os` (#5294) | Every reachable target runs an OS for which this plugin action's per-OS kill switch is OFF. The dispatch was withheld, not attempted. | `null` — retrying will not help until the switch is turned back on for that OS |
 > | `os_gate_unreadable` (#5294) | Agent presence could not be read while a per-OS kill switch is set, so the dispatch failed closed rather than reaching only this replica's local agents. Transient. | `5000` |
-> | *(absent)* | Genuinely no agent reachable — the pre-existing meaning. | *(absent)* |
+> | `no_targets` (#2650) | **`422`, not `503`.** The target list was read and is empty: nothing you may dispatch to matched (an empty group, a scope or broadcast matching no **connected** agent, or only ids outside your visible set). If no agent is reachable at all, this route answers the `503` `no agent connected` below instead. Just after a server or gateway restart, wait for agents to reconnect before treating it as final. | `null` — the same request will not succeed until a matching agent connects or your access changes |
+> | *(absent)* | `503`. Targets were resolved but none was reached, including an unconfined caller naming a device id that does not exist, and a caller who can see no device at all. | *(absent)* |
+>
+> Every row without a status of its own is a `503`.
+>
+> **No agent reachable at all.** Before any of the causes above, this route and the diagnostic
+> routes below answer `503` with the message `no agent connected`, no `reason` and no
+> `retry_after_ms`, when the server has no reachable agent.
 >
 > `plugin_not_found`, `kill_switched_os` and `os_gate_unreadable` are never produced for a
 > protective action (the firewall plugin's four containment actions and `__guard__.push_rules`); see
 > [Upgrading](upgrading.md#behaviour-change-protective-actions-exempt-from-plugin-enablement).
 >
+> The legacy diagnostic dispatch routes (`POST /api/chargen/start`,
+> `POST /api/chargen/stop`, `POST /api/procfetch/fetch`), which broadcast one
+> fixed command, answer `422` `no_targets` and `503` `target_resolution_failed`
+> in the same way, beside the other causes in this table; they rank
+> `target_resolution_failed` first.
+>
 > `reason` is a top-level key on the error object, not part of the A4
 > `error.data` envelope. `POST /api/instructions/{id}/execute` carries the
-> same `reason` `503` split as `POST /api/command` above
-> (`containment_unreadable` / `quarantined` / `plugin_not_found` /
-> `kill_switched_os` / `os_gate_unreadable`, same `retry_after_ms` values) — closed alongside the architect finding that its
+> same `reason` split as `POST /api/command` above
+> (`target_resolution_failed` / `containment_unreadable` / `route_unreadable` /
+> `quarantined` / `plugin_not_found` / `kill_switched_os` / `os_gate_unreadable`
+> at `503`, and `no_targets` at `422`, same `retry_after_ms` values) — closed alongside the architect finding that its
 > response-building code
 > was reading `dispatch_outcome.command_id`/`.sent` only, discarding the
 > richer fields already available on the same struct.
@@ -2501,7 +2651,7 @@ Quarantine a device.
 > /api/command`) accepts a caller-supplied `scope` expression; a malformed
 > one is a client mistake, not a fleet-state fact, so it reports
 > `error.reason: "invalid_scope"` at `400` with `retry_after_ms: null`,
-> checked before the `503` cascade so a bad expression is never shadowed by
+> checked before the other causes so a bad expression is never shadowed by
 > `containment_unreadable`. Its generic catch-all
 > (no `reason` key, matching the *(absent)* row above) additionally covers
 > ADR-1007's per-device concurrency-claim exclusion, unique to this route
@@ -2536,8 +2686,13 @@ Release a device from quarantine. The route asks the device to lift its firewall
 the device's confirmation** (`status|inactive`): `200` when it arrives in time, `202` otherwise. A
 record whose release is not yet confirmed reads `releasing` in the list, stays listed and keeps the
 dispatch refusal; the server's reconciler finishes the release when the device is reachable.
+The wait holds one slot of the live-read budget (the one `POST /api/v1/dex/devices/{id}/live` and the MCP tool
+`get_device_live` share: 2 per caller, 4 in all). When no slot is free the route does not wait and does not
+refuse: it answers `202` straight away (a plain call) and the reconciler finishes the release as it would after a timeout; a forced call (`?force=true`) in that position ends the record without waiting and answers `200` with `released:false`, `forced:true` and `device_confirmed:false`. A draining server skips the wait the same way.
 
 **Permission:** `Security:Execute`, scoped per-device (see the note above)
+
+**Device id:** a device id over 256 bytes or with a byte below `0x20` answers `400` (`Invalid device id.`, A4 envelope) before the permission check and writes no audit row. Registration refuses such an id, so a registered device is not affected.
 
 Like `POST`, the release writes a `quarantine.disable` row with `result=attempt`
 before the change and answers `503` (`Sec-Audit-Failed: true`) without releasing
@@ -4030,6 +4185,10 @@ Set a tag on an agent. Creates the tag if it does not exist, or updates the valu
 
 **Permission:** `Tag:Write`
 
+**Device id:** a device id over 256 bytes or with a byte below `0x20` answers `400` (`Invalid device id.`, A4 envelope) before the permission check and writes no audit row. Registration refuses such an id, so a registered device is not affected.
+
+**Tag key:** a `key` over 64 bytes or with a byte below `0x20` answers `400` (`Invalid tag key.`, A4 envelope) before the service-tag guard and the permission check and writes no audit row. This is a size and control-byte check only; a key with characters outside `[a-zA-Z0-9_.:-]` is refused later by the tag store.
+
 **Request body:**
 
 ```json
@@ -4076,6 +4235,10 @@ admits it (#3289). The `service` tag defines the token's own confinement boundar
 Delete a tag from an agent.
 
 **Permission:** `Tag:Delete`
+
+**Device id:** a device id over 256 bytes or with a byte below `0x20` answers `400` (`Invalid device id.`, A4 envelope) before the permission check and writes no audit row. Registration refuses such an id, so a registered device is not affected.
+
+**Tag key:** a `key` over 64 bytes or with a byte below `0x20` answers `400` (`Invalid tag key.`, A4 envelope) before the service-tag guard and the permission check and writes no audit row. This is a size and control-byte check only, so a stored key with other characters can still be deleted.
 
 **Service-scoped tokens:** cannot delete the `service` key on any agent, for the same reason as
 `PUT` above -- `403`, no `Tag:Delete` grant admits it (#3289).
@@ -4280,7 +4443,7 @@ The request body is required: send `{}` when you have no `agent_ids`, `scope` or
 }
 ```
 
-**Zero agents reached** is an error, discriminated by `error.reason`: `dispatch_denied` is `403` (the dispatch chokepoint refused the command for the caller at send time); `invalid_scope` is `400`; `containment_unreadable`, `route_unreadable`, `os_gate_unreadable`, `quarantined`, `plugin_not_found`, `kill_switched_os` and `no_agents_reached` are `503`. `retry_after_ms` is `5000` for `containment_unreadable`, `route_unreadable`, `os_gate_unreadable` and `no_agents_reached`, and `null` for the permanent causes (`dispatch_denied`, `invalid_scope`, `quarantined`, `plugin_not_found`, `kill_switched_os`), where retrying the same request cannot succeed. The error object also carries `command_id`, `execution_id` (the cancelled execution row) and the counts `agents_quarantined`, `agents_unknown_plugin`, `agents_kill_switched_os`. `no_agents_reached` includes the case where a per-device claim excluded every target.
+**Zero agents reached** is an error, discriminated by `error.reason`: `dispatch_denied` is `403` (the dispatch chokepoint refused the command for the caller at send time); `invalid_scope` is `400`; `containment_unreadable`, `route_unreadable`, `os_gate_unreadable`, `quarantined`, `plugin_not_found`, `kill_switched_os`, `no_agents_reached` and `target_resolution_failed` (the target list could not be read) are `503`; `no_targets` is `422` (the list was read and is empty: nothing you may dispatch to matched, and scope and broadcast consider only connected agents, so just after a server or gateway restart wait for agents to reconnect before treating it as final). An unconfined caller who names a device id that does not exist, and a caller who can see no device at all, get `no_agents_reached`, not `no_targets`. `retry_after_ms` is `5000` for `target_resolution_failed`, `containment_unreadable`, `route_unreadable`, `os_gate_unreadable` and `no_agents_reached`, and `null` for the permanent causes (`dispatch_denied`, `invalid_scope`, `quarantined`, `plugin_not_found`, `kill_switched_os`, `no_targets`), where retrying the same request cannot succeed. The error object also carries `command_id`, `execution_id` (the cancelled execution row) and the counts `agents_quarantined`, `agents_unknown_plugin`, `agents_kill_switched_os`. `no_agents_reached` includes the case where a per-device claim excluded every target.
 
 Other errors use the A4 envelope with a `reason`: `500` `dispatch_exception` (the dispatch threw; a `failure` audit row with `reason=dispatch_exception` is written). The execution row is **not** cancelled: whether any agent already received the command is unknown, so the row is left `running` and results from any agent that did receive it are still recorded against it. The error carries two typed fields, so nothing has to be parsed out of the remediation text: `error.execution_id` (always present for this refusal; an empty string when no execution row exists) and `error.agents_sent` (present only when the send path had accepted the command for at least one agent before the failure; a lower bound, because a send in flight when the dispatch threw is not counted; a gateway-routed agent counts once its command is queued for forwarding, which can still fail). The `failure` audit row carries `agents_sent=<n>` (before `correlation_id=`) whenever at least one send was accepted by the send path, whether or not the count could be stored, and it is written before the count is stored. The remediation depends on what happened:
 
@@ -4730,10 +4893,12 @@ row fails to persist, the response carries a `Sec-Audit-Failed: true` header
 | `bundle.dispatch` | Live-query bundle dispatched via `POST /api/v1/bundles` (ADR-0011). `target_type=Execution`. `result=success` (`target_id=<bundle-… correlation id>`, detail `agent=<id> steps=<n>`) or `result=failure` (dispatch threw — `target_id` empty, detail `agent=<id> error=<…>`). |
 | `bundle.<plugin>.<action>` | One step of a live-query bundle, emitted per step at dispatch — the device-access lens. `target_type=Agent`, `target_id=<agent_id>`. `result=dispatched` (reached the agent) or `result=no_agents` (reached zero agents → `dispatch_failed` on collate). A bundle of N steps emits N of these, so it is exactly as auditable as N separate executions (works-council parity). Emitted on **both** the REST and MCP surfaces (the per-step verb is transport-agnostic; the MCP tool-call envelope additionally audits as `mcp.execute_bundle`). |
 | `bundle.collate` | Live-query bundle collated via `GET /api/v1/bundles/{id}`. `target_type=Execution`, `target_id=<correlation id>`. `result=success` (detail `complete=0\|1`), `result=denied` (`not found or not owned` — the 404 covers both an unknown id and a non-owner, so the audit row is where the real reason is recorded), or `result=failure` (`response store degraded` — a 503, distinct from `denied`: the bundle WAS found and owned, the read just could not be served; retryable, `retry_after_ms:5000`). A collation that serves a Forensics-tier step's output also writes `response.forensics.read` with `surface=bundle` (see `response.forensics.read` in the [Audit log](audit-log.md) guide). |
-| `policy_fragment.create` | Policy fragment created. `result` ∈ {`success`, `denied`}. Denied detail value: `duplicate_name` (409, fragment with the same `name` already exists). |
-| `policy.create` | Policy created via `POST /api/policies`. `result` = `success`. Detail (#2123) records the targeting **as stored**: `scope=<scope_expression>` (`-` when empty; cut to 1024 bytes, then `~` appended; the cut can fall inside a multi-byte character) and `groups=<n>` followed by `:<id>,<id>…` (at most 32 ids, then `,~`; each id cut to 64 bytes, then `~`), each value neutralised with `audit_token` (space, `=`, `,` and control bytes become `_`), e.g. `scope=ostype____"windows"_AND_EXISTS_tag:prod groups=1:abc123def456`. `scope=unreadable groups=unreadable` means the read-back after the write failed. A refused create (`400`/`503`) writes no row, and a policy installed from a product pack writes none (#7011). |
-| `policy.evaluate` | Compliance evaluation forced for a policy via `POST /api/policies/{id}/evaluate`. `result` ∈ {`success`, `error`}. Success detail format `execution_id=<id>`. Note: the `409` rejection (no check instruction / no matching agents) returns without emitting an audit row; the `503` degraded-evaluation case (`policy_evaluator_->evaluate_now` returning an error, e.g. an InstructionStore DB/lease failure per ADR-0058, or #4981 PR-1's scope-evaluation abort) DOES audit, `result=error`, detail = the specific underlying-cause string (not a fixed literal — see the route's own 503 documentation) — matches `policy.remediate`'s own `error`-vs-`denied` convention: an infra degrade is not an operator denial. |
-| `policy.remediate` | Manual remediation triggered via `POST /api/policies/{id}/remediate`. `result` ∈ {`success`, `denied`, `error`}. Success detail `execution_id=<id> agents=<n>` (`agents` = delivered count, see the route doc); denied detail carries the reason (e.g. fragment defines no `fix` instruction, no non-compliant agents, a target is already claimed for remediation, or a target has reached its fix-retry cap for this policy); `error` is a genuine store/evaluator degrade, distinct from `denied`. |
+| `policy_fragment.create` | Policy fragment created. `result` ∈ {`success`, `denied`}. The denied row's `target_id` is the `displayName`, name or id the submitted YAML carries (no policy or fragment exists yet). Denied detail values: `duplicate_name` (409, fragment with the same `name` already exists) and `reason=<token> instruction=<id>` (400, an instruction policy evaluation does not dispatch; see `POST /api/policy-fragments`). |
+| `policy.create` | Policy created via `POST /api/policies`. `result` = `success`. Detail (#2123) records the targeting **as stored**: `scope=<scope_expression>` (`-` when empty; cut to 1024 bytes, then `~` appended; the cut can fall inside a multi-byte character) and `groups=<n>` followed by `:<id>,<id>…` (at most 32 ids, then `,~`; each id cut to 64 bytes, then `~`), each value neutralised with `audit_token` (space, `=`, `,` and control bytes become `_`), e.g. `scope=ostype____"windows"_AND_EXISTS_tag:prod groups=1:abc123def456`. `scope=unreadable groups=unreadable` means the read-back after the write failed. A create refused because its fragment names an instruction policy evaluation does not dispatch (`400`) writes a `result=denied` row with detail `reason=<token> instruction=<id>` and a `target_id` of the `displayName`, name or id the submitted YAML carries (no policy exists yet); any other refused create (`400`/`503`) writes no row, and a policy installed from a product pack writes none (#7011). |
+| `policy.dispatch` | Written by the server (principal `system`) when policy evaluation refuses to dispatch a check, fix or post-fix check; `result=denied`. When it is written and when it can be lost: see the audit log manual. |
+| `policy.enable` | A policy enabled via `POST /api/policies/{id}/enable`. `result` ∈ {`success`, `denied`}. Denied detail is `reason=<token> instruction=<id>` (400, a fragment instruction policy evaluation does not dispatch). |
+| `policy.evaluate` | Compliance evaluation forced for a policy via `POST /api/policies/{id}/evaluate`. `result` ∈ {`success`, `denied`, `error`}. Success detail format `execution_id=<id>`. A refused dispatch (the check names an action policy evaluation does not run) answers its own `409` and audits `result=denied` with `detail=reason=<token>`. Note: the other `409` rejection (no check instruction / no matching agents) returns without emitting an audit row; the `503` degraded-evaluation case (`policy_evaluator_->evaluate_now` returning an error, e.g. an InstructionStore DB/lease failure per ADR-0058, or #4981 PR-1's scope-evaluation abort) DOES audit, `result=error`, detail = the specific underlying-cause string (not a fixed literal — see the route's own 503 documentation) — matches `policy.remediate`'s own `error`-vs-`denied` convention: an infra degrade is not an operator denial. |
+| `policy.remediate` | Manual remediation triggered via `POST /api/policies/{id}/remediate`. `result` ∈ {`success`, `denied`, `error`}. Success detail `execution_id=<id> agents=<n>` (`agents` = delivered count, see the route doc); denied detail carries the reason (`reason=<token>` when the fix names an action policy evaluation does not run, which answers `409`; or e.g. fragment defines no `fix` instruction, no non-compliant agents, a target is already claimed for remediation, or a target has reached its fix-retry cap for this policy); `error` is a genuine store/evaluator degrade, distinct from `denied`. |
 | `quarantine.enable` | Device quarantined (`attempt`, `success` or `failure`; `denied` when the dispatch approval check refuses the request, with `reason=<label> securable=<name>` in the detail, or when the request's two session look-ups named different principals, with `authenticated principal changed during the request now=<account>` in the detail) |
 | `quarantine.disable` | Device released from quarantine (`attempt`, `success` or `failure`; `denied` in the same two cases as `quarantine.enable`) |
 | `ca.cert.issued` | Internal CA signed a per-agent client certificate at enrollment. `target_type=AgentCertificate`, `target_id=<serial>`, `result=success`. Also emitted by `POST /api/v1/ca/issue-code-signing` (gap-matrix #10) / MCP `issue_code_signing_cert`: `target_type=CodeSigningCertificate`, `target_id=<label>` on a rejected request or `<serial_hex>` on success, `detail` carries `purpose=code-signing`; `result=success`, `result=denied` (no CA root, or a bad/unparseable CSR), or `result=failure` (a genuine 5xx — key-load, signing, or `ca_store` write failure). |
@@ -4991,6 +5156,7 @@ reaches this check (see "Refusals that come before this gate" above).
     "attestations": [
       {
         "principal_type": "user", "principal_id": "bob", "role_name": "Operator",
+        "scope": "fleet", "scope_group_id": "", "scope_group_name": "",
         "decision": "pending", "reviewer": "", "decided_at_ms": 0,
         "justification": "", "grant_snapshot": { "display_name": "bob", "...": "..." },
         "decision_seq": 0, "history": []
@@ -5001,6 +5167,14 @@ reaches this check (see "Refusals that come before this gate" above).
   "meta": { "api_version": "v1" }
 }
 ```
+
+Each attestation row also carries the scope of its grant, always as three
+fields: `scope` (`"fleet"` or `"management_group"`), `scope_group_id` and
+`scope_group_name`. A fleet-wide grant reads `"fleet"`, `""`, `""`. In this
+build every frozen grant is fleet-wide, because the campaign population is
+unchanged; the fields are present so a client can echo them back to
+`POST .../attestations` (below), where they are required. The scope is part of the
+identity of a grant: the same principal and role at two scopes would be two rows.
 
 `decision_seq` is the number of decisions recorded for the grant: `0` exactly
 while it is `pending`, then `1`, `2` and so on. `history[]` lists the grant's
@@ -5082,6 +5256,8 @@ gate, so a caller without the permission still gets the `403`.
   "principal_type": "user",
   "principal_id": "bob",
   "role_name": "Operator",
+  "scope": "fleet",
+  "scope_group_id": "",
   "decision": "attested",
   "justification": "Confirmed still required for on-call rotation."
 }
@@ -5092,8 +5268,16 @@ gate, so a caller without the permission still gets the `403`.
 | `principal_type` | string | Yes | `user` \| `group` \| `engine` |
 | `principal_id` | string | Yes | Principal identifier, 1 to 1024 bytes, no NUL byte |
 | `role_name` | string | Yes | Role being reviewed, 1 to 1024 bytes, no NUL byte |
+| `scope` | string | Yes | `fleet` \| `management_group`. Always required; copy it from the attestation row in `GET /api/v1/access-reviews/{id}`. |
+| `scope_group_id` | string | Only for `management_group` | For `fleet`, absent or `""` (anything else is refused). For `management_group`, a nonempty string of at most 256 bytes with no NUL byte (the management-group id limit). Copy it from the attestation row. |
 | `decision` | string | Yes | `attested` \| `flagged_revoke` |
 | `justification` | string | No | Free-text reviewer note, at most 4096 bytes. It is kept with the decision and the application never deletes it: do not enter personal data beyond what the review requires. |
+
+In the OpenAPI document (`GET /api/v1/openapi.json`) the request body's `required` list is `principal_type`,
+`principal_id`, `role_name`, `scope` and `decision`. `scope_group_id` is not in that list: its schema carries
+`maxLength` 256 and its description states the rule (required, nonempty, no NUL, when `scope` is
+`management_group`; absent or empty when `fleet`), so a client generated from the schema alone is not told
+that `management_group` needs it. The handler enforces the rule, not the schema.
 
 **`flagged_revoke` records evidence ONLY — it never itself revokes the
 grant.** No RBAC/EnginePrincipal mutation happens on this path; acting on
@@ -5110,6 +5294,18 @@ decision. `400`, one cause each:
 - The campaign id is malformed (see the rule above).
 - `principal_type`, `principal_id` or `role_name` is missing, or `decision` is neither `attested` nor
   `flagged_revoke`.
+- `scope` is missing, not a string, or neither `fleet` nor `management_group`; `scope` is `fleet` and
+  `scope_group_id` is present and nonempty (or not a string); or `scope` is `management_group` and
+  `scope_group_id` is missing, empty, not a string, over 256 bytes or contains a NUL byte. This is a breaking
+  change: a request that omits `scope` is refused (see "Breaking: an access-review attestation must name the
+  scope of the grant" in `docs/user-manual/upgrading.md`). It is refused before the gate, like the other
+  grant-field refusals below, and writes no audit row. The message is one of three, and each ends
+  `reload the page so it sends the scope (a page opened before this field existed sends none); API callers must send scope`.
+  The first is `scope is required and must be "fleet" or "management_group"` (a missing, non-string or unknown
+  `scope`), the second is `scope_group_id must be absent or empty when scope is "fleet"`, and the third is
+  `scope_group_id is required when scope is "management_group" and must be a nonempty string of at most 256 bytes without NUL`.
+  An API caller must send `scope` itself, copied with `scope_group_id` from the grant's row in
+  `GET /api/v1/access-reviews/{id}`.
 - `principal_type`, `principal_id` or `role_name` is longer than 1024 bytes or contains a NUL byte. The
   message is `principal_type, principal_id and role_name must be 1-1024 bytes without NUL`. It is decided
   before any lookup, so it holds for all three principal types, and it writes no audit row (the schema
@@ -5132,7 +5328,11 @@ without `AccessReview:Attest` (or an engine-classed caller), for a browser
 (session-cookie) request that carries no `Origin`/`Referer` naming this site
 (audited as `csrf.denied`; API-token callers are exempt), or because the reviewer
 is the subject of the grant (see the next paragraph). `404` — no campaign with
-that id, no such frozen grant in it, or the campaign is already closed (a
+that id, no such frozen grant in it, or the campaign is already closed. A grant is matched on all five key
+parts, so attesting a grant under a scope that has no such row in the campaign (a `management_group` request
+for a principal and role frozen fleet-wide, or the reverse, or the wrong `scope_group_id`) is a `404`: the
+store finds no row and the message names `(campaign_id, principal_type, principal_id, role_name, scope_group_id)`;
+read the campaign and copy `scope` and `scope_group_id` from the row. (A
 reviewer who is the subject of the grant, of any of the three types, gets the
 `403` instead, even for a closed campaign). `415` — `Content-Type` is not `application/json`. `503` — the
 access-review store is unavailable, a genuine write failure (including a row-lock
@@ -5173,7 +5373,7 @@ independence as unevidenced if that row was not persisted (`Sec-Audit-Failed: tr
 on the response).
 
 **Every decision is kept.** A second decision for the same `(campaign_id,
-principal_type, principal_id, role_name)` does not replace the first: it is
+principal_type, principal_id, role_name, scope_group_id)` (the scope is part of the key; `""` is fleet-wide) does not replace the first: it is
 appended to the grant's history at the next `seq`, with the decision it replaced.
 Only the grant's current decision, reviewer and justification are replaced, and
 a grant cannot return to `pending`. An identical repeat is appended too, as a new
@@ -5223,7 +5423,8 @@ Audited as `access_review.attested` (decision `attested`) or
 separately countable/alertable, not one verb with a buried field. Every row of
 these two verbs for an outcome that reaches the gate or the store has
 `target_id=<campaign_id>` alone and the grant in the detail as
-`principal_type=<t> principal_id=<id> role=<role>`; the refusal of an engine session
+`principal_type=<t> principal_id=<id> role=<role>` followed by ` scope=fleet` or
+` scope=management_group scope_group_id=<id>`; the refusal of an engine session
 and the `415` refusal carry an empty `target_id`. On the REST route the engine-session
 refusal writes that row; on the MCP twin it writes only the `mcp.record_attestation`
 wrapper row and no `access_review.*` row. Each value is passed through the
@@ -5408,7 +5609,9 @@ Create a new policy fragment from YAML.
 
 **Response (409):** Returned when a fragment with the same `name` already exists. Body is `{"error": "policy fragment named '<name>' already exists"}`. Audit event recorded as `policy_fragment.create / denied / duplicate_name`. Choose a different name (existing fragments are immutable on rename).
 
-**Response (503):** Policy store not yet initialized, or a genuine internal store failure on the write (safe to retry — distinct from the 400/409 rejections above, and the internal error string is never included in the body).
+**Response (400), refused instruction:** a fragment whose `check`, `fix` or `postCheck` instruction names an action policy evaluation will not dispatch (an execute gate, a destructive or reserved action, or one the server cannot classify) or has an approval mode other than `auto` is refused before it is stored. Body is the A4 error envelope, `{"error":{"code":400,"message":"instruction <id> names an action that policy evaluation does not dispatch (<reason>)","correlation_id":"<id>","retry_after_ms":null,"remediation":"policy_dispatch_refused: <reason>. ..."},"meta":{"api_version":"v1"}}`, with the same `X-Correlation-Id` header, where `<reason>` is `unclassified`, `ambiguous`, `gated`, `destructive`, `reserved`, `approval_required` or `dispatch_identifier_invalid` (`unwired` answers `503`, below). For `approval_required` the message reads `instruction <id> has an approval mode that policy evaluation does not dispatch (approval_required)`: the instruction's approval mode is not `auto`. Unlike the other `400`s on these routes, whose `error` is a string, the `error` of this one is an object, and its `remediation` starts `policy_dispatch_refused: ` followed by the reason; that is how a client tells it apart. Audit event `policy_fragment.create / denied`, detail `reason=<reason> instruction=<id>`. The check is advisory: an instruction that does not exist yet is accepted, and the dispatch check is the control.
+
+**Response (503):** Policy store not yet initialized, or a genuine internal store failure on the write (safe to retry — distinct from the 400/409 rejections above, and the internal error string is never included in the body). Also `503` when the refused-instruction check cannot be answered, and the fragment is never accepted in that case. The body is the A4 error envelope with a correlation id. When the instruction store failed (a retry may clear it) the message is `instruction lookup unavailable, try again` and `retry_after_ms` is 5000; when the evaluator has no capability registry or instruction store (`unwired`, which no retry clears) the message is `instruction lookup unavailable` and `retry_after_ms` is `null`.
 
 ---
 
@@ -5527,7 +5730,9 @@ Create a new policy from YAML.
 
 **Response (400):** YAML missing required fields, unknown `fragment_id`, invalid scope expression, or an explicit `id` that is longer than 128 characters, holds a character other than letters, digits, `.`, `_` and `-`, or consists only of dots. Also `400` (#2123): a `spec.scope.selector.tags` or `managementGroups` list the server cannot read as written — an inline `[ ]` list that does not close on its own line, a `- item` line out of line with the list's other items (including one indented to `selector:`'s own column), a line missing its `- `, an item continued on the next line, an empty-string item, a single value where a list is expected, list lines written after a value on the key line (`tags: null` or `tags: [a]` followed by `- prod`), or a list followed directly by an outer list's next item — and a `managementGroups` entry that is not a management group id (ids are letters, digits and `_ . : * -`). The reason names the field and, except for a `- item` outside `selector:` (which names `spec.scope`), the entry. Body is `{"error": "<reason>"}`.
 
-**Response (503):** A genuine internal store failure on the write — safe to retry, and the internal error string is never included in the body.
+**Response (400), refused instruction:** when the policy's fragment names an instruction policy evaluation will not dispatch, the create is refused with the same body as `POST /api/policy-fragments` (the A4 error envelope, `error.code` 400, a `message` of `instruction <id> names an action that policy evaluation does not dispatch (<reason>)` and a `remediation` starting `policy_dispatch_refused: <reason>`) and audited `policy.create / denied`, detail `reason=<reason> instruction=<id>`. A fragment that does not exist yet is left to the store's own check below.
+
+**Response (503):** A genuine internal store failure on the write — safe to retry, and the internal error string is never included in the body. Also `503` when the refused-instruction check cannot be answered (the A4 error envelope: message `instruction lookup unavailable, try again` with `retry_after_ms` 5000 when the instruction store failed; message `instruction lookup unavailable` with `retry_after_ms` `null` for an unwired evaluator). The check is skipped, and the write goes ahead, when the fragment the policy names cannot be read at that moment (the dispatch check still applies at the policy's first dispatch).
 
 ---
 
@@ -5560,6 +5765,7 @@ Get policy detail including compliance summary.
     "unknown": 5,
     "fixing": 1,
     "error": 0,
+    "blocked": 0,
     "total": 51
   }
 }
@@ -5597,9 +5803,9 @@ Enable a previously disabled policy.
 }
 ```
 
-**Response (400):** `policy not found`. **Response (503):** a genuine internal
+**Response (400):** `policy not found`. **Response (400), refused instruction:** enabling is where a policy starts to run, so the same refused-instruction check runs here (a policy installed by a product pack was never checked at install); same body as `POST /api/policy-fragments`, audited `policy.enable / denied`, detail `reason=<reason> instruction=<id>`. **Response (503):** a genuine internal
 store failure on the write — safe to retry, internal error string never
-included in the body.
+included in the body; also `503` when the refused-instruction check cannot be answered (the A4 error envelope: message `instruction lookup unavailable, try again` with `retry_after_ms` 5000 when the instruction store failed; message `instruction lookup unavailable` with `retry_after_ms` `null` for an unwired evaluator). The check is skipped, and the write goes ahead, when the policy or its fragment cannot be read at that moment (the dispatch check still applies at the policy's first dispatch).
 
 ---
 
@@ -5669,7 +5875,7 @@ Force an immediate compliance evaluation of a policy, ignoring its interval. The
 server dispatches the bound fragment's `check` instruction to the policy's scope
 and, once responses arrive (within a short grace window), evaluates the CEL
 `check_compliance` per agent and writes `compliant` / `non_compliant` /
-`unknown` / `error` to each agent's status — which is what
+`unknown` / `error` (or `blocked`, see below) to each agent's status — which is what
 `GET /api/compliance` and `GET /api/policies/{id}` then report. Evaluation is
 asynchronous: this returns immediately with the dispatch `execution_id`; the
 verdicts appear a few seconds later.
@@ -5687,7 +5893,15 @@ verdicts appear a few seconds later.
 
 **Response (404):** policy not found. **Response (409):** the policy's fragment
 has no `check` instruction, the policy matches no agents, or a check for this
-policy is already in flight. **Response (503):** either the policy evaluator
+policy is already in flight; or the check names an action that policy evaluation
+does not run, or an instruction whose approval mode is not `auto` (a refused dispatch). The refused dispatch has its own error body,
+built like every other A4 error (`error.code` 409, `message` "policy dispatch
+refused", a `correlation_id`, and a `remediation` text that starts
+`policy_dispatch_refused: ` followed by the reason: `gated`, `destructive`,
+`reserved`, `unclassified`, `ambiguous`, `unwired`, `approval_required` or
+`dispatch_identifier_invalid`; the text tells the caller to change the instruction, except for
+`unwired`, where it says to try again later). Nothing was sent; the policy's devices are
+`blocked` and the attempt is audited as `policy.evaluate` `denied`. **Response (503):** either the policy evaluator
 isn't wired, a genuine internal store failure occurred while reading the policy
 or fragment, recording the dispatch claim, or (ADR-0058) resolving the check
 instruction against InstructionStore, **or (#4981 PR-1) the policy's scope
@@ -5749,7 +5963,10 @@ absent) releases its claim without consuming a retry attempt and is excluded
 from the count, so `agents` may be smaller than the number of `agent_ids`
 requested.
 
-**Response (404):** policy not found. **Response (409):** the fragment defines no
+**Response (404):** policy not found. **Response (409):** the fix names an action
+that policy evaluation does not run, or an instruction whose approval mode is not `auto` (a refused dispatch, with the same error body
+as `/evaluate` above; the targets become `blocked` and their claims are released;
+this is decided at dispatch, after the no-fix-instruction, no-agents and claim rejections below, which answer first), the fragment defines no
 `fix` instruction, there are no non-compliant agents to remediate, or a target
 could not be claimed — either it is already claimed for remediation (a durable
 per-`(policy, agent)` claim in `PolicyStore`, safe across replicas, HA WS-3
@@ -5824,6 +6041,7 @@ top-level fields (not nested under a `"policy"` key), A4-enveloped. MCP twin:
       "unknown": 5,
       "fixing": 1,
       "error": 0,
+      "blocked": 0,
       "total": 51
     }
   },
@@ -5855,7 +6073,8 @@ Fleet compliance summary across all active policies.
   "non_compliant": 8,
   "unknown": 5,
   "fixing": 2,
-  "error": 0
+  "error": 0,
+  "blocked": 0
 }
 ```
 
@@ -5881,6 +6100,7 @@ Per-policy compliance detail with per-agent statuses.
     "unknown": 5,
     "fixing": 1,
     "error": 0,
+    "blocked": 0,
     "total": 51
   },
   "agents": [
@@ -5894,6 +6114,8 @@ Per-policy compliance detail with per-agent statuses.
   ]
 }
 ```
+
+`blocked` counts devices whose check or fix policy evaluation refused to dispatch, because the instruction names an action with an execute gate, a destructive or reserved action, or one the server cannot classify, or has an approval mode other than `auto` (see "Action approval and the `blocked` status" in the policy engine manual). It counts as failing, nothing was sent, and the other routes in this section carry the same field. For a `blocked` device `check_result` is not agent output but a JSON string the server wrote: `{"action":"execute_staged","phase":"check","plugin":"content_dist","reason":"gated","result":"blocked"}` (keys in this order; `result` is always `blocked`). `phase` is `check`, `fix` or `verify`; `reason` is one of `unclassified`, `ambiguous`, `gated`, `destructive`, `reserved`, `unwired`, `approval_required` and `dispatch_identifier_invalid`; `plugin` and `action` are `null` when the refused pair was not a well formed identifier (the reason is then `dispatch_identifier_invalid`).
 
 **Response (503):** `policy store degraded`, on either the summary or the
 per-agent-status read.
@@ -5918,7 +6140,8 @@ MCP twin: `get_fleet_compliance`.
     "non_compliant": 8,
     "unknown": 5,
     "fixing": 2,
-    "error": 0
+    "error": 0,
+    "blocked": 0
   },
   "meta": { "api_version": "v1" }
 }
@@ -5953,6 +6176,7 @@ the store's unfiltered fleet-wide aggregate. MCP twin: `get_policy_agent_statuse
       "unknown": 5,
       "fixing": 1,
       "error": 0,
+      "blocked": 0,
       "total": 51
     },
     "agents": [
@@ -5985,11 +6209,12 @@ field rather than a header/status code.
 
 **Forensics-tier checks.** The one case where `check_result` is not the check's output: when
 the check instruction runs a Forensics-tier plugin (`app_usage`, `browser_inventory`,
-`execution_artifacts`, `privacy_permissions`, `process_introspect`, `remote_access_audit`), the agent's `status` is
-`unknown` and `check_result` is empty, because the evaluator does not read or store that plugin's
-output. `unknown` there says nothing about the device. Check output of such a policy is never
-stored. See "Forensics-tier rows" in the
-Command/Instruction Responses section.
+`execution_artifacts`, `file_search`, `privacy_permissions`, `process_introspect`, `remote_access_audit`), policy evaluation does not dispatch it: every action of these plugins has an execute gate, so the
+check is refused and the agent's `status` is `blocked` with a `check_result` of
+`{"phase":"check","result":"blocked","reason":"gated","plugin":...,"action":...}`. Check output of such a
+policy is never stored, and the evaluator would not read it if it were (a stored Forensics row is
+excluded from the evaluator's read). See "Forensics-tier rows" in the Command/Instruction Responses
+section.
 
 ---
 
@@ -6637,6 +6862,8 @@ is unchanged). A degraded
 confinement check (management-group store unavailable) denies with `403`, distinct from the `503`
 below for a degraded properties-store read.
 
+**Device id:** a device id over 256 bytes or with a byte below `0x20` answers `400` (`Invalid device id.`, A4 envelope) before the permission check and writes no audit row. Registration refuses such an id, so a registered device is not affected.
+
 **Error (503) -- store degraded:** `custom_properties_store` is a migrated Postgres store
 (authoritative posture); a transient database read failure returns `503` rather than an
 empty/partial property list, so automation never mistakes a degraded read for "this agent has no
@@ -6685,6 +6912,8 @@ the agent's management group / an ancestor, **or** a service-scoped API token wh
 is unchanged). A degraded
 confinement check (management-group store unavailable) denies with `403`, distinct from the `503`
 below for a degraded properties-store write.
+
+**Device id:** a device id over 256 bytes or with a byte below `0x20` answers `400` (`Invalid device id.`, A4 envelope) before the permission check and writes no audit row. Registration refuses such an id, so a registered device is not affected.
 
 **Request body:** `type` is optional (default `"string"`) and IS persisted, but a schema on this
 key (below) takes precedence — if one exists, its own `type` overrides whatever the request sent
@@ -6751,6 +6980,8 @@ is unchanged). A degraded
 confinement check (management-group store unavailable) denies with `403` -- distinct from the `404`
 degrade conflation noted below, which is a property-store issue on the delete path itself, not the
 authorization check.
+
+**Device id:** a device id over 256 bytes or with a byte below `0x20` answers `400` (`Invalid device id.`, A4 envelope) before the permission check and writes no audit row. Registration refuses such an id, so a registered device is not affected.
 
 **Response:** flat, unwrapped (same family caveat as `GET`/`PUT` above).
 
@@ -7776,6 +8007,7 @@ with `error.reason` and `error.execution_id` (the run exists and is readable). T
 check passed, so the caller's grant or the action's gate moved between the two),
 `containment_unreadable`, `route_unreadable`, `os_gate_unreadable`, `no_agents_reached` (offline
 devices, or a per-device concurrency claim), `quarantined`, `plugin_not_found`, `kill_switched_os`,
+`no_targets`, `target_resolution_failed`,
 `late_denied`, `deadline_exceeded` (the 60 second run budget ended the run before any step reached
 an agent) and `run_failed` (the engine ended the run without a single dispatch attempt, or its final
 state could not be read).
@@ -7787,9 +8019,10 @@ forward (use a new idempotency key). Read the run with `GET /api/v1/workflow-exe
 start another under a new key.
 
 *Without a key* nothing was sent, so a retry is safe for the causes that carry `retry_after_ms: 5000`
-(`containment_unreadable`, `route_unreadable`, `os_gate_unreadable`, `no_agents_reached`);
-`dispatch_denied`, `quarantined`, `plugin_not_found`, `kill_switched_os`, `late_denied`, `deadline_exceeded` and
-`run_failed` are permanent (`retry_after_ms: null`). Send a key anyway: it is what makes a lost
+(`containment_unreadable`, `route_unreadable`, `os_gate_unreadable`, `no_agents_reached`, `target_resolution_failed`);
+`dispatch_denied`, `quarantined`, `plugin_not_found`, `kill_switched_os`, `no_targets`, `late_denied`, `deadline_exceeded` and
+`run_failed` are permanent (`retry_after_ms: null`). On this route `no_targets` stays a `503` (the
+other dispatch routes answer `422`). Send a key anyway: it is what makes a lost
 answer safe to ask about.
 
 A missing `Workflow:Execute` permission is a `403` from the surface gate, before any of the above.
@@ -7947,6 +8180,92 @@ yet). Unlike the bare request, this expansion **is** audited (`execution.detail.
 fail-closed 503 on an audit-persist failure) because it discloses raw agent identities. Response
 bodies are a **separate** route (below), not part of this expansion.
 
+**`coverage` (both the bare and the expanded read; MCP `get_execution_status` carries the same
+object).** Counts of who the run was meant for and what happened (#2673):
+
+| Field | Meaning |
+|---|---|
+| `state` | `recorded`, or `unrecorded` (every other field is then `null`; unknown is not zero): the run does not track a device list, none has been saved yet (including while a send is in progress), a saved list was ever partial, a later send started before an earlier list was saved, a command was sent again after the run finished or was cancelled, or the saved list covers fewer devices than the run reports contacting |
+| `population` | `listed`, or `connected_only` when a scope, broadcast or fleet selector chose the targets: only connected agents are considered. `null` for a confined caller |
+| `intended` | Targets the run was meant to reach: `contacted + offline + not_sent + withheld`. A device id listed twice is sent once and counted once |
+| `contacted` | Sends accepted (for a gateway-routed agent, queued, not delivered): `responded + failed + timed_out + not_delivered + unknown + pending` |
+| `responded` | Answered successfully (not the same as the legacy `agents_responded`) |
+| `failed` | Answered with a failure, timeout or rejection |
+| `timed_out` | The server recorded no result before the deadline. This can include a reply lost for a reason the server could not detect |
+| `not_delivered` | A failure the server or gateway made up for a command that certainly never reached the device: gateway `not_connected`, or the server could not start the forward, was refused as unauthenticated by the gateway, or has no address for the agent's gateway cluster. The device's own later answer replaces it |
+| `unknown` | The server cannot say what happened. Either a gateway-routed command that may have reached the device (the agent disconnected while awaited; a gateway forward that failed, found the gateway unavailable or got no response for the targeted agent, including a command still running at the 300-second forward limit). A later answer from the device replaces it if it reaches the server (after the 300-second limit it does not). Or the deadline sweep knows it could not have recorded an answer (the run's command correlation record could not be written, the run is more than 24 hours old and those records are removed, or saving the device's status failed on this server, remembered in memory until the run finishes, so after a restart or on another replica such a device can read `timed_out`); this kind stands |
+| `offline`, `not_sent`, `withheld` | Not reached: no session or route; send not accepted; withheld by quarantine, plugin absence, a per-OS switch, a concurrency claim, a containment gate, or (software sync) an agent too old to run it |
+| `pending` | Contacted and still awaited |
+| `late` | An answer arrived after the deadline sweep marked the device `timed_out` or `unknown`; a subset of `timed_out + unknown`. An answer that replaces a made-up delivery failure is not late |
+| `deadline_at` | Epoch seconds of the response deadline. `null` for a confined caller |
+
+Example for a run of three intended devices (detail read, other fields shortened):
+
+```json
+{
+  "data": {
+    "id": "exec-1",
+    "status": "completed",
+    "agents_targeted": 2,
+    "agents_responded": 1,
+    "agents_success": 1,
+    "agents_failure": 1,
+    "coverage": {
+      "state": "recorded",
+      "population": "listed",
+      "intended": 3,
+      "contacted": 2,
+      "responded": 1,
+      "failed": 0,
+      "timed_out": 1,
+      "offline": 1,
+      "not_sent": 0,
+      "withheld": 0,
+      "pending": 0,
+      "late": 0,
+      "not_delivered": 0,
+      "unknown": 0,
+      "deadline_at": 1735690280
+    }
+  },
+  "meta": { "api_version": "v1" }
+}
+```
+
+**Run status.** A run is `succeeded` only when every intended device answered successfully, otherwise
+`completed`. A run that reads `unrecorded` because its list was partial or not saved can be
+`completed` at best; its counts come from the saved list where that covers the devices contacted, and
+otherwise from reported results plus the devices the server gave up on (counted as failures). The
+first final result from a device stands, except that a server- or gateway-made delivery failure
+(`not_delivered`, or `unknown` from the gateway path) gives way to the device's own later answer. The
+run's status does not change once it has finished.
+
+**Counters on a recorded run.** `agents_targeted` counts the devices the send accepted.
+`agents_failure` counts failure, timeout, rejection, `not_delivered`, `timed_out` and `unknown`.
+`agents_responded` includes the made-up delivery failures but not the devices the deadline sweep marked
+`timed_out` or `unknown`. `progress_pct` (summary and MCP reads) is
+success plus failure over targeted.
+
+**Deadline.** The response window is the definition's `gather_ttl_seconds` (300 when none applies;
+software sync 300 plus `delay_max_s`), never less than 660 seconds without a signal. A server sweep
+about every 30 seconds marks silent devices and can lag after an outage (see the runbook in
+[metrics.md](metrics.md#execution-deadline-sweep-runbook-2673)). A run with a saved list, no send
+outstanding, at least one contacted device and none still awaited is finished one window past its
+deadline, as `completed`, if the ordinary rules have not finished it. Any other run with nothing
+awaited is force-finished only 24 hours after dispatch, and only if it reached somebody; a run that
+reached nobody is left to the stuck-execution sweep. A window longer than 300 seconds does not help a
+gateway-routed command, which the gateway forward ends at 300 seconds (recorded as `unknown`).
+
+**Limits.** `coverage` gives counts only. In the `agents` array and `kpi` of `?include=agents` (and of
+MCP `get_execution_status`), a device the server gave up on is listed as `timed_out` or `unknown` and
+counted as failed, even if its answer arrived later; a gateway-made delivery failure shows as
+`failure`. Devices that were never reached are not listed, and no route lists them. The legacy
+`GET /api/executions/{id}/agents` route and the Executions page's per-device views show reported
+results only. A management-group-confined caller gets counts over visible devices only. Its list,
+detail and summary counts (REST, MCP and dashboard) include the `timed_out` and `unknown` devices the
+server decided, as failures. A confined caller who did not dispatch the run still needs a reported
+result from a visible device to read it.
+
 #### `GET /api/v1/executions/{id}/responses`
 
 **Permission:** `Response:Read`, gated on the fleet-read chokepoint — deliberately a **different**
@@ -8054,7 +8373,10 @@ the change was applied, the success response carries `Sec-Audit-Failed: true`.
 
 **`POST /api/v1/executions/{id}/rerun`** takes an optional JSON object with one field,
 `failed_only` (boolean, default `false`; an empty body means `false`). `failed_only: true` sizes the
-new record to the original's failed, timed-out and rejected devices. The legacy
+new record, for an original with a saved device list, to the listed devices without a successful
+result (failed, rejected, timed out, not delivered or unknown; devices never reached and devices
+still awaited are not counted), and otherwise to the original's reported failed, timed-out and
+rejected devices plus any the server gave up on. The legacy
 `{"scope": "failed_only"}` string is **not** accepted: any other field, a non-object body or a
 non-boolean `failed_only` is a `400`. Each call creates another record. `201`:
 
@@ -8210,7 +8532,7 @@ and is marked itself only if frames are refused after it, so a capped pair can c
 rows). See [Response Store](response-store.md).
 
 **Forensics-tier rows (#4990).** Rows written by Forensics-tier plugins (`app_usage`,
-`browser_inventory`, `execution_artifacts`, `privacy_permissions`, `process_introspect`, `remote_access_audit`; the set is
+`browser_inventory`, `execution_artifacts`, `file_search`, `privacy_permissions`, `process_introspect`, `remote_access_audit`; the set is
 derived from the capability catalogue) are served only to callers who hold `Forensics:Read` in
 addition to `Response:Read`. This applies to every route that reads stored responses: the legacy
 `GET /api/responses/{id}[/aggregate|/export]`, the v1 twins above, `GET
@@ -8246,7 +8568,7 @@ browser sign-in does not), so expect denial rows from automation that polls stor
 The filter is per plugin, because only the `plugin` name is stored with a row, and it is a rule
 about these plugins' rows, not about a kind of data: other plugins can return comparable
 information under their own securables, and their stored rows stay under `Response:Read`. The same filter is applied to the
-server's own consumers of these rows: policy check output (such a policy scores `unknown`), result
+server's own consumers of these rows: policy check output (policy evaluation does not dispatch such a check, so the policy shows `blocked`; the filter excludes any stored row), result
 set membership (the set producers refuse such a command as a source, `RESULT_SET_SOURCE_NOT_SUPPORTED`) and the live output stream,
 which publishes no row of a Forensics-tier plugin on `GET /events`, `GET /sse/executions/{id}` or
 `GET /api/v1/events`. (Such a frame publishes nothing to the live output stream, not a row and not a notice, and
@@ -8678,7 +9000,7 @@ See also `docs/scope-walking-design.md` and `docs/asset-tagging-guide.md` for th
 
 #### `GET /api/v1/discover/plugins`
 
-Plugin/action catalog observed across currently-connected agents (deduplicated by plugin name; the richest reported action list wins). **Not** a build-time manifest of every plugin that could ever load — a plugin no currently-connected agent reports is absent.
+Plugin/action catalog observed across currently-connected agents (deduplicated by plugin name; of the differing lists reported for one plugin, the one reported by the most agents wins, then the larger recognised set, and a tie serves an empty version). Only plugins and actions the server's own capability catalogue recognises are listed (an endpoint cannot add free text to this catalogue), and an agent-reported plugin description is never served. **Not** a build-time manifest of every plugin that could ever load — a plugin no currently-connected agent reports is absent.
 
 **Permission:** `Infrastructure:Read`
 
@@ -10262,6 +10584,8 @@ One device's per-executable last-used projection — the per-agent drill. Becaus
 
 **Permission:** `Forensics:Read` — **per-device scoped** (management-group confinement; `403` for an in-fleet device outside your scope).
 
+**Device id:** a device id over 256 bytes or with a byte below `0x20` answers `400` (`Invalid device id.`, A4 envelope) before the permission check and writes no audit row. Registration refuses such an id, so a registered device is not affected.
+
 **Response (200):**
 
 ```json
@@ -10289,7 +10613,7 @@ One device's per-executable last-used projection — the per-agent drill. Becaus
 | 503 + `Sec-Audit-Failed` | The per-open audit row could not persist — fail-closed, no data served |
 | 503 | Store unavailable or degraded (A4 envelope with `correlation_id`, `retry_after_ms: 5000`) — **never an empty 200** |
 
-Decommissioning the agent erases this store's rows too — see [Software Licensing (SLE)](#software-licensing-sle)'s `DELETE /api/v1/sle/agents/{agent_id}` (the nine-store cascade).
+Decommissioning the agent erases this store's rows too — see [Software Licensing (SLE)](#software-licensing-sle)'s `DELETE /api/v1/sle/agents/{agent_id}` (the ten-store cascade).
 
 ---
 
@@ -10302,6 +10626,8 @@ The **detected software-licence** discovery surface (ADR-0024; per its "Placemen
 One device's detected licences — the per-agent drill. This is the **only** surface that serves the per-user `user_scope`/`user_ref` fields (ADR-0024 Decision 11 personal data); its MCP twin `query_software_licenses` returns machine-scope facts with those fields omitted. Because it renders personal data, every open is **audited fail-closed**: if the `sle.agent.view` audit row cannot persist, the request is refused (`503` + `Sec-Audit-Failed`) and no licence data is served.
 
 **Permission:** `SoftwareLicensing:Read` — **per-device scoped** (management-group confinement; `403` for an in-fleet device outside your scope).
+
+**Device id:** a device id over 256 bytes or with a byte below `0x20` answers `400` (`Invalid device id.`, A4 envelope) before the permission check and writes no audit row. Registration refuses such an id, so a registered device is not affected.
 
 **Response (200):**
 
@@ -10338,11 +10664,13 @@ A genuinely licence-free (or unknown) device is `200` with `count: 0`; a `503` m
 
 #### `DELETE /api/v1/sle/agents/{agent_id}`
 
-**Destructive.** The audited whole-device erasure trigger: fans `delete_agent` across **the nine stores in the cascade** (generic inventory, installed-software, device-CI, app-perf, detected-licence, app-usage, the `endpoint_state` presence row that holds the device's last-known hostname, OS, agent version and architecture, the fleet certificate inventory, and the Guardian guaranteed-state store under the key `guaranteed_state`), durably erasing the decommissioned device's rows — including the Decision-11 `user_ref` personal data. This is the wired whole-device erasure path for eight of those nine stores (GDPR Art. 17); the ninth, `guaranteed_state`, is erased only in part (census rows, the per-agent emit-order row and pending evidence, with the event log and DEX observations left to retention, see below); per-agent stores outside the cascade are not erased by it, and row-level / per-subject DSAR erasure is a stated gap (#1666). For `guaranteed_state`, `deleted` means the device's compliance-census rows (the per-agent, per-rule state behind `errored_rules` and `uncertain_rules`) and its per-agent emit-order row (`guardian_agent_order`, the row behind `unordered_agents`) were erased and its pending census evidence retired, all in one transaction; the Guardian event log and DEX observations are **not** erased by the decommission and are kept until retention expires (30 days by default; rows stamped while `guardian_event_retention_days` is 0 or below never expire; widening that needs a separate decision). The method is not a rule mutation: it does not bump the policy generation or push anything to agents. Read access to the census is governed by `GuaranteedState:Read`. Deliberately REST-only — no MCP twin (recorded ADR-1005 exception, #2102).
+**Destructive.** The audited whole-device erasure trigger: fans `delete_agent` across **the ten stores in the cascade** (generic inventory, installed-software, device-CI, app-perf, detected-licence, app-usage, the `endpoint_state` presence row that holds the device's last-known hostname, OS, agent version and architecture, the fleet certificate inventory, the Guardian guaranteed-state store under the key `guaranteed_state`, and the device's management-group memberships under the key `management_group_memberships`), durably erasing the decommissioned device's rows — including the Decision-11 `user_ref` personal data. This is the wired whole-device erasure path for the first nine of those ten stores (GDPR Art. 17; the tenth, `management_group_memberships`, removes group links rather than subject data); `guaranteed_state` is erased only in part (census rows, the per-agent emit-order row and pending evidence, with the event log and DEX observations left to retention, see below); per-agent stores outside the cascade are not erased by it, and row-level / per-subject DSAR erasure is a stated gap (#1666). For `guaranteed_state`, `deleted` means the device's compliance-census rows (the per-agent, per-rule state behind `errored_rules` and `uncertain_rules`) and its per-agent emit-order row (`guardian_agent_order`, the row behind `unordered_agents`) were erased and its pending census evidence retired, all in one transaction; the Guardian event log and DEX observations are **not** erased by the decommission and are kept until retention expires (30 days by default; rows stamped while `guardian_event_retention_days` is 0 or below never expire; widening that needs a separate decision). The method is not a rule mutation: it does not bump the policy generation or push anything to agents. Read access to the census is governed by `GuaranteedState:Read`. Deliberately REST-only — no MCP twin (recorded ADR-1005 exception, #2102).
 
-**Permission:** a single **per-device-scoped `Decommission:Delete`** securable (ADR-0024 Decision 9, amended Wave 7 PR7.2) — one grant authorizing for the cascade's whole blast radius, replacing the earlier per-store conjunction. A role lacking it is `403`'d, naming `Decommission:Delete` (the seeded Administrator/ITServiceOwner roles hold it by default; a custom role that had assembled the old per-store `Delete` grants must be granted this securable too — the three old grants no longer suffice).
+**Permission:** a single **per-device-scoped `Decommission:Delete`** securable (ADR-0024 Decision 9, amended Wave 7 PR7.2) — one grant authorizing for the cascade's whole blast radius, replacing the earlier per-store conjunction. A role lacking it is `403`'d, naming `Decommission:Delete` (the seeded Administrator/ITServiceOwner roles hold it by default; a custom role that had assembled the old per-store `Delete` grants must be granted this securable too — the three old grants no longer suffice). `Decommission:Delete` is also the authority to remove the device's membership rows in every management group, including groups the caller could not otherwise write (owner ruling, Dave Rae, 2026-11-17; ADR-0024 Decision 9 update note): a service-scoped token admitted for a device in its service cannot use the member-removal routes, yet its decommission removes the device from every group, and group-targeted compliance policy, Guardian and collection-settings coverage of the device ends. The groups the device left are recorded, best effort, in the `sle.agent.decommission` outcome audit row (see the audit log reference for the `unrecorded` form).
 
-Two durable audit events: `sle.agent.decommission|attempt` is written **before** the erasure and **fails closed** — if it cannot persist, nothing is erased (`503` + `Sec-Audit-Failed`); the outcome row (`success`/`partial`) follows with the per-store breakdown.
+**Device id:** a device id over 256 bytes or with a byte below `0x20` answers `400` (`Invalid device id.`, A4 envelope) before the permission check and writes no audit row. Registration refuses such an id, so a registered device is not affected.
+
+Two durable audit events: `sle.agent.decommission|attempt` is written **before** the erasure and **fails closed** — if it cannot persist, nothing is erased (`503` + `Sec-Audit-Failed`); the outcome row (`success`/`partial`) follows with the per-store breakdown and, for the management-group store, the groups the device left (see the `sle.agent.decommission` row of the audit log reference).
 
 **Response (200)** — every configured store's delete committed:
 
@@ -10356,8 +10684,9 @@ Two durable audit events: `sle.agent.decommission|attempt` is written **before**
                "software_licensing": "deleted", "app_usage": "deleted",
                "offline_endpoint": "deleted",
                "certificate_inventory": "deleted",
-               "guaranteed_state": "deleted"},
-    "deleted": 8,
+               "guaranteed_state": "deleted",
+               "management_group_memberships": "deleted"},
+    "deleted": 9,
     "skipped": 1,
     "failed": 0
   },
@@ -10373,13 +10702,13 @@ Per-store outcomes: `deleted` (the DELETE **committed**), `skipped` (store not c
 |---|---|
 | 401 | Unauthenticated |
 | 403 | Caller lacks the per-device-scoped `Decommission:Delete` permission |
-| 500 | One or more stores `failed` — the A4 body carries the per-store breakdown in `error.details.stores`; the cascade is **idempotent**, re-issue the DELETE to retry the failures. The server log line ``AgentDecommission: store '<name>' delete_agent reported failure for agent=<id> (delete did not commit — recorded Failed, not Deleted)`` names the failing store; the most frequent root cause is PostgreSQL availability (see the `yuzu_pg_*` metrics). A paused store is a different case: `error.details.write_paused` lists a store whose removal was NOT attempted because device-CI writes are paused by a PostgreSQL collation mismatch (today `device_inventory`; the other stores that succeeded were erased, and any that failed are reported separately in the same breakdown), the error carries `retry_after_ms` 60000, and it means retry AFTER the repair, not at once: re-issue the DELETE only after the collation repair and after every replica has rechecked, because a replica whose gate still reads Trusted can answer `200` without removing the device-CI row (see [server-admin.md](server-admin.md#postgresql-collation-version)). A store that throws instead logs ``AgentDecommission: store '<name>' delete_agent threw for agent=<id>: <what>``. For `guaranteed_state`, also look for the log line ``GuaranteedStateStore: delete_agent failed at step '<step>' for agent=<id>: <pg error>``, which names the failing step and the PostgreSQL error |
+| 500 | One or more stores `failed` — the A4 body carries the per-store breakdown in `error.details.stores`; the cascade is **idempotent**, re-issue the DELETE to retry the failures (a caller whose only `Decommission:Delete` grant is scoped to a management group is refused `403` on the re-issue once its device's memberships are gone; use an Administrator). The server log line ``AgentDecommission: store '<name>' delete_agent reported failure for agent=<id> (delete did not commit — recorded Failed, not Deleted)`` names the failing store; the most frequent root cause is PostgreSQL availability (see the `yuzu_pg_*` metrics). A paused store is a different case: `error.details.write_paused` lists a store whose removal was NOT attempted because device-CI writes are paused by a PostgreSQL collation mismatch (today `device_inventory`; the other stores that succeeded were erased, and any that failed are reported separately in the same breakdown), the error carries `retry_after_ms` 60000, and it means retry AFTER the repair, not at once: re-issue the DELETE only after the collation repair and after every replica has rechecked, because a replica whose gate still reads Trusted can answer `200` without removing the device-CI row (see [server-admin.md](server-admin.md#postgresql-collation-version)). The group-scoped re-issue refusal described above applies here too (use an Administrator or a global grant). A store that throws instead logs ``AgentDecommission: store '<name>' delete_agent threw for agent=<id>: <what>``. For `guaranteed_state`, also look for the log line ``GuaranteedStateStore: delete_agent failed at step '<step>' for agent=<id>: <pg error>``, which names the failing step and the PostgreSQL error |
 | 503 + `Sec-Audit-Failed` | The attempt audit row could not persist — fail-closed, **nothing was erased** |
 | 503 | Scope gate or cascade not configured (A4 envelope) |
 
-A `200` with `decommissioned: true` is confirmed erasure of the rows each cascade store deletes, on the replica that answered (a store reported `skipped` was not erased). For `guaranteed_state`, `deleted` covers the compliance-census rows, the per-agent emit-order row and the pending census evidence only (partial erasure); the Guardian event log and DEX observations are kept until retention expires (30 days by default), and rows stamped while `guardian_event_retention_days` is 0 or below never expire; erasing them with the decommission is a follow-up tracked in #7531. A still-running agent re-creates its census row and its order row on its next census-bearing event (tracker #7532), and an agent's first event can commit an order row just after the DELETE returned, because the DELETE cannot see a row an in-flight first delivery has not yet committed; stop the agent first, and a later decommission deletes the row again. A pending event committed after the cascade read the device's pending list but before it deleted the census rows is not retired (tracker #7147, which also covers the sweep of stranded pending evidence; `delete_rule` has the same list-read gap), and a later pending event for a decommissioned agent stays pending and exempt from the event reaper until something retires it: a rule delete, a later decommission, a redelivery repair, or a later verdict that out-ranks it. Deleting an unknown `agent_id` is a no-op `200` (nothing to erase). The `deleted` count reaches 9 (8 before the Guardian census store joined the cascade, 7 before the certificate inventory store, 6 before `offline_endpoint`) when every store is configured. During a rolling upgrade, a DELETE served by a replica that has not been upgraded runs the old cascade and returns `200` without erasing the presence row: a response whose `stores` map has no `offline_endpoint` key did not erase it, and the `sle.agent.decommission` success audit row that replica writes lists its own stores (no `offline_endpoint`), so it is not evidence that the presence row was erased. Re-issue the DELETE once every replica runs this version. The same applies to the eighth store: a DELETE served by a replica older than the certificate inventory store returns `200` without a `certificate_inventory` key in `stores`, and did not erase the device's certificate rows (those exist only once a certificate-collecting agent reports, so the window is empty until then). Re-issue it after the rollout. A rolling upgrade is outside the 0.15.0 deployment contract (see the "Deployment contract (hard cutover)" section of the Upgrading guide, and the maintainers' no-rolling-upgrade decision, recorded in docs/postgres-migration-ladder.md under `SoftwareInventoryStore` v7 and cited from ADR-0008). If a mixed fleet exists anyway, the same applies to the ninth store: a DELETE served by a replica older than the Guardian census store returns `200` without a `guaranteed_state` key in `stores`, and did not erase the device's census rows; re-issue it once every replica runs this version.
+A `200` with `decommissioned: true` is confirmed erasure of the rows each cascade store deletes, on the replica that answered (a store reported `skipped` was not erased). For `guaranteed_state`, `deleted` covers the compliance-census rows, the per-agent emit-order row and the pending census evidence only (partial erasure); the Guardian event log and DEX observations are kept until retention expires (30 days by default), and rows stamped while `guardian_event_retention_days` is 0 or below never expire; erasing them with the decommission is a follow-up tracked in #7531. A still-running agent re-creates its census row and its order row on its next census-bearing event (tracker #7532), and an agent's first event can commit an order row just after the DELETE returned, because the DELETE cannot see a row an in-flight first delivery has not yet committed; stop the agent first, and a later decommission deletes the row again. A pending event committed after the cascade read the device's pending list but before it deleted the census rows is not retired (tracker #7147, which also covers the sweep of stranded pending evidence; `delete_rule` has the same list-read gap), and a later pending event for a decommissioned agent stays pending and exempt from the event reaper until something retires it: a rule delete, a later decommission, a redelivery repair, or a later verdict that out-ranks it. Deleting an unknown `agent_id` is a no-op `200` (nothing to erase). The `deleted` count reaches 10 (9 before the management-group membership store joined the cascade, 8 before the Guardian census store joined, 7 before the certificate inventory store, 6 before `offline_endpoint`) when every store is configured. During a rolling upgrade, a DELETE served by a replica that has not been upgraded runs the old cascade and returns `200` without erasing the presence row: a response whose `stores` map has no `offline_endpoint` key did not erase it, and the `sle.agent.decommission` success audit row that replica writes lists its own stores (no `offline_endpoint`), so it is not evidence that the presence row was erased. Re-issue the DELETE once every replica runs this version. The same applies to the eighth store: a DELETE served by a replica older than the certificate inventory store returns `200` without a `certificate_inventory` key in `stores`, and did not erase the device's certificate rows (those exist only once a certificate-collecting agent reports, so the window is empty until then). Re-issue it after the rollout. A rolling upgrade is outside the 0.15.0 deployment contract (see the "Deployment contract (hard cutover)" section of the Upgrading guide, and the maintainers' no-rolling-upgrade decision, recorded in docs/postgres-migration-ladder.md under `SoftwareInventoryStore` v7 and cited from ADR-0008). If a mixed fleet exists anyway, the same applies to the ninth store: a DELETE served by a replica older than the Guardian census store returns `200` without a `guaranteed_state` key in `stores`, and did not erase the device's census rows; re-issue it once every replica runs this version. The same applies to the tenth store: a DELETE served by a replica older than the management-group membership store returns `200` without a `management_group_memberships` key in `stores`, and did not remove the device from its management groups; re-issue it once every replica runs this version.
 
-Erasure does not unenroll the agent: a still-enrolled device re-syncs on its next daily cycle and re-creates its `offline_endpoint` presence row on its next heartbeat. A still-running agent also re-creates its Guardian census row, but only on its next census-bearing event (after a state change, an agent restart or a rule push; not on a schedule), and a journal replay cannot rebuild the census from the retired evidence (the retained events are redelivered without repair). Erasure is therefore point-in-time; an `offline_endpoint=deleted` entry in the success audit row's store breakdown proves the row was deleted at commit, not that it stayed deleted. Stop or uninstall the agent first: revoking its certificate does not cut off an agent connected through a gateway (#5578), which must be disconnected at the gateway layer as well (see Device Management: [Per-agent mTLS auto-provisioning](device-management.md#per-agent-mtls-auto-provisioning-pki)). If you also revoke its certificate, look up the serial with `GET /api/v1/ca/issued` (needs `Security:Read` and an unconfined view; a management-group-confined account is refused), call `POST /api/v1/ca/revoke` (`Security:Delete`), and wait about 15 s for the next revocation sweep to drop a directly connected agent's stream before you issue the DELETE. Revocation cannot be undone through the API: the server refuses to issue a new certificate for that agent id while the revoked certificate is unexpired (audit `ca.cert.reissue_blocked`), so do not revoke a device you intend to re-enrol.
+Erasure does not unenroll the agent: the enrolment row is left as it is (still `approved`), so the same agent id is accepted again on its next registration, with no token and no approval (under the default `--agent-reregistration-proof=audit`; under `enforce` an agent without its current certificate also needs a fresh single-use token, and decommission does not revoke that certificate). It is then added back to the All Devices (root) group only, on a best-effort basis (Register does not fail if that write fails); the other management groups it was in are not restored by the registration. The membership removal is also a point in time, like the rest of the erasure: an operator adding the id to a group, or a dynamic or `Service:` group created later from the tags decommission leaves in place, can put it back in a group after the DELETE returned. Un-enrolling the device is a separate planned change. A still-enrolled device re-syncs on its next daily cycle and re-creates its `offline_endpoint` presence row on its next heartbeat. A still-running agent also re-creates its Guardian census row, but only on its next census-bearing event (after a state change, an agent restart or a rule push; not on a schedule), and a journal replay cannot rebuild the census from the retired evidence (the retained events are redelivered without repair). Erasure is therefore point-in-time; an `offline_endpoint=deleted` entry in the success audit row's store breakdown proves the row was deleted at commit, not that it stayed deleted. Stop or uninstall the agent first: revoking its certificate does not cut off an agent connected through a gateway (#5578), which must be disconnected at the gateway layer as well (see Device Management: [Per-agent mTLS auto-provisioning](device-management.md#per-agent-mtls-auto-provisioning-pki)). If you also revoke its certificate, look up the serial with `GET /api/v1/ca/issued` (needs `Security:Read` and an unconfined view; a management-group-confined account is refused), call `POST /api/v1/ca/revoke` (`Security:Delete`), and wait about 15 s for the next revocation sweep to drop a directly connected agent's stream before you issue the DELETE. Revocation cannot be undone through the API: the server refuses to issue a new certificate for that agent id while the revoked certificate is unexpired (audit `ca.cert.reissue_blocked`), so do not revoke a device you intend to re-enrol.
 
 To confirm the erasure, wait at least one heartbeat interval (30 s) with the agent stopped and then read `/hardware`; a still-running agent re-creates the row on its next heartbeat, in which case re-issue the DELETE (it is idempotent). `/hardware` reads the table directly (no cache), but it lists only rows seen in the last 30 days (for a device last seen more than 30 days ago `/hardware` cannot confirm erasure, because the row is hidden both before and after the DELETE, so the response's `offline_endpoint: "deleted"` entry is the only confirmation) and needs fleet-scoped `Inventory:Read`; a management-group-confined operator cannot tell "erased" from "out of scope", so confirm with a fleet-scoped reader. Each replica also keeps a liveness cache of about 3 s (used for scope evaluation and dispatch targeting, not by `/hardware`) that the decommission does not invalidate on any replica, including the one that served the DELETE, so the device may still count as present in scope evaluation for up to about 3 s. The `endpoint_state` row holds a hostname, which can identify a person on a personally-assigned device, so treat its erasure as personal-data erasure.
 
@@ -10390,6 +10719,13 @@ This guarantee is scoped to the stores the cascade actually fans across: a lefto
 ### Execution Statistics
 
 Fleet-wide and per-entity execution metrics.
+
+**What the success rates cover.** The fleet summary's `overall_success_rate` and the per-definition
+`success_rate` are successes divided by contacted devices (`agents_targeted`, the devices the send
+accepted), over finished runs. Devices that were never reached are not in the figure, so a run with one
+success and 99 offline devices contributes 100%. Contacted devices that timed out are in it. The
+per-agent route is computed from reported results, so a device that never answered a run is not in
+its total.
 
 #### `GET /api/v1/execution-statistics`
 
@@ -10421,6 +10757,8 @@ genuinely matches nothing is still `200` with an empty `data` array.
 #### `GET /api/v1/execution-statistics/agents`
 
 Get per-agent execution statistics.
+
+These figures come from the per-device result rows, not from a run's coverage. A device that sends nothing before its deadline (`timed_out`) adds nothing, and a late `success` from it counts as a success although the run's own counts do not change. A delivery failure made up by the server or gateway (`not_delivered`, or the gateway's `unknown`) counts as a failure unless the device's own answer replaces it. Use a run's `coverage` for what the run concluded.
 
 **Permission:** `Execution:Read`, through the fleet-read chokepoint (ADR-0017 admit-then-filter, #3526): a management-group-confined caller is admitted and sees only the rows of the agents it can see (filtered in SQL before the `limit`), while a global grant sees every agent. A caller holding only a management-group-scoped grant, refused with `403` before, is admitted as a confined view. A service-scoped API token, also refused before, is admitted as a confined view only when RBAC enforcement is on (it must clear the `ITServiceOwner` authority ceiling, which holds `Execution:Read`, and the rows are then intersected with the token's service tag scope); with RBAC off it is refused with `403`. With RBAC off (the shipped default) the rollup is unfiltered for every authenticated non-service, non-engine caller. The sibling `/definitions` route and the fleet summary carry no agent identity and keep the plain `Execution:Read` gate. A malformed `since` or `limit` is `400`, and so is a negative `since`.
 
@@ -10567,6 +10905,8 @@ The server expands the bundle into N ordinary plugin commands, each dispatched u
 Dispatch a bundle. Returns the correlation id immediately; poll `GET /api/v1/bundles/{id}` for the collated result.
 
 **Permission:** `Execution:Execute`, scoped per-device (management-group-confined operators are admitted for devices in their own group(s)). The caller's derived visibility is also enforced a second time at dispatch (#1788, defense-in-depth) — a target outside it is treated as unreached (`result=no_agents`, `state=dispatch_failed` on collate) rather than reaching the device.
+
+**Device id:** a device id over 256 bytes or with a byte below `0x20` answers `400` (`Invalid device id.`, A4 envelope) before the permission check and writes no audit row. Registration refuses such an id, so a registered device is not affected.
 
 **Request body:**
 
@@ -10730,6 +11070,8 @@ List all device tokens.
 Create a device-scoped token. The raw token value is returned exactly once at creation time.
 
 **Permission:** `DeviceToken:Write`
+
+**Device id:** a `device_id` with a byte below `0x20` answers `400` (`Invalid device id.`, A4 envelope) before the store and writes no audit row; one over 256 bytes answers `400` `invalid_input_length`, also with no audit row. Both checks run after the sign-in and `DeviceToken:Write` checks, which are global and never see the id (it is read from the body afterwards), so a caller without that permission still gets `403`, and the denial row it leaves carries an empty `target_id`.
 
 **Request body:**
 
@@ -11765,6 +12107,11 @@ Its audit detail is marked `protective_exempt=true` (`protective_exempt=partial`
 rule delivery, disable or remove the rules instead. The response returns the row that was **written**,
 not the effective state, in the same shape as the `GET` above.
 
+**Plugins that start off.** `execution_artifacts`, `browser_inventory`, `privacy_permissions`,
+`remote_access_audit` and `process_introspect` are seeded as switched off when the server
+starts, and a restart does not overwrite a choice an operator has made. Turn one on with this `PUT` and
+`enabled` set to `true`.
+
 **Errors:** `400` (invalid JSON, missing or non-boolean `enabled`, non-string `reason`, invalid
 plugin/action/os/reason, or `?os=` present but empty), `413`, `500` (the store write failed and may or
 may not have been applied: see "After a `500`" below), `503` (store unavailable, or the audit row could not be saved).
@@ -11850,6 +12197,8 @@ session/chunk/status/commit/cancel routes at `/api/v1/uploads*`.
 Mint a one-time upload grant for an agent. Operator-facing.
 
 **Permission:** `UploadGrant:Write`
+
+**Device id:** a device id over 256 bytes or with a byte below `0x20` answers `400` (`Invalid device id.`, A4 envelope) before the mint and writes no audit row. On this route the check runs after the sign-in and `UploadGrant:Write` checks: they are global and never see the id, which is read from the body afterwards, so a caller without that permission still gets `403`, and the denial row it leaves carries an empty `target_id`. Registration refuses such an id, so a registered device is not affected.
 
 **Request body:**
 
@@ -12575,6 +12924,7 @@ Per-device DEX read model — the machine-readable equivalent of the **DEX** len
 
 - **Permission:** `GuaranteedState:Read`, scoped to the device's management group (a REST worker is held to the same per-device scope as the dashboard lens).
 - **Path parameter:** `id` — the agent's `agent_id`.
+- **Device id:** an `id` over 256 bytes or with a byte below `0x20` answers `400` (`Invalid device id.`, A4 envelope) before the scope check and writes no audit row.
 - **Query parameters:** `window` — one of `24h` / `7d` / `30d` / `all` (default `7d`); an off-enum value is rejected with `400`.
 - **Response:** `data` object `{agent_id, window, score, signals[]}` — `score` is the device's DEX experience score (0–100; `-1` = n/a, treat as "no data", **not** a low score); `signals[]` each `{obs_type, count, distinct_devices, last_seen}` for the window. An unknown `agent_id` returns `200` with `score:-1` and empty `signals` (the scope gate, not existence, decides access). `403` when the device is outside the operator's management scope. `503` when the store is unavailable, `503` with header `Sec-Audit-Failed: true` when the audit row cannot persist (see Audit below), **or** `503` (`retry_after_ms: 2000`, no `Sec-Audit-Failed`) when the underlying signal-summary read **degraded** (store closed / pool-acquire timeout / query error, #4855) — a degrade is a retryable error, never a `200` with a fabricated `score:0`/`100` and no signals. This is a NAMED exception to the general "#2659 DEX reads degrade to empty" posture described in [guaranteed-state.md](guaranteed-state.md) — this one read fails closed instead.
 - **Headers:** `X-Correlation-Id` is echoed on **every** response path (matches `/api/v1/events`); the value also appears as `correlation_id` in error bodies.
@@ -12586,6 +12936,7 @@ One device's retained per-`(app, version, day)` performance history (B1) — the
 
 - **Permission:** `GuaranteedState:Read`, scoped to the device's management group.
 - **Path parameter:** `id` — the agent's `agent_id`.
+- **Device id:** an `id` over 256 bytes or with a byte below `0x20` answers `400` (`Invalid device id.`, A4 envelope) before the scope check and writes no audit row.
 - **Query parameter:** `app` — optional display filter applied **in memory** to the device's returned rows (not a bound query parameter — the device's retained rows are fetched by `agent_id`, then narrowed by `app`), so there is no length/charset gate or `400` on it. Omitted = every resource-significant app-version on the device.
 - **Response:** `data` object `{agent_id, rows[]}` where each row is one retained daily summary `{app_name, version, day, samples, instances_max, cpu_avg, cpu_max, ws_avg_bytes, ws_max_bytes}`. An unknown `agent_id` returns `200` with empty `rows`. `403` outside the operator's scope; `503` when the store is unavailable, or `503` + `Sec-Audit-Failed: true` when the audit row cannot persist (serving **no** data).
 - **Headers:** `X-Correlation-Id` echoed on every response path.
@@ -12597,6 +12948,7 @@ Per-device raw signal history — the distinct signal-**history** capability fro
 
 - **Permission:** `GuaranteedState:Read`, scoped to the device's management group.
 - **Path parameter:** `id` — the agent's `agent_id`.
+- **Device id:** an `id` over 256 bytes or with a byte below `0x20` answers `400` (`Invalid device id.`, A4 envelope) before the scope check and writes no audit row.
 - **Query parameter:** `window` — one of `24h`/`7d`/`30d`/`all` (default `7d`); an off-enum value is rejected with `400`.
 - **Response:** `data` object `{agent_id, window, crashes, hangs, signals, distinct_apps, last_seen, history[]}` — `history[]` each `{event_id, observed_at, obs_type, subject, reason, symbolic, component, metric}` (raw facts; no pre-formatted display string — derive your own summary from the fields, the fragment's "what happened" column is presentation-only). `403` outside scope; `503` on store unavailable or a dropped audit row (`Sec-Audit-Failed: true`).
 - **Audit:** emits **`dex.device.view`** — the SAME verb `GET /api/v1/dex/devices/{id}` uses (a deliberate reuse: the dashboard fragment audits this exact signal-history capability under this exact verb too). Fail-closed as above.
@@ -12607,6 +12959,7 @@ Single-observation detail — every captured projection field for one event (the
 
 - **Permission:** `GuaranteedState:Read`, scoped to the device's management group.
 - **Path parameters:** `id` (agent_id), `event_id`.
+- **Device id:** an `id` over 256 bytes or with a byte below `0x20` answers `400` (`Invalid device id.`, A4 envelope) before the scope check and writes no audit row.
 - **Response:** `data` object `{event_id, agent_id, observed_at, obs_type, subject, reason, symbolic, component, version, metric, platform}`. `404` when the event does not exist **or** belongs to a different device — same response either way (a foreign/guessed `event_id` reveals nothing beyond what the scope gate already allowed, matching the dashboard fragment's oracle-closed contract).
 - **Audit:** emits **`dex.observation.view`** (`target_type=Agent`, `target_id=<agent_id>`). Fail-closed as above.
 
@@ -12782,18 +13135,19 @@ Fleet DEX overview — the `/dex` landing page's fleet summary: per-device exper
 
 #### `POST /api/v1/dex/devices/{id}/live`
 
-Dispatches a read-only instruction to the live agent **now** and synchronously returns the result (~20 s). The machine-readable equivalent of the dashboard **"Get live info"** button. **POST, not GET** — it has a side effect (it dispatches a command), so it must not be fired speculatively by prefetchers/proxies/retry libraries.
+Dispatches a read-only instruction to the live agent **now** and synchronously returns the result (up to about 20 seconds when the store answers quickly, never longer than the 25 second poll deadline plus one 0.5 second interval and one store read). The machine-readable equivalent of the dashboard **"Get live info"** button. **POST, not GET** — it has a side effect (it dispatches a command), so it must not be fired speculatively by prefetchers/proxies/retry libraries. MCP twin: `get_device_live` (see [mcp.md](mcp.md)); both read through one shared admission budget (see the scope boundary note below).
 
 - **Permission:** `GuaranteedState:Read` **and** `Execution:Execute`, both scoped to the device's management group.
 - **Path parameter:** `id` — the agent's `agent_id`.
+- **Device id:** an `id` over 256 bytes or with a byte below `0x20` answers `400` (`Invalid device id.`, A4 envelope) before the scope check and writes no audit row, and dispatches nothing.
 - **Query parameter:** `kind` — **required**. `uptime` dispatches `os_info/uptime`; `processes` dispatches `processes/list_hashed` (`proc|pid|name|sha256|path`; the SHA-256 is of each on-disk executable, resolved from the kernel, not argv[0], bounded at 512 MiB per image).
-- **Dashboard-only kinds:** the dashboard **"Get live info"** grid renders ten additional card kinds (`process_tree`, `services`, `users`, `netconfig`, `arp`, `dns_cache`, `listening`, `connections`, `capture_sources`, `disk`). These are **not yet available on this REST endpoint** — passing any of them returns `400`. REST/JSON parity for all ten is deferred to [#1649](https://github.com/Tr3kkR/Yuzu/issues/1649); to probe e.g. the process tree via REST today, dispatch `processes/list_tree` directly through the async execution surface.
-- **Response:** `data` object — `kind=uptime` → `{kind, uptime_display, uptime_seconds}`; `kind=processes` → `{kind, processes[].pid/name/sha256/path}`.
-- **Errors:** `400` — `kind` missing/unrecognised. `403` — outside the operator's scope, missing `Execution:Execute`, or the dispatch chokepoint refused the pair for the caller (an A4 error whose message is `dispatch denied: reason=<token>`; `500` for `unclassified` / `ambiguous`, a server catalogue fault, with a remediation that says to report it to the administrator). `429` — too many concurrent live queries server-wide (back off `retry_after_ms`). `502` — the device reported an error or the query failed. `503` — the device is offline (no connected agent), **or** `503` + `Sec-Audit-Failed: true` when the audit row cannot persist (the command is **not** dispatched — see Audit). `504` — the device did not respond within the timeout (`retry_after_ms`).
+- **Dashboard-only kinds:** the dashboard **"Get live info"** grid renders twenty additional card kinds: `process_tree`, `services`, `users`, `netconfig`, `arp`, `dns_cache`, `listening`, `connections`, `capture_sources`, `disk` and the ten hardware kinds `hw_disks`, `hw_memory`, `hw_processors`, `hw_drivers`, `battery`, `thermal`, `smart`, `volumes`, `adapters` and `wifi`. These are **not yet available on this REST endpoint** — passing any of them returns `400`. REST/JSON parity for them is deferred to [#1649](https://github.com/Tr3kkR/Yuzu/issues/1649); to probe e.g. the process tree via REST today, dispatch `processes/list_tree` directly through the async execution surface.
+- **Response:** `data` object — `kind=uptime` → `{kind, uptime_display, uptime_seconds}`; `kind=processes` → `{kind, processes[].pid/name/sha256/path}`. The REST answer is never cut and carries no `truncated` field (only the MCP twin does): a joined device answer over 4 MiB, or a process list of more than 20000 rows, is refused with `502`. The answer is given only after the device has finished: output without a final row inside the budget is discarded (`incomplete`), never returned as a partial answer; the one exception is an answer already over the size cap, which this route refuses at once without waiting for the device to finish (the MCP tool cuts it and flags `truncated` instead). The poll reads at most 64 stored rows, so a REST answer spread over more than 64 stored rows is refused `502` `output_too_large` even when it is under 4 MiB (the MCP tool flags the same case `truncated`). A stored failure, the final row (any stored row with status 1 or higher) and an `error|` first chunk are read over every stored row of this device's answer that the poll may read, not only the 64 the poll keeps, so a late chunk past that cut cannot hide a device failure behind a `200`: the route answers `502` `device_failed` or `device_error` instead, even for an answer spread over more than 64 stored rows. When the cut dropped the oldest rows, the `error|` text is the first chunk only, not the chunks that follow it. The chunks of a multi-row answer are joined with a newline in the order the server stored them. On every OS a `processes` row can carry an empty `sha256` and `path` (a protected, kernel or pseudo process, or an image on a network, device or non-fixed path) or a `hash_unavailable:<cause>` marker in the `sha256` field (for example `hash_unavailable:timeout` or `hash_unavailable:skipped`), passed through exactly as the device sent it. An unprivileged Linux agent additionally cannot read other users' images, and Linux kernel threads have no executable link even for a privileged agent. The `processes:exe_unreadable` constraint status the plugin reports is not surfaced by this route, so the answer still reads as complete. **Data handling:** the live answer is stored in the response store for `response_retention_days` (90 by default) like any command result, so it persists on the server; process paths and names can contain user names and are behavioural personal data. **Known limit:** if the server fails to store one middle chunk of a multi-chunk device answer, the read cannot detect the hole and may return the surviving rows as a complete answer; this is a property of how the response store ingests chunks and affects every reader of stored results, and it is tracked as a follow-up. A chunk the device or the gateway delivers twice is stored twice and both copies are joined, so its text can appear twice in a successful answer; the checks above protect the verdict, not the content of the answer (only a chunk sequence number on the wire could tell the copies apart).
+- **Errors:** `400` — `kind` missing/unrecognised, or the device id is over 256 bytes or carries a byte below 0x20 (`Invalid device id.`, before the scoped gates, any audit row or any dispatch, counted `bad_device_id` under the requested kind). `401`: not authenticated, or, after the `requested` audit row was written, the credential no longer resolves or now resolves to a different principal than the one the audit rows name (nothing is sent; the audit detail is `caller_unresolved`). `403` — outside the operator's scope, missing `Execution:Execute`, or the dispatch chokepoint refused the pair for the caller (an A4 error whose message is `dispatch denied: reason=<token>`; `500` for `unclassified` / `ambiguous`, a server catalogue fault, with a remediation that says to report it to the administrator). `409`: every target was withheld by the quarantine containment gate (`error.reason` `quarantined`; permanent, no `retry_after_ms`, release the device first). `422`: the probe's plugin is not in the device's reported inventory (`error.reason` `plugin_not_found`; permanent). `403` is also answered when the probe's action is switched off for the device's operating system by a per-OS kill switch (`error.reason` `kill_switched_os`; permanent). `422` is also answered when the device is no longer one the caller may dispatch to at the moment of the send (`error.reason` `no_targets`; permanent). `429` — the caller already has 2 live reads in progress, or the server already has 4 (one shared budget with the MCP tool, `error.reason` `per_principal_stream_cap` or `surface_stream_cap`, or `global_stream_cap` when the server's whole held-open budget is full): `Retry-After: 2` and `retry_after_ms` 2000; nothing was audited or sent. `502` — the device reported an error or the query failed (`error.reason` `device_failed` or `device_error`, no `retry_after_ms`; `device_error` also covers a device that finished with nothing usable, no process rows or no uptime fields), or its joined answer exceeded the 4 MiB output limit, held more than 20000 process rows, or was spread over more than 64 stored rows (`output_too_large`; refused, never truncated, unless a stored failure or an `error|` first chunk decides it as `device_failed` or `device_error`). `503` — a zero-reach cause that can clear on its own (the device is offline or unreachable, the containment or routing state could not be read, or agent presence could not be read while a per-OS kill switch is set): `error.reason` is `no_agents_reached`, `containment_unreadable`, `route_unreadable`, `os_gate_unreadable` or `target_resolution_failed`, with `retry_after_ms` 5000; **or** `503` + `Sec-Audit-Failed: true` when the audit row cannot persist (the command is **not** dispatched — see Audit); **or** `503` with `retry_after_ms` 2000 (120000 for `processes`, whose first run may still be hashing, so a retry would start a second hash) and `error.reason` `store_degraded` when every read of the stored answer failed (retryable; it used to be a `504`; the hint is a ceiling and applies even if the store recovers sooner, and the answer is not returned, so a retry runs the read again; a store fault that begins part way through the wait is answered `timeout` or `incomplete`, by what was seen before it); **or** `503` with `retry_after_ms` 5000 and `error.reason` `gate_unreadable` when the permission store could not be read at the second permission check (retryable, and not a revocation; where the permission gate itself already answered `503` for the outage, its own body stands); **or** `503` with `error.reason` `shutting_down` and no `retry_after_ms` while the server is shutting down (a new read is refused and nothing is sent; a read already waiting is abandoned with the same answer and the command may have been sent). `504` — the device did not answer inside the budget: `error.reason` `timeout` when nothing came back (`retry_after_ms` 3000, or 120000 for kind `processes`, whose run can hash for up to 120 seconds), or `incomplete` when the device began to answer and never finished (`retry_after_ms` 25000 for a quick kind (the poll's own wall deadline, by which its first run has finished) or 120000 for `processes`, whose first run can hash for up to 120 seconds; a retry that lands inside a first run that is still hashing only adds device load). **The `error.reason` words of this route and of the MCP tool are not one identical set.** Both stamp `device_failed`, `device_error`, `store_degraded`, `timeout`, `incomplete`, `shutting_down`, the zero-reach and cap words above and the dispatch-denial token; `output_too_large` is answered only here. The MCP tool additionally stamps `permission_revoked`, `caller_unresolved` and `exception`: this route answers the permission gate's own `403` or the resolver's own refusal for the first two (no `reason` of its own) and a bare `500` for an exception. A credential that resolves to a different principal at the second look AND lacks a grant gets the gate's `403` on this route (the two gates run again first, and the failure row reads `permission_revoked`), but `caller_unresolved` on the MCP tool (the principal is compared first); when the different principal does hold both grants this route answers `401` and writes a `caller_unresolved` row that also names that principal (`now=<principal>`); nothing is sent either way. `gate_unreadable` is stamped by this route only when it restates the `503` itself (a gate that already answered `503` for the outage keeps its own body, without it). `audit_failed`, `not_configured`, `tier` and `render_failed` carry no `reason` on either surface, and neither does `bad_device_id` (REST only, a plain `400`).
 - **Headers:** `X-Correlation-Id` is echoed on **every** response path.
-- **Audit:** emits `device.live.uptime` or `device.live.processes` (`target_type=Agent`, `target_id=<agent_id>`, `result=requested`, `detail` carries `cid=<correlation_id>`) **before** the command is dispatched — the operator's *request* is the works-council-relevant event, kept separately countable per kind. **Fail-closed:** if the audit row cannot persist, the endpoint returns `503` + `Sec-Audit-Failed: true` and the command is **not** dispatched (no usage-class probe without durable evidence). The dispatch outcome (reached an agent / offline) is carried by the HTTP response, not the audit row; `command_id` is recoverable from the response store / metrics by `cid`. **Recheck after the row (#7110):** once the `requested` row is stored the route decides both scoped permissions again and resolves the caller again (the one dispatched). A permission withdrawn in between answers the permission gate's own `403`, writes `result=failure` with `detail` `permission_revoked cid=<correlation_id>` (`caller_unresolved cid=<correlation_id>` when the caller no longer resolves; a row that cannot be stored puts `Sec-Audit-Failed: true` on the answer, since it is the only record that nothing was sent) and dispatches nothing (`permission_revoked` and `caller_unresolved` are audit-detail tokens, not response fields). Both kinds classify `Inventory:Read` with no execute gate, so this recheck is the only place the two named grants are decided after the row. This route runs no pre-send dry run, so the dispatch chokepoint alone decides the pair's `Inventory:Read`: a refusal there (#7114) answers the A4 `403` above, writes `result=failure` with `detail` `dispatch_denied reason=<token> cid=<correlation_id>` and is never reported as the retryable `503` offline device. The boundary of the recheck is stated under `POST /api/v1/instructions/{id}/execute` ("Refused after the audit row"). The `kind` label of `yuzu_server_live_requests_total` is `uptime`, `processes` or `unknown` (any other `kind` value is counted as `unknown`).
+- **Audit:** emits `device.live.uptime` or `device.live.processes` (`target_type=Agent`, `target_id=<agent_id>`, `result=requested`, `detail` carries `cid=<correlation_id>`) **before** the command is dispatched — the operator's *request* is the works-council-relevant event, kept separately countable per kind. **Fail-closed:** if the audit row cannot persist, whether the store refuses it or the audit sink throws, the endpoint returns `503` + `Sec-Audit-Failed: true` and the command is **not** dispatched (no usage-class probe without durable evidence); a throwing sink used to surface as a generic `500` and is now this `503`. A dispatch that reaches no agent writes a `result=failure` row after the `requested` row, with `detail` `reason=<token> cid=<correlation_id>` (the token is the `error.reason` of the answer). A dispatch that reaches an agent carries its outcome in the HTTP response, not in a second audit row; `command_id` is recoverable from the response store / metrics by `cid`. **Recheck after the row (#7110):** once the `requested` row is stored the route decides both scoped permissions again and resolves the caller again (the one dispatched). A permission withdrawn in between answers the permission gate's own `403`, writes `result=failure` with `detail` `permission_revoked cid=<correlation_id>` (`caller_unresolved cid=<correlation_id>` when the caller no longer resolves or now resolves to a different principal than the first session, in which case the answer is a `401` and nothing is sent, `gate_unreadable cid=<correlation_id>` when the permission store could not be read, which is an outage and not a revocation; a row that cannot be stored puts `Sec-Audit-Failed: true` on the answer, since it is the only record that nothing was sent) and dispatches nothing (`permission_revoked` and `caller_unresolved` are audit-detail tokens, not response fields). Both kinds classify `Inventory:Read` with no execute gate, so this recheck is the only place the two named grants are decided after the row. This route runs no pre-send dry run, so the dispatch chokepoint alone decides the pair's `Inventory:Read`: a refusal there (#7114) answers the A4 `403` above, writes `result=failure` with `detail` `dispatch_denied reason=<token> cid=<correlation_id>` and is never reported as the retryable `503` offline device. **Known limits of the recheck:** the authenticator returns a session or nothing, so a session or authentication store that degrades between the `requested` row and the caller's re-resolution cannot be told from a withdrawn credential and is answered `caller_unresolved` (the authenticator's own refusal, not retryable), never `gate_unreadable`; and an exception after the `requested` row writes no `failure` row on this route (it answers a bare `500` and the `requested` row stands alone), where the MCP tool writes `failure` with `reason=exception`. With audit switched off the route proceeds and writes no rows. Every row of a call is written as the session that made it, even if the credential is revoked mid-call. The REST route and the MCP tool write the `requested` row before the dispatch and fail closed; the dashboard **Get live info** path audits after the dispatch and sets-and-proceeds. The boundary of the recheck is stated under `POST /api/v1/instructions/{id}/execute` ("Refused after the audit row"). `yuzu_server_live_requests_total` carries the labels `surface` (`rest` here, `mcp` for the tool), `kind` (`uptime`, `processes` or `unknown`; any other `kind` value is counted as `unknown`) and `outcome`, a closed set of words (for example `ok`, `bad_kind`, `bad_device_id`, `gate_refused`, `over_budget_principal`, `audit_failed`, `quarantined`, `device_error`, `timeout`, `incomplete`, `shutting_down`); the earlier HTTP-status `outcome` values are gone (see [upgrading.md](upgrading.md)).
 
-> **Scope boundary.** This is the **interactive, single-device** probe and is **concurrency-capped server-wide** (over-budget callers get `429`). It is **not** the fleet-scale path — do not fan a synchronous `/live` call out across thousands of devices. To read many devices at once, dispatch the equivalent read-only instruction to a *scope* via the async execution surface and collect results by `execution_id` (the cap deliberately keeps fan-out off this endpoint).
+> **Scope boundary.** This is the **interactive, single-device** probe and is **concurrency-capped** (over-budget callers get `429`): at most 2 live reads per principal and 4 in all, taken from the same held-open budget as the MCP tool `get_device_live` and the confirmation wait of `DELETE /api/v1/quarantine/{agent_id}`, so a read started over MCP counts against the same limit. The limits are fixed (no flag) and are counted per server process. While the server is shutting down the route refuses a new read (`503`, `error.reason` `shutting_down`, no `retry_after_ms`), as the MCP tool does (`-32015`), and the shutdown waits for the reads in progress within its 30 second cap. The dashboard **Get live info** path (`/fragments/device/live/run`) is not covered by this per-principal and per-surface limit and keeps its own poll semantics until it is moved onto the shared read in a later change of the same ladder (#2146). It is **not** the fleet-scale path — do not fan a synchronous `/live` call out across thousands of devices. To read many devices at once, dispatch the equivalent read-only instruction to a *scope* via the async execution surface and collect results by `execution_id` (the cap deliberately keeps fan-out off this endpoint).
 
 ---
 
@@ -13710,13 +14064,15 @@ marked cancelled), `agents_reached: 0` and the withheld counts in the `error` ob
 |---|---|---|---|---|
 | 0 | `dispatch_denied` | `403` | `null` | The dispatch chokepoint refused the `plugin`/`action` pair for the caller when the command was sent (for example `approval_required`), after the pre-send admission check had passed: an authorization denial, never unreachability. Permanent: retrying alone will not help. |
 | 1 | `invalid_scope` | `400` | `null` | The scope expression did not parse; fix it. |
+| 1b | `target_resolution_failed` | `503` | `5000` | The target list could not be read, including an unreadable agent presence directory with nobody listed. |
 | 2 | `containment_unreadable` | `503` | `5000` | The quarantine state is unreadable; dispatch fails closed. |
 | 3 | `route_unreadable` | `503` | `5000` | The gateway routing directory could not be read for some targets. |
 | 4 | `os_gate_unreadable` | `503` | `5000` | Presence could not be read while a per-OS kill switch is set. |
 | 5 | `quarantined` | `409` | `null` | Every target is quarantined. |
 | 6 | `plugin_not_found` | `422` | `null` | The plugin is in no target agent's inventory. |
 | 7 | `kill_switched_os` | `403` | `null` | Every target runs an OS for which the action is switched off. |
-| 8 | `no_agents_reached` | `503` | `5000` | Every target was unreachable. |
+| 7b | `no_targets` | `422` | `null` | The target list was read and nothing you may dispatch to matched; scope and broadcast consider only connected agents, so just after a server or gateway restart wait for agents to reconnect before treating it as final. A caller who can see no device at all gets `no_agents_reached` instead. |
+| 8 | `no_agents_reached` | `503` | `5000` | Targets were resolved but none was reached, including an unconfined caller naming a device id that does not exist, and a caller who can see no device at all. |
 
 A protective action (the quarantine and firewall control actions and `__guard__.push_rules`) never yields
 `os_gate_unreadable`, `plugin_not_found` or `kill_switched_os`. Refusals in the targeting family
@@ -14104,7 +14460,7 @@ outside-scope id.
 #### `GET /api/executions/{id}/summary`
 
 **Permission:** `Execution:Read`. Get an execution summary (counts of targeted, responded,
-success, failure agents, `progress_pct`). **Response (404):** unknown or outside-scope id.
+success, failure agents, `progress_pct`, which is success plus failure over targeted). **Response (404):** unknown or outside-scope id.
 
 #### `GET /api/executions/{id}/agents`
 
@@ -14183,6 +14539,10 @@ insert failed) answers `503` with `retry_after_ms` and is audited `result=failur
 transaction did not report success) answers `503` with `error.outcome` set to `unknown` and **no**
 `retry_after_ms`, audited `result=failure`, `detail=outcome_unknown`: the schedule may or may not
 exist, so list schedules before creating it again.
+
+A `parameters` object that carries a resume token (`cursor`) or a classified secret key (a grant
+secret or id, or a client secret) is `400` with the refusal text in `error`, and nothing is created;
+no audit row is written for this refusal.
 
 #### `DELETE /api/schedules/{id}`
 
@@ -14610,11 +14970,16 @@ Get tags for an agent. Requires `agent_id` query parameter. Returns tags as an a
 Set a tag on an agent. Request body: `{"agent_id": "...", "key": "...", "value": "..."}`. A
 service-scoped token cannot set the `service` key on any agent -- `403` (#3289); see
 [Service-Scoped Tokens](authentication.md#service-scoped-tokens).
+An `agent_id` over 256 bytes or with a byte below `0x20` is `400` (`Invalid device id.`) before the
+service-tag guard, the scoped gate and any audit row.
+A `key` that fails the tag-key rules (over 64 bytes, a byte below `0x20`, or a character outside `[a-zA-Z0-9_.:-]`) is `400` (`invalid tag key`) before the same three.
 
 #### `POST /api/tags/delete`
 
 Delete a tag from an agent. Request body: `{"agent_id": "...", "key": "..."}`. A service-scoped
 token cannot delete the `service` key on any agent -- `403` (#3289).
+An `agent_id` over 256 bytes or with a byte below `0x20` is `400` (`Invalid device id.`), as on `POST /api/tags/set`.
+A `key` over 64 bytes or with a byte below `0x20` is `400` (`Invalid tag key.`) before the service-tag guard, the scoped gate and any audit row. This is a size and control-byte check only, so a stored key with other characters can still be deleted.
 
 #### `POST /api/tags/query`
 
@@ -14791,6 +15156,8 @@ backport-aware matching (M1b/OVAL) lands.
 
 #### `GET /events`
 
+**Authorization.** This legacy stream carries untagged, pre-rendered output rows, command status and agent / pending-agent ids for the whole fleet, so it cannot be narrowed per device. It is therefore opened only by a caller with **unrestricted** `Response:Read` **and** `Execution:Read` authority (the same admit-then-filter gate as `GET /api/v1/events`, `require_fleet_read`): a caller whose read authority is confined to a management group or a service, a role without the grants, and an engine principal without those grants get `403` (an unreadable RBAC store, `503`), and a service-scoped token is denied. An engine principal is admitted only if it holds unrestricted `Response:Read` and `Execution:Read` through an explicit RBAC grant (engine principals never inherit legacy or service-scoped access). Under the default RBAC-off mode every signed-in human is still admitted. The dashboard console's live panel is unavailable to a scoped role; use the scoped `GET /api/v1/events` stream instead. As with the other two streams, the scope and the credential are checked once, at connect. A stream already open keeps delivering fleet-wide output after the caller's grant is removed, the session is revoked, the session expires from inactivity or the account is deprovisioned, until the client disconnects or the server restarts: the server never closes it for these reasons and there is no maximum lifetime (#7815). After removing a grant or deprovisioning an operator, restart the replica holding the stream to end streams already open. A scoped caller's refusal is audited as `events.stream.access_denied`.
+
 Server-Sent Events stream for real-time dashboard updates. Events include agent connections/disconnections, command responses, and system notifications. Live output events never carry a row written by a Forensics-tier plugin (see "Forensics-tier rows" under Command/Instruction Responses); a Forensics-tier frame publishes nothing to the live output stream (no row, no notice; the timing and command-status events, which carry no plugin output, still go out), so the dashboard Console's results table stays on its "Waiting for results..." placeholder; open the execution results instead.
 
 **Example (curl):**
@@ -14819,7 +15186,7 @@ inline drawer's live updates on the **Instructions → Executions** tab.
 - **Content-Type:** `text/event-stream`
 - **Headers:** `Cache-Control: no-cache`, `X-Accel-Buffering: no` (so reverse proxies don't buffer the stream into chunks).
 
-**Forensics-tier output is not published (#4990).** The live output events never carry a row written by a Forensics-tier plugin (`app_usage`, `browser_inventory`, `execution_artifacts`, `privacy_permissions`, `process_introspect`, `remote_access_audit`), whoever is subscribed, and the failure text in the execution events of such a command is a short machine token or the fixed value `forensics_error`. Read the rows through the response routes, which require `Forensics:Read`. Such a frame publishes nothing to the live output stream, not even a notice (the timing and command-status events, which carry no plugin output, still go out), so the dashboard Console's results table stays on its "Waiting for results..." placeholder for such an action; open the execution results instead.
+**Forensics-tier output is not published (#4990).** The live output events never carry a row written by a Forensics-tier plugin (`app_usage`, `browser_inventory`, `execution_artifacts`, `file_search`, `privacy_permissions`, `process_introspect`, `remote_access_audit`), whoever is subscribed, and the failure text in the execution events of such a command is a short machine token or the fixed value `forensics_error`. Read the rows through the response routes, which require `Forensics:Read`. Such a frame publishes nothing to the live output stream, not even a notice (the timing and command-status events, which carry no plugin output, still go out), so the dashboard Console's results table stays on its "Waiting for results..." placeholder for such an action; open the execution results instead.
 
 **Management-group confinement (#1634).** Gated by `require_fleet_read`/`fleet_read_fn` (ADR-0017 admit-then-filter), not a flat global `Execution:Read` check - a management-group-confined operator is admitted and then sees only their in-scope agents' events. The caller who **dispatched** the execution is always admitted to the stream (visibility only - avoids a false 404 on a just-dispatched execution with zero responses yet), but that ownership never bypasses the per-event redaction below. A service-scoped token has no dispatcher admission (#5557): it is admitted only once an agent in its service scope has a status row for the execution, and before that the stream answers `404` as for a nonexistent execution. RBAC-off → unrestricted (legacy-open). **This gate is evaluated once, at subscribe time** - it is not re-checked for the life of the connection. If your scope is narrowed, or your session is revoked, mid-stream, an already-open subscription is not automatically disconnected (tracked: #3788); a full server restart is the only thing that currently drops every live stream. A stream's scope is fixed when it attaches: revoking a service-scoped token, retagging an agent out of its service scope or switching RBAC enforcement off does not close an open stream either; this is tracked as #7815. **Residual: the number of withheld events is inferable.** Event ids are per-execution counters, one per published event (every `agent-transition`, every `execution-progress` tick and the `execution-completed`, for all agents), and both this route and `GET /api/v1/events` put the raw id on the wire. A confined or service-scoped subscriber of an execution it is admitted to can therefore infer how many events were withheld from it, namely every dropped `execution-progress` tick and every out-of-scope `agent-transition`, so roughly two per status update of an agent outside its scope, from gaps between the ids it receives and from the id on the sanitized `execution-completed` frame. No event content and no per-agent attribution is disclosed, but the fleet-count withholding protects values, not counts. A dense per-connection id cannot be substituted without breaking `Last-Event-ID` resume; an opaque resumable cursor is tracked as #7816.
 
@@ -14833,7 +15200,7 @@ inline drawer's live updates on the **Instructions → Executions** tab.
 |---|---|---|
 | `agent-transition` | One per agent state change (`update_agent_status` write) | `AgentExecStatus` snapshot — `agent_id`, `status`, `exit_code`, `duration_ms`, `error` |
 | `execution-progress` | Every `refresh_counts` recompute | counts snapshot — `total`, `succeeded`, `failed`, `running`, `pending` |
-| `execution-completed` | Crossing the all-agents-responded threshold OR `mark_cancelled` | terminal status — `{"status":"succeeded"\|"completed"\|"cancelled"}`. Client should close the EventSource after this event. |
+| `execution-completed` | No contacted device is still awaited (answers, server-decided `timed_out`/`unknown` and delivery failures all close a device), the server finishing an overdue run, OR `mark_cancelled`. A run without a saved device list finishes when as many devices have answered as were targeted | terminal status — `{"status":"succeeded"\|"completed"\|"cancelled"}`; a status other than `cancelled` also carries `agents_success` and `agents_failure`. Client should close the EventSource after this event. |
 
 **Confined-subscriber event projection (#1634).** A management-group-confined subscriber (not the execution's dispatcher) does not receive the raw event stream verbatim — a shared projector (`execution_event_scope.hpp`) applies one of three treatments per event, so a subscriber can never learn about agents outside their visible set:
 
@@ -14911,9 +15278,11 @@ The browser-oriented `/sse/executions/{id}` route is preserved for the dashboard
 **Permission:** `Execution:Read`.
 **Auth:** Bearer token, `X-Yuzu-Token` header, or session cookie. Same auth surface as every other `/api/v1/*` endpoint.
 
-**Forensics-tier output is not published (#4990).** The live output events never carry a row written by a Forensics-tier plugin (`app_usage`, `browser_inventory`, `execution_artifacts`, `privacy_permissions`, `process_introspect`, `remote_access_audit`), whoever is subscribed, and the failure text in the execution events of such a command is a short machine token or the fixed value `forensics_error`. Read the rows through the response routes, which require `Forensics:Read`. Such a frame publishes nothing to the live output stream, not even a notice (the timing and command-status events, which carry no plugin output, still go out), so the dashboard Console's results table stays on its "Waiting for results..." placeholder for such an action; open the execution results instead.
+**Forensics-tier output is not published (#4990).** The live output events never carry a row written by a Forensics-tier plugin (`app_usage`, `browser_inventory`, `execution_artifacts`, `file_search`, `privacy_permissions`, `process_introspect`, `remote_access_audit`), whoever is subscribed, and the failure text in the execution events of such a command is a short machine token or the fixed value `forensics_error`. Read the rows through the response routes, which require `Forensics:Read`. Such a frame publishes nothing to the live output stream, not even a notice (the timing and command-status events, which carry no plugin output, still go out), so the dashboard Console's results table stays on its "Waiting for results..." placeholder for such an action; open the execution results instead.
 
 **Management-group confinement (#1634).** Gated by `require_fleet_read`/`fleet_read_fn` (ADR-0017 admit-then-filter), not a flat global `Execution:Read` check - a management-group-confined operator is admitted and then sees only their in-scope agents' events. The execution's dispatcher is always admitted to the stream (visibility only - avoids a false 404 on a just-dispatched execution with zero responses yet), never a bypass of the per-event redaction below. A service-scoped token has no dispatcher admission (#5557): it is admitted only once an agent in its service scope has a status row for the execution, and before that the route answers `404` as for a nonexistent execution. RBAC-off → unrestricted (legacy-open). This route shares one event projector (`execution_event_scope.hpp`) with the dashboard's `/sse/executions/{id}` sibling - see that section for the drop/sanitize table (`agent-transition` filtered by `agent_id`, `execution-progress` dropped, `execution-completed` sanitized to `status` only), and for the same subscribe-time-only gate staleness caveat (tracked: #3788) - this route shares that gap. The same applies to a service-scoped token: a stream's scope is fixed when it attaches, and revoking the token, retagging an agent out of its service scope or switching RBAC enforcement off does not close an open stream (tracked as #7815). **Residual: the number of withheld events is inferable.** Event ids are per-execution counters, one per published event (every `agent-transition`, every `execution-progress` tick and the `execution-completed`, for all agents), and this route puts the raw id on the wire (the `id:` line and the JSON `event_id`). A confined or service-scoped subscriber of an execution it is admitted to can therefore infer how many events were withheld from it, namely every dropped `execution-progress` tick and every out-of-scope `agent-transition`, so roughly two per status update of an agent outside its scope, from gaps between the ids it receives and from the id on the sanitized `execution-completed` frame. On this route the `replay-gap` frame is a further signal: its `missing_to` is computed from the raw ring front, so it is present only once the ring has evicted (about 1000 events), and probing `since=` reads it at will. No event content and no per-agent attribution is disclosed, but the fleet-count withholding protects values, not counts. A dense per-connection id cannot be substituted without breaking `Last-Event-ID` resume; an opaque resumable cursor is tracked as #7816.
+
+**Open-stream limit (#7815).** The scope and the credential are checked once, when the stream attaches. A stream already open keeps delivering after the grant is removed, the token or session is revoked or expires from inactivity, or the account is deprovisioned, and it has no maximum lifetime; to end an open stream, restart the replica holding the stream.
 
 **Required query parameter:**
 
@@ -15131,6 +15500,7 @@ Dispatch a single-device `echo.configure` with `<source>_enabled=true`. Per-sour
 - 403 with body `Permission denied.` for a service-scoped API token, before every other check. Audited as `result=denied` with `detail` `service_scoped_token_denied` and counted as `result="denied"`.
 - 403 with body `Cross-origin request refused.` for a cross-origin or header-less POST (`detail` `csrf_cross_origin`, counted as `result="denied"`).
 - 400 with explanatory body for missing/invalid params. The same-site check and this validation run before the permission is decided, so a caller without the grant gets these answers too (it got the permission gate's `403` first before #2540).
+- 400 with the body `Invalid device id.` when `device_id` is over 256 bytes or holds a byte below `0x20` (a tab, CR, LF or NUL among them), whether posted in the form body or the query string. It is answered before the per-device permission gate and before any audit row, so neither the gate's denial row nor the `attempted` row ever carries such an id; it is counted as `yuzu_echo_source_reenable_total{result="invalid_input",surface="dashboard"}`. Registration refuses such an id, so a registered device is not affected.
 - 404 with body `Agent not reachable.` for a caller without the grant on the device, an out-of-scope `device_id`, a session that ended before the gate was asked, and a not-connected agent. Audit detail records the real reason (`scope_violation`, `session_revoked` or `agent_not_connected`) server-side.
 - 503 with an `HX-Trigger` error toast and the body `Authorization unavailable.` when authorization could not be evaluated: the per-device scoped-permission gate is not wired, the gate itself answers `503` because it cannot evaluate authority (for example an engine principal while the RBAC store is closed), or a RBAC or management-group read the gate depends on failed (the gate still refuses that fail closed, and its own `auth.scoped_permission_required` row carries `read degraded: <store>`; it used to reach the caller as the `404` above, recorded as a `scope_violation`). Nothing is dispatched. Audited as `result=denied` with `detail` `scoped_gate_unavailable source=<src>` (unwired, or the gate answered `503`; counted `infra_unavailable`) or `store_unavailable store=<mgmt_group_store|rbac_store> source=<src>` (a failed read; counted `store_unavailable`).
 - 429 with `Retry-After`, an `HX-Trigger` error toast and the body `Please wait before repeating this action.` for a repeat of the same device and source inside 30 seconds of a dispatch (or while the first request is still in flight). No `attempted` row is written and nothing is dispatched; audited as `result=denied` with `detail` `rate_limited cooldown=<N>s device=<id> source=<src>` and counted `rate_limited`. The window is kept per server process.
@@ -15162,6 +15532,7 @@ Dispatch a single-device `echo.purge_source` that **permanently drops every ware
 - 403 with body `Permission denied.` for a service-scoped API token, before every other check. Audited as `result=denied` with `detail` `service_scoped_token_denied` and counted as `result="denied"`.
 - 403 with body `Cross-origin request refused.` for a cross-origin or header-less POST (`detail` `csrf_cross_origin`, counted as `result="denied"`).
 - 400 with explanatory body for missing/invalid params. The same-site check and this validation run before the permission is decided, so a caller without the grant gets these answers too (it got the permission gate's `403` first before #2540).
+- 400 with the body `Invalid device id.` when `device_id` is over 256 bytes or holds a byte below `0x20` (a tab, CR, LF or NUL among them), whether posted in the form body or the query string. It is answered before the per-device permission gate and before any audit row, so neither the gate's denial row nor the `attempted` row ever carries such an id; it is counted as `yuzu_echo_source_purge_total{result="invalid_input",surface="dashboard"}`. Registration refuses such an id, so a registered device is not affected.
 - 404 with body `Agent not reachable.` for a caller without the grant on the device, an out-of-scope `device_id`, a session that ended before the gate was asked, and a not-connected agent. Audit detail records the real reason (`scope_violation`, `session_revoked` or `agent_not_connected`) server-side.
 - 503 with the body `Authorization unavailable.` when the per-device scoped-permission gate is not wired, or the gate itself answers `503` because it cannot evaluate authority (for example an engine principal while the RBAC store is closed). A failed RBAC or management-group read while the gate decides is also answered `503` (the gate still refuses it fail closed, and its own `auth.scoped_permission_required` row carries `read degraded: <store>`; it used to reach the caller as the `404` above, recorded as a `scope_violation`). The `503` carries an `HX-Trigger` error toast. Nothing is purged; audited as `result=denied` with `detail` `scoped_gate_unavailable source=<src>` (counted `infra_unavailable`) or `store_unavailable store=<mgmt_group_store|rbac_store> source=<src>` (a failed read; counted `store_unavailable`).
 - 429 with `Retry-After`, an `HX-Trigger` error toast and the body `Please wait before repeating this action.` for a repeat of the same device and source inside 30 seconds of a dispatch (or while the first request is still in flight): purge is irreversible, so this is the bound on a click loop. No `attempted` row is written and nothing is purged; audited as `result=denied` with `detail` `rate_limited cooldown=<N>s device=<id> source=<src>` and counted `rate_limited`. The window is kept per server process; the REST twin has no such bound.
@@ -15188,16 +15559,16 @@ The **agentic-first (A1) structured surface** for the same destructive purge —
 
 | Field | Type | Required | Description |
 |---|---|---|---|
-| `device_id` | string | Yes | The target agent. Must be within the caller's management scope. |
+| `device_id` | string | Yes | The target agent. Must be within the caller's management scope, at most 256 bytes and with no byte below 0x20 (otherwise 400, before the permission check, with no audit row). |
 | `source` | string | Yes | One of `process`, `tcp`, `service`, `user`. Others → 400. |
 
 **Responses:**
 - **202 Accepted** — `{"data":{"command_id","device_id","source","agents_reached"},"meta":{"api_version":"v1"}}`. Async: the agent computes `rows_deleted`, `dictionary_pending` and `wal_checkpoint_pending` (reported as the result status `echo:purge_dictionary_pending` or `echo:purge_wal_pending`) (and the agent-side `source_not_paused` refusal if the source was re-enabled, or `config_unreadable` if the enable flag could not be read) into the command's **response record** — poll it by `command_id`; it is not in the 202 body. `dictionary_pending` `true` (with a `CONSTRAINED` result status on the record) means the rows are gone but the strings they referenced stay until the weekly sweep or a rerun of the purge: not a complete erasure (see the fragment route above). `X-Correlation-Id` header on every response.
-- **400** — invalid JSON / missing `device_id`/`source` / source not in the allowlist (A4 error envelope).
+- **400** — invalid JSON / missing `device_id`/`source` / `device_id` over 256 bytes or with a byte below 0x20 (`Invalid device id.`, answered before the permission check and writing no audit row) / source not in the allowlist (A4 error envelope).
 - **403 / 404** — permission denied or device out of scope (scoped gate; A4 envelope; the gate's own status and body, unchanged). The metric tells the class apart: `scope_violation` for a denial at admission, `denied` for an authentication refusal (`401`) or a refusal after the `requested` row, `infra_unavailable` when the gate answered `503` itself (or is not wired, the route's fail-closed `500`), and `store_unavailable` when a RBAC or management-group read the gate depends on failed (the gate's fail-closed `403`, unchanged).
 - **403 from the scoped gate (after the audit row)** — the per-device `Infrastructure:Delete` grant (or a JIT elevation) was withdrawn between the `requested` audit row and the dispatch: the route decides the scoped gate a second time after the row is stored (its only own write); the gate's own `403` body is the answer, a `failure` audit row with detail `permission_revoked` closes the row that already exists (`Sec-Audit-Failed: true` on the `403` when that row cannot be stored), `yuzu_echo_source_purge_total{result="denied",surface="rest"}` is counted and nothing is dispatched. When the recheck was refused because a RBAC or management-group read failed (the gate's own fail-closed `403`, body unchanged), the `failure` row's detail is instead `store_unavailable store=<mgmt_group_store|rbac_store> device=<id> source=<src> cid=<correlation-id>` and `{result="store_unavailable",surface="rest"}` is counted. When the gate itself answered `503` at the recheck (it could not evaluate authority), its own `503` is the answer, the `failure` row's detail is `scoped_gate_unavailable device=<id> source=<src> cid=<correlation-id>` and `{result="infra_unavailable",surface="rest"}` is counted. `permission_revoked`, `store_unavailable` and `scoped_gate_unavailable` are audit-detail tokens: the response carries no `error.reason` field. The boundary of the recheck is stated under `POST /api/v1/instructions/{id}/execute` ("Refused after the audit row").
 - **Caller no longer resolves** — the caller is resolved again after the `requested` row; when that fails the resolver answers (an authentication refusal), a `failure` row `caller_unresolved device=<id> source=<src> cid=<correlation-id>` closes the `requested` row (`caller_unresolved` is an audit-detail token; the response is the resolver's own authentication refusal), `yuzu_echo_source_purge_total{result="denied",surface="rest"}` is counted and nothing is dispatched.
-- **A4 `403` from the dispatch chokepoint** — the chokepoint refused the `echo.purge_source` pair for the caller (for example `approval_required`); the A4 error message is `dispatch denied: reason=<token>` with the chokepoint's remediation (the token is in the message only: there is no `error.reason` field). `500` for `unclassified` / `ambiguous` (a server catalogue fault: the pair is a server literal; the remediation then says to report it to the administrator, not to correct a plugin or action name). Audited as `failure` with the audit-detail token `dispatch_denied reason=<token>` and counted on `yuzu_echo_source_purge_total{result="<token>",surface="rest"}`; it is no longer reported as a `404` offline device.
+- **A4 `403` from the dispatch chokepoint** — the chokepoint refused the `echo.purge_source` pair for the caller (for example `approval_required`); the A4 error message is `dispatch denied: reason=<token>` with the chokepoint's remediation (the token is in the message and, since the purge route shares the live read's refusal reply, also in `error.reason`). `500` for `unclassified` / `ambiguous` (a server catalogue fault: the pair is a server literal; the remediation then says to report it to the administrator, not to correct a plugin or action name). Audited as `failure` with the audit-detail token `dispatch_denied reason=<token>` and counted on `yuzu_echo_source_purge_total{result="<token>",surface="rest"}`; it is no longer reported as a `404` offline device.
 - **404** — dispatch reached zero agents (device offline).
 - **503** — command dispatch unavailable (counted `infra_unavailable`), the scoped gate itself could not evaluate authority (its own `503`, counted `infra_unavailable`; after the `requested` row, closed by a `failure` row `scoped_gate_unavailable`), or the audit row could not be persisted (`Sec-Audit-Failed` header; the purge is **not** dispatched without durable evidence; counted `audit_unavailable`).
 
@@ -15512,6 +15883,7 @@ When the caller's read is confined to a scope (RBAC enforced and `Infrastructure
 | `compare_app_perf_versions` | Cohort-paired before/after comparison (the `/auto` VERIFY stage). Parameters `group`, `app`, `baseline`, `candidate` (all required) + `window` (integer days, default 7). Returns the same identity-free aggregate shape as `GET /api/v1/dex/perf/compare`. A successful call is **recorded under the generic `mcp.compare_app_perf_versions` tool-call audit** (not the REST `dex.app_perf.compare` verb) — but a service-scoped API token is denied outright (`kPermissionDenied`, found by this branch's own governance review, PR #3156) and that denial IS recorded under `dex.app_perf.compare`, matching its REST twin's deny-path verb rather than the generic one. |
 | `get_dex_device_score` (#4035) | Per-device DEX read model — the MCP twin of `GET /api/v1/dex/devices/{id}`. Score (-1 = no store configured) + this device's own signal summary. Ancestor-aware SCOPED `GuaranteedState:Read` gate (like `query_software_licenses`); every call emits `dex.device.view` (set-and-proceed, `audit_persisted:false` on a dropped row — MCP has no `Sec-Audit-Failed` header, unlike the REST twin's fail-closed 503). **#4855:** a DEGRADED signal-summary read (store closed / pool-acquire timeout / query error) returns a retryable `kInternalError` (`retry_after_ms`) instead of a result — never conflate this with the `-1` "no store" case above; the `dex.device.view` behavioral-PII audit row still records `success` (the access happened), while the separate `mcp.get_dex_device_score` tool-invocation audit flips to `failure`. |
 | `get_dex_device_app_perf` (#4035) | Per-device retained daily app-perf series — the MCP twin of `GET /api/v1/dex/devices/{id}/app-perf` (closes the gap this section previously documented as "no MCP twin"). Optional `app` narrows to one app. Same SCOPED gate + `dex.device.app_perf.view` audit posture as `get_dex_device_score`. |
+| `get_device_live` | One device's live uptime or process list, read from the agent now: the MCP twin of `POST /api/v1/dex/devices/{id}/live`. Required `agent_id` and `kind` (`uptime` or `processes`). Synchronous: up to about 20 seconds when the store answers quickly (up to 40 reads, 0.5 seconds apart), never longer than the 25 second poll deadline plus one 0.5 second interval and one store read; costs device CPU (`processes` hashes each running executable) and is not a free read: it dispatches a command, writes audit rows and stores the result for `response_retention_days`, so it is served `readOnlyHint:false` and `idempotentHint:false`. Gates `GuaranteedState:Read` and, scoped to the device, `Execution:Execute`; refused for `readonly` and `supervised` tokens, under `--mcp-read-only` and while the server is draining. Audited as `device.live.uptime` or `device.live.processes` before the dispatch, fail-closed while the audit store is on. Answered only after the device has finished (partial output without a final row is never returned, except an answer already over the size cap, which is cut and flagged `truncated` at once; REST refuses it); the answer is capped at 1000 rows and 1 MiB with a `truncated` flag. Same lease as the REST route (2 per principal, 4 in all). |
 | `get_dex_app` (#4035) | App blast-radius drill — the MCP twin of `GET /api/v1/dex/app`. Required `name`, optional `window`. `devices[]` is a fleet-wide aggregate with no per-caller confinement (WS-A4 PR-1 Gate 7 fix round — an earlier per-caller resolver was retired; see the REST twin's own doc for why). `deny_fleet_wide_service_scoped` (the service-scoped-token axis) + fail-closed `try_persist_audit` under `dex.app.view` (`audit_persisted:false` on a dropped row), matching the REST twin's posture even though the dashboard fragment only audits the denial. |
 | `get_dex_apps_usage` | Fleet usage per application — the MCP twin of `GET /api/v1/dex/apps/usage`, with the same `window`, `platform`, `slice`, `group`, `tag_key` and `floor` arguments (strict: nothing is clamped), the same body and the same refusal table. Requires `GuaranteedState:Read` AND `Forensics:Read`; a service-scoped token is refused. Every admitted call writes `dex.apps.usage.view` before the read and does not read if the row cannot be stored (retryable error, `retry_after_ms` 5000). |
 | `list_dex_apps` (#4035) | App-centric stability list — the twin of `GET /api/v1/dex/apps` with the same `platform` argument (`all` default, `windows`, `macos`, `linux`): per-version rows, counts on that scope, `apps_total`/`apps_truncated` and `versions_truncated`, share/rate/score over that scope's devices online now (`distinct_devices_online` is the share's numerator), the score withheld as `offline_affected` while any affected device is offline, and a retryable error on a degraded read or one over the four-at-once read budget. No per-agent identity; no domain audit verb (the generic tool-call row is still written). |
@@ -16414,8 +16786,10 @@ Prometheus exposition format. Returns all server metrics.
 **Example (curl):**
 
 ```bash
-curl https://yuzu.example.com/metrics
+curl -H "Authorization: Bearer $YUZU_METRICS_TOKEN" https://yuzu.example.com/metrics
 ```
+
+`/metrics` requires authentication from every peer, loopback included, and accepts the API token of any principal (it checks no permission). Without a token the answer is `401`, unless the server runs with `--metrics-no-auth` or `--metrics-trust-loopback`. To mint a token and configure Prometheus, follow the one worked recipe: [Scraping /metrics with a bearer token](metrics.md#scraping-metrics-with-a-bearer-token).
 
 **Example output (excerpt):**
 
@@ -16473,6 +16847,6 @@ yuzu_server_command_queue_depth 5
 yuzu_server_uptime_seconds 86400
 ```
 
-> **Note:** Process health metrics (CPU, memory, connections, queue depth) are exposed on `/metrics` for all callers. When `--metrics-no-auth` is enabled, this data is accessible to unauthenticated remote clients.
+> **Note:** Process health metrics (CPU, memory, connections, queue depth) are exposed on `/metrics` to any caller that authenticates, whatever its permissions. When `--metrics-no-auth` is enabled, this data is accessible to unauthenticated remote clients.
 
 All server metrics use the `yuzu_server_` prefix. Standard labels: `agent_id`, `plugin`, `method`, `status`, `os`, `arch`.

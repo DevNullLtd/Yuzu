@@ -80,10 +80,11 @@ inline constexpr std::string_view kSourceUnreadable = "unreadable";
 inline constexpr std::size_t kMaxEntryBytes = 64 * 1024;
 
 struct Row {
-    std::string kind{"java"}; // the wire row's second field: java | native
+    std::string kind{"java"}; // the wire row's second field: java | native | python | node
     std::string name;
     std::string version;
-    std::string version_source; // java: filename | pom | manifest | unreadable; native: filename | elf | macho | unreadable
+    std::string version_source; // java: filename | pom | manifest | unreadable; native: filename | elf | macho | unreadable;
+                                // python: metadata | filename | unreadable; node: package_json | unreadable
     std::string path;           // nested: <outer>!<entry>
     std::uint64_t size{0};
     std::int64_t mtime{0};
@@ -289,18 +290,107 @@ struct ArchiveRead {
 /// Where `add` left a row.
 enum class Added { ok, anchor_full, section_full };
 
+/// Appends a finished row, counting one whose version no source gave.
+inline void keep_row(ScanResult& out, Row&& r) {
+    if (r.version_source == kSourceUnreadable)
+        ++out.version_unreadable;
+    out.rows.push_back(std::move(r));
+}
+
+/// Outer + nested rows per (root, application folder): the walk counts its candidates the same way,
+/// so same-named folders under different roots (/opt/acme, /usr/local/lib/acme) never share a quota.
+struct AnchorQuota {
+    std::size_t cap{0};
+    std::map<std::pair<std::size_t, std::string>, std::size_t> rows;
+
+    [[nodiscard]] bool full(std::size_t root, const std::string& anchor) const {
+        const auto f = rows.find({root, anchor});
+        return f != rows.end() && f->second >= cap;
+    }
+    /// Counts one more row; false when the folder already holds `cap`.
+    [[nodiscard]] bool take(std::size_t root, const std::string& anchor) {
+        std::size_t& n = rows[{root, anchor}];
+        if (n >= cap)
+            return false;
+        ++n;
+        return true;
+    }
+};
+
+/**
+ * Reads the candidate archive `c`: the outer row, then one row per nested library, each offered to
+ * `add(Row&&)` until it answers anything but ok; `record(Stop)` takes the archive's own causes. true
+ * when `add` said the section is full: no further archive is to be read.
+ */
+template <class Add, class Record>
+bool read_java(const Candidate& c, const FsOps& fs, Add&& add, Record&& record) {
+    const std::string_view leaf = leaf_of(c.path);
+    JarName jn = name_of(leaf);
+    // The archive is asked when the name gave no version, or gave one that is not exact.
+    const auto ar = read_archive(fs, c.path, jn.version.empty() || !jn.exact, jn.artifact);
+    if (!ar.enumerated)
+        record(Stop::archive_unenumerated);
+    if (ar.changed)
+        record(Stop::archive_changed);
+
+    Row outer;
+    // An archive version replaces the file name's split only when the file name anchors it.
+    if (!jn.version.empty() && ar.version)
+        if (const auto prefix = anchored_prefix(leaf, ar.version->first, ar.version->second)) {
+            jn.artifact = std::string(*prefix);
+            jn.version = ar.version->first;
+            outer.version_source = std::string(ar.version->second);
+        }
+    outer.name = std::move(jn.artifact);
+    if (!jn.version.empty()) {
+        outer.version = std::move(jn.version);
+        if (outer.version_source.empty())
+            outer.version_source = std::string(kSourceFilename);
+    } else if (ar.version) {
+        outer.version = ar.version->first;
+        outer.version_source = std::string(ar.version->second);
+    } else {
+        outer.version_source = std::string(kSourceUnreadable);
+    }
+    outer.path = c.path;
+    outer.size = ar.size;
+    outer.mtime = ar.mtime;
+    outer.anchor_app = c.anchor_app;
+    const Added o = add(std::move(outer));
+    if (o != Added::ok)
+        return o == Added::section_full;
+
+    for (const auto& n : ar.nested) {
+        JarName nn = name_of(leaf_of(n.entry));
+        Row row;
+        row.name = std::move(nn.artifact);
+        row.version_source = std::string(nn.version.empty() ? kSourceUnreadable : kSourceFilename);
+        row.version = std::move(nn.version);
+        row.path = c.path + '!' + n.entry;
+        row.size = n.size;
+        row.mtime = ar.mtime;
+        row.anchor_app = c.anchor_app;
+        const Added a = add(std::move(row));
+        if (a != Added::ok)
+            return a == Added::section_full;
+    }
+    return false;
+}
+
 } // namespace scan_detail
 
 /**
- * Walk `roots`, then read every candidate archive.
+ * Walk `roots`, then read every candidate archive. `policy` is the walk's directory exclusion
+ * (WalkPolicy::skip_dir); the default excludes nothing, which is every POSIX leg's scan. Its
+ * `is_candidate` is left at the default: the scan reads Java archives.
  */
 [[nodiscard]] inline ScanResult scan(std::span<const std::string> roots, const WalkLimits& limits,
-                                     const FsOps& fs) {
+                                     const FsOps& fs, const WalkPolicy& policy = {}) {
     ScanResult out;
     const auto started = fs.now();
     const auto deadline = started + limits.max_wall;
 
-    WalkResult walked = walk(roots, limits, fs, deadline);
+    WalkResult walked = walk(roots, limits, fs, deadline, policy);
     out.stats = walked.stats;
     out.stop = walked.stop;
     const auto record = [&out](Stop s) {
@@ -308,95 +398,32 @@ enum class Added { ok, anchor_full, section_full };
             out.stop = s;
     };
 
-    // Outer + nested rows per (root, application folder): the walk counts its candidates the same way,
-    // so same-named folders under different roots (/opt/acme, /usr/local/lib/acme) never share a quota.
-    std::map<std::pair<std::size_t, std::string>, std::size_t> per_anchor;
+    scan_detail::AnchorQuota quota{limits.max_rows_per_anchor, {}};
     using scan_detail::Added;
-    // section_full = stop reading archives; anchor_full = this anchor takes no more rows.
-    const auto add = [&](Row&& r, std::size_t root) {
-        if (out.rows.size() >= limits.max_rows) {
-            record(Stop::section_rows);
-            return Added::section_full;
-        }
-        std::size_t& n = per_anchor[{root, r.anchor_app}];
-        if (n >= limits.max_rows_per_anchor) {
-            record(Stop::anchor_rows);
-            return Added::anchor_full;
-        }
-        ++n;
-        if (r.version_source == kSourceUnreadable)
-            ++out.version_unreadable;
-        out.rows.push_back(std::move(r));
-        return Added::ok;
-    };
-
     for (const auto& c : walked.candidates) {
         if (fs.now() >= deadline) {
             record(Stop::budget_time);
             break;
         }
         // A full anchor takes no more rows, so its archives are not opened (the cause is still recorded).
-        if (const auto f = per_anchor.find({c.root, c.anchor_app});
-            f != per_anchor.end() && f->second >= limits.max_rows_per_anchor) {
+        if (quota.full(c.root, c.anchor_app)) {
             record(Stop::anchor_rows);
             continue;
         }
-        const std::string_view leaf = scan_detail::leaf_of(c.path);
-        JarName jn = scan_detail::name_of(leaf);
-        // The archive is asked when the name gave no version, or gave one that is not exact.
-        const auto ar = scan_detail::read_archive(fs, c.path, jn.version.empty() || !jn.exact, jn.artifact);
-        if (!ar.enumerated)
-            record(Stop::archive_unenumerated);
-        if (ar.changed)
-            record(Stop::archive_changed);
-
-        Row outer;
-        // An archive version replaces the file name's split only when the file name anchors it.
-        if (!jn.version.empty() && ar.version)
-            if (const auto prefix = scan_detail::anchored_prefix(leaf, ar.version->first, ar.version->second)) {
-                jn.artifact = std::string(*prefix);
-                jn.version = ar.version->first;
-                outer.version_source = std::string(ar.version->second);
+        // section_full = stop reading archives; anchor_full = this anchor takes no more rows.
+        const auto add = [&](Row&& r) {
+            if (out.rows.size() >= limits.max_rows) {
+                record(Stop::section_rows);
+                return Added::section_full;
             }
-        outer.name = std::move(jn.artifact);
-        if (!jn.version.empty()) {
-            outer.version = std::move(jn.version);
-            if (outer.version_source.empty())
-                outer.version_source = std::string(kSourceFilename);
-        } else if (ar.version) {
-            outer.version = ar.version->first;
-            outer.version_source = std::string(ar.version->second);
-        } else {
-            outer.version_source = std::string(kSourceUnreadable);
-        }
-        outer.path = c.path;
-        outer.size = ar.size;
-        outer.mtime = ar.mtime;
-        outer.anchor_app = c.anchor_app;
-        const Added o = add(std::move(outer), c.root);
-        if (o == Added::section_full)
-            break;
-        if (o == Added::anchor_full)
-            continue;
-
-        bool full = false;
-        for (const auto& n : ar.nested) {
-            JarName nn = scan_detail::name_of(scan_detail::leaf_of(n.entry));
-            Row row;
-            row.name = std::move(nn.artifact);
-            row.version_source = std::string(nn.version.empty() ? kSourceUnreadable : kSourceFilename);
-            row.version = std::move(nn.version);
-            row.path = c.path + '!' + n.entry;
-            row.size = n.size;
-            row.mtime = ar.mtime;
-            row.anchor_app = c.anchor_app;
-            const Added a = add(std::move(row), c.root);
-            if (a == Added::section_full)
-                full = true;
-            if (a != Added::ok)
-                break;
-        }
-        if (full)
+            if (!quota.take(c.root, r.anchor_app)) {
+                record(Stop::anchor_rows);
+                return Added::anchor_full;
+            }
+            scan_detail::keep_row(out, std::move(r));
+            return Added::ok;
+        };
+        if (scan_detail::read_java(c, fs, add, record))
             break;
     }
 
@@ -474,8 +501,9 @@ struct ScanVerdict {
  * a complete scan is supported; the informational tokens ride that row and never change the level.
  * `roots_link_skipped` counts roots dropped for a link, `links_skipped` the links the walk passed
  * over inside the trees (it follows none), and `network_skipped` the network roots dropped plus the
- * network mounts the walk passed over. `dirs_excluded` is the package-owned trees a native walk kept
- * out of (always 0 for the scan): informational `package_tree_skipped`.
+ * network mounts the walk passed over. `dirs_excluded` is the package-owned trees the walk kept out
+ * of (the native scan's package trees, the Windows scan's WindowsApps; 0 on a POSIX scan):
+ * informational `package_tree_skipped`.
  */
 [[nodiscard]] inline ScanVerdict scan_verdict(std::string_view os, Stop stop, bool mount_table_unreadable,
                                               std::size_t roots_link_skipped, std::size_t links_skipped,
@@ -554,15 +582,16 @@ template <class Targets>
  * mount_table_unreadable, roots_link_skipped, roots_network_skipped); `make_fs(t)` builds its FsOps.
  * An unreadable mount table means a network mount cannot be told from a local one: nothing is
  * walked, `make_fs` is not even called, and the answer is constrained with that cause. Pure over
- * its arguments, so a test passes a factory that fails if it is ever reached.
+ * its arguments, so a test passes a factory that fails if it is ever reached. `policy` is passed
+ * to the walk (see scan()); the default excludes nothing.
  */
 template <class Targets, class MakeFs>
 [[nodiscard]] inline Answer answer_scan(std::string_view os, const Targets& t, MakeFs&& make_fs,
-                                        const WalkLimits& limits) {
+                                        const WalkLimits& limits, const WalkPolicy& policy = {}) {
     ScanResult res;
     if (!t.mount_table_unreadable) {
         const FsOps fs = make_fs(t);
-        res = scan(t.roots, limits, fs);
+        res = scan(t.roots, limits, fs, policy);
     }
     return assemble_answer(kScanAction, os, t, std::move(res));
 }
