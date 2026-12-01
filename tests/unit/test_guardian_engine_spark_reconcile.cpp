@@ -45,6 +45,7 @@
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -7022,6 +7023,379 @@ TEST_CASE("#5551 the tick's persist-failure warning is logged once",
         SKIP("the log capture does not reach the agent library's spdlog registry on this toolchain "
              "(#3355): the KvStore::set failure probe is absent");
     CHECK(count_of(logged, "from the ack-drain tick (kv write returned false)") == 1);
+}
+
+// #5550 E1' (engine level): the same instant as the ledger's T1h, through the real tick. The
+// runtime's one-shot receipt-read hook (set_receipt_read_hook_for_test) fires after the FIRST
+// receipt read of the tick's ledger drain (the recovery scan's receipt_recovery_status) and
+// before whatever the drain does next; the hook lands the parked arm's late SUCCESS there (it
+// releases the hang and waits until the worker has adopted the rule and popped the claim). The
+// tick therefore decided on the PRE-landing state: the generation did not advance, the retained
+// receipt is stale by design, and the rule is live. A ledger that split the classification into two
+// reads would see "not recovered" and then "not wedged" and record a failure for a healthy adopted
+// rule; the next tick would never acknowledge. Here the next tick reads Recovered and acknowledges
+// generation 5, in memory and on disk.
+//
+// The hook runs on the case thread, INSIDE the tick, so it runs under the engine's mtx_ with
+// registry_mu_ already released. It calls only the mechanism's release and non-receipt runtime
+// accessors (active_backend_op_workers, claim_queue_depth_for_test), never the ledger, the engine or
+// a receipt accessor. That is safe only if no runtime worker takes mtx_ (the Spark row's clause (4):
+// a worker mtx_ take aborts a debug or sanitizer build), which this case therefore also exercises.
+// It depends on neither the #4415 skip nor a system bus (nothing is pushed). It proves the engine
+// tolerates a landing at this instant, not how often production lands there.
+namespace {
+
+/// State the engine-level receipt-read hook writes. Declared BEFORE the rig so it outlives every
+/// callback (the hook is stored in the runtime, which the rig owns).
+struct EngineSeamProbe5550 {
+    std::atomic<bool> fired{false};
+    std::atomic<bool> landed_ok{false};
+    std::atomic<int> site{-1};
+};
+
+const char* engine_seam_site_name_5550(int site) {
+    using Site = yuzu::agent::GuardianSparkRuntime::ReceiptReadSite;
+    switch (site) {
+    case static_cast<int>(Site::RecoveryStatus): return "RecoveryStatus";
+    case static_cast<int>(Site::Recovered): return "Recovered";
+    case static_cast<int>(Site::Status): return "Status";
+    case static_cast<int>(Site::StatusWedgeAware): return "StatusWedgeAware";
+    default: return "none";
+    }
+}
+
+} // namespace
+
+TEST_CASE("#5550 the tick reads a retained wedge once: a late success adopted right after the "
+          "tick's first receipt read is acknowledged by the NEXT tick, not recorded as a failure",
+          "[spark][guardian][reconcile][ack][5459][5550][5550engineseam]") {
+    using namespace std::chrono_literals;
+    using Site = yuzu::agent::GuardianSparkRuntime::ReceiptReadSite;
+    EngineSeamProbe5550 probe;
+
+    LateFailureRig5459 r;
+    r.park_and_wedge();
+    auto& rt = r.runtime(); // once, on the case thread (runtime() holds a REQUIRE)
+    auto& engine = *r.f.engine;
+    auto& mech = *r.f.mechanism;
+    // Declared after the rig, so it runs first on every exit path: an unfired hook must never run
+    // against dead locals. It uses the pointer taken above, never r.runtime() (a REQUIRE must not
+    // throw from a destructor during unwind).
+    auto* const rt_ptr = &rt;
+    const yuzu::test::ScopeExit clear_hook{[rt_ptr] { rt_ptr->set_receipt_read_hook_for_test({}); }};
+
+    // Pre-state, every line true BEFORE the landing (this is what makes the snapshot below
+    // non-vacuous): one retained outstanding failure, no live subscription yet, the generation held.
+    REQUIRE(engine.ack_failed_receipt_count_for_test() == 1);
+    REQUIRE_FALSE(r.has_live_subscription());
+    REQUIRE(mech.watch_call_count() == 1);
+    REQUIRE(mech.unwatch_completed_count() == 0);
+    r.require_generation_held();
+    const auto durable_before = r.persisted_generation();
+
+    // ARM LAST: after every setup line, so nothing between here and the tick can consume the hook.
+    rt.set_receipt_read_hook_for_test([&probe, rt_ptr, &mech, &key = r.key](Site s) {
+        probe.site.store(static_cast<int>(s));
+        probe.fired.store(true);
+        mech.release_hang();
+        probe.landed_ok.store(yuzu::test::spin_until(
+            [&] {
+                return rt_ptr->active_backend_op_workers() == 0 &&
+                       rt_ptr->claim_queue_depth_for_test(key) == 0;
+            },
+            10s));
+    });
+    yuzu::test::must_return_within(30s * yuzu::test::kSpinScale,
+                                   "#5550 E1' journal_maintenance_tick() with a landing under the hook",
+                                   [&] { engine.journal_maintenance_tick(); });
+    std::fprintf(stderr, "[5550engineseam] fired=%d landed_ok=%d site=%s\n",
+                 probe.fired.load() ? 1 : 0, probe.landed_ok.load() ? 1 : 0,
+                 engine_seam_site_name_5550(probe.site.load()));
+    REQUIRE(probe.fired.load());
+    REQUIRE(probe.landed_ok.load());
+
+    // The snapshot BEFORE any repair: the tick decided on the pre-landing state.
+    CHECK(probe.site.load() == static_cast<int>(Site::RecoveryStatus));
+    CHECK(engine.policy_generation() == 0);                // did not advance
+    CHECK(r.persisted_generation() == durable_before);     // nor on disk
+    CHECK(engine.ack_failed_receipt_count_for_test() == 1); // stale by design
+    CHECK(r.has_live_subscription());                      // the late success IS adopted
+    CHECK(mech.watch_call_count() == 1);
+    CHECK(mech.unwatch_completed_count() == 0);
+
+    // One more tick, no hook: the receipt now reads Recovered and the held generation is acknowledged
+    // and durably stored, with the one original subscription still live.
+    engine.journal_maintenance_tick();
+    CHECK(engine.policy_generation() == kHeldGeneration5459);
+    CHECK(r.persisted_generation() == std::optional<std::uint64_t>{kHeldGeneration5459});
+    CHECK(engine.ack_failed_receipt_count_for_test() == 0);
+    CHECK(r.has_live_subscription());
+    CHECK(mech.watch_call_count() == 1);
+    CHECK(mech.unwatch_completed_count() == 0);
+
+    // And it stays put.
+    for (int i = 0; i < 5; ++i)
+        engine.journal_maintenance_tick();
+    CHECK(engine.policy_generation() == kHeldGeneration5459);
+    CHECK(r.persisted_generation() == std::optional<std::uint64_t>{kHeldGeneration5459});
+    CHECK(engine.ack_failed_receipt_count_for_test() == 0);
+    CHECK(r.has_live_subscription());
+    CHECK(mech.watch_call_count() == 1);
+    CHECK(mech.unwatch_completed_count() == 0);
+}
+
+// #5550 T2E (engine level, real threads): the issue's AC1 at engine level. A heartbeat actor
+// drives journal_maintenance_tick() (and, for an adopted success, identical pushes) while a
+// releaser actor lands the parked arm's late outcome through the real completion worker. Only the
+// heartbeat touches the engine while the actors run; the case thread builds the pre-state before
+// any thread starts and reads the actors' records after both joins. No Catch2 macro, sleep or hook
+// runs on an actor. This is the real lock topology (the heartbeat takes mtx_ then registry_mu_, the
+// releaser and the completion worker take registry_mu_ only; a worker that took mtx_ would abort a
+// debug or sanitizer build) and a body for the ThreadSanitizer run. It is NOT the mutation detector
+// (that is [5550engineseam], which fixes the landing instant); a clean run shows no data race and
+// no violated per-observation invariant, not that every instant was correct.
+//
+// What it states, exactly: scenario (a) is an engine-level tick-and-push race for an adopted
+// success; scenario (b) is an engine-level tick race for a late failure followed by ONE serial
+// recovery push from the case thread (the heartbeat never pushes in (b): after the pop an
+// identical push is a real Reapply whose outcome depends on timing and on the host).
+namespace {
+
+struct EngineRaceShared5550 {
+    std::atomic<bool> abort{false};
+    std::atomic<bool> observed_pre{false};
+    std::atomic<bool> landed{false};
+    std::atomic<bool> land_timed_out{false};
+};
+
+/// Owned by the heartbeat while it runs; read by the case thread only after the join.
+struct EngineRaceRecord5550 {
+    bool saw_landed = false;
+    bool timed_out = false;
+    std::uint64_t rounds = 0;
+    std::uint64_t rounds_when_landed = 0;
+    std::uint64_t violations = 0;
+    std::vector<int> exit_codes; // every identical push the heartbeat made ((a) only)
+    // The pre-repair snapshot: taken after two post-landing rounds, before any helper.
+    bool snapshot_taken = false;
+    std::uint64_t snap_generation = ~std::uint64_t{0};
+    std::size_t snap_armed = ~std::size_t{0};
+    std::size_t snap_watching = ~std::size_t{0};
+    std::vector<std::string> notes; // capped: the first few violations, for the failure report
+};
+
+void engine_race_note_5550(EngineRaceRecord5550& rec, const char* what) {
+    ++rec.violations;
+    if (rec.notes.size() < 4)
+        rec.notes.emplace_back(std::string{what} + " (round " + std::to_string(rec.rounds) + ")");
+}
+
+/// The heartbeat's loop. No sleep, no Catch2 macro, never throws out (the caller wraps it). Ends two
+/// rounds after it sees `landed`, on `abort`, or at a wall-clock liveness deadline: never a count cap.
+void engine_race_heartbeat_5550(GuardianEngine& engine, FakeServiceMechanism& mech,
+                                const std::string& push_bytes, bool adopted_success,
+                                EngineRaceShared5550& sh, EngineRaceRecord5550& rec) {
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds{10} * yuzu::test::kSpinScale;
+    constexpr std::size_t kMaxPushes = 9; // below kWedgeSuppressMaxDecisions: the valve stays unspent
+    bool published = false;
+    int post_rounds = 0;
+    for (;;) {
+        if (sh.abort.load())
+            return;
+        if (std::chrono::steady_clock::now() > deadline) {
+            rec.timed_out = true;
+            return;
+        }
+        // `landed` is read BEFORE the round, so a round that began before the landing is never
+        // counted as a post-landing round.
+        const bool landed_before = sh.landed.load();
+        ++rec.rounds;
+        engine.journal_maintenance_tick();
+        // Read in this order: the generation first, then the live subscription. A generation of 5
+        // was acknowledged only after the rule was adopted, so it must read live afterwards.
+        const std::uint64_t g = engine.policy_generation();
+        const bool live = engine.spark_armed_rule_count() == 1 && mech.watching_count() == 1;
+        if (adopted_success) {
+            if (g == kHeldGeneration5459 && !live)
+                engine_race_note_5550(rec, "(a): generation acknowledged without a live subscription");
+        } else {
+            if (g != 0)
+                engine_race_note_5550(rec, "(b): the generation moved after a late failure");
+            if (live)
+                engine_race_note_5550(rec, "(b): a live subscription after a late failure");
+        }
+        if (adopted_success && !landed_before && rec.exit_codes.size() < kMaxPushes &&
+            engine.policy_generation() < kHeldGeneration5459) {
+            const auto dr = yuzu::agent::guardian_dispatch_push_bytes_for_test(engine, push_bytes);
+            rec.exit_codes.push_back(dr.exit_code);
+        }
+        // (a): publish only after the first push completed, so the releaser cannot finish before
+        // any push has run. (b): after the first round, and the heartbeat never pushes.
+        if (!published && (!adopted_success || !rec.exit_codes.empty())) {
+            published = true;
+            sh.observed_pre.store(true);
+        }
+        if (landed_before) {
+            if (!rec.saw_landed) {
+                rec.saw_landed = true;
+                rec.rounds_when_landed = rec.rounds;
+            }
+            if (++post_rounds >= 2) {
+                rec.snap_generation = engine.policy_generation();
+                rec.snap_armed = engine.spark_armed_rule_count();
+                rec.snap_watching = mech.watching_count();
+                rec.snapshot_taken = true;
+                return;
+            }
+        }
+    }
+}
+
+/// One iteration of one scenario. Returns the heartbeat record so the caller can report.
+EngineRaceRecord5550 engine_race_iteration_5550(bool adopted_success) {
+    using namespace std::chrono_literals;
+    EngineRaceShared5550 sh;
+    EngineRaceRecord5550 rec;
+    std::exception_ptr heart_ex, release_ex;
+
+    LateFailureRig5459 r;
+    r.park_and_wedge();
+    if (!adopted_success)
+        r.f.mechanism->set_late_watch_outcome(FakeServiceMechanism::LateWatchOutcome::Refuse);
+    auto& rt = r.runtime(); // once, on the case thread (runtime() holds a REQUIRE)
+    auto* const rt_ptr = &rt;
+    auto* const engine_ptr = r.f.engine.get();
+    auto* const mech_ptr = r.f.mechanism;
+    const std::string key = r.key;
+    const std::string push_bytes = r.push_bytes;
+
+    // Ownership protocol: thread storage first, then the guard that joins it, then the launches.
+    std::thread heart, release;
+    struct Guard {
+        EngineRaceShared5550& sh;
+        FakeServiceMechanism* mech;
+        std::thread& a;
+        std::thread& b;
+        ~Guard() {
+            sh.abort.store(true);
+            mech->release_hang();
+            mech->release_isolated_unwatch_hang();
+            if (a.joinable())
+                a.join();
+            if (b.joinable())
+                b.join();
+        }
+    } guard{sh, mech_ptr, heart, release};
+
+    yuzu::test::must_return_within(
+        60s * yuzu::test::kSpinScale, "#5550 T2E engine race (launch through both joins)", [&] {
+            heart = std::thread([&] {
+                try {
+                    engine_race_heartbeat_5550(*engine_ptr, *mech_ptr, push_bytes, adopted_success,
+                                               sh, rec);
+                } catch (...) {
+                    heart_ex = std::current_exception();
+                }
+            });
+            release = std::thread([&] {
+                try {
+                    if (!yuzu::test::spin_until([&] { return sh.observed_pre.load() || sh.abort.load(); },
+                                                10s)) {
+                        sh.land_timed_out.store(true);
+                        return;
+                    }
+                    if (sh.abort.load())
+                        return;
+                    mech_ptr->release_hang();
+                    if (!yuzu::test::spin_until(
+                            [&] {
+                                return rt_ptr->active_backend_op_workers() == 0 &&
+                                       rt_ptr->claim_queue_depth_for_test(key) == 0;
+                            },
+                            10s)) {
+                        sh.land_timed_out.store(true);
+                        return;
+                    }
+                    sh.landed.store(true);
+                } catch (...) {
+                    release_ex = std::current_exception();
+                }
+            });
+            heart.join();
+            release.join();
+        });
+
+    // A harness failure is never counted as a detector observation.
+    REQUIRE(heart_ex == nullptr);
+    REQUIRE(release_ex == nullptr);
+    REQUIRE_FALSE(sh.land_timed_out.load());
+    REQUIRE_FALSE(rec.timed_out);
+    REQUIRE(sh.landed.load());
+    REQUIRE(rec.saw_landed);
+    REQUIRE(rec.snapshot_taken);
+    // The landing came after at least one full heartbeat round (non-vacuity).
+    CHECK(rec.rounds_when_landed >= 2);
+
+    std::string notes;
+    for (const auto& n : rec.notes)
+        notes += n + "; ";
+    INFO("violations: " << notes);
+    CHECK(rec.violations == 0);
+
+    // The pre-repair snapshot: what the loop itself reached, asserted before any helper below.
+    if (adopted_success) {
+        CHECK(rec.snap_generation == kHeldGeneration5459);
+        CHECK(rec.snap_armed == 1);
+        CHECK(rec.snap_watching == 1);
+        // At least one push ran (so "every exit code is 0" is not vacuous), and every one was 0.
+        CHECK(rec.exit_codes.size() >= 1);
+        for (const int code : rec.exit_codes)
+            CHECK(code == 0);
+        r.require_acknowledged_after_arm(); // only confirms
+        r.check_live_correct_subscription(/*expected_watch_calls=*/1);
+        CHECK(mech_ptr->unwatch_completed_count() == 0);
+    } else {
+        CHECK(rec.snap_generation == 0);
+        CHECK(rec.snap_armed == 0);
+        CHECK(rec.snap_watching == 0);
+        CHECK(rec.exit_codes.empty()); // the heartbeat never pushes in (b)
+        CHECK(rt.claim_queue_depth_for_test(key) == 0);
+        r.require_unarmed_and_still_held_after_failure();
+        // The one deliberate recovery push, from the case thread, no actor alive: the failure left
+        // the generation held, so the server's next identical push re-arms on a fresh watch().
+        r.repush_rearms_then_acknowledges(/*expected_watch_calls=*/2);
+    }
+    return rec;
+}
+
+} // namespace
+
+TEST_CASE("#5550 the tick and an identical push raced against a real late outcome: an adopted "
+          "success is never acknowledged without a live subscription, a late failure never moves "
+          "the generation",
+          "[spark][guardian][reconcile][ack][5459][5550][5550engine]") {
+    constexpr int kIterations = 3;
+    const auto run = [&](bool adopted_success, const char* name) {
+        std::uint64_t rounds_min = ~std::uint64_t{0};
+        std::uint64_t violations = 0;
+        std::size_t pushes = 0;
+        for (int i = 0; i < kIterations; ++i) {
+            INFO("scenario " << name << " iteration " << i);
+            const auto rec = engine_race_iteration_5550(adopted_success);
+            rounds_min = std::min(rounds_min, rec.rounds_when_landed);
+            violations += rec.violations;
+            pushes += rec.exit_codes.size();
+        }
+        std::fprintf(stderr,
+                     "[5550engine] scenario=%s iterations=%d rounds_before_landing_min=%llu "
+                     "pushes=%zu violations=%llu\n",
+                     name, kIterations, static_cast<unsigned long long>(rounds_min), pushes,
+                     static_cast<unsigned long long>(violations));
+        CHECK(violations == 0);
+    };
+    SECTION("(a) adopted success: tick and identical push") { run(true, "a"); }
+    SECTION("(b) late failure: tick race, then one serial recovery push") { run(false, "b"); }
 }
 
 
