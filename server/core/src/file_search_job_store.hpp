@@ -1,0 +1,178 @@
+#pragma once
+
+/// @file file_search_job_store.hpp
+/// Born-on-Postgres store (ADR-0006, schema `file_search_job_store`) for file
+/// search JOBS: the only home of job, per-device and match state. Construction is
+/// fail-closed (`is_open()` false, ADR-0012); at runtime a lease timeout or query
+/// error is reported to the caller and nothing is partly written.
+///
+/// Tables: `jobs`, `job_device` (PK job_id, agent_id) and `job_match` (PK job_id,
+/// agent_id, seq). A match row can be larger than a btree entry may be, so no
+/// index or key includes it; its md5 column is a prefilter, never its identity.
+///
+/// INVARIANT: no device of a terminal job is `pending` or `in_flight`, so a
+/// terminal job holds no admission capacity. Job status changes only in
+/// `advance_job` and `finish_job`.
+///
+/// `job_match` holds Forensics-tier rows and has NO reader here: a read needs its
+/// own Forensics:Read gate. Failures are logged as SQLSTATE only, because a
+/// Postgres message can quote a row.
+///
+/// Substrate contract (ADR-0008/0012): holds a `PgPool&`, runs its migration at
+/// construction on a pinned lease, schema-qualifies every runtime statement (the
+/// one other schema read is the leader epoch fence in `claim_for_dispatch`).
+/// Acquires are bounded and no method hands a lease to its caller, so none is
+/// held across a dispatch.
+
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace yuzu::server::pg {
+class PgPool;
+}
+
+namespace yuzu::server {
+
+class FileSearchJobStore {
+public:
+    /// Matches kept per device. The `job_match.seq` CHECK spells the same number.
+    static constexpr int kMaxMatchRows = 50;
+    /// `create_job` refuses an unconfirmed job with more devices than this.
+    static constexpr std::size_t kConfirmAboveDevices = 100;
+
+    struct JobRow {
+        std::string job_id;
+        std::string created_by; ///< owner-scope key; never empty
+        std::string root;
+        std::string pattern;
+        std::string kinds;
+        /// The creator's confirmation, stored as given. No later statement reads it.
+        bool confirmed{false};
+        /// canary | running | complete | failed | cancelled. At creation only
+        /// "canary" or "running" (a job with no trial) is accepted.
+        std::string status{"canary"};
+        std::string reason; ///< ignored at creation; set by `finish_job`
+        int total{0};       ///< ignored at creation; the store counts the ids
+        std::int64_t created_at_ms{0};
+        std::int64_t canary_deadline_ms{0};
+        std::int64_t deadline_at_ms{0};
+        std::int64_t completed_at_ms{0}; ///< ignored at creation; set by `finish_job`
+    };
+
+    struct DeviceRow {
+        std::string agent_id;
+        bool canary{false};
+        std::string state;  ///< pending | in_flight | done | capped | unknown | failed
+        std::string cursor; ///< the agent's sealed token, stored as given
+        int slices{0};      ///< claims made; never decremented
+        int stalls{0};
+        int restarts{0};
+        int matches{0}; ///< stored `job_match` rows
+        bool row_capped{false};
+        std::string coverage;
+        std::string reason;
+        std::string execution_id; ///< of the latest claim
+        std::int64_t dispatched_at_ms{0};
+        std::int64_t updated_at_ms{0};
+    };
+
+    /// What one slice's answer does to its device.
+    struct DeviceUpdate {
+        std::string next_state; ///< pending | done | unknown | failed
+        std::string cursor;
+        int stalls{0};
+        int restarts{0};
+        std::string coverage;
+        std::string reason;
+    };
+
+    struct RecordResult {
+        bool applied{false}; ///< false: stale or refused or store error; nothing changed
+        std::string state;   ///< the stored state (`capped` is decided here)
+        int matches{0};      ///< rows now stored for the device
+        int dropped{0};      ///< distinct new rows that did not fit
+    };
+
+    /// The leader epoch a claim is fenced on (`LeaderElector::epoch_fence_sql`).
+    /// The default fences everything out. Tick-only: do not claim on an
+    /// operator-synchronous path.
+    struct Fence {
+        std::string lock_name;
+        std::int64_t epoch{0};
+    };
+
+    enum class CreateJobResult { created, confirmation_required, error };
+
+    explicit FileSearchJobStore(pg::PgPool& pool);
+
+    FileSearchJobStore(const FileSearchJobStore&) = delete;
+    FileSearchJobStore& operator=(const FileSearchJobStore&) = delete;
+
+    [[nodiscard]] bool is_open() const noexcept { return open_; }
+
+    /// Job + one `pending` device per id, in ONE transaction. `agent_ids` are
+    /// non-empty and distinct, `canary_ids` a subset. More than
+    /// `kConfirmAboveDevices` ids without `job.confirmed` writes nothing.
+    [[nodiscard]] CreateJobResult create_job(const JobRow& job,
+                                             const std::vector<std::string>& agent_ids,
+                                             const std::vector<std::string>& canary_ids);
+
+    /// Owner-scoped: another creator's job reads as absent. `std::unexpected` is
+    /// a store failure, not a miss.
+    [[nodiscard]] std::expected<std::optional<JobRow>, std::string>
+    get_job_checked(const std::string& job_id, const std::string& created_by);
+
+    /// Every `canary` and `running` job, oldest first. Empty on a store failure too.
+    [[nodiscard]] std::vector<JobRow> list_active();
+
+    /// A job's devices in `state` (empty = every state), canary devices first,
+    /// then by agent id, at most `limit` (not clamped further). nullopt = the
+    /// store could not be read, which is NOT "no devices".
+    [[nodiscard]] std::optional<std::vector<DeviceRow>>
+    list_devices(const std::string& job_id, std::string_view state, int limit);
+
+    /// Devices in `in_flight` across all jobs; nullopt = the store could not be read.
+    [[nodiscard]] std::optional<int> count_in_flight();
+
+    /// pending -> in_flight, once: only at `expected_slices`, while the job is
+    /// active and the fence holds. Adds one to `slices` and returns the claimed
+    /// row; nullopt = not claimed, so do not dispatch.
+    [[nodiscard]] std::optional<DeviceRow>
+    claim_for_dispatch(const std::string& job_id, const std::string& agent_id, int expected_slices,
+                       const std::string& execution_id, std::int64_t now_ms, const Fence& fence);
+
+    /// in_flight -> pending for a target that was not sent. `slices` stays, so an
+    /// execution id is never reused.
+    bool revert_claim(const std::string& job_id, const std::string& agent_id,
+                      const std::string& execution_id);
+
+    /// canary -> running.
+    bool advance_job(const std::string& job_id, std::int64_t now_ms);
+
+    /// `expected_from` (canary|running) -> `to` (complete|failed|cancelled); in
+    /// the same transaction every pending or in_flight device of the job becomes
+    /// `unknown` with reason `job_<to>`.
+    bool finish_job(const std::string& job_id, const std::string& expected_from,
+                    const std::string& to, const std::string& reason, std::int64_t now_ms);
+
+    /// One slice's answer, in ONE transaction, only while the device is
+    /// `in_flight` on `expected_execution_id`. Stores, in answer order, each row
+    /// not already held (whole-text comparison) up to `kMaxMatchRows`. The device
+    /// becomes `capped` when a new row did not fit, or the store is full and
+    /// `next_state` is `pending`; otherwise `next_state`.
+    [[nodiscard]] RecordResult record_answer(const std::string& job_id, const std::string& agent_id,
+                                             const std::string& expected_execution_id,
+                                             const DeviceUpdate& update,
+                                             const std::vector<std::string>& match_rows);
+
+private:
+    pg::PgPool& pool_;
+    bool open_{false};
+};
+
+} // namespace yuzu::server
