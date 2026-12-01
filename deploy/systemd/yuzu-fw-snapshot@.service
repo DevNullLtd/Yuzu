@@ -38,7 +38,7 @@ TasksMax=16
 # another user or group changes the process to that identity. That adds no capability beyond the two
 # in the bounding set, the filters still apply to it, and the script runs only the tools named in
 # its header, with no input.
-# The agent's own unit keeps NoNewPrivileges=true and its one capability (yuzu-agent.service).
+# The agent's own unit keeps NoNewPrivileges=true and gets no CAP_NET_ADMIN (yuzu-agent.service).
 # Only the two capabilities the reads can need: CAP_NET_ADMIN to read nftables and iptables state,
 # CAP_NET_RAW for legacy iptables (a raw socket; that it needs the capability is inferred, not measured).
 CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW

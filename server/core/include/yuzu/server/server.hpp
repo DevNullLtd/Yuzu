@@ -185,8 +185,9 @@ struct Config {
     // --postgres-pool-size / YUZU_POSTGRES_POOL_SIZE.
     int postgres_pool_size{16};
 
-    // Concurrency cap on the bulk device-CI read (GET /api/v1/hardware-ci and MCP
-    // list_hardware_ci_records), shared by both: how many may hold a pooled Postgres connection at
+    // Concurrency cap on the bulk device-CI read (GET /api/v1/hardware-ci, GET
+    // /api/v1/inventory/removals and the MCP list_hardware_ci_records and list_device_removals),
+    // shared by all of them: how many may hold a pooled Postgres connection at
     // once on this replica (#7949, #7951). -1 (the default) = not given: the effective cap is
     // derived from the pool size and logged at boot. An explicit value outside 1..8, or above half
     // the effective pool, refuses boot. Wired via --hardware-ci-read-concurrency /

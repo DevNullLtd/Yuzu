@@ -108,7 +108,8 @@ struct BackgroundJobDecl {
 /// `software_catalog_rollup.refresh_component_rollup`, the SAM-33 addition of
 /// `software_catalog_rollup.refresh_fleet_snapshot`, and the collation-version recheck
 /// `pg_collation_recheck.tick`, the WP01 addition of `reregistration_audit.flush_summary`, and the
-/// #2673 addition of `execution_tracker.sweep_response_deadlines`); keep the count
+/// #2673 addition of `execution_tracker.sweep_response_deadlines`, and the device removal feed's
+/// addition of `device_inventory_store.run_retention_prune_removals`); keep the count
 /// tripwire in `test_background_jobs.cpp` in step with any add/remove here.
 inline constexpr std::array kBackgroundJobs = std::to_array<BackgroundJobDecl>({
     // ---- result_set_maint_thread_ (2s tick) ----
@@ -214,6 +215,10 @@ inline constexpr std::array kBackgroundJobs = std::to_array<BackgroundJobDecl>({
      BackgroundJobClass::ReplicaSafe,
      "clock-guarded + pg_try_advisory_xact_lock, PG now() in-SQL (SAM-14); piggybacks the "
      "preflight thread"},
+    {"device_inventory_store.run_retention_prune_removals", "preflight_runner_thread_",
+     BackgroundJobClass::ReplicaSafe,
+     "clock-guarded + pg_try_advisory_xact_lock, PG now() in-SQL (device removal feed, 90 days); "
+     "piggybacks the preflight thread"},
 
     // ---- policy_eval_thread_ (10s tick) — tick() SPLITS into two passes (PR #4134) ----
     {"policy_evaluator.collect_ready", "policy_eval_thread_", BackgroundJobClass::ReplicaSafe,

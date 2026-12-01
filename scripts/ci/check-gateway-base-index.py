@@ -58,6 +58,7 @@ import re
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -247,6 +248,22 @@ def _retry_after(headers):
     if value and len(value) <= 9 and value.isascii() and value.isdigit():
         return max(1, min(int(value), 30))
     return None
+
+
+class _DropAuthOnCrossHost(urllib.request.HTTPRedirectHandler):
+    """Follow a redirect, but send the registry bearer token only to the scheme and host it was issued for."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None:
+            a, b = urllib.parse.urlsplit(newurl), urllib.parse.urlsplit(req.full_url)
+            if (a.scheme, a.netloc) != (b.scheme, b.netloc):
+                new.remove_header("Authorization")
+                print("registry redirect to another scheme or host: bearer token not forwarded", file=sys.stderr)
+        return new
+
+
+urllib.request.install_opener(urllib.request.build_opener(_DropAuthOnCrossHost))
 
 
 def _get(url, headers, attempts=len(RETRY_DELAYS) + 1):

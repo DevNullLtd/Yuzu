@@ -11,7 +11,8 @@
 #      is touched.
 #
 #   2. Local Postgres (default): provisions the app role + database on an
-#      already-installed, running local PostgreSQL (16+ recommended) and
+#      already-installed, running local PostgreSQL (16 or newer is required: the server
+#      refuses to start against an older one) and
 #      writes the DSN env file. Idempotent — re-running never clobbers an
 #      existing role, database, or env file.
 #
@@ -103,7 +104,7 @@ if ! command -v psql >/dev/null 2>&1 \
    || ! run_as_postgres psql -At -c 'SELECT 1' >/dev/null 2>&1; then
   echo "warn: no running local PostgreSQL found — skipping provisioning (non-fatal until #1320)." >&2
   echo "      Install one first, e.g.:" >&2
-  echo "        Debian/Ubuntu:  apt-get install postgresql-18   (or distro default)" >&2
+  echo "        Debian/Ubuntu:  apt-get install postgresql-18   (16 or newer is required)" >&2
   echo "        RHEL/Fedora:    dnf install postgresql-server && postgresql-setup --initdb" >&2
   echo "        macOS:          brew install postgresql@18 && brew services start postgresql@18" >&2
   echo "      then re-run this script, or point at a managed database with:" >&2
@@ -152,9 +153,9 @@ if [[ "$role_exists" != "1" ]]; then
   # lifetime (F7/#3859). It never touches raw SQL — :'yuzu_pass' still goes
   # through psql's own SQL-literal quoting, same S2 property as above.
   # \set rather than \getenv (the container init script's twin, gov Gate 4,
-  # #3859): \getenv is psql 15+ only, and this script's target is whatever
-  # psql ships with the host's local cluster — including distro-default
-  # psql 13/14 (RHEL9, older Ubuntu). Don't "simplify" this to \getenv.
+  # #3859): \getenv is psql 15+ only, and this script runs whatever
+  # psql client the host provides, which can be older than the 16+ server it
+  # provisions. Don't "simplify" this to \getenv.
   # -X/--no-psqlrc: the postgres OS user's ~/.psqlrc is untrusted input to
   # this script — an `ECHO all` setting there would otherwise echo the raw
   # \set line (password included) to stdout (gov Gate 2, #3859).
