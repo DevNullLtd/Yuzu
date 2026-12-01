@@ -12360,8 +12360,7 @@ the switch back with a `GET` for the same `plugin`, `action` and `os` (needs `Pl
   any action that matters with `?action=`.
 - If `source` names the plugin row of your own layer where you wrote an action row (`plugin` where you wrote
   `plugin.action`, `plugin@os` where you wrote `plugin.action@os`), your action row is absent: within a layer
-  the `GET` picks an action row over the plugin row, and no request deletes a kill-switch row (at start-up the server removes only the
-  `component_inventory` `native` off switch an earlier seed wrote, never a row an operator wrote). This is
+  the `GET` picks an action row over the plugin row, and no request deletes a kill-switch row. This is
   the same state as an empty `source`: repeat the `PUT`.
 - If `source` names your row but `enabled`, `reason` or `set_by` differ, either your write did not apply
   and the row still holds an earlier value, or someone changed the switch after it; the `GET` cannot tell

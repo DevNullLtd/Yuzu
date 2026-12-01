@@ -1742,9 +1742,8 @@ across a full section: a full section deletes the device's component rows and in
 preserving upsert is not built (#9037).
 
 **All kinds are on by default.** `component_inventory.native` is no longer seeded switched off, which
-reverses the 2026-11-17 default-off. At server start-up the off switch an earlier seed wrote (the one
-row set by the system, switched off, carrying exactly that reason) is removed; a switch an operator set
-is kept, in either direction.
+reverses the 2026-11-17 default-off. No `component_inventory.native` row exists unless an operator
+sets one; a switch an operator set is kept, in either direction.
 
 **The permanent opt-out of Decision 2 is the kill switch, carried to the agents.** The plugin-wide
 switch, or the switch of the `sweep` action, stops the daily collection on every device whatever

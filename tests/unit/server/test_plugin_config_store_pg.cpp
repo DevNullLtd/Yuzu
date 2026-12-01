@@ -597,11 +597,6 @@ TEST_CASE("Wave 11: ServerImpl's boot sequence actually calls "
 
 namespace {
 
-// The reason text an earlier seed wrote for component_inventory.native.
-constexpr std::string_view kNativeSeedReason =
-    "default-off: reads every shared library under the application roots; enable per PUT "
-    "/api/v1/plugin-config/component_inventory/kill-switch with action=native";
-
 // What the two kill readers answer for the component keys, through the fold they both call.
 std::map<std::string, bool> component_killed(PluginConfigStore& store) {
     auto killed = yuzu::server::collection_settings::fold_kill_switches(
@@ -615,76 +610,6 @@ std::map<std::string, bool> component_killed(PluginConfigStore& store) {
 }
 
 } // namespace
-
-TEST_CASE("drop_seeded_action_default_off removes the row the old seed wrote and nothing else",
-          "[pg][store][plugin_config][killswitch]") {
-    YUZU_REQUIRE_PG_DB_TPL(db, plugincfg_tpl);
-    Wired w{db.dsn()};
-
-    // A row written exactly as the old seed wrote it: system, disabled, the seed reason.
-    REQUIRE(w.store.set_kill_switch("component_inventory", "native", false, kNativeSeedReason,
-                                    "system")
-                .has_value());
-    CHECK_FALSE(w.store.action_allowed("component_inventory", "native"));
-    REQUIRE(w.store.drop_seeded_action_default_off("component_inventory", "native",
-                                                   kNativeSeedReason));
-    CHECK(w.store.action_allowed("component_inventory", "native"));
-    auto entry = w.store.get_kill_switch("component_inventory", "native");
-    REQUIRE(entry.has_value());
-    CHECK(entry->enabled);
-    CHECK(entry->source.empty()); // no row left
-
-    // Succeeds when no row matches.
-    CHECK(w.store.drop_seeded_action_default_off("component_inventory", "native",
-                                                 kNativeSeedReason));
-}
-
-TEST_CASE("drop_seeded_action_default_off keeps every row that is not the old seed",
-          "[pg][store][plugin_config][killswitch]") {
-    YUZU_REQUIRE_PG_DB_TPL(db, plugincfg_tpl);
-    Wired w{db.dsn()};
-
-    // An operator's own disabled row, same reason text: kept (set_by differs).
-    REQUIRE(w.store.set_kill_switch("component_inventory", "native", false, kNativeSeedReason,
-                                    "bob")
-                .has_value());
-    REQUIRE(w.store.drop_seeded_action_default_off("component_inventory", "native",
-                                                   kNativeSeedReason));
-    CHECK_FALSE(w.store.action_allowed("component_inventory", "native"));
-
-    // An enabled row (an operator lifted the seed): kept, even when set by system with the reason.
-    REQUIRE(w.store.set_kill_switch("component_inventory", "native", true, kNativeSeedReason,
-                                    "system")
-                .has_value());
-    REQUIRE(w.store.drop_seeded_action_default_off("component_inventory", "native",
-                                                   kNativeSeedReason));
-    auto enabled_row = w.store.get_kill_switch("component_inventory", "native");
-    REQUIRE(enabled_row.has_value());
-    CHECK(enabled_row->enabled);
-    CHECK_FALSE(enabled_row->source.empty());
-
-    // A system row with a different reason: kept.
-    REQUIRE(w.store.set_kill_switch("component_inventory", "native", false, "another reason",
-                                    "system")
-                .has_value());
-    REQUIRE(w.store.drop_seeded_action_default_off("component_inventory", "native",
-                                                   kNativeSeedReason));
-    CHECK_FALSE(w.store.action_allowed("component_inventory", "native"));
-}
-
-TEST_CASE("drop_seeded_action_default_off refuses an empty action (it would address the whole plugin)",
-          "[pg][store][plugin_config][killswitch]") {
-    YUZU_REQUIRE_PG_DB_TPL(db, plugincfg_tpl);
-    Wired w{db.dsn()};
-    REQUIRE(w.store.set_kill_switch("component_inventory", "", false, kNativeSeedReason, "system")
-                .has_value());
-    CHECK_FALSE(
-        w.store.drop_seeded_action_default_off("component_inventory", "", kNativeSeedReason));
-    CHECK_FALSE(w.store.drop_seeded_action_default_off("component_inventory", "bad action",
-                                                       kNativeSeedReason));
-    // The plugin-wide row survives.
-    CHECK_FALSE(w.store.action_allowed("component_inventory", "scan"));
-}
 
 TEST_CASE("component kill switches: precedence of the plugin row and the action rows",
           "[pg][store][plugin_config][killswitch]") {
@@ -745,35 +670,15 @@ TEST_CASE("component kill switches: precedence of the plugin row and the action 
     }
 }
 
-TEST_CASE("ServerImpl's boot sequence drops the seeded component_inventory.native row inside its "
-          "own guard and no longer seeds it — source tripwire against server.cpp, since a full "
-          "ServerImpl construction is not practical at the unit level",
+TEST_CASE("ServerImpl's boot sequence seeds no component_inventory kill switch, at either level "
+          "— source tripwire against server.cpp, since a full ServerImpl construction is not "
+          "practical at the unit level",
           "[server][killswitch][source_tripwire]") {
     std::ifstream input(std::filesystem::path(YUZU_SERVER_SRC_DIR) / "server.cpp");
     REQUIRE(input.is_open());
     const std::string source{std::istreambuf_iterator<char>(input),
                              std::istreambuf_iterator<char>()};
 
-    const auto marker = source.find("drop_seeded_action_default_off(\n");
-    REQUIRE(marker != std::string::npos);
-    const auto block_end = source.find("\n        }\n", marker);
-    REQUIRE(block_end != std::string::npos);
-    const auto block = source.substr(marker, block_end - marker);
-
-    CHECK(block.find("\"component_inventory\"") != std::string::npos);
-    CHECK(block.find("\"native\"") != std::string::npos);
-    CHECK(block.find(std::string{kNativeSeedReason}.substr(0, 40)) != std::string::npos);
-
-    // Gated on the store existing and the boot not already having failed; the guard is this
-    // call's own, not an earlier statement's.
-    const auto guard_start = source.rfind("if (plugin_config_store_ && !startup_failed_)", marker);
-    REQUIRE(guard_start != std::string::npos);
-    CHECK(source.substr(guard_start, marker - guard_start).find("seed_") == std::string::npos);
-
-    CHECK(block.find("startup_failed_ = true;") != std::string::npos);
-    CHECK(block.find("Refusing to start") != std::string::npos);
-
-    // Nothing seeds component_inventory off at boot, at either level.
     CHECK(source.find(std::string{"seed_action_kill_"} + "switch_default_off") == std::string::npos);
     CHECK(source.find("seed_kill_switch_default_off(\n                    \"component_inventory\"") ==
           std::string::npos);

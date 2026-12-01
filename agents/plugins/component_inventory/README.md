@@ -43,7 +43,7 @@ A candidate is a file named `<stem>.so` or `<stem>.so.<digits and dots>` (Linux)
 
 #### Switching `native` off
 
-`native` is on by default: the server no longer seeds a kill-switch row for it. At start-up the server removes the off switch an earlier seed wrote (exactly the row set by the system, switched off, with the seed's reason); a switch an operator set is kept. To switch it off, `PUT /api/v1/plugin-config/component_inventory/kill-switch?action=native` with `enabled` false in the body: the action is refused and the daily sync stops reading native libraries, whose rows then leave each device's list at its next report. `scan` is a separate row. A restart never overwrites an operator's own row.
+`native` is on by default: the server seeds no kill-switch row for it, so no `component_inventory.native` row exists unless an operator sets one, and a switch an operator set is kept. To switch it off, `PUT /api/v1/plugin-config/component_inventory/kill-switch?action=native` with `enabled` false in the body: the action is refused and the daily sync stops reading native libraries, whose rows then leave each device's list at its next report. `scan` is a separate row. A restart never overwrites an operator's own row.
 
 ### The `python` and `node` actions
 

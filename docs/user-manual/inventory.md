@@ -623,8 +623,8 @@ no process is started.
 - **Switching it off.** `PUT /api/v1/plugin-config/component_inventory/kill-switch?action=native`
   with `enabled` false in the body refuses the action and stops native libraries in the daily
   collection: the kind is not walked and its rows leave each device's list at its next report. The
-  row is separate from `scan`, which stays on. At start-up the server removes the off switch an
-  earlier seed wrote; a switch an operator set is kept (see [Upgrading](upgrading.md)).
+  row is separate from `scan`, which stays on. No `component_inventory.native` row exists unless an
+  operator sets one, and a switch an operator set is kept (see [Upgrading](upgrading.md)).
 - **Where.** Linux: `/opt` and `/usr/local/lib`. macOS: `/Applications`, `/usr/local` and
   `/opt/homebrew`. Windows: `Program Files` and `Program Files (x86)` on fixed local drives, the same
   roots as `scan` (declared `supported` on the measured scope, one host, Windows 11 build 26200, an elevated administrator session; it answers `constrained` at the 5,000-row cap or when a directory is refused). The

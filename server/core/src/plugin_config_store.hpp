@@ -249,16 +249,6 @@ public:
                                                      std::string_view reason,
                                                      std::string_view os = "");
 
-    /// Removes the ACTION-LEVEL row an earlier seed wrote (`component_inventory.native` seeded
-    /// switched off) so the action is on by default. Deletes only a row that is still the
-    /// seed: `set_by = 'system'`, disabled, and carrying exactly `seed_reason`; an operator's own
-    /// row (any other actor, an enabled row, or another reason) is kept. `true` when the statement
-    /// succeeded, whether or not a row matched; `false` on a closed store, an invalid scope, an
-    /// empty action (it would address the whole plugin) or a failed statement.
-    [[nodiscard]] bool drop_seeded_action_default_off(std::string_view plugin,
-                                                      std::string_view action,
-                                                      std::string_view seed_reason);
-
 private:
     /// The one INSERT behind the seed (an empty `action` = the plugin level).
     [[nodiscard]] bool seed_default_off_row(std::string_view plugin, std::string_view action,

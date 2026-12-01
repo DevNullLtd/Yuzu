@@ -600,39 +600,6 @@ bool PluginConfigStore::seed_kill_switch_default_off(std::string_view plugin,
     return seed_default_off_row(plugin, "", reason, os);
 }
 
-bool PluginConfigStore::drop_seeded_action_default_off(std::string_view plugin,
-                                                        std::string_view action,
-                                                        std::string_view seed_reason) {
-    if (!open_ || action.empty())
-        return false;
-    auto scope = plugin_config::parse_kill_switch_scope(plugin, action, "");
-    if (!scope)
-        return false;
-    const std::string scope_key = plugin_config::kill_switch_scope_key(*scope);
-
-    auto lease = pool_.try_acquire_for(kWriteTimeout);
-    if (!lease) {
-        spdlog::error("PluginConfigStore: seeded kill-switch drop for {} failed: no connection "
-                      "lease ({})",
-                      scope_key, pool_.last_error());
-        return false;
-    }
-    pg::PgResult res = pg::exec_params(
-        lease.get(),
-        "DELETE FROM plugin_config_store.kill_switches "
-        "WHERE scope_key = $1 AND set_by = 'system' AND enabled = FALSE AND reason = $2",
-        std::vector<std::string>{scope_key, std::string(seed_reason)});
-    if (res.status() != PGRES_COMMAND_OK) {
-        spdlog::error("PluginConfigStore: seeded kill-switch drop for {} failed: {}", scope_key,
-                      PQresultErrorMessage(res.get()));
-        return false;
-    }
-    if (std::string_view{PQcmdTuples(res.get())} != "0") // the switch state changed: say so
-        spdlog::warn("PluginConfigStore: removed the system-seeded default-off row for {}",
-                     scope_key);
-    return true;
-}
-
 bool PluginConfigStore::seed_default_off_row(std::string_view plugin, std::string_view action,
                                              std::string_view reason, std::string_view os) {
     if (!open_)
