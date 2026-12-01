@@ -679,20 +679,23 @@ TEST_CASE("capability catalogue: process_introspect.inspect pins its exact class
     check_row(*classified);
 }
 
-/// Exact-row pin for `file_search.search`: dispatched under the existing `FileRetrieval` securable
-/// with AdminOrApproval (NOT the single-target Forensics securable, so a search stays launchable at
-/// a group or the fleet), High risk, and its stored rows in the Forensics read tier through the
-/// catalogue flag. The generic invariants accept ANY seeded securable and ANY stored-row tier, so
-/// without this pin a silent re-typing, or a dropped flag that would make the stored file names
-/// readable at Response:Read, ships green. Checked on the fragment AND as the composed registry
-/// classifies it. One row covers the action at the top tier; contents or a hash would be a new action.
-TEST_CASE("capability catalogue: file_search.search pins its exact classification",
+/// Exact-row pin for `file_search.search` and `.package_files`: dispatched under the existing
+/// `FileRetrieval` securable with AdminOrApproval (NOT the single-target Forensics securable, so a
+/// search stays launchable at a group or the fleet), High risk, and their stored rows in the Forensics
+/// read tier through the catalogue flag. The generic invariants accept ANY seeded securable and ANY
+/// stored-row tier, so without this pin a silent re-typing, or a dropped flag that would make the stored
+/// file names readable at Response:Read, ships green. The two rows differ in the continuation parameter
+/// only: `package_files` declares none, so each of its calls is approved on its own. Checked on the
+/// fragment AND as the composed registry classifies it. One row covers each action at the top tier;
+/// contents or a hash would be a new action.
+TEST_CASE("capability catalogue: file_search.search and .package_files pin their exact classification",
           "[server][dispatch][capability]") {
     const auto rows = capdecls::plugin_action_catalogue_file_search();
-    REQUIRE(rows.size() == 1);
-    const auto check_row = [](const CommandCapability& r) {
+    REQUIRE(rows.size() == 2);
+    const auto check_row = [](const CommandCapability& r, std::string_view action,
+                              std::string_view continuation) {
         CHECK(r.plugin == "file_search");
-        CHECK(r.action == "search");
+        CHECK(r.action == action);
         CHECK(r.dispatch_class == DispatchClass::ReadOnly);
         CHECK(r.mutability == Mutability::None);
         CHECK(r.securable == "FileRetrieval");
@@ -702,15 +705,21 @@ TEST_CASE("capability catalogue: file_search.search pins its exact classificatio
         CHECK(r.execute_gate == ExecuteGate::AdminOrApproval);
         CHECK(r.stored_rows == StoredRowTier::ForensicsRead);
         // The resume parameter that lets ONE approval cover every slice of a search.
-        CHECK(r.continuation_param == "cursor");
-        CHECK(approval_continuation::covered_param(r) == "cursor");
+        CHECK(r.continuation_param == continuation);
+        CHECK(approval_continuation::covered_param(r) == continuation);
         CHECK_FALSE(r.system_reserved);
     };
-    check_row(rows.front());
     auto registry = build_registry(all_labeled_sources());
-    const auto classified = registry.classify("file_search", "search");
-    REQUIRE(classified.has_value());
-    check_row(*classified);
+    const std::array<std::pair<std::string_view, std::string_view>, 2> expected{
+        {{"search", "cursor"}, {"package_files", ""}}};
+    for (std::size_t i = 0; i < expected.size(); ++i) {
+        const auto [action, continuation] = expected[i];
+        INFO("action=" << action);
+        check_row(rows[i], action, continuation);
+        const auto classified = registry.classify("file_search", action);
+        REQUIRE(classified.has_value());
+        check_row(*classified, action, continuation);
+    }
 }
 
 /// The continuation declaration is an authority: a row that declares one lets a single approval
@@ -1093,7 +1102,7 @@ TEST_CASE("capability catalogue: every Forensics-securable plugin is in the resp
             CHECK(std::ranges::binary_search(set->names(), lower));
         }
     }
-    CHECK(flagged_rows == 1);
+    CHECK(flagged_rows == 2); // file_search.search and .package_files
 }
 
 // #4990: the unresolved-provenance sentinel "~unverified" is safe as a stored plugin label only
