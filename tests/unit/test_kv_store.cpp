@@ -2104,8 +2104,7 @@ TEST_CASE("KvStore quarantine: an entry whose kind cannot be read counts in the 
         return p.filename() == "kv_store.db-wal" ? fs::file_type::none : kvq::kind_no_follow(p);
     };
     const kvq::KindOf wal_regular = [](const fs::path& p) {
-        return p.filename() == "kv_store.db-wal" ? fs::file_type::regular
-                                                 : kvq::kind_no_follow(p);
+        return p.filename() == "kv_store.db-wal" ? fs::file_type::regular : kvq::kind_no_follow(p);
     };
 
     SECTION("an entry under an aside name whose kind query fails") {
