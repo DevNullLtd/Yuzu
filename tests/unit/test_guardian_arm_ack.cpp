@@ -11,7 +11,8 @@
 
 #include <yuzu/agent/spark.hpp>
 
-#include "test_helpers.hpp" // yuzu::test::spin_until
+#include "test_bounded_return.hpp" // yuzu::test::must_return_within
+#include "test_helpers.hpp"       // yuzu::test::spin_until
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -19,6 +20,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -3041,5 +3043,351 @@ TEST_CASE("GuardianArmAckLedger::drain_locked(): a Withdrawn or a Stopped receip
         CHECK(f.ledger.failed_receipt_count_for_test() == 0);
         CHECK(f.ledger.pending_count_for_test() == 0);
         CHECK_FALSE(f.ledger.can_advance());
+    }
+}
+
+// ── #5550: a late outcome landed at an exact instant ──────────────────────────────────────
+//
+// Three deterministic landings (no thread, no race): inside begin_delta_application()'s carry,
+// inside a drain, and between two receipt reads. The third needs the runtime's one-shot
+// receipt-read test seam (GuardianSparkRuntime::set_receipt_read_hook_for_test()).
+
+namespace {
+
+/// Which late outcome a hook lands for the wedged r1 on "/a".
+enum class Landing { AdoptedSuccess, LateFailure, CompensationFinishes };
+
+/// Lands `kind` and waits (liveness bound only) until the runtime shows it. Runs inside a test
+/// hook on the case thread: no Catch2 macro, never throws. Success: nobody withdrew r1, so the
+/// late success is ADOPTED (rule_count() 1). Failure: the arm refuses and the claim is popped
+/// with nothing adopted. Compensation: the parked compensating disarm finishes and pops the
+/// claim (callers run Rig5459::start_compensation() first, on the case thread).
+bool land_late_outcome(Rig5459& f, Landing kind) {
+    const auto popped = [&] {
+        return f.rt->claim_queue_depth_for_test(Rig5459::key_of("/a")) == 0;
+    };
+    switch (kind) {
+    case Landing::AdoptedSuccess:
+        f.b->release_path("/a");
+        return yuzu::test::spin_until([&] { return f.rt->rule_count() == 1; },
+                                      std::chrono::seconds(10));
+    case Landing::LateFailure: {
+        f.b->fail_arm.store(true);
+        f.b->release_path("/a");
+        const bool ok = yuzu::test::spin_until(popped, std::chrono::seconds(10));
+        f.b->fail_arm.store(false);
+        return ok;
+    }
+    case Landing::CompensationFinishes:
+        f.b->release_disarm();
+        return yuzu::test::spin_until(popped, std::chrono::seconds(10));
+    }
+    return false;
+}
+
+const char* site_name(int site) {
+    switch (site) {
+    case static_cast<int>(RT::ReceiptReadSite::RecoveryStatus):
+        return "RecoveryStatus";
+    case static_cast<int>(RT::ReceiptReadSite::Recovered):
+        return "Recovered";
+    case static_cast<int>(RT::ReceiptReadSite::Status):
+        return "Status";
+    case static_cast<int>(RT::ReceiptReadSite::StatusWedgeAware):
+        return "StatusWedgeAware";
+    default:
+        return "none";
+    }
+}
+
+/// State a receipt-read hook writes. Declare it BEFORE the rig so it outlives every callback
+/// (the hook is stored in the runtime, which the rig owns).
+struct SeamProbe {
+    std::atomic<bool> fired{false};
+    std::atomic<bool> landed_ok{false};
+    std::atomic<int> site{-1};
+};
+
+/// Arms the one-shot receipt-read hook: on the first hooked accessor exit it records the site,
+/// lands `kind` and waits for the landing. ARM LAST (the very line before the operation): any
+/// hooked accessor the test itself calls after this consumes the hook early, and
+/// Rig5459::wedge() calls receipt_status().
+void arm_landing(Rig5459& f, SeamProbe& probe, Landing kind) {
+    f.rt->set_receipt_read_hook_for_test([&f, &probe, kind](RT::ReceiptReadSite s) {
+        // Runs on the caller's thread with registry_mu_ released. It calls only the backend and
+        // non-receipt runtime accessors: never the ledger, a receipt accessor or a Catch2 macro.
+        probe.site.store(static_cast<int>(s));
+        probe.fired.store(true);
+        probe.landed_ok.store(land_late_outcome(f, kind));
+    });
+}
+
+/// The operation under the hook must return: a hook that waits for a landing that cannot happen
+/// would otherwise hang to the meson timeout. Ends the process with a named message on expiry.
+template <typename F> void under_bound(const char* what, F&& op) {
+    yuzu::test::must_return_within(std::chrono::seconds{30} * yuzu::test::kSpinScale, what,
+                                   std::forward<F>(op));
+}
+
+} // namespace
+
+TEST_CASE("GuardianArmAckLedger::begin_delta_application(): a late outcome landing INSIDE the "
+          "carry is read live from the carried handle, never baked into a verdict (#5550)",
+          "[spark][ack][5459][5550][5550carry]") {
+    // The carry copies the retained receipt (a handle) and makes no runtime call, so an outcome
+    // landing inside it must be seen by the next live read, not lost or pre-judged. Deadlock
+    // argument: the hook runs on the case thread inside a ledger call that holds no lock
+    // (guardian_arm_ack.cpp's MidCarry site is outside every runtime accessor), the completion
+    // needs only registry_mu_, and there is no engine (so no mtx_).
+    std::atomic<bool> fired{false};
+    std::atomic<bool> landed_ok{false};
+    Rig5459 f;
+    auto w = f.wedge("r1", "/a");
+    f.open_app();
+    f.ledger.add_pending("r1", w);
+    REQUIRE(f.ledger.drain_locked(*f.rt, 10) == 1);
+    REQUIRE(f.ledger.obligation_for_test("r1") == OB::FailedReceipt);
+
+    const auto run_carry = [&](Landing kind) {
+        f.ledger.set_begin_fault_hook_for_test([&](BFS site) {
+            if (site != BFS::MidCarry || fired.exchange(true))
+                return;
+            landed_ok.store(land_late_outcome(f, kind));
+        });
+        f.open_delta({"r2"}); // names only r2: r1 is omitted, so its obligation is carried
+        f.ledger.set_begin_fault_hook_for_test({});
+        REQUIRE(fired.load());
+        REQUIRE(landed_ok.load());
+        // Carried as the handle (a FailedReceipt), not as a verdict.
+        CHECK(f.ledger.obligation_for_test("r1") == OB::FailedReceipt);
+        CHECK(f.ledger.failed_receipt_count_for_test() == 1);
+        CHECK(f.ledger.failed_id_count_for_test() == 0);
+        CHECK(f.counts_consistent());
+    };
+
+    SECTION("adopted success") {
+        run_carry(Landing::AdoptedSuccess);
+        CHECK(f.retry() == RD::Suppress); // read live BEFORE any drain: Recovered
+        CHECK(f.ledger.drain_locked(*f.rt, 10) == 0);
+        CHECK(f.ledger.failed_receipt_count_for_test() == 0);
+        CHECK(f.ledger.failed_id_count_for_test() == 0);
+        CHECK(f.counts_consistent());
+        CHECK(f.ledger.can_advance());
+        CHECK(f.rt->rule_count() == 1);
+    }
+    SECTION("late failure") {
+        run_carry(Landing::LateFailure);
+        CHECK(f.retry() == RD::Reapply); // read live BEFORE any drain: Blocking (kills M4)
+        CHECK(f.ledger.drain_locked(*f.rt, 10) == 0);
+        CHECK(f.ledger.failed_receipt_count_for_test() == 0);
+        CHECK(f.ledger.failed_id_count_for_test() == 1);
+        CHECK(f.counts_consistent());
+        CHECK_FALSE(f.ledger.can_advance());
+        CHECK(f.retry() == RD::Reapply);
+        CHECK(f.rt->rule_count() == 0);
+    }
+    SECTION("compensation finishes") {
+        f.start_compensation("/a"); // on the case thread, before the hook is set
+        REQUIRE(f.retry() == RD::Suppress);
+        run_carry(Landing::CompensationFinishes);
+        CHECK(f.retry() == RD::Reapply); // read live BEFORE any drain: Blocking
+        CHECK(f.ledger.drain_locked(*f.rt, 10) == 0);
+        CHECK(f.ledger.failed_receipt_count_for_test() == 0);
+        CHECK(f.ledger.failed_id_count_for_test() == 1);
+        CHECK(f.counts_consistent());
+        CHECK_FALSE(f.ledger.can_advance());
+        CHECK(f.retry() == RD::Reapply);
+        CHECK(f.rt->rule_count() == 0);
+    }
+}
+
+TEST_CASE("GuardianArmAckLedger::drain_locked(): a retained wedge's late success landing "
+          "INSIDE a drain (at a sibling's AfterAccounting) is recovered by the NEXT drain "
+          "and the generation stays held until then (#5550)",
+          "[spark][ack][5459][5550][5550middrain]") {
+    // The sibling must be a SECOND wedge: an ordinary failure goes to failed_ids and
+    // decide_retry() answers Reapply before it reads anything live. Naming only r2 in the
+    // second delta carries r1 (a named rule is excluded from the carry).
+    std::atomic<bool> fired{false};
+    std::atomic<bool> landed_ok{false};
+    Rig5459 f;
+    auto w1 = f.wedge("r1", "/a");
+    f.open_app();
+    f.ledger.add_pending("r1", w1);
+    REQUIRE(f.ledger.drain_locked(*f.rt, 10) == 1);
+    auto w2 = f.wedge("r2", "/b"); // age_out() touches only the Pending r2 claim
+    f.open_delta({"r2"});
+    f.ledger.add_pending("r2", w2);
+    REQUIRE(f.ledger.obligation_for_test("r1") == OB::FailedReceipt);
+    REQUIRE(f.ledger.obligation_for_test("r2") == OB::Pending);
+    REQUIRE(f.ledger.failed_id_count_for_test() == 0);
+
+    f.ledger.set_drain_fault_hook_for_test([&](DFS site, std::string_view id) {
+        if (site != DFS::AfterAccounting || id != "r2" || fired.exchange(true))
+            return;
+        landed_ok.store(land_late_outcome(f, Landing::AdoptedSuccess)); // r1's "/a" success
+    });
+    // The scan passes r1 while it is still hung (WedgeEligible), the pending loop retains r2
+    // and fires the hook, r1 is then adopted: both entries are retained, one of them stale.
+    CHECK(f.ledger.drain_locked(*f.rt, 10) == 1);
+    f.ledger.set_drain_fault_hook_for_test({});
+    REQUIRE(fired.load());
+    REQUIRE(landed_ok.load());
+    CHECK(f.ledger.failed_receipt_count_for_test() == 2); // stale by design
+    CHECK(f.ledger.failed_id_count_for_test() == 0);
+    CHECK(f.ledger.pending_count_for_test() == 0);
+    CHECK(f.counts_consistent());
+    CHECK_FALSE(f.ledger.can_advance());
+    CHECK(f.retry() == RD::Suppress); // r1 reads Recovered live, r2 still WedgeEligible
+    CHECK(f.rt->rule_count() == 1);
+
+    CHECK(f.ledger.drain_locked(*f.rt, 10) == 0); // the scan records r1's recovery
+    CHECK(f.ledger.failed_receipt_count_for_test() == 1);
+    CHECK(f.ledger.failed_id_count_for_test() == 0);
+    CHECK(f.counts_consistent());
+    CHECK_FALSE(f.ledger.can_advance()); // r2 still holds the generation
+    CHECK(f.retry() == RD::Suppress);
+}
+
+TEST_CASE("GuardianArmAckLedger: a late outcome landing BETWEEN two receipt reads is read once "
+          "and never split (#5550 receipt-read seam)",
+          "[spark][ack][5459][5550][5550seam]") {
+    // The runtime's receipt-read hook fires after the FIRST hooked accessor's read and before
+    // whatever the ledger does next. Each section lands the outcome at exactly that instant, so
+    // a ledger that splits a classification into two reads sees a state that never existed.
+    // The hook runs on the case thread, outside registry_mu_ and outside every ledger lock (the
+    // rig has no engine): the landing needs only registry_mu_ and the backend gate the hook
+    // itself releases, so it cannot deadlock. T1h proves tolerance of this instant, not how
+    // often production lands there.
+    SeamProbe probe;
+    Rig5459 f;
+    RT* const rt = f.rt.get();
+    // Declared after the rig, so it runs first on every exit path: an unfired hook must never
+    // run against dead locals (and never call anything that can throw).
+    const yuzu::test::ScopeExit clear_hook{[rt] { rt->set_receipt_read_hook_for_test({}); }};
+
+    const auto report = [&](const char* section) {
+        std::fprintf(stderr, "[5550seam] %s fired=%d landed_ok=%d site=%s\n", section,
+                     probe.fired.load() ? 1 : 0, probe.landed_ok.load() ? 1 : 0,
+                     site_name(probe.site.load()));
+    };
+    // S1..S4 prefix: r1 wedged and retained by a first drain (still hung), hook NOT yet armed.
+    const auto retain_wedge = [&](bool compensating) {
+        auto w = f.wedge("r1", "/a");
+        f.open_app();
+        f.ledger.add_pending("r1", w);
+        REQUIRE(f.ledger.drain_locked(*f.rt, 10) == 1);
+        REQUIRE(f.ledger.failed_receipt_count_for_test() == 1);
+        REQUIRE(f.ledger.failed_id_count_for_test() == 0);
+        REQUIRE(f.ledger.obligation_for_test("r1") == OB::FailedReceipt);
+        REQUIRE_FALSE(f.ledger.can_advance());
+        if (compensating)
+            f.start_compensation("/a");
+    };
+
+    SECTION("S1 recovery scan, adopted success") {
+        retain_wedge(false);
+        std::size_t drained = 99;
+        arm_landing(f, probe, Landing::AdoptedSuccess); // ARM LAST
+        under_bound("T1h S1 drain_locked", [&] { drained = f.ledger.drain_locked(*f.rt, 10); });
+        report("S1");
+        REQUIRE(probe.fired.load());
+        REQUIRE(probe.landed_ok.load());
+        CHECK(drained == 0);
+        // The scan read the PRE-landing state (WedgeEligible): retained, stale by design.
+        CHECK(f.ledger.failed_id_count_for_test() == 0);
+        CHECK(f.ledger.failed_receipt_count_for_test() == 1);
+        CHECK_FALSE(f.ledger.can_advance());
+        CHECK(f.rt->rule_count() == 1);
+        CHECK(f.counts_consistent());
+        CHECK(f.retry() == RD::Suppress); // read live: Recovered
+        CHECK(f.ledger.drain_locked(*f.rt, 10) == 0);
+        CHECK(f.ledger.failed_receipt_count_for_test() == 0);
+        CHECK(f.ledger.failed_id_count_for_test() == 0);
+        CHECK(f.ledger.can_advance());
+    }
+    SECTION("S2 decide_retry, adopted success") {
+        retain_wedge(false);
+        RD decision = RD::Reapply;
+        arm_landing(f, probe, Landing::AdoptedSuccess); // ARM LAST
+        under_bound("T1h S2 decide_retry", [&] { decision = f.retry(); });
+        report("S2");
+        REQUIRE(probe.fired.load());
+        REQUIRE(probe.landed_ok.load());
+        // Suppress holds whichever side of the landing the read is on, so this section does not
+        // pin read ORDER (H3 is silent here); it pins that one read is one decision.
+        CHECK(decision == RD::Suppress);
+        CHECK(f.ledger.wedge_suppress_count_for_test() == 1);
+        CHECK(f.ledger.drain_locked(*f.rt, 10) == 0);
+        CHECK(f.ledger.failed_receipt_count_for_test() == 0);
+        CHECK(f.ledger.failed_id_count_for_test() == 0);
+        CHECK(f.ledger.can_advance());
+    }
+    SECTION("S3 recovery scan, late failure") {
+        retain_wedge(false);
+        arm_landing(f, probe, Landing::LateFailure); // ARM LAST
+        under_bound("T1h S3 drain_locked", [&] { (void)f.ledger.drain_locked(*f.rt, 10); });
+        report("S3");
+        REQUIRE(probe.fired.load());
+        REQUIRE(probe.landed_ok.load());
+        // Timing-agnostic first drain: the stale read retains the entry (1, 0), a read that
+        // already saw the pop has moved it (0, 1); either way exactly one obligation is held.
+        CHECK_FALSE(f.ledger.can_advance());
+        CHECK(f.ledger.failed_receipt_count_for_test() + f.ledger.failed_id_count_for_test() == 1);
+        CHECK(f.counts_consistent());
+        CHECK(f.ledger.drain_locked(*f.rt, 10) == 0);
+        CHECK(f.ledger.failed_id_count_for_test() == 1);
+        CHECK(f.ledger.failed_receipt_count_for_test() == 0);
+        CHECK_FALSE(f.ledger.can_advance());
+        CHECK(f.retry() == RD::Reapply);
+        CHECK(f.rt->rule_count() == 0);
+    }
+    SECTION("S4 recovery scan, compensation finishes") {
+        retain_wedge(true);
+        arm_landing(f, probe, Landing::CompensationFinishes); // ARM LAST
+        under_bound("T1h S4 drain_locked", [&] { (void)f.ledger.drain_locked(*f.rt, 10); });
+        report("S4");
+        REQUIRE(probe.fired.load());
+        REQUIRE(probe.landed_ok.load());
+        CHECK_FALSE(f.ledger.can_advance());
+        CHECK(f.ledger.failed_receipt_count_for_test() + f.ledger.failed_id_count_for_test() == 1);
+        CHECK(f.counts_consistent());
+        CHECK(f.ledger.drain_locked(*f.rt, 10) == 0);
+        CHECK(f.ledger.failed_id_count_for_test() == 1);
+        CHECK(f.ledger.failed_receipt_count_for_test() == 0);
+        CHECK_FALSE(f.ledger.can_advance());
+        CHECK(f.retry() == RD::Reapply);
+        CHECK(f.rt->rule_count() == 0);
+    }
+    SECTION("S5 pending loop, adopted success") {
+        // No earlier drain: the wedge is still in `pending`, so the first hooked accessor exit
+        // of the drain is the pending loop's own read (the recovery scan's set is empty).
+        auto w = f.wedge("r1", "/a");
+        f.open_app();
+        f.ledger.add_pending("r1", w);
+        REQUIRE(f.ledger.pending_count_for_test() == 1);
+        REQUIRE(f.ledger.failed_receipt_count_for_test() == 0);
+        REQUIRE(f.ledger.failed_id_count_for_test() == 0);
+        std::size_t drained = 99;
+        arm_landing(f, probe, Landing::AdoptedSuccess); // ARM LAST
+        under_bound("T1h S5 drain_locked", [&] { drained = f.ledger.drain_locked(*f.rt, 10); });
+        report("S5");
+        REQUIRE(probe.fired.load());
+        REQUIRE(probe.landed_ok.load());
+        CHECK(drained == 1);
+        // The loop read the PRE-landing state (Wedged and eligible, both flags from one read):
+        // retained, never a failed id. A split that took the flags from a later read would
+        // record an ordinary failure here and force a Reapply.
+        CHECK(f.ledger.failed_id_count_for_test() == 0);
+        CHECK(f.ledger.failed_receipt_count_for_test() == 1);
+        CHECK(f.ledger.pending_count_for_test() == 0);
+        CHECK_FALSE(f.ledger.can_advance());
+        CHECK(f.rt->rule_count() == 1);
+        CHECK(f.counts_consistent());
+        CHECK(f.retry() == RD::Suppress);
+        CHECK(f.ledger.drain_locked(*f.rt, 10) == 0); // the scan reads Recovered
+        CHECK(f.ledger.failed_receipt_count_for_test() == 0);
+        CHECK(f.ledger.failed_id_count_for_test() == 0);
+        CHECK(f.ledger.can_advance());
     }
 }
