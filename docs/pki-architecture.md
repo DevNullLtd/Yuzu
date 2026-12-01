@@ -316,8 +316,8 @@ strictly increasing crlNumbers with no duplicates or gaps, and each CRL includes
 every revocation the previous one did. The lock does not block `GET /api/v1/ca/crl`.
 
 - **Failure.** A publish that waits more than 5 s for the lock (a transaction-scoped
-  `lock_timeout`, so it holds even when the DSN's `options=` suppresses the pool's
-  own) fails and consumes no number. A publisher frozen mid-transaction loses its
+  `lock_timeout`, so it holds even when the DSN's `options=` names its own
+  `lock_timeout`) fails and consumes no number. A publisher frozen mid-transaction loses its
   session after 30 s idle (`idle_in_transaction_session_timeout`), releasing the
   lock for everyone else. Within one server process, concurrent publishes take a
   local lock first, so at most one pool connection waits on the table lock; any

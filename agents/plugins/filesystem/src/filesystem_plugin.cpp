@@ -199,6 +199,20 @@ long own_pid() {
 #endif
 }
 
+// The caller's own spelling of a path, judged before any resolution: a kernel link under /proc
+// (exe, cwd, root, fd/<n>) answers as its target once resolved, and a test of the resolved path
+// cannot see it. Pure but for the working directory, which a relative spelling is read against.
+bool raw_spells_proc_secret(std::string_view raw) {
+#ifdef _WIN32
+    (void)raw;
+    return false;
+#else
+    std::error_code ec;
+    const std::string cwd = raw.starts_with('/') ? std::string{} : path_bytes(fs::current_path(ec));
+    return yuzu::filesystem::reserved::is_proc_secret_spelling(raw, cwd, own_pid());
+#endif
+}
+
 // "No such file" is the only stat outcome that proves a name is a DIFFERENT object. Everything else
 // (EACCES, ELOOP, EIO, ...) is undecidable and the callers REFUSE.
 bool absent_error(const std::error_code& e) {
@@ -253,6 +267,8 @@ bool path_is_reserved_unguarded(const fs::path& p) {
     if (yuzu::filesystem::reserved::is_windows_alias_spelling(path_bytes(p)))
         return true;
 #endif
+    if (raw_spells_proc_secret(path_bytes(p)))
+        return true;
     std::error_code ec;
     const fs::path canon = fs::weakly_canonical(p, ec);
     if (ec)
@@ -480,6 +496,9 @@ void add_reserved(yuzu::filesystem::reserved::Set& set, std::string_view raw, bo
 std::string validate_path_impl(std::string_view raw_path, std::string_view base_dir) {
     if (raw_path.empty())
         return {};
+    // The caller's spelling first: resolution turns a /proc link into its target.
+    if (raw_spells_proc_secret(raw_path))
+        return {};
     if (path_refused_as_network(raw_path))
         return {};
 
@@ -488,6 +507,10 @@ std::string validate_path_impl(std::string_view raw_path, std::string_view base_
 
     // First check the path exists (canonical requires it to exist)
     if (!fs::exists(path_str, ec))
+        return {};
+    // A route that spells no /proc name (a symlink elsewhere to /proc/<pid>/fd/<n>) still crosses the
+    // link: refuse it. Linux 5.6 and later; elsewhere the spelling test above is the only guard.
+    if (yuzu::shared::local_path::crosses_procfs_magic_link(path_str))
         return {};
 
     // Resolve all symlinks and normalize the path
@@ -541,6 +564,8 @@ std::string validate_path(std::string_view raw_path, std::string_view base_dir) 
 std::string validate_path_or_parent_impl(std::string_view raw_path, std::string_view base_dir) {
     if (raw_path.empty())
         return {};
+    if (raw_spells_proc_secret(raw_path))
+        return {};
     if (path_refused_as_network(raw_path))
         return {};
 
@@ -578,6 +603,8 @@ std::string validate_path_or_parent_impl(std::string_view raw_path, std::string_
     // For non-existent paths, validate the parent directory
     auto parent = fs::path(path_str).parent_path();
     if (parent.empty() || !fs::exists(parent, ec))
+        return {};
+    if (yuzu::shared::local_path::crosses_procfs_magic_link(path_bytes(parent)))
         return {};
 
     auto canonical_parent = fs::canonical(parent, ec);

@@ -679,7 +679,7 @@ public:
 
     /// Upper bound on waiting for the CRL table lock, applied per transaction with
     /// `set_config('lock_timeout', …, true)` so it holds even when the DSN's `options=` /
-    /// PGOPTIONS stops the pool from setting its own. `statement_timeout` is set the same way.
+    /// PGOPTIONS names its own timeouts, which replace the pool's. `statement_timeout` is set the same way.
     static constexpr std::chrono::milliseconds kCrlLockTimeout{5000};
     static constexpr std::chrono::milliseconds kCrlLeaseTimeout{2500}; // == the store's write-lease bound
     static constexpr std::chrono::milliseconds kCrlStatementTimeout{30000};

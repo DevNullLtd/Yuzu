@@ -83,10 +83,11 @@ inline constexpr std::uint64_t kPkgDbMaxItemBytes = 256ull * 1024 * 1024;
 
 using PkgDbVoid = std::expected<void, PkgDbCause>;
 
-/// Rows, bytes read, bytes kept and time one read may spend. Plain arithmetic, never sticky: an
-/// exact fill is admitted, the next charge is refused. `expired` may be empty
+/// Rows, bytes read, bytes kept and time one read may spend. The charges are plain arithmetic, never
+/// sticky: an exact fill is admitted, the next charge is refused. `expired` may be empty
 /// (no deadline); it is called from check_time() only, so a reader decides how
-/// often a clock read is worth paying for.
+/// often a clock read is worth paying for. An `expired` that throws never escapes: check_time() is
+/// also called from a C callback, so it answers `unreadable`, and keeps answering it.
 struct PkgDbBudget {
     std::size_t rows_left = static_cast<std::size_t>(-1);
     std::uint64_t bytes_left = static_cast<std::uint64_t>(-1); ///< bytes READ (a header blob, a status file)
@@ -117,11 +118,20 @@ struct PkgDbBudget {
         return {};
     }
 
-    [[nodiscard]] PkgDbVoid check_time() const {
-        if (expired && expired())
-            return std::unexpected(PkgDbCause::timeout);
+    [[nodiscard]] PkgDbVoid check_time() const noexcept {
+        if (expired_threw)
+            return std::unexpected(PkgDbCause::unreadable);
+        try {
+            if (expired && expired())
+                return std::unexpected(PkgDbCause::timeout);
+        } catch (...) {
+            expired_threw = true;
+            return std::unexpected(PkgDbCause::unreadable);
+        }
         return {};
     }
+
+    mutable bool expired_threw = false; ///< set once by check_time(); never cleared
 };
 
 } // namespace yuzu::shared

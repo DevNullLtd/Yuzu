@@ -1,8 +1,9 @@
 // Registry-resident hardware CI tools (see mcp_tool_registry.hpp): the MCP twins of
 // GET /api/v1/hardware (list_hardware_ci), GET /api/v1/hardware/{id} (get_hardware_ci) and
-// GET /api/v1/hardware-ci (list_hardware_ci_records, the bulk keyset page of stored CI rows).
+// GET /api/v1/hardware-ci (list_hardware_ci_records, the bulk keyset page of stored CI rows), plus
+// list_device_removals, the twin of GET /api/v1/inventory/removals (the device removals feed).
 //
-// All three are CONFINED READS gated by fleet_read_fn alone (ADR-0017 admit-then-filter,
+// The first three are CONFINED READS gated by fleet_read_fn alone (ADR-0017 admit-then-filter,
 // Inventory:Read): the gate already covers the MCP tier ladder and RBAC, so neither
 // handler calls tier_allows or ctx.perm_fn (stacking either is the BLOCKING defect
 // authz_gates.hpp documents). They reach the data only through ToolDeps, the SAME
@@ -29,6 +30,7 @@
 #include "mcp_tool_registry.hpp"
 
 #include "authz_model.hpp"         // authz::in_scope
+#include "device_removals_page_model.hpp" // the removals feed page (params, cursor, JSON)
 #include "hardware_ci_page_model.hpp" // the bulk CI page (params, cursor, scope walk, JSON)
 #include "hardware_list_model.hpp" // the shared list / record core and JSON builders
 #include "mcp_jsonrpc.hpp"         // kInternalError, kInvalidParams, success_response
@@ -64,6 +66,9 @@ constexpr const char* kGetOutputSchema =
 
 constexpr const char* kRecordsOutputSchema =
     R"j({"type":"object","properties":{"devices":{"type":"array","items":{"type":"object","properties":{"agent_id":{"type":"string"},"hostname":{"type":["string","null"],"description":"The hostname in the stored CI record (the last daily sync); null when empty or the literal unknown."},"ci":{"type":"object","properties":{"manufacturer":{"type":["string","null"]},"model":{"type":["string","null"]},"serial":{"type":["string","null"]},"system_uuid":{"type":["string","null"]},"domain":{"type":["string","null"]},"ou":{"type":["string","null"]},"bios_vendor":{"type":["string","null"]},"bios_version":{"type":["string","null"]},"bios_date":{"type":["string","null"]},"cpu_model":{"type":["string","null"]},"cpu_cores":{"type":["integer","null"]},"cpu_threads":{"type":["integer","null"]},"ram_bytes":{"type":["integer","null"]},"disks_summary":{"type":["string","null"]},"primary_mac":{"type":["string","null"]},"macs_summary":{"type":["string","null"]},"nic_count":{"type":["integer","null"]},"os_name":{"type":["string","null"]},"os_version":{"type":["string","null"]},"os_build":{"type":["string","null"]},"arch":{"type":["string","null"]},"first_seen":{"type":"integer"},"last_seen":{"type":"integer"},"chassis_type":{"type":["string","null"]},"chassis_serial":{"type":["string","null"]},"chassis_asset_tag":{"type":["string","null"]},"chassis_source":{"type":["string","null"]},"board_vendor":{"type":["string","null"]},"board_product":{"type":["string","null"]},"board_serial":{"type":["string","null"]},"board_source":{"type":["string","null"]},"machine_id_hash":{"type":["string","null"]},"machine_id_algorithm":{"type":["string","null"]},"machine_id_source":{"type":["string","null"]}},"required":["manufacturer","model","serial","system_uuid","domain","ou","bios_vendor","bios_version","bios_date","cpu_model","cpu_cores","cpu_threads","ram_bytes","disks_summary","primary_mac","macs_summary","nic_count","os_name","os_version","os_build","arch","first_seen","last_seen","chassis_type","chassis_serial","chassis_asset_tag","chassis_source","board_vendor","board_product","board_serial","board_source","machine_id_hash","machine_id_algorithm","machine_id_source"]},"content_hash":{"type":["string","null"],"description":"The stored hash of the device's CI record. Equal to your copy means the stored record is unchanged apart from first_seen and last_seen, which can move without a hash change (always take last_seen from the row); unequal means re-read it (it also covers section rows this tool does not return)."},"blob_version":{"type":"integer","description":"1 = the older 22-field record (chassis, board and machine-id values are null), 2 = the versioned record."},"changed_at":{"type":"integer","description":"When the stored record last changed content, in epoch seconds (database clock). It moves only when content_hash changes, so it, not last_seen, is the change signal; changed_since filters on it."}},"required":["agent_id","hostname","ci","content_hash","blob_version","changed_at"]}},"next_cursor":{"type":"string","description":"Pass it back as cursor for the next page. Empty means there is nothing further to read; non-empty means more remain, even when the page is shorter than limit."},"page_bytes_capped":{"type":"boolean","enum":[true],"description":"Present (true) only when the page ended early at the response byte budget (1 MiB of device rows on MCP) rather than at limit: the page is shorter than limit and next_cursor is non-empty. Keep following next_cursor. A page always holds at least one device."},"scope_basis":{"type":"string","enum":["authority_scoped"],"description":"Present when the caller's read is confined to a scope: the pages describe only devices within that scope. A status, set whether or not any device was hidden."},"next_changed_since":{"type":"integer","description":"The value to pass as changed_since on your NEXT delta pull: the database clock minus 300 seconds, in epoch seconds. Present on the FIRST response of a walk only (no cursor, no agent_id); the key is ABSENT on cursor pages and on agent_id reads. Keep ONLY that value, never derive it from max(changed_at), a later page or your own clock, replace your kept value only after the walk reached an empty next_cursor, and reuse the old value after a failed or partial walk. A first page without it means the filter was not applied: do not advance your kept value."}},"required":["devices","next_cursor"]})j";
+
+constexpr const char* kRemovalsOutputSchema =
+    R"j({"type":"object","properties":{"removals":{"type":"array","items":{"type":"object","properties":{"agent_id":{"type":"string","description":"The decommissioned device. Erase the hardware CI and the installed software you hold for it, unless it registered again at or after removed_at (>=; a gap under 300 seconds: keep it and verify on the next full walk)."},"removed_at":{"type":"integer","description":"When the decommission was recorded, in epoch seconds (database clock)."}},"required":["agent_id","removed_at"]}},"next_cursor":{"type":["string","null"],"description":"Pass it back as cursor for the next page. null means there is nothing further to read; a string means more remain, even when the page is shorter than limit."},"complete_since":{"type":"integer","description":"The stored epoch second from which this feed is complete: older tombstones are pruned (they are kept 90 days) and a retention pass raises this value, a repair of a missing or damaged value sets it to the database clock (and so does the operator repair after a clock anomaly), and no retention pass or automatic repair lowers it. A removed_since below it is refused."},"epoch":{"type":"string","pattern":"^e1:[0-9a-f]{16}$","description":"The database epoch this page was read under. Store it together with next_removed_since and send it back as epoch on every pull: a restore or failover changes it and the pull is then refused (terminal -32602) so you re-baseline instead of reading a feed that no longer matches your position."},"next_removed_since":{"type":"integer","description":"The value to pass as removed_since on your NEXT pull: the database clock minus 300 seconds, in epoch seconds (a first page whose watermark would be below complete_since is a retryable error instead). Present on the FIRST response of a walk only (no cursor); the key is ABSENT on cursor pages. Keep ONLY that value, never derive it from max(removed_at), a later page or your own clock, and replace your kept value only after the walk reached a null next_cursor."},"page_bytes_capped":{"type":"boolean","enum":[true],"description":"Present (true) only when the page ended early at the response byte budget (1 MiB of rows on MCP) rather than at limit: keep following next_cursor. A page always holds at least one tombstone."}},"required":["removals","next_cursor","complete_since","epoch"]})j";
 
 // ── shared answers ─────────────────────────────────────────────────────────
 
@@ -102,7 +107,8 @@ void answer_roster_unreadable(const ToolCallContext& ctx, const char* verb, cons
 // audit table could park on a pooled connection (#7951). `yuzu_hardware_ci_read_busy_total` is the
 // record of a refusal. The envelope omits audit_persisted (nothing was meant to persist), like
 // answer_audit_withheld. The error is retryable with the failure table's hint.
-void answer_read_busy(const ToolCallContext& ctx, const hardware_ci_page::ReadFailure& f) {
+template <class Failure> // hardware_ci_page::ReadFailure or device_removals_page::ReadFailure
+void answer_read_busy(const ToolCallContext& ctx, const Failure& f) {
     answer(ctx, ctx.a4_error(kInternalError, std::string(f.message), std::string(f.remediation),
                              f.retry_after_ms, {}, /*audit_ok=*/true));
 }
@@ -305,6 +311,124 @@ void handle_list_hardware_ci_records(const ToolCallContext& ctx) {
     answer(ctx, success_response(ctx.id, ctx.tool_result(dump_replace(body), kRecordsOutputSchema)));
 }
 
+// ── list_device_removals ───────────────────────────────────────────────────
+
+void handle_list_device_removals(const ToolCallContext& ctx) {
+    namespace drp = device_removals_page;
+    const ToolDeps* deps = ctx.deps;
+    if (deps == nullptr || !deps->fleet_read_fn || !deps->removals_reader || !deps->audit_fn) {
+        answer_unwired(ctx, "device removals unavailable", "device removals provider unwired",
+                       {"inventory.devices.removals", "Inventory", "fleet"});
+        return;
+    }
+    // The SOLE gate (ADR-0017). A refusal has already written its own A4 body and status; the
+    // handler writes nothing and audits nothing more. Global read only: a confined caller is
+    // refused below by read_page, before any store read.
+    const auto gate = deps->fleet_read_fn(ctx.req, ctx.res, "Inventory", "Read");
+    if (!gate.admitted)
+        return;
+
+    // Input is judged before the store is read. A request refused on its own arguments writes NO
+    // audit row, exactly as the REST twin (parse_params, 400): a caller looping on a bad argument
+    // cannot grow the audit log. A cursor that does not decode or was issued for another
+    // removed_since is refused the same way, by read_page before the slot and any store read. A
+    // refusal decided against the caller's authority or stored state (confined caller,
+    // complete_since, epoch mismatch, store failure) keeps its row. The sibling
+    // list_hardware_ci_records still audits its argument refusals.
+    const auto rq = drp::request_from_args(ctx.args);
+    if (!rq) {
+        const bool cursor_refused = rq.error().fault == drp::ArgFault::kCursorRefused;
+        // retry-hint-exempt: caller-input rejection
+        answer(ctx, ctx.a4_error(kInvalidParams, rq.error().message,
+                                 cursor_refused ? std::string(hardware_ci_page::kCursorRefusedRemediation)
+                                                : std::string("fix the argument and re-call"),
+                                 -1, {}, /*audit_ok=*/true));
+        return;
+    }
+    // deps->ci_read_slots: the bulk-read concurrency cap shared with list_hardware_ci_records and
+    // REST, held across the store reads and this page's two audit rows (Page::hold). Null means no
+    // cap (tests only). No collation gate: this read never orders by agent_id (see the model header).
+    // read_page reads the database epoch first and refuses a request or cursor issued under another one
+    // (before any row is read), then the rows, then (a FIRST page only, no cursor) the watermark that becomes
+    // next_removed_since, then complete_since LAST while the slot is still held: a request the prune
+    // has overtaken is refused with its rows discarded. An unwired or failed provider is the
+    // kDegraded answer below, never a first page without the field.
+    auto read = drp::read_page(deps->removals_reader, deps->removals_complete_since_fn,
+                               deps->removals_watermark_fn, deps->removals_epoch_fn, *rq, gate.scope,
+                               deps->ci_read_slots, drp::kMcpRowBudgetBytes);
+    if (!read) {
+        // ONE answer per failure, shared with REST (drp::describe_read_error).
+        const auto f = drp::describe_read_error(read.error(), drp::Surface::kMcp);
+        if (read.error().kind == drp::ReadError::kBusy) {
+            // Busy: nothing was read or served, so no audit row at all (see answer_read_busy).
+            if (deps->ci_read_busy_fn)
+                deps->ci_read_busy_fn(drp::Surface::kMcp);
+            answer_read_busy(ctx, f);
+            return;
+        }
+        if (read.error().kind == drp::ReadError::kClaimWarming) {
+            // The completeness record was repaired within the last 300 s: nothing is wrong with the
+            // store and nothing was served. A retryable error with the hint, NOT the busy counter (the
+            // cap was not hit). Every MCP call is logged, so it writes the generic call row (the page
+            // rows were read before the refusal; the slot is already released); no domain row, and
+            // REST writes none.
+            const bool generic_ok = ctx.audit(std::string(f.audit_outcome), f.audit_detail);
+            answer(ctx, ctx.a4_error(kInternalError, std::string(f.message), std::string(f.remediation),
+                                     f.retry_after_ms, {}, generic_ok));
+            return;
+        }
+        if (read.error().kind == drp::ReadError::kCursorMalformed ||
+            read.error().kind == drp::ReadError::kCursorFilterMismatch) {
+            // An argument refusal decided before the slot and before any store read (read_page
+            // decodes the cursor first): NO audit row, exactly as the REST twin and as the
+            // argument refusals above.
+            // retry-hint-exempt: caller-input rejection
+            answer(ctx, ctx.a4_error(kInvalidParams, std::string(f.message),
+                                     std::string(f.remediation), -1, {}, /*audit_ok=*/true));
+            return;
+        }
+        if (f.unavailable) {
+            // A failed store read is never an empty page.
+            answer_store_unreadable(ctx, std::string(f.message).c_str(), "inventory.devices.removals",
+                                    std::string(drp::kAuditTargetType).c_str(),
+                                    std::string(drp::kAuditTargetId), f.audit_detail, f.retry_after_ms,
+                                    f.remediation.empty() ? "retry the request" : f.remediation);
+            return;
+        }
+        // A refusal decided against stored state or the caller's authority: a confined caller
+        // (refused before any store read), a too-old removed_since (judged after the rows were read,
+        // which are then discarded) or an epoch mismatch (judged after the epoch read, before any
+        // row). Only a confined caller also writes the domain `denied` row; the others write only the
+        // generic row. No row carries a count or a device.
+        const bool domain_ok =
+            !f.domain_audit_row ||
+            yuzu::server::detail::try_persist_audit(
+                deps->audit_fn, ctx.req, "inventory.devices.removals", std::string(f.audit_outcome),
+                std::string(drp::kAuditTargetType), std::string(drp::kAuditTargetId), f.audit_detail);
+        const bool generic_ok = ctx.audit(std::string(f.audit_outcome), f.audit_detail);
+        // retry-hint-exempt: caller-input rejection (the store-unreadable arm above carries its hint)
+        answer(ctx, ctx.a4_error(kInvalidParams, std::string(f.message), std::string(f.remediation), -1,
+                                 {}, domain_ok && generic_ok));
+        return;
+    }
+    drp::Page& page = *read;
+
+    // Both rows are attempted (no short-circuit) so a drop of one never hides the other.
+    const std::string detail_text = drp::audit_detail(page, *rq, "MCP");
+    const bool domain_ok = yuzu::server::detail::try_persist_audit(
+        deps->audit_fn, ctx.req, "inventory.devices.removals", "success",
+        std::string(drp::kAuditTargetType), std::string(drp::kAuditTargetId), detail_text);
+    const bool generic_ok = ctx.audit("success", detail_text);
+    // The bulk-read slot was held through both audit writes above (#7951); free it now.
+    page.release_slot();
+    if (!domain_ok || !generic_ok) {
+        answer_audit_withheld(ctx);
+        return;
+    }
+    answer(ctx, success_response(ctx.id, ctx.tool_result(dump_replace(drp::page_json(page)),
+                                                         kRemovalsOutputSchema)));
+}
+
 // ── get_hardware_ci ────────────────────────────────────────────────────────
 
 void handle_get_hardware_ci(const ToolCallContext& ctx) {
@@ -469,8 +593,9 @@ constexpr ToolRecord kToolRecords[] = {
      "applied: do not advance your kept value. Do NOT send changed_since on an "
      "agent_id confirm read: an empty page WITH changed_since means nothing changed at or after "
      "the value, it does NOT mean no records exist. "
-     "Delivery is at-least-once, so upsert by agent_id. A delta carries no removal signal and "
-     "the margin is an estimate, not a proof, so run a full walk on a "
+     "Delivery is at-least-once, so upsert by agent_id. A delta carries no removal signal: read "
+     "removed devices from list_device_removals (GET /api/v1/inventory/removals), which also covers "
+     "the installed software. The margin is an estimate, not a proof, so run a full walk on a "
      "schedule (for example weekly) as the backstop. changed_since "
      "needs a credential holding a fleet-wide Inventory:Read grant: a scope-confined credential "
      "(management-group or service-scoped) that sends it gets -32602 (terminal: omit "
@@ -478,14 +603,15 @@ constexpr ToolRecord kToolRecords[] = {
      "too (a replica whose clock is behind the database can refuse a value the server issued). "
      "Run the first full walk under the SAME global credential that will run the deltas: a "
      "scope-confined credential's first-page next_changed_since is NOT valid for a later global "
-     "delta. If the same delta page returns the same error (-32603) with "
-     "retry_after_ms 5000 at least 3 times over at least 60 s while unfiltered pages succeed, drop "
-     "changed_since and run ONE full walk, at most once per walk and not on every scheduled run; "
-     "honour every other hint (2000, 60000, an audit failure) and do not fall back for them. An "
-     "audit failure is the internal error whose message is \"audit subsystem unavailable, request "
-     "not served\". If that full walk's first page also "
-     "fails (it reads the watermark too) or the fallback recurs, stop and alert: the delta plan "
-     "is slow, raise it with the operator. "
+     "delta. If a delta page fails with the statement-timeout error (-32603, the message says the "
+     "read exceeded the server's statement time limit, retry_after_ms null), do "
+     "not repeat it: drop changed_since and run ONE full walk, at most once per walk and not on "
+     "every scheduled run. The generic store-read error (retry_after_ms 5000) stays retryable and "
+     "is not a reason to fall back; honour every other hint (2000, 60000, an audit failure) and do "
+     "not fall back for them either. An audit failure is the internal error whose message is "
+     "\"audit subsystem unavailable, request not served\". If a full-walk page also fails with "
+     "the statement-timeout error, or the fallback recurs, stop and alert: the delta plan is slow, "
+     "raise it with the operator. "
      "Rows are in byte order of agent_id (not locale order); limit is 1..1000 (default 20); a page "
      "also ends early when its device rows reach 1 MiB (the page then carries page_bytes_capped "
      "true and holds at least one device), so a page can be shorter than limit: a non-empty "
@@ -512,7 +638,9 @@ constexpr ToolRecord kToolRecords[] = {
      "-32602 (a credential with global read has no such limit; otherwise pass agent_id or narrow "
      "the scope); that is terminal, do not retry it. A failed "
      "store read is a retryable error (wait retry_after_ms, 5000, then call once more; do not "
-     "loop), never an empty page. Read one page at a time: the server allows only a few bulk reads "
+     "loop), never an empty page; a read cut off by the server's statement time limit is the "
+     "exception: it carries no retry_after_ms, repeating it fails the same way, and the "
+     "remediation says to drop changed_since and run one full walk. Read one page at a time: the server allows only a few bulk reads "
      "at once per replica (a limit on the database connections they hold; it does not limit how "
      "many rows a read fetches), and when every slot is taken the call is refused with a "
      "retryable error (retry_after_ms 2000: retry the same cursor after the hint with some jitter "
@@ -530,6 +658,59 @@ constexpr ToolRecord kToolRecords[] = {
      R"j({"type":"object","properties":{"limit":{"type":"integer","minimum":1,"maximum":1000,"default":20,"description":"Maximum devices in the page, 1..1000. Default 20; prefer 20 or less for agentic use."},"cursor":{"type":"string","maxLength":2048,"description":"The next_cursor of the previous page. Omit it for the first page. Valid only with the same agent_id and changed_since it was issued with."},"agent_id":{"type":"string","minLength":1,"maxLength":256,"description":"Read only this device's record: at most 256 bytes, no byte below 0x20 (maxLength counts characters in JSON Schema; the server enforces bytes)."},"changed_since":{"type":"integer","minimum":0,"maximum":253402300799,"description":"Delta filter: only records whose changed_at is at or after this, in epoch seconds. Use the next_changed_since of the FIRST response of your previous complete walk. Not in the future (up to 60 s past the server clock is accepted; the maximum here is coarser); needs a credential holding a fleet-wide Inventory:Read grant (a scope-confined one gets -32602, terminal). Do not send it on an agent_id confirm read. Bound to the cursor."}}})j",
      kRecordsOutputSchema, "Inventory", "Read", ServiceScopeClass::confined, ToolEffect::ReadOnly, true,
      "List hardware CI records (bulk)", &handle_list_hardware_ci_records},
+    {"list_device_removals",
+     "Read the device removals feed one page at a time: one tombstone per decommissioned device, as "
+     "agent_id and removed_at (epoch seconds) and nothing else (no serial, MAC or UUID), so an external "
+     "CMDB can erase the hardware CI AND the installed software it holds for that device. A decommission "
+     "deletes the device's rows, and a pull of list_hardware_ci_records or of the installed-software "
+     "inventory then simply stops returning them, so this feed is the only removal signal. "
+     "removed_since is REQUIRED: an integer in epoch seconds, only tombstones at or after it; take it "
+     "from the next_removed_since of your previous complete walk. Consumer recipe: keep ONLY the first "
+     "response's next_removed_since of a complete walk (the call with no cursor; it is the "
+     "database clock minus 300 seconds, and right after a repair of the completeness record a first page is a retryable error until that record is 300 seconds old: wait retry_after_ms and repeat the same call; never derive it from max(removed_at), a later page or your own clock) "
+     "and pass it as removed_since next time; replace your kept value only after the walk reached a "
+     "null next_cursor, and restart a failed walk from page 1 (never resume a saved cursor across "
+     "runs). For each agent_id, erase the hardware CI and the installed software you hold, UNLESS the "
+     "device registered again after removed_at (a hardware changed_at or a software last_seen AT OR "
+     "AFTER removed_at, compared with >=, so a same-second registration keeps the row; removed_at is the "
+     "database clock and a software last_seen is a replica's receipt time, so a gap under 300 "
+     "seconds means keep it and verify on the next full walk): a tombstone does not block re-ingest, so a decommission of a device whose agent "
+     "is still running is undone by its next report. Delivery is at-least-once (the filter is >= and a "
+     "retried decommission records a repeat), so the erase must be idempotent; run the periodic full "
+     "walks of list_hardware_ci_records and of the installed-software inventory as the backstop, "
+     "because the 300 second margin is an estimate, not a proof. Rows are in the order the tombstones "
+     "were recorded, not by agent_id; limit is 1..1000 (default 20; prefer 20 or less for agentic use, "
+     "and use the REST route for a scheduled bulk pull); pass next_cursor back as cursor until it is "
+     "null, and never treat a short page as the last (a page also ends early at 1 MiB of rows, "
+     "page_bytes_capped true). complete_since is the stored epoch second from which the feed is complete "
+     "(tombstones are kept 90 days; a retention pass raises it, a repair of a missing or damaged value sets it to the database clock, and no retention pass or automatic repair lowers it): a removed_since below it is a terminal -32602; recover in this "
+     "order: (1) call this tool with removed_since set to the current time (epoch seconds) and keep the "
+     "next_removed_since of that first page, (2) then run a full walk of list_hardware_ci_records and of "
+     "the installed-software inventory and reconcile, (3) then continue pulling removals from the kept "
+     "value (a watermark taken after the walks would miss removals that landed during them). Store the "
+     "epoch of that first page together with next_removed_since and send it as epoch on every pull: after "
+     "a database restore or failover the epoch differs and the call is a terminal -32602 (recover with "
+     "the same three steps, omitting epoch on the re-baselining first page, which is requested at the current time: a first page "
+     "that carries the stale epoch is refused again; then run the full walks, keep the new next_removed_since and epoch and send the "
+     "new epoch on every pull); without epoch "
+     "a restore goes undetected, except that a cursor from before it is refused. A missing, malformed, negative or "
+     "future-dated removed_since, a wrongly typed or out-of-range limit and a refused cursor (over 2048 "
+     "bytes, malformed, or issued for a different removed_since) are -32602, never clamped; terminal, "
+     "do not retry them unchanged. It needs a credential holding a fleet-wide Inventory:Read grant: a "
+     "scope-confined caller (management-group token) gets a terminal -32602, because a removed device has "
+     "left every group and no scope can be applied, and a service-scoped token is refused as for every "
+     "tool of the denied class. A failed store read is a "
+     "retryable error (wait retry_after_ms, 5000, then call once more; do not loop), never an empty "
+     "page. Read one page at a time: the tool shares the per-replica bulk-read slots with "
+     "list_hardware_ci_records, and when every slot is taken the call is refused with a retryable "
+     "error (retry_after_ms 2000: retry the same cursor after the hint with some jitter and back off on "
+     "repeats; give up after about 10 minutes of continuous refusals) and nothing is read. A first page right after a repair of the completeness record is a retryable error too (retry_after_ms, 301000 right after a repair and never above 600000): wait the hint and repeat the same call. Read-only. A "
+     "tombstone ties a device identifier to a decommission, so every served page is audited as "
+     "inventory.devices.removals and, unlike most MCP reads, fails CLOSED (no data, retryable error) "
+     "when that audit row cannot be persisted.",
+     R"j({"type":"object","properties":{"removed_since":{"type":"integer","minimum":0,"maximum":253402300799,"description":"Required. Only tombstones whose removed_at is at or after this, in epoch seconds. Use the next_removed_since of the FIRST response of your previous complete walk. Not in the future (up to 60 s past the server clock is accepted; the maximum here is coarser) and not older than the complete_since the feed reports (terminal -32602). Bound to the cursor."},"limit":{"type":"integer","minimum":1,"maximum":1000,"default":20,"description":"Maximum tombstones in the page, 1..1000. Default 20; prefer 20 or less for agentic use."},"cursor":{"type":"string","maxLength":2048,"description":"The next_cursor of the previous page. Omit it for the first page. Valid only with the same removed_since and under the same database epoch it was issued with."},"epoch":{"type":"string","maxLength":64,"pattern":"^e1:[0-9a-f]{16}$","description":"Optional but recommended: the epoch of the first page whose next_removed_since you are using. Checked on every call; a mismatch (the database was restored or failed over) is a terminal -32602 and means: re-baseline (omit epoch on the re-baselining first page, then send the new one on every pull) and run full walks."}},"required":["removed_since"]})j",
+     kRemovalsOutputSchema, "Inventory", "Read", ServiceScopeClass::denied, ToolEffect::ReadOnly, true,
+     "List device removals", &handle_list_device_removals},
     {"get_hardware_ci",
      "Get one device's full hardware record: identity, the synced CI blob (manufacturer, "
      "model, serial, system UUID, BIOS, CPU, RAM, disks, MACs, OS), installed software "
