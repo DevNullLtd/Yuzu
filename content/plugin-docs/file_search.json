@@ -251,7 +251,7 @@
     {
       "grant": "None: no extra privilege. The search never enables or adjusts a backup or restore privilege, or any other: the walk runs on the agent's own token",
       "if_refused": "A folder the token is refused is a `permission_denied` gap row; a file that cannot be opened for its facts is a match row with size and time `-` and extents `failed`; the verdict reads `partial`. Under the low-privilege agent account of #1442 the leg does not change and still takes no privilege, so every folder that account's token is refused, user profile directories included, is a `permission_denied` gap and the verdict reads `partial`",
-      "measured": "2026-11-23, one Windows 11 build 26200 host, as the interactive administrator and as SYSTEM, for the cloud-folder, external-backing, retrieval-pointer and identity behaviour (host facts), over scratch trees only. Not measured: a ReFS volume, a real EFS file, deduplication, a commercial sync client",
+      "measured": "2026-11-23, one Windows 11 build 26200 host, as the interactive administrator and as SYSTEM, for the cloud-folder, external-backing, retrieval-pointer and identity behaviour (host facts), over scratch trees only (the sample was recaptured with a version filter and a product filter on 2026-12-01 on one Windows 11 build 26200 bare-metal host, as an elevated account). Not measured: a ReFS volume, a real EFS file, deduplication, a commercial sync client",
       "os": "Windows",
       "runs_as": "agent service: `LocalSystem` today (`docs/agent-privilege-model.md`; a low-privilege agent account is tracked in #1442)"
     },
@@ -385,28 +385,28 @@
         {
           "action": "search",
           "not_captured": null,
-          "params": "root=C:\\yuzu-dev\\snr-8786\\fixture pattern=yuzu-fs-control-* kinds=both",
+          "params": "root=C:\\yuzu_test_file_search_sample pattern=yuzu-fs-control-* version=>=1.2 product=\"yuzu fixture\"",
           "rc": 0,
           "result_status": {
             "completeness": "FULL",
             "provenance": "",
             "status": "OK"
           },
-          "row_count": 8,
+          "row_count": 6,
           "rows": [
-            "match|/C:/yuzu-dev/snr-8786/fixture/level01/level02/level03/level04/level05/level06/level07/level08/level09/level10/level11/yuzu-fs-control-depth12.dat|file|342805ea2805abc4:001f000000065632|262144|1795881335|system",
-            "extents|342805ea2805abc4:001f000000065632|ok|1|0:635335651328:262144:-",
-            "match|/C:/yuzu-dev/snr-8786/fixture/yuzu-fs-control-depth1.dat|file|342805ea2805abc4:0028000000065626|262144|1795881335|system",
-            "extents|342805ea2805abc4:0028000000065626|ok|1|0:624997658624:262144:-",
-            "match|/C:/yuzu-dev/snr-8786/fixture/yuzu-fs-control-dir|directory|342805ea2805abc4:0045000000065633|-|-|system"
+            "match|/C:/yuzu_test_file_search_sample/n1/yuzu-fs-control-pe.bin|file|342805ea2805abc4:015f0000000a1647|3072|1796087636|system",
+            "extents|342805ea2805abc4:015f0000000a1647|ok|1|0:165608022016:4096:-",
+            "version|342805ea2805abc4:015f0000000a1647|pe_fixed|1.2.3.4|5.6.7.8|Yuzu Fixture|signature=not_checked",
+            "volume|/C:|NTFS|complete|none|extents=collected|entries=2",
+            "coverage|complete|slices=1|prior_gaps=0|consistency=single_pass|load_busy=none|load_unchecked=none"
           ],
           "truncated": false
         }
       ],
       "stamp": {
-        "date": "2026-11-28",
+        "date": "2026-12-01",
         "host_class": "bare-metal",
-        "leg_hash": "pending",
+        "leg_hash": "fc585d0c5713",
         "os": "windows",
         "os_version": "Windows 10.0.26200 x86_64",
         "privilege": "interactive user (elevated)"

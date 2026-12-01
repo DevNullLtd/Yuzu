@@ -157,7 +157,7 @@ What a search stores is a different matter from who may launch it. The stored ro
 
 | OS | Runs as | Extra grant needed | Measured | If the read is refused |
 |---|---|---|---|---|
-| Windows | agent service: `LocalSystem` today (`docs/agent-privilege-model.md`; a low-privilege agent account is tracked in #1442) | None: no extra privilege. The search never enables or adjusts a backup or restore privilege, or any other: the walk runs on the agent's own token | 2026-11-23, one Windows 11 build 26200 host, as the interactive administrator and as SYSTEM, for the cloud-folder, external-backing, retrieval-pointer and identity behaviour (host facts), over scratch trees only. Not measured: a ReFS volume, a real EFS file, deduplication, a commercial sync client | A folder the token is refused is a `permission_denied` gap row; a file that cannot be opened for its facts is a match row with size and time `-` and extents `failed`; the verdict reads `partial`. Under the low-privilege agent account of #1442 the leg does not change and still takes no privilege, so every folder that account's token is refused, user profile directories included, is a `permission_denied` gap and the verdict reads `partial` |
+| Windows | agent service: `LocalSystem` today (`docs/agent-privilege-model.md`; a low-privilege agent account is tracked in #1442) | None: no extra privilege. The search never enables or adjusts a backup or restore privilege, or any other: the walk runs on the agent's own token | 2026-11-23, one Windows 11 build 26200 host, as the interactive administrator and as SYSTEM, for the cloud-folder, external-backing, retrieval-pointer and identity behaviour (host facts), over scratch trees only (the sample was recaptured with a version filter and a product filter on 2026-12-01 on one Windows 11 build 26200 bare-metal host, as an elevated account). Not measured: a ReFS volume, a real EFS file, deduplication, a commercial sync client | A folder the token is refused is a `permission_denied` gap row; a file that cannot be opened for its facts is a match row with size and time `-` and extents `failed`; the verdict reads `partial`. Under the low-privilege agent account of #1442 the leg does not change and still takes no privilege, so every folder that account's token is refused, user profile directories included, is a `permission_denied` gap and the verdict reads `partial` |
 | macOS | agent daemon: a root LaunchDaemon today (`docs/agent-privilege-model.md`) | None: no new privilege. Folders protected by the system's privacy controls (TCC, Full Disk Access) are refused to a daemon without that access; how to grant it to the agent is not settled here (`deploy/packaging/macos/README.md`, Privacy permissions, describes a profile that names the agent binary, written for another plugin and not verified for this one) | 2026-11-21, one macOS 26.6.2 arm64 bare-metal host, as an unprivileged account (euid 501), over a scratch tree only (the sample was recaptured on 2026-11-29 on one macOS 27.2.1 arm64 bare-metal host, as the same kind of account). Not measured as the root LaunchDaemon; the behaviour of a daemon with no Full Disk Access over protected folders is not measured | A directory that cannot be listed is a `permission_denied` gap row; a file that cannot be opened for its facts is a match row with size and time `-` and extents `failed`; the verdict reads `partial` |
 | Linux | agent daemon, dedicated unprivileged account (`yuzu-agent` on the packaged unit), never root by design (`docs/agent-privilege-model.md`) | None added by this plugin. The packaged unit already holds `CAP_DAC_READ_SEARCH` for every plugin; the search worker thread drops it from its effective set and raises it only around the lookups that need it (hygiene, not a boundary: caveat 5). With a filter, the header read of a matched file runs on an agent-core worker that raises the same capability for the open only and drops it before a byte is read, so it reads header bytes of files the account could not otherwise open, the ones the walk already lists | 2026-11-21, one Ubuntu 26.04.1 LTS x86_64 virtual machine, as root (euid 0) over a scratch tree only (the sample was recaptured on 2026-11-30 on a rebuilt Ubuntu 26.04.1 LTS x86_64 lane VM, as root); the capability-scope cases ran as root on the 2026-11-21 machine. Not measured as the packaged unprivileged `yuzu-agent` account holding the ambient capability over another account's directories | A directory the account cannot search is a `permission_denied` gap row (`dir_unreadable` for another failure); a file that cannot be opened for its facts is a match row with size and time `-` and extents `failed`; the verdict reads `partial` |
 
@@ -253,18 +253,16 @@ The gap causes `network_mount` and `private_namespace` are reserved: this versio
 ## Sample output
 
 <!-- BEGIN GENERATED: plugin-doc-gen samples -->
-**Windows** — captured: windows Windows 10.0.26200 x86_64 · bare-metal · 2026-11-28 · interactive user (elevated) · leg-hash pending
+**Windows** — captured: windows Windows 10.0.26200 x86_64 · bare-metal · 2026-12-01 · interactive user (elevated) · leg-hash fc585d0c5713
 
 ```
-== action=search root=C:\yuzu-dev\snr-8786\fixture pattern=yuzu-fs-control-* kinds=both
-match|/C:/yuzu-dev/snr-8786/fixture/level01/level02/level03/level04/level05/level06/level07/level08/level09/level10/level11/yuzu-fs-control-depth12.dat|file|342805ea2805abc4:001f000000065632|262144|1795881335|system
-extents|342805ea2805abc4:001f000000065632|ok|1|0:635335651328:262144:-
-match|/C:/yuzu-dev/snr-8786/fixture/yuzu-fs-control-depth1.dat|file|342805ea2805abc4:0028000000065626|262144|1795881335|system
-extents|342805ea2805abc4:0028000000065626|ok|1|0:624997658624:262144:-
-match|/C:/yuzu-dev/snr-8786/fixture/yuzu-fs-control-dir|directory|342805ea2805abc4:0045000000065633|-|-|system
-volume|/C:|NTFS|complete|none|extents=collected|entries=16
+== action=search root=C:\yuzu_test_file_search_sample pattern=yuzu-fs-control-* version=>=1.2 product="yuzu fixture"
+match|/C:/yuzu_test_file_search_sample/n1/yuzu-fs-control-pe.bin|file|342805ea2805abc4:015f0000000a1647|3072|1796087636|system
+extents|342805ea2805abc4:015f0000000a1647|ok|1|0:165608022016:4096:-
+version|342805ea2805abc4:015f0000000a1647|pe_fixed|1.2.3.4|5.6.7.8|Yuzu Fixture|signature=not_checked
+volume|/C:|NTFS|complete|none|extents=collected|entries=2
 coverage|complete|slices=1|prior_gaps=0|consistency=single_pass|load_busy=none|load_unchecked=none
-search|ok|none|windows_upcase_v1|seq=0|q=47d62f5d|links_skipped=1
+search|ok|none|windows_upcase_v1|seq=0|q=a1fd8d68|links_skipped=0
 [result_status] OK / FULL
 ```
 
