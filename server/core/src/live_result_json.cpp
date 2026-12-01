@@ -463,7 +463,7 @@ std::optional<LiveResultJson> live_result_json(std::string_view kind, const std:
         o["kind"] = "capture_sources";
         o["result_status"] = std::string(to_token(result_status));
         o["sources"] = std::move(sources);
-        put_notes(o, st.notes);
+        put_notes(o, st.notes, st.notes_dropped);
         o["count"] = r.count;
     } else if (!lk->os_shapes.empty()) {
         // The columns depend on the device OS: render only for an OS that has a shape, never a

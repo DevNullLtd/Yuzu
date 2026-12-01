@@ -702,6 +702,36 @@ TEST_CASE("live_result_json: a flood of non-data lines past the parser bound is 
     }
 }
 
+// capture_sources keeps key/value lines, so its flood is a valid source plus qualifying note lines:
+// the same contract as the generic kinds above (the true total in notes_omitted, a cut past the bound).
+TEST_CASE("live_result_json: capture_sources note lines past the parser bound are truncated and notes_omitted is the true total",
+          "[live][json][notes][cap][capture]") {
+    constexpr std::size_t kCap = live::kMaxLiveRows;
+    const auto flood = [](std::size_t n) {
+        std::string s = "config|dns_enabled|true\n";
+        for (std::size_t i = 0; i < n; ++i)
+            s += "storage_state|degraded\n";
+        return s;
+    };
+    const auto over = live::live_result_json("capture_sources", flood(kCap + 5));
+    REQUIRE(over);
+    CHECK(over->truncated);
+    CHECK(over->count == 1);
+    const auto j = json::parse(over->body);
+    CHECK(j["notes"].size() == live::kLiveMaxNotes);
+    CHECK(j["notes_omitted"] == kCap + 5 - live::kLiveMaxNotes);
+
+    const auto one = live::live_result_json("capture_sources", flood(kCap + 1));
+    REQUIRE(one);
+    CHECK(one->truncated);
+    CHECK(json::parse(one->body)["notes_omitted"] == kCap + 1 - live::kLiveMaxNotes);
+
+    const auto at = live::live_result_json("capture_sources", flood(kCap));
+    REQUIRE(at);
+    CHECK_FALSE(at->truncated);
+    CHECK(json::parse(at->body)["notes_omitted"] == kCap - live::kLiveMaxNotes);
+}
+
 TEST_CASE("live_result_json: generic cells are the device's text, escaped and valid JSON", "[live][json][generic]") {
     const auto r = live::live_result_json("hw_disks", "disk|0|Fa\"ke\\Disk\xff|1|ssd|nvme\n");
     REQUIRE(r);

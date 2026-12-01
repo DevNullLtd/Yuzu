@@ -440,10 +440,14 @@ struct LiveCaptureStatusSource {
 /// repeated `_enabled` key (the first wins), an `_enabled` key whose name is not a plausible source
 /// name, a `_rows` value that is not a number, a `storage_state|` line other than `ok`, a
 /// `db_health|` line other than `ok` and a `config|warehouse_tables_ok|` line other than `true`. The other lines (capture methods, counters, storage figures) are
-/// deliberately not served. `capped` is true when a further source existed past kMaxLiveRows.
+/// deliberately not served. `capped` is true when a further source existed past kMaxLiveRows or a
+/// further qualifying line was dropped at that bound (`notes_dropped`, counted and never kept).
 struct LiveCaptureStatus {
     std::vector<LiveCaptureStatusSource> sources;
     std::vector<std::string> notes;
+    /// How many qualifying lines were dropped because `notes` already held kMaxLiveRows (0 iff no
+    /// line was dropped for that reason).
+    std::size_t notes_dropped = 0;
     bool capped = false;
 };
 

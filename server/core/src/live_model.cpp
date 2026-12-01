@@ -1153,9 +1153,15 @@ LiveCaptureStatus parse_capture_status(const std::string& output) {
     };
     std::vector<Pending> pending;
     std::unordered_map<std::string, bool> seen;
+    // Past kMaxLiveRows only the COUNT survives, and the answer is cut like a further data row
+    // (`capped`), so a caller can tell a complete read from one the parser trimmed.
     const auto note = [&out](const std::string& line) {
-        if (out.notes.size() < kMaxLiveRows)
+        if (out.notes.size() < kMaxLiveRows) {
             out.notes.push_back(line);
+        } else {
+            out.capped = true;
+            ++out.notes_dropped;
+        }
     };
     for (const auto& l : split_lines(output)) {
         if (l.starts_with("config|")) {

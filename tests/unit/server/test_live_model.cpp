@@ -1614,6 +1614,68 @@ TEST_CASE("capture status parser: a flood of unique source names is capped, and 
     CHECK_FALSE(rep.capped);
 }
 
+// A qualifying note line past the parser's own bound is COUNTED and cuts the answer (ADR-1005 C2
+// "Bounds"), as a skipped line does for every other kind: it never just vanishes.
+TEST_CASE("capture status parser: qualifying note lines past the bound are counted and cut the answer",
+          "[live][model][capture][cap]") {
+    constexpr std::size_t kCap = live::kMaxLiveRows;
+    const auto build = [](std::size_t n) {
+        std::string s = "config|dns_enabled|true\n";
+        for (std::size_t i = 0; i < n; ++i)
+            s += "storage_state|degraded\n";
+        return s;
+    };
+    const auto over = live::parse_capture_status(build(kCap + 5));
+    CHECK(over.capped);
+    CHECK(over.notes.size() == kCap);
+    CHECK(over.notes_dropped == 5);
+    CHECK(over.sources.size() == 1);
+    // One line past the bound is the smallest cut.
+    const auto one = live::parse_capture_status(build(kCap + 1));
+    CHECK(one.capped);
+    CHECK(one.notes_dropped == 1);
+    // Exactly the bound is not a cut.
+    const auto at = live::parse_capture_status(build(kCap));
+    CHECK_FALSE(at.capped);
+    CHECK(at.notes.size() == kCap);
+    CHECK(at.notes_dropped == 0);
+    // The not-a-number `_rows` notes appended after the loop count the same way.
+    std::string rows = build(kCap);
+    rows += "config|dns_rows|nan\n";
+    const auto late = live::parse_capture_status(rows);
+    CHECK(late.capped);
+    CHECK(late.notes_dropped == 1);
+}
+
+// The DEX group guide is the discovery projection an agentic worker reads before the operation
+// schema: it must name every served kind and the right audit-verb count, or the three kinds added
+// after it was written look unavailable (C2 adversarial review, C2/K1).
+TEST_CASE("live kind table: the DEX group guide names every served kind and the audit-verb count",
+          "[live][model][openapi]") {
+    // The default document is lean: the group guides ride only in the with-guides projection.
+    const auto spec = nlohmann::json::parse(yuzu::server::openapi_spec_with_guides_json());
+    const nlohmann::json* dex = nullptr;
+    for (const auto& t : spec.at("tags"))
+        if (t.at("name") == "DEX")
+            dex = &t;
+    REQUIRE(dex != nullptr);
+    const auto& guide = dex->at("x-yuzu-guide");
+    std::string live_text;
+    for (const auto& g : guide.at("good_to_know"))
+        if (g.at("label") == "Live read")
+            live_text = g.at("text").get<std::string>();
+    REQUIRE_FALSE(live_text.empty());
+    const auto& kinds = live::rest_kind_tokens();
+    for (const auto& k : kinds) {
+        INFO(k);
+        CHECK(live_text.find(k) != std::string::npos);
+    }
+    const std::string whole = guide.dump();
+    CHECK(whole.find("one verb for each of the twenty-two served kinds") != std::string::npos);
+    CHECK(kinds.size() == 22);
+    CHECK(whole.find("nineteen") == std::string::npos);
+}
+
 // ── the per-kind grant pairs (the service-token ceiling reads them) ───────────────────────────────
 
 TEST_CASE("kind_grant_pairs: every kind of the table names its pair, a Read on its securable; process_tree names two",

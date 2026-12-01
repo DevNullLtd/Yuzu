@@ -2254,8 +2254,7 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
        table (`mcp_max_rows`: 1000, 256, 128, 64 or 16, mirrored in the output
        schema's `maxItems` and pinned by a test) and sets `truncated`. The retry
        class of each kind is the table's `slow` flag. Ten kinds are slow: `processes` and
-       `process_tree` (the processes plugin's 120 s action budget; `process_tree` is
-       unserved) and, by owner decision of 2026-11-28, the eight hardware and disk
+       `process_tree` (the processes plugin's 120 s action budget) and, by owner decision of 2026-11-28, the eight hardware and disk
        kinds `hw_disks`, `hw_memory`, `hw_processors`, `hw_drivers`, `battery`, `thermal`, `smart` and `volumes`. On Windows `hw_disks`, `hw_memory`, `hw_processors` and
        `hw_drivers` can take up to 60 s through WMI (above the 25 s poll),
        `smart` and `volumes` have no deadline at all, and `battery` and
