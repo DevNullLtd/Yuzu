@@ -8075,6 +8075,19 @@ TEST_CASE("component sweep: the classification runs in its declared order", "[sy
     // (c) outranks (d): a malformed answer is malformed whatever its sweep row says.
     CHECK(classify_component_sweep(call("status|sweep|constrained|a:b:c\n", 0, false, kOk, kFull), all)
               .token == "malformed");
+    // (c) a kind answered unsupported with a row, or a dropped line, that names it contradicts
+    // itself; a line that names no kind is not counted against it.
+    const std::string one_na = nl({"status|sweep|supported|-", "status|scan|supported|-",
+                                   "status|python|unsupported|linux:planned",
+                                   "status|node|supported|-", "status|native|supported|-"});
+    for (const char* line : {"comp|python|p|1|metadata|/opt/p|1|2|acme", "comp|python|x"}) {
+        INFO(line);
+        CHECK(
+            classify_component_sweep(call(one_na + line + "\n", 0, false, kOk, kFull), all).token ==
+            "malformed");
+    }
+    CHECK(classify_component_sweep(call(one_na + "comp|bogus|b\n", 0, false, kOk, kFull), all)
+              .token == "java=part,python=na,node=part,native=part");
     // (d) outranks (f): an unreadable mount table keeps what the server holds, and counts nothing.
     const auto m = classify_component_sweep(call(mount, 0, false, YUZU_RESULT_STATUS_CONSTRAINED, kUnknown), all);
     CHECK(m.status == Status::constrained);

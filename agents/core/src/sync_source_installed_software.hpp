@@ -309,9 +309,10 @@ struct ComponentAnswer {
 /// nine tokens, of a requested kind, with a name becomes an SwComponent (`comp|kind|name|version|
 /// version_source|path|size|mtime|anchor_app`; a size or mtime that is not a number, `-` included,
 /// reads 0). Any other `comp` row is dropped and counted against its kind when that is a requested
-/// one, else against every requested kind. At most kV3MaxComponents + 1 rows are kept, so the
-/// planner sees an over-cap host and cuts it; a row past that is counted as dropped against its
-/// kind. The read goes on to the end of the capture, so a status row is read wherever it stands.
+/// one, else against every requested kind whose status level is not `unsupported`. At most
+/// kV3MaxComponents + 1 rows are kept, so the planner sees an over-cap host and cuts it; a row past
+/// that is counted as dropped against its kind. The read goes on to the end of the capture, so a
+/// status row is read wherever it stands.
 YUZU_EXPORT ComponentSweepRead parse_component_sweep_output(const std::string& captured,
                                                             const ComponentKindSet& requested);
 
@@ -327,9 +328,10 @@ YUZU_EXPORT ComponentAnswer compose_component_answer(ComponentSweepRead read,
 
 /// Classify a finished call, in this order: (b) rc not 0 -> `constrained`, `rc=<n>`; a truncated
 /// capture -> `constrained`, `truncated`; (c) not exactly one sweep row, not exactly one status row
-/// per requested kind, a status row for a kind not requested, an unknown level, or a sweep row that
-/// is `unsupported` -> `constrained`, `malformed`; (d) the sweep row constrained with a cause other
-/// than kComponentBudgetTime / kComponentBudgetEntries (the text after the last colon of its token;
+/// per requested kind, a status row for a kind not requested, an unknown level, a sweep row that
+/// is `unsupported`, or a requested kind that is `unsupported` with a row, kept or dropped ->
+/// `constrained`, `malformed`; (d) the sweep row constrained with a cause other than
+/// kComponentBudgetTime / kComponentBudgetEntries (the text after the last colon of its token;
 /// the unreadable mount table is one: nothing was walked) -> `constrained` with that cause, so the
 /// server keeps what it holds; (e) every requested kind unsupported -> `unsupported` (the typed
 /// result is not read); (f) completeness UNKNOWN -> `constrained`, `unknown`,

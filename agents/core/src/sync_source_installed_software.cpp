@@ -764,6 +764,7 @@ ComponentSweepRead parse_component_sweep_output(const std::string& captured,
         }
     };
     std::size_t kept = 0;
+    std::size_t unattributed = 0; // dropped lines that name no requested kind
     for_each_line(captured, [&](std::string_view line) {
         // Ten, not nine: split_tokens drops what is past the max, so a ten-token row would
         // otherwise pass as nine.
@@ -803,14 +804,17 @@ ComponentSweepRead parse_component_sweep_output(const std::string& captured,
                 ++read.kinds[*kind].dropped;
             return true;
         }
-        if (kind && requested[*kind]) {
+        if (kind && requested[*kind])
             ++read.kinds[*kind].dropped;
-        } else {
-            for (std::size_t i = 0; i < kComponentKindCount; ++i)
-                read.kinds[i].dropped += requested[i];
-        }
+        else
+            ++unattributed;
         return true;
     });
+    // Charged after the read, when every status row is known. A kind answered unsupported takes
+    // none, so its count holds only the lines that name it.
+    for (std::size_t i = 0; i < kComponentKindCount; ++i)
+        if (requested[i] && read.kinds[i].status.level != yuzu::shared::StatusLevel::unsupported)
+            read.kinds[i].dropped += unattributed;
     return read;
 }
 
@@ -863,9 +867,15 @@ ComponentAnswer classify_component_sweep(const LocalDispatcher::Result& call,
     ComponentSweepRead read = parse_component_sweep_output(call.captured, requested);
     const auto unreadable = [](const ComponentStatusRead& s) { return s.found != 1 || !s.level; };
     bool malformed = unreadable(read.sweep) || read.sweep.level == Level::unsupported;
-    for (std::size_t i = 0; i < kComponentKindCount; ++i)
-        malformed = malformed || (requested[i] ? unreadable(read.kinds[i].status)
-                                               : read.kinds[i].status.found != 0);
+    for (std::size_t i = 0; i < kComponentKindCount; ++i) {
+        const ComponentKindRead& k = read.kinds[i];
+        // A kind answered unsupported has no row, kept or dropped: one that does contradicts
+        // itself.
+        const bool unsupported_with_rows =
+            k.status.level == Level::unsupported && (!k.rows.empty() || k.dropped != 0);
+        malformed = malformed || (requested[i] ? unreadable(k.status) || unsupported_with_rows
+                                               : k.status.found != 0);
+    }
     if (malformed)
         return status_only(Status::constrained, "malformed");
 
