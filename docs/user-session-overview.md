@@ -244,6 +244,16 @@ permissions decide who can open it:
   read without `Forensics:Read` and without that entry. Running a staged program
   (`content_dist.execute_staged`) works the same way. This limit is accepted. It comes from reading
   the code and has not been tried on a real machine.
+- **File upload is another route.** The `content_dist` upload action takes any regular file on the
+  device, chosen by the person who runs it, and sends it to the server under an upload grant. Someone
+  with file-retrieval permission and administrator rights or an approval, plus an upload grant
+  (`UploadGrant:Write`), could use it to send the store file to the server, without `Forensics:Read`
+  and without the survey-read audit entry. The grant fixes the device, a size limit, an optional hash
+  and where the server keeps the file, but not which file is sent. The repository's own upload-grant
+  docs record a known defect (#5626): "a client that presents only the grant or session header, as
+  the shipped `upload_file` client does, cannot open an upload, so the protocol described here cannot
+  start" ([REST API, Uploads](user-manual/rest-api.md#uploads)). This route has not been tried on a
+  real machine, and it works only when that defect is not in the way. This limit is accepted.
 - The protection is **best effort**. If the agent cannot set the permissions, or cannot check who
   owns a file, it logs a warning and uses the file as it is. On a drive that does not record file
   permissions (FAT32 or exFAT), do not rely on the protection.

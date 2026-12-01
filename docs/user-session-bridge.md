@@ -518,6 +518,19 @@ way.
 
 This comes from reading the code; it has **not been tried on a real machine**.
 
+**Uploading the store file to the server (accepted limit).** `content_dist.upload_file` takes any
+regular file path on the device and sends it to the server under an upload grant. The `path` is the
+caller's own parameter, and so is the optional `base_dir` that would limit it. Someone who has
+file-retrieval permission (`FileRetrieval` Write) and administrator rights or an approval
+(`AdminOrApproval`; risk tier High), plus an upload grant (`UploadGrant:Write`), could therefore use
+it to send `kv_store.db` to the server, without `Forensics:Read` and without the survey-read audit
+row. The grant fixes the agent id, a size cap, an optional hash and a destination the server
+chooses, but not which file is sent. The repository's own upload-grant docs record a known defect
+(#5626): "a client that presents only the grant or session header, as the shipped `upload_file`
+client does, cannot open an upload, so the protocol described here cannot start"
+([REST API, Uploads](user-manual/rest-api.md#uploads)). This route has **not been tried on a real
+machine**, and it works only when that defect is not in the way.
+
 The full rules are in the [agent privilege model](agent-privilege-model.md#filesystem-hierarchy) and
 in the `kv_store.db` entry of the [upgrade guide](user-manual/upgrading.md).
 
