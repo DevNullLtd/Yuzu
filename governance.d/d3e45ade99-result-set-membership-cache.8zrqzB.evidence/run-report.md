@@ -1,5 +1,8 @@
 # Governance run report — feat/instructions-membership-cache (Gate 7 fixes + re-review)
 
+Historical evidence from November 2026. Test counts, findings and verdicts below apply to the revisions named in this report. See the packet ledger for subsequent revisions.
+
+
 - Range: merge-base `ddb5649aba` .. `d3e45ade99` (use `git diff $(git merge-base origin/dev HEAD)..HEAD`;
   two-dot `origin/dev..HEAD` also shows unrelated dev commits).
 - Prior run: `/private/tmp/yuzu-governance-a20119b06c` (ledger `a20119b06c-result-set-membership-cache.ZoKGgV`).

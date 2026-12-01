@@ -1,5 +1,8 @@
 # Gate 8 addendum: independent coverage of the final head (2026-11-21)
 
+Historical evidence from November 2026. Test counts, findings and verdicts below apply to the revisions named in this report. See the packet ledger for subsequent revisions.
+
+
 - **Branch:** feat/instructions-membership-cache.
 - **Head reviewed:** `d3e45ade99cf43b586508d8582eceff529fd603e`. Every reviewer confirmed it with `git rev-parse HEAD` before starting.
 - **Scope:** the four final commits that run-report.md (deviation 4) lists as checked by the author only:

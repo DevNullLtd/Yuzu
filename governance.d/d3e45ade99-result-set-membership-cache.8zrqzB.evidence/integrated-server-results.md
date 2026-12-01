@@ -1,5 +1,8 @@
 # Packet 1.2 integration test results
 
+Historical evidence from November 2026. Test counts, findings and verdicts below apply to the revisions named in this report. See the packet ledger for subsequent revisions.
+
+
 ## 580a0b8ba7
 
 Big Tam Meson server entries on 2026-11-22. SHA-256 of the original JSON-lines report: `2697ae5db0ac51fe0ec7f7338ced4f3599423464eeb05c00e5e1db64ca4d63ca`.
@@ -121,3 +124,7 @@ Big Tam Meson server entries on 2026-11-22. SHA-256 of the original JSON-lines r
 | server+platform - yuzu:healthcheck CLI contract (#5906) | OK | 0.22 |
 | server+server-nonpg - yuzu:server unit tests shard A | OK | 73.48 |
 | server - yuzu:reregistration audit budget allocation failure | OK | 81.00 |
+
+## Clock verification, 1 December 2026
+
+At 602bf450da, Big Tam passed 30 batch-insert assertions, 1,637 assertions in 61 store cases and all 31 server-suite entries. After the database clock change at 0f3c2be4e1, the original clock fixture violated the table check that expiry must follow creation. With the corrected fixture from e8e681e4b8 applied, the focused tests passed 53 assertions in each of three separate runs. Application wall time was normal, two days fast and two days slow. PostgreSQL retained its native clock in all three runs. The store file passed 1,616 assertions in 61 cases, and the server suite passed 31 entries. These runs preceded the concurrent pin regression and pending-work age correction.

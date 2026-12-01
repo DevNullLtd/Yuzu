@@ -1,5 +1,8 @@
 # Final corrections review: feat/instructions-membership-cache (2026-11-22)
 
+Historical evidence from November 2026. Test counts, findings and verdicts below apply to the revisions named in this report. See the packet ledger for subsequent revisions.
+
+
 - **Reviewed SHA (final HEAD):** `96940e85c0968e1e4ace24726505a78c6454a5dd`. Every reviewer in the last round confirmed it with `git rev-parse HEAD`.
 - **Last tested source:** `47dd31527d`. At that commit the Linux suite passed 97/97 focused PostgreSQL cases and 31/31 Meson server-suite entries (`linux-test-evidence.md`).
 - **Since the last tested source:** one commit, `eb583eef1b`, which changes only `//` comment text in `result_set_store.cpp`, plus docs and governance files. No build was re-run for it. Three reviewers independently confirmed that no token outside a comment changed.

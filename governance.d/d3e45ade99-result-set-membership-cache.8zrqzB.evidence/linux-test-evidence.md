@@ -1,5 +1,8 @@
 # Linux validation of the result-set cache
 
+Historical evidence from November 2026. Test counts, findings and verdicts below apply to the revisions named in this report. See the packet ledger for subsequent revisions.
+
+
 On 2026-11-21, Big Tam built Meson's normal GCC 15 Linux server test executable and exercised the checked-in Catch2 cases with PostgreSQL enabled. No alternate test executable or linker recipe was used.
 
 | Source revision | Tests passed | Assertions | Exit |
