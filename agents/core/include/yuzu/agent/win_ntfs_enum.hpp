@@ -87,6 +87,8 @@ inline constexpr std::size_t kMaxFileNameIds = 1024;
 /// A file id: the 64-bit NTFS file reference number, and the high half of a 128-bit id (always
 /// 0 on NTFS). An id with a non-zero high half is not resolved: its entry is answered win_error 87
 /// (ERROR_INVALID_PARAMETER) and no open is made. See FileNameEntry::win_error for what 87 means.
+/// Pass the id with its sequence number: on one Windows 11 host the bare root id 5 answered 87
+/// (measured for the root only).
 struct NtfsFileId {
     std::uint64_t lo = 0;
     std::uint64_t hi = 0;

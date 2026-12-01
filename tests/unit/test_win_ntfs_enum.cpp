@@ -564,8 +564,9 @@ TEST_CASE("link paths: a parent whose path could not be read drops its link and 
 
 TEST_CASE("link paths: the root directory's self link answers the parent path alone",
           "[bounded_os_call][agent]") {
-    // The root's one link names the root itself as its parent, with the name ".". A caller may pass
-    // the file's own id without its sequence number.
+    // The root's one link names the root itself as its parent, with the name ".". The join compares
+    // record numbers only, so a bare own id matches here. A real read does not take one: on Windows
+    // the bare root id 5 answers 87 at OpenFileById.
     const std::vector<FileLink> self{{kRootId, u"."}};
     for (const std::uint64_t own : {kRootId, std::uint64_t{5}}) {
         INFO("own id: " << own);
