@@ -146,3 +146,9 @@ The scratch Linux fixture at `/var/tmp/yuzu-p12-a43d970565` used the published s
 ```sh
 bash scripts/test/result-set-clock-skew.sh build-linux /absolute/path/to/libfaketime.so.1
 ```
+
+## Generation tracking on Linux, 1 December 2026
+
+The PostgreSQL member-cache suite passed 607 assertions across 13 cases. It exercised INSERT, UPDATE, DELETE, nested-trigger DELETE, savepoint rollback, TRUNCATE, bulk inserts and uncached reads when startup verification detects altered triggers. The Linux fixture and branch at `b98552b900` had identical SHA-256 digests for the store implementation (`12e454401cd4919235d419f664fcd2598cb87b94f48f7a5dcf7c9f11d8367761`) and its test file (`beeb1d2d4183fa257f18976f1a282b9658aaa048c5c4bdf70e5a637e8c7006b5`). The log is `/var/tmp/yuzu-p12-a43d970565/up1-member-cache-b98552b900.log` on Big Tam. This run supplies the Linux evidence requested in UP-1.
+
+The integrated build at `3e54252c37` passed 6,498 assertions in 314 result-set cases and 73 assertions in three cases at each of the two process-clock offsets (+2 and −2 days). Logs are `result-set-3e54252c37.log`, `clock+2d-3e54252c37.log` and `clock-2d-3e54252c37.log` under `/var/tmp/yuzu-p12-7c82529aef`. Its full server suite is in progress.
