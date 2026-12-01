@@ -180,12 +180,22 @@ struct ClockGuardedPruneOutcome {
     bool declined = false;    ///< a new anomaly declined this pass
     bool skipped_lock = false;///< another replica held the advisory lock this tick
     bool error = false;       ///< the txn failed (connection/query); nothing deleted
+    /// `error` because a statement of the pass ran out its lock wait (SQLSTATE 55P03): an open or
+    /// idle-in-transaction session holds a lock the pass needs. The pass was rolled back whole and a
+    /// warning named the stage; it retries next pass. False for every other failure.
+    bool lock_held = false;
+    /// The statement that ran out its lock wait ("capped delete", "after-delete statement", ...); empty
+    /// unless `lock_held`.
+    std::string lock_held_stage;
     int every_pass_changed = 0; ///< rows `every_pass_sql` changed this committed pass (0 = none or unset)
 };
 
 /// Run one clock-guarded, single-writer, capped retention pass per the spec.
 /// Best-effort: on connection/query failure returns `error=true, deleted=0` and
-/// leaves the anchor unchanged (the caller's liveness signal). Logs the outcome
+/// leaves the anchor unchanged (the caller's liveness signal), with ONE exception: a failure on a
+/// held lock (`lock_held`) advances the anchor in a separate short transaction when the reading
+/// is a plausible continuation of the stored one (see the .cpp), so a long hold is not read as a
+/// clock step by the first pass after it. Logs the outcome
 /// (warn on decline, info on delete, debug on lock-skip). Throws only
 /// `std::bad_alloc` (building the SQL/param strings); a leak or half-commit is
 /// impossible via RAII (PgTxn rollback + Lease release), and the call sites wrap

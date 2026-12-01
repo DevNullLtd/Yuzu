@@ -14,6 +14,7 @@
 #include "hardware_routes.hpp"
 #include "pg/pg_exec.hpp"
 #include "pg/pg_pool.hpp"
+#include "revocation_source_service.hpp" // AdminDecision (the route's administrator decision)
 #include "test_route_sink.hpp"
 #include "../test_helpers.hpp"
 
@@ -111,8 +112,26 @@ struct Feed {
         deps.removals_complete_since_fn = [this]() { return store.removals_complete_since(); };
         deps.removals_watermark_fn = [this]() { return store.removals_watermark(); };
         deps.removals_epoch_fn = [this]() { return store.database_epoch(); };
+        // The operator epoch bump route: the same closure server.cpp builds, an admit-everyone
+        // administrator decision (the gate itself is covered in test_removals_epoch_bump.cpp).
+        deps.removals_epoch_bump_fn = [this]() { return store.bump_removals_epoch(); };
+        deps.admin_fn = [](const auth::Session&, bool) {
+            return revocation_source::AdminDecision{revocation_source::AdminDecision::Outcome::kAdmin, {}, {}};
+        };
+        // The step-up closure is required (a null one refuses): an always-satisfied one here.
+        deps.step_up_fn = [](const httplib::Request&, httplib::Response&, const auth::Session&,
+                             const std::string&) { return true; };
         sink.default_headers = {{"Host", "yuzu.test"}, {"Origin", "https://yuzu.test"}};
         routes.register_routes(sink, deps);
+    }
+
+    // POST /api/v1/inventory/removals/epoch-bump with the acknowledgement; returns the new epoch.
+    std::string bump() {
+        auto res = sink.Post("/api/v1/inventory/removals/epoch-bump",
+                             R"({"acknowledge_consumers_rebaseline":true})");
+        REQUIRE(res);
+        REQUIRE(res->status == 200);
+        return json::parse(res->body)["data"]["epoch"].get<std::string>();
     }
 
     std::unique_ptr<httplib::Response> get(const std::string& query) {
@@ -436,10 +455,10 @@ TEST_CASE("removals feed over a real store: every page names the epoch, a wrong 
     CHECK(feed.get(since + "&epoch=" + *after)->status == 200);
 }
 
-// The operator epoch bump, end to end: the documented statement (the exact text docs quote) is the whole
-// action. After it a kept epoch is the terminal 400, a cursor from before it is refused with the same
-// answer even with no epoch parameter, and a first page without an epoch is served and names the new one.
-TEST_CASE("removals feed over a real store: the documented operator epoch bump refuses a kept epoch and a "
+// The operator epoch bump, end to end: a call to the route is the whole action. After it a kept epoch is
+// the terminal 400, a cursor from before it is refused with the same answer even with no epoch
+// parameter, and a first page without an epoch is served and names the new one.
+TEST_CASE("removals feed over a real store: the operator epoch bump route refuses a kept epoch and a "
           "fresh first page names the new one",
           "[pg][removals][route][epoch][epoch-bump]") {
     YUZU_REQUIRE_PG_DB_TPL(db, removals_feed_tpl);
@@ -461,21 +480,12 @@ TEST_CASE("removals feed over a real store: the documented operator epoch bump r
     const std::string cursor = d1["next_cursor"].get<std::string>();
     CHECK(feed.get(since + "&epoch=" + epoch)->status == 200);
 
-    // The DBA runs the documented statement (no server restart, no route).
-    {
-        auto lease = pool.acquire();
-        REQUIRE(lease);
-        REQUIRE(yuzu::server::pg::exec_params(
-                    lease.get(),
-                    "INSERT INTO device_inventory_store.retention_meta (key, value) VALUES "
-                    "('removals_epoch_nonce', gen_random_uuid()::text) ON CONFLICT (key) DO UPDATE SET "
-                    "value = excluded.value;",
-                    std::vector<std::string>{})
-                    .status() == PGRES_COMMAND_OK);
-    }
+    // An administrator calls the route (no server restart, no hand-run SQL).
+    const std::string bumped = feed.bump();
     const auto after = store.database_epoch();
     REQUIRE(after.has_value());
     CHECK(*after != epoch);
+    CHECK(*after == bumped);
 
     // The kept epoch is refused, with the shared text and no audit row; so is the old cursor, with no epoch.
     feed.audit_rows.clear();
@@ -494,21 +504,12 @@ TEST_CASE("removals feed over a real store: the documented operator epoch bump r
     CHECK(json::parse(fresh->body)["data"]["epoch"] == *after);
     CHECK(feed.get(since + "&epoch=" + *after)->status == 200);
 
-    // Running the statement again is harmless and moves the epoch again (one more re-baseline).
-    {
-        auto lease = pool.acquire();
-        REQUIRE(lease);
-        REQUIRE(yuzu::server::pg::exec_params(
-                    lease.get(),
-                    "INSERT INTO device_inventory_store.retention_meta (key, value) VALUES "
-                    "('removals_epoch_nonce', gen_random_uuid()::text) ON CONFLICT (key) DO UPDATE SET "
-                    "value = excluded.value;",
-                    std::vector<std::string>{})
-                    .status() == PGRES_COMMAND_OK);
-    }
+    // Calling the route again is harmless and moves the epoch again (one more re-baseline).
+    const std::string rebumped = feed.bump();
     const auto again = store.database_epoch();
     REQUIRE(again.has_value());
     CHECK(*again != *after);
+    CHECK(*again == rebumped);
     CHECK(feed.get(since + "&epoch=" + *after)->status == 400);
     CHECK(feed.get(since + "&epoch=" + *again)->status == 200);
 }
