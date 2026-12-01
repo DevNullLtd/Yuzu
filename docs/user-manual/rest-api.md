@@ -1262,7 +1262,7 @@ Delete a management group. The root group ("All Devices", ID `000000000000`) can
 
 **Permission:** `ManagementGroup:Delete`
 
-**Audit:** audit-first, like create and the member writes. An `attempted` `management_group.delete` row is stored before the delete; if it cannot be stored the call answers `503` with `Sec-Audit-Failed: true` and deletes nothing. The row's `target_id` is the group id and its `detail` is `members=<n> descendants=<n> name=<group name>`: the member count and the number of groups below it, which the delete takes with it (`unreadable` replaces a count that could not be read, and the name is last because it can hold spaces). The session and the permission are decided again after the `attempted` row. The outcome row is a `success`, or a `failure` whose detail is `store_error`, `group_not_found`, `session_revoked` or `permission_revoked`, a space and the same key. If only the outcome row cannot be stored the `200` stands and carries `Sec-Audit-Failed: true`. A request refused before any write (permission, the root group, an unknown group id, a group id over 256 bytes) writes no `management_group.delete` row.
+**Audit:** audit-first, like create and the member writes. An `attempted` `management_group.delete` row is stored before the delete; if it cannot be stored the call answers `503` with `Sec-Audit-Failed: true` and deletes nothing. The row's `target_id` is the group id and its `detail` is `members=<n> descendants=<n> roles=<n> name=<group name>`: the direct members of this group (not those of the groups below it), the number of groups below it, and the role grants held on this group, which the delete takes with it, each as read just before the delete (`unreadable` replaces a count that could not be read; the role count reads `unreadable` when a member or descendant read failed, and a role read that fails on its own reads as 0; the name is last because it can hold spaces, and is `(not recordable)` when it is over 256 bytes, holds a control character or is not valid UTF-8). The counts say how much the cascade removes, not which members or grants. The session and the permission are decided again after the `attempted` row, so a session that ended in between answers `401` and writes a `failure` row with `session_revoked`. The outcome row is a `success`, or a `failure` whose detail is `store_error`, `group_not_found`, `session_revoked` or `permission_revoked`, a space and the same key; a `store_error` row does not prove that nothing was deleted. If only the outcome row cannot be stored the `200` stands and carries `Sec-Audit-Failed: true`. A request refused before any write (permission, the root group, an unknown group id, a group id over 256 bytes, a group that cannot be read) writes no `management_group.delete` row. The Settings page group delete (`DELETE /api/settings/management-groups/{id}`) writes the same rows in the same order.
 
 **Response:**
 
@@ -1272,6 +1272,8 @@ Delete a management group. The root group ("All Devices", ID `000000000000`) can
   "meta": { "api_version": "v1" }
 }
 ```
+
+**Error (401):** no session, or the session ended after the `attempted` row was stored (a `session_revoked` row is written and nothing is deleted).
 
 **Error (404):** no group has this id, or it was deleted by another request after the check.
 
