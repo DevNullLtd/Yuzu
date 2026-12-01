@@ -1257,14 +1257,15 @@ same rows), is audit-first (an `attempted` `management_group.delete` row naming 
 member count and its descendant-group count, each as read just before the
 delete, is stored before the delete; if it cannot be stored the call answers `503` and deletes
 nothing). This describes what a dev or UAT stack built earlier may contain; it is not an upgrade
-procedure. The REST group update (`PUT /api/v1/management-groups/{id}`) is audit-first too (an
-`attempted` `management_group.update` row is stored before anything changes, so a re-parent is never
-unrecorded). The role grants the cascade removes (on the group and on every group below it) are read,
-checked, before the `attempted` row (a read that cannot be completed refuses the delete) and recorded one `management_group.unassign_role` row per grant after the
-delete, at most 500 and then a `roles_truncated=<n>` row; the read is a pass over every role grant on
-record, and a grant added between the read and the delete is removed without a row. Remaining gap in the
-revocation evidence: the MCP tool `update_management_group` is audited after the change, not
-audit-first, so it proceeds during an audit outage (pre-existing, outside this change). Dave Rae
+procedure. Group update (REST `PUT /api/v1/management-groups/{id}` and the MCP tool
+`update_management_group`) is audit-first too (an `attempted` `management_group.update` row is stored
+before anything changes, so a re-parent is never unrecorded). The role grants the cascade removes (on
+the group and on every group below it) are read inside the delete's own transaction, with the subtree
+locked first, so the list is exactly what was removed and a read that fails rolls the delete back; they
+are recorded one `management_group.role_cascade_removed` row per grant after the delete (a verb distinct
+from a deliberate `management_group.unassign_role`), at most 500 and then a `roles_truncated=<n>` row.
+Remaining gap in the revocation evidence: the update row names the group and not the old or new parent
+(a re-parent leaves its destination readable only with `GET`). Dave Rae
 accepted the stale-snapshot reach on 2026-11-16; that ruling covers the reach only, and the remaining
 evidence gap above was recorded by the author afterwards and has not been separately accepted by
 anyone. Dave Rae is the project owner and the author of this change, so this is NOT an
