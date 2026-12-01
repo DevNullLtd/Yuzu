@@ -603,7 +603,11 @@ TEST_CASE("ResultSetStore: concurrent bulk fills publish just the winning produc
     const auto left_result = first.get();
     REQUIRE(left_result.has_value() != right_result.has_value());
     const auto& loser = left_result ? right_result : left_result;
-    CHECK(loser.error() == ResultSetError::NotFound);
+    // The race can meet the live lock (retryable) or the committed winner (terminal).
+    CHECK((loser.error() == ResultSetError::DbError || loser.error() == ResultSetError::NotFound));
+    const auto retry = store.materialize(pending->id, left_result ? right : left);
+    REQUIRE_FALSE(retry.has_value());
+    CHECK(retry.error() == ResultSetError::NotFound);
     const auto& winners = left_result ? left : right;
     CHECK(member_set_owned_ok(store, pending->id, "alice") ==
           std::unordered_set<std::string>(winners.begin(), winners.end()));
