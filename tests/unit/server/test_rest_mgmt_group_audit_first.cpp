@@ -53,6 +53,7 @@ namespace {
 constexpr const char* kCreate = "management_group.create";
 constexpr const char* kAdd = "management_group.add_member";
 constexpr const char* kRemove = "management_group.remove_member";
+constexpr const char* kDelete = "management_group.delete";
 
 struct AuditFirstHarness {
     // Declared FIRST: the store borrows it via set_metrics(), so it must outlive the store.
@@ -261,6 +262,12 @@ struct AuditFirstHarness {
     }
     auto remove_member(const std::string& gid, const std::string& agent_id) {
         return sink.Delete("/api/v1/management-groups/" + gid + "/members/" + agent_id);
+    }
+    auto delete_group(const std::string& gid) {
+        return sink.Delete("/api/v1/management-groups/" + gid);
+    }
+    [[nodiscard]] bool group_id_exists(const std::string& gid) const {
+        return mgmt_bundle->get_group(gid).has_value();
     }
     /// Every stored row of one verb, whatever its result.
     [[nodiscard]] std::vector<AuditRow> rows_of(const std::string& action) const {
@@ -1829,4 +1836,217 @@ TEST_CASE("POST and DELETE members: a different principal at the post-attempted 
         CHECK(h.member_count(gid) == 1);
         CHECK(h.audit_count(kRemove, "success") == 0);
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// DELETE /management-groups/{id} is audit-first (UP-3 of the PR-2 governance run): the docs name
+// this route as the remedy for a leftover `Service:` group, so a delete that leaves no record is
+// not acceptable. The `attempted` row is stored BEFORE the delete and a row that cannot be
+// stored refuses it (503 + Sec-Audit-Failed). The row detail is
+// `members=<n> descendants=<n> name=<group name>` (the delete cascades); target_id is the group.
+// ---------------------------------------------------------------------------------------------
+
+TEST_CASE("DELETE /management-groups/{id}: an unstorable attempted row refuses the delete (503 + "
+          "Sec-Audit-Failed) and the group still exists",
+          "[pg][rest][mgmt_group][mgmt-audit-first]") {
+    AuditFirstHarness h;
+    const std::string gid = make_group(h, "delete-audit-down");
+    h.fail_audit.insert(std::string(kDelete) + "|attempted");
+
+    auto res = h.delete_group(gid);
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    CHECK(res->has_header("Sec-Audit-Failed"));
+    CHECK(res->body.find("\"deleted\"") == std::string::npos);
+    CHECK(nlohmann::json::parse(res->body)["error"]["retry_after_ms"].is_number());
+
+    CHECK(h.group_id_exists(gid));
+    CHECK(h.group_exists("delete-audit-down"));
+    CHECK(h.rows_of(kDelete).empty());
+}
+
+TEST_CASE("DELETE /management-groups/{id}: a stored attempted row then a success row naming the "
+          "group, the counts and the cascade",
+          "[pg][rest][mgmt_group][mgmt-audit-first]") {
+    AuditFirstHarness h;
+    const std::string parent = make_group(h, "delete parent");
+    const std::string child = make_group(h, "delete-child", parent);
+    REQUIRE(h.mgmt_bundle->add_member(parent, "agent-1").has_value());
+    REQUIRE(h.mgmt_bundle->add_member(child, "agent-2").has_value());
+
+    auto res = h.delete_group(parent);
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    CHECK_FALSE(res->has_header("Sec-Audit-Failed"));
+    CHECK(nlohmann::json::parse(res->body).at("data") == nlohmann::json{{"deleted", true}});
+
+    CHECK_FALSE(h.group_id_exists(parent));
+    CHECK_FALSE(h.group_id_exists(child)); // the delete cascades to the descendant
+
+    const auto rows = h.rows_of(kDelete);
+    REQUIRE(rows.size() == 2);
+    CHECK(rows[0].result == "attempted");
+    CHECK(rows[0].target_type == "ManagementGroup");
+    CHECK(rows[0].target_id == parent);
+    CHECK(rows[0].detail == "members=1 descendants=1 name=delete parent");
+    CHECK(rows[0].bound);
+    CHECK(rows[0].principal == "tester");
+    CHECK(rows[1].result == "success");
+    CHECK(rows[1].target_id == parent);
+    CHECK(rows[1].detail == "members=1 descendants=1 name=delete parent");
+    CHECK(rows[1].bound);
+}
+
+TEST_CASE("DELETE /management-groups/{id}: a lost outcome row keeps the delete and marks the "
+          "response Sec-Audit-Failed",
+          "[pg][rest][mgmt_group][mgmt-audit-first]") {
+    AuditFirstHarness h;
+    const std::string gid = make_group(h, "delete-outcome-lost");
+    h.fail_audit.insert(std::string(kDelete) + "|success");
+
+    auto res = h.delete_group(gid);
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    CHECK(res->has_header("Sec-Audit-Failed"));
+    CHECK_FALSE(h.group_id_exists(gid));
+
+    const auto rows = h.rows_of(kDelete);
+    REQUIRE(rows.size() == 1);
+    CHECK(rows[0].result == "attempted");
+}
+
+TEST_CASE("DELETE /management-groups/{id}: refusals that need no write burn no audit row and "
+          "delete nothing",
+          "[pg][rest][mgmt_group][mgmt-audit-first]") {
+    AuditFirstHarness h;
+    const std::string gid = make_group(h, "delete-refused");
+
+    SECTION("the root group is a 403") {
+        auto res = h.delete_group(ManagementGroupStore::kRootGroupId);
+        REQUIRE(res);
+        CHECK(res->status == 403);
+        CHECK(res->body.find("cannot delete root group") != std::string::npos);
+    }
+    SECTION("an unknown group is a 404") {
+        auto res = h.delete_group("deadbeef0000");
+        REQUIRE(res);
+        CHECK(res->status == 404);
+        CHECK(res->body.find("group not found") != std::string::npos);
+    }
+    SECTION("a group id over 256 bytes is a 404") {
+        auto res = h.delete_group(std::string(257, 'a'));
+        REQUIRE(res);
+        CHECK(res->status == 404);
+    }
+    SECTION("a caller without ManagementGroup:Delete is a 403") {
+        h.perm_override = [](const std::string& type, const std::string& op) {
+            return !(type == "ManagementGroup" && op == "Delete");
+        };
+        auto res = h.delete_group(gid);
+        REQUIRE(res);
+        CHECK(res->status == 403);
+    }
+    SECTION("an unreadable group is a 503, never a 404") {
+        drop_mgmt_table(h, "management_group_store.management_groups");
+        auto res = h.delete_group(gid);
+        REQUIRE(res);
+        CHECK(res->status == 503);
+        CHECK(res->body.find("management group store unavailable") != std::string::npos);
+    }
+
+    CHECK(h.rows_of(kDelete).empty());
+    if (h.mgmt_bundle->get_group(gid).has_value())
+        CHECK(h.group_id_exists(gid));
+}
+
+TEST_CASE("DELETE /management-groups/{id}: a store fault on the delete answers 503 with a "
+          "store_error failure row, never the database text",
+          "[pg][rest][mgmt_group][mgmt-audit-first]") {
+    AuditFirstHarness h;
+    const std::string gid = make_group(h, "delete-store-fault");
+    // Between the attempted row and the delete: make the delete itself fail.
+    h.after_attempted_hook = [&h] {
+        yuzu::server::pg::PgConn conn{PQconnectdb(h.mgmt_bundle.dsn().c_str())};
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        yuzu::server::pg::PgResult d{
+            PQexec(conn.get(),
+                   "ALTER TABLE management_group_store.management_groups RENAME TO mg_renamed")};
+        REQUIRE(d.ok());
+    };
+
+    auto res = h.delete_group(gid);
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    CHECK(res->body.find("management group store unavailable") != std::string::npos);
+    for (const char* leak : {"management_groups", "does not exist", "ERROR", "failed"})
+        CHECK(res->body.find(leak) == std::string::npos);
+
+    const auto rows = h.rows_of(kDelete);
+    REQUIRE(rows.size() == 2);
+    CHECK(rows[0].result == "attempted");
+    CHECK(rows[1].result == "failure");
+    CHECK(rows[1].target_id == gid);
+    CHECK(rows[1].detail == "store_error members=0 descendants=0 name=delete-store-fault");
+    CHECK(h.audit_count(kDelete, "success") == 0);
+}
+
+TEST_CASE("DELETE /management-groups/{id}: a group removed between the read and the delete is a "
+          "404 with a group_not_found failure row",
+          "[pg][rest][mgmt_group][mgmt-audit-first]") {
+    AuditFirstHarness h;
+    const std::string gid = make_group(h, "delete-raced");
+    h.after_attempted_hook = [&h, gid] {
+        REQUIRE(h.mgmt_bundle->delete_group(gid).has_value());
+    };
+
+    auto res = h.delete_group(gid);
+    REQUIRE(res);
+    CHECK(res->status == 404);
+
+    const auto rows = h.rows_of(kDelete);
+    REQUIRE(rows.size() == 2);
+    CHECK(rows[0].result == "attempted");
+    CHECK(rows[1].result == "failure");
+    CHECK(rows[1].detail == "group_not_found members=0 descendants=0 name=delete-raced");
+    CHECK(h.audit_count(kDelete, "success") == 0);
+}
+
+TEST_CASE("DELETE /management-groups/{id}: a session, a different principal or a grant gone "
+          "after the attempted row deletes nothing and writes a revoked failure row",
+          "[pg][rest][mgmt_group][mgmt-audit-first][security]") {
+    AuditFirstHarness h;
+    const std::string gid = make_group(h, "delete-revoked");
+    std::string token;
+    int status = 0;
+
+    SECTION("session gone") {
+        h.session_gone_after_attempted = true;
+        token = "session_revoked";
+        status = 401;
+    }
+    SECTION("a different principal") {
+        h.other_principal_after_attempted = true;
+        token = "session_revoked";
+        status = 401;
+    }
+    SECTION("permission revoked") {
+        h.perm_revoked_after_attempted = true;
+        token = "permission_revoked";
+        status = 403;
+    }
+
+    auto res = h.delete_group(gid);
+    REQUIRE(res);
+    CHECK(res->status == status);
+    CHECK(h.group_id_exists(gid));
+
+    const auto rows = h.rows_of(kDelete);
+    REQUIRE(rows.size() == 2);
+    CHECK(rows[0].result == "attempted");
+    CHECK(rows[1].result == "failure");
+    CHECK(rows[1].target_id == gid);
+    CHECK(rows[1].detail == token + " members=0 descendants=0 name=delete-revoked");
+    CHECK(rows[1].bound);
+    CHECK(rows[1].principal == "tester");
+    CHECK(h.audit_count(kDelete, "success") == 0);
 }

@@ -39,8 +39,10 @@
 
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <optional>
 #include <string>
+#include <system_error>
 #include <vector>
 
 using namespace yuzu::server;
@@ -698,10 +700,18 @@ TEST_CASE("tag_routes: wiring -- server.cpp still calls register_tag_routes",
 //      the production tree or in a test call site.
 namespace {
 
+// One read of the whole file: size it, then a single in.read().
 std::string read_whole_file(const std::filesystem::path& path) {
-    std::ifstream in(path);
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
+    INFO("file: " << path.string());
     REQUIRE(in.is_open());
-    return std::string{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+    const auto size = in.tellg();
+    REQUIRE(size >= 0);
+    std::string out(static_cast<std::size_t>(size), '\0');
+    in.seekg(0);
+    in.read(out.data(), size);
+    REQUIRE(in.gcount() == size);
+    return out;
 }
 
 std::size_t count_occurrences(const std::string& haystack, const std::string& needle) {
@@ -765,8 +775,13 @@ TEST_CASE("tag_routes: wiring -- no service-group creation is reachable from the
 
         std::size_t scanned = 0;
         const auto scan_tree = [&](const std::filesystem::path& root, bool skip_this_file) {
-            for (const auto& entry : std::filesystem::recursive_directory_iterator(root)) {
-                if (!entry.is_regular_file())
+            std::error_code ec;
+            std::filesystem::recursive_directory_iterator it(root, ec);
+            INFO("directory: " << root.string() << " (" << ec.message() << ")");
+            REQUIRE_FALSE(ec);
+            for (const auto& entry : it) {
+                std::error_code file_ec;
+                if (!entry.is_regular_file(file_ec) || file_ec)
                     continue;
                 const auto ext = entry.path().extension().string();
                 if (ext != ".cpp" && ext != ".hpp" && ext != ".h")
@@ -788,7 +803,10 @@ TEST_CASE("tag_routes: wiring -- no service-group creation is reachable from the
         const std::size_t production_files = scanned;
         scan_tree(test_dir, true);
         // A wrong directory would scan nothing and pass: floor both counts.
+        INFO("production files scanned under " << src_dir.string() << ": " << production_files);
         CHECK(production_files > 100);
+        INFO("test files scanned under " << test_dir.string() << ": "
+                                         << (scanned - production_files));
         CHECK(scanned - production_files > 100);
     }
 }
