@@ -173,6 +173,41 @@ TEST_CASE("orchestrator threads the caller's exec_visible into DispatchFn unchan
     }
 }
 
+TEST_CASE("orchestrator audits a step the dispatch chokepoint refused as denied, not no_agents (#9164 review)",
+          "[pg][bundle][orchestrator][9162]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    ResponseStore store(pool);
+    REQUIRE(store.is_open());
+    // Step 1 is refused by the chokepoint (a missing grant or a service-token ceiling); step 2 simply
+    // reaches no device. Only the first is a denial.
+    BundleOrchestrator orch(
+        [](const std::string&, const std::string& action, const std::vector<std::string>&,
+           const std::string&, const std::unordered_map<std::string, std::string>&,
+           const std::string&, const yuzu::server::DispatchCaller&)
+            -> yuzu::server::ConfinedDispatchOutcome {
+            yuzu::server::ConfinedDispatchOutcome o;
+            if (action == two_steps()[0].action)
+                o.denied = yuzu::server::detail::DispatchDenial{
+                    yuzu::server::detail::DispatchDenialReason::Forbidden, "UserManagement",
+                    yuzu::server::authz::Operation::Read};
+            return o;
+        },
+        &store, fixed_id("deny"));
+    std::vector<std::pair<std::string, std::string>> rows; // verb, result|detail
+    BundleOrchestrator::AuditSink sink = [&](const std::string& verb, const std::string& result,
+                                             const std::string&, const std::string&,
+                                             const std::string& detail) {
+        rows.emplace_back(verb, result + "|" + detail);
+    };
+    (void)orch.dispatch("agent-1", two_steps(), "alice", sink);
+    REQUIRE(rows.size() == 2);
+    CHECK(rows[0].second.rfind("denied|", 0) == 0);
+    CHECK(rows[0].second.find("reason=forbidden") != std::string::npos);
+    CHECK(rows[1].second.rfind("no_agents|", 0) == 0);
+    CHECK(rows[1].second.find("reason=") == std::string::npos);
+}
+
 TEST_CASE("orchestrator threads principal_is_admin and approval_provenance into DispatchFn "
           "unchanged (#1398, adversarial-review finding)",
           "[pg][bundle][orchestrator][1398]") {

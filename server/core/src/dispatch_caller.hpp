@@ -167,8 +167,9 @@ struct DispatchCaller {
     /// #9162: true when the caller's session is a SERVICE-SCOPED API token. The dispatch chokepoint
     /// decides a pair on the MINTER's grant (`principal`) and cannot see the token's scope, so this
     /// field tells the injected permission binders to hold the pair to the ITServiceOwner ceiling too
-    /// (`visibility::dispatch_permission_for_caller`). Stamped ONLY by the bundle surfaces (REST
-    /// `execute_bundle`, MCP `execute_bundle`) and threaded unchanged through
+    /// (`visibility::dispatch_permission_for_caller`). Stamped by `ServerImpl::derive_dispatch_caller` for every
+    /// session-derived caller (and again by the MCP `execute_bundle` handler), read by the bundle
+    /// surfaces (`POST /api/v1/bundles`, MCP `execute_bundle`) and threaded unchanged through
     /// `BundleOrchestrator::dispatch`, which rebuilds the caller per step and must pass it on (the
     /// #1398 defect class: a rebuild that drops a field silently defeats its gate). Every other
     /// surface leaves it false and is unchanged; a new surface that dispatches caller-chosen pairs

@@ -2029,8 +2029,9 @@ TEST_CASE("poll_live_pair: one wall deadline and one poll count cover both comma
     int rp = 0, rs = 0;
     const auto sleep = [&](std::chrono::milliseconds d) { clk.t += d; };
     const auto now = [&]() { return clk.now(); };
-    // Each read of either command costs 10 s: the 25 s deadline ends the single loop after the second
-    // iteration, so a command never gets a budget of its own.
+    // Each read of either command costs 10 s: the 25 s deadline ends the single loop in the second
+    // iteration (the secondary is then not read: a read never starts past the deadline), so a
+    // command never gets a budget of its own.
     const auto pair = live::poll_live_pair(
         [&]() -> Rows { ++rp; clk.t += std::chrono::seconds(10); return nothing(); },
         [&]() -> Rows { ++rs; clk.t += std::chrono::seconds(10); return nothing(); }, "agent-1",

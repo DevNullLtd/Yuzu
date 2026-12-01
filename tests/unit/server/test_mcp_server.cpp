@@ -28,6 +28,7 @@
 #include "mcp_stream_bridge.hpp"   // 2f PR 3a
 
 #include "agent_registry.hpp"
+#include "engine_aware_visibility.hpp" // #9162: dispatch_permission_for_caller, the production binder
 #include "device_routes.hpp" // #2240: device_agent_row_json, the REST builder the MCP rows mirror
 #include "guardian_backend_fleet_tags.hpp" // #2240: the closed token table the device schema enums mirror
 #include "guardian_push_builder.hpp" // kKnownGuardPairs: the refusal remediation names every pair
@@ -15915,6 +15916,21 @@ struct CeilingRig {
                                                 .exec_visible = std::nullopt,
                                                 .principal_is_admin = false};
         };
+        // The dry run `execute_bundle` runs per step: the same real chokepoint decision and binder.
+        ts.authorize_dispatch_fn_for_test =
+            [this](const yuzu::server::DispatchCaller& caller, std::string_view plugin,
+                   std::string_view action)
+            -> std::expected<yuzu::server::CommandCapability, yuzu::server::detail::DispatchDenial> {
+            static const yuzu::server::CommandCapabilityRegistry registry{
+                YUZU_ALL_CAPABILITY_FRAGMENTS};
+            return yuzu::server::detail::classify_and_authorize_dispatch(
+                registry, caller, plugin, action,
+                [this, &caller](std::string_view principal, std::string_view sec,
+                                yuzu::server::authz::Operation op) {
+                    return yuzu::server::visibility::dispatch_permission_for_caller(
+                        &r.rbac, principal, sec, op, caller.service_scoped);
+                });
+        };
         // The probe, behind the real chokepoint. A refusal is the outcome the chokepoint reports.
         ts.start_with_dispatch(
             [this](const std::string& plugin, const std::string& action,
@@ -15924,10 +15940,13 @@ struct CeilingRig {
                 -> yuzu::server::ConfinedDispatchOutcome {
                 static const yuzu::server::CommandCapabilityRegistry registry{
                     YUZU_ALL_CAPABILITY_FRAGMENTS};
-                const auto has_permission = [this](std::string_view principal, std::string_view sec,
-                                                   yuzu::server::authz::Operation op) {
-                    return r.rbac.check_permission(std::string(principal), std::string(sec),
-                                                   std::string(yuzu::server::authz::to_string(op)));
+                // The production binder (`ServerImpl::dispatch_has_permission`): the minter's
+                // grant, plus the ITServiceOwner ceiling for a service-scoped caller (#9162).
+                const auto has_permission = [this, &caller](std::string_view principal,
+                                                            std::string_view sec,
+                                                            yuzu::server::authz::Operation op) {
+                    return yuzu::server::visibility::dispatch_permission_for_caller(
+                        &r.rbac, principal, sec, op, caller.service_scoped);
                 };
                 const auto admitted = yuzu::server::detail::classify_and_authorize_dispatch(
                     registry, caller, plugin, action, has_permission);
@@ -15988,6 +16007,49 @@ TEST_CASE("MCP get_device_live: a service-scoped token cannot read `users` throu
         const auto res = c.call(c.service_token(), "uptime");
         const auto p = live_payload(res);
         CHECK(p["uptime_display"] == "9d");
+        CHECK(c.probe.calls == 1);
+    }
+}
+
+TEST_CASE("MCP execute_bundle: a service-scoped token's steps are held to its ceiling through the real chokepoint (#9162)",
+          "[pg][mcp][integration][bundle][scope][ceiling][9162]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
+    CeilingRig c{db.dsn()};
+    const auto bundle = [](const char* plugin, const char* action) {
+        return std::string(R"({"jsonrpc":"2.0","method":"tools/call","id":9162,"params":{"name":"execute_bundle","arguments":{"agent_id":"a1","steps":[{"plugin":")") +
+               plugin + R"(","action":")" + action + R"("}]}}})";
+    };
+    const auto run = [&](const std::string& token, const std::string& body) {
+        return c.ts.call_raw("POST", body, {{"Authorization", "Bearer " + token}});
+    };
+    SECTION("a pair outside the ceiling is refused before anything is sent, though the minter holds it") {
+        const auto res = run(c.service_token(), bundle("users", "logged_on"));
+        REQUIRE(res);
+        CHECK(res->body.find("service-scoped token does not grant this step") != std::string::npos);
+        CHECK(res->body.find("\"permission\"") == std::string::npos); // clause 5: no grant is named
+        CHECK(c.probe.calls == 0);
+    }
+    SECTION("control: the SAME minter without a service scope reaches the dispatch") {
+        const auto res = run(c.plain_token(), bundle("users", "logged_on"));
+        REQUIRE(res);
+        CHECK(res->body.find("bundle_id") != std::string::npos);
+        CHECK(c.probe.calls == 1);
+    }
+    SECTION("control: a pair inside the ceiling is dispatched for the service-scoped token") {
+        const auto res = run(c.service_token(), bundle("network_diag", "connections"));
+        REQUIRE(res);
+        CHECK(res->body.find("bundle_id") != std::string::npos);
+        CHECK(c.probe.calls == 1);
+    }
+    SECTION("Execution:Execute revoked from the ceiling refuses the whole call, the minter keeps it") {
+        REQUIRE(c.r.rbac.remove_permission("ITServiceOwner", "Execution", "Execute").has_value());
+        const auto res = run(c.service_token(), bundle("network_diag", "connections"));
+        REQUIRE(res);
+        CHECK(res->status == 403);
+        CHECK(c.probe.calls == 0);
+        CHECK_FALSE(c.r.audit("auth.scoped_permission_required").empty());
+        const auto control = run(c.plain_token(), bundle("network_diag", "connections"));
+        REQUIRE(control);
         CHECK(c.probe.calls == 1);
     }
 }

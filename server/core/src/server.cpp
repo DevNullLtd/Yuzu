@@ -14855,6 +14855,10 @@ private:
             // POST /api/instructions/:id/execute path's own role-gated
             // bypass (workflow_routes.cpp).
             .principal_is_admin = auth::effective_role(sess) == auth::Role::admin,
+            // #9162: every session-derived caller carries whether its session is a service-scoped
+            // API token, so a surface that forgets to stamp it cannot lose the ceiling (it only
+            // narrows: the binders add the ITServiceOwner ceiling for a flagged caller).
+            .service_scoped = !sess.token_scope_service.empty(),
         };
     }
 
@@ -23844,8 +23848,7 @@ private:
                     capability_registry_, caller, plugin, action,
                     [this, &caller](std::string_view principal, std::string_view securable,
                                     yuzu::server::authz::Operation op) {
-                        return dispatch_has_permission(principal, securable, op,
-                                                       caller.service_scoped);
+                        return dispatch_has_permission(principal, securable, op, caller.service_scoped);
                     });
                 if (!decision)
                     return decision;

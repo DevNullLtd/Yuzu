@@ -305,6 +305,13 @@ jobs:
       - name: Live service-token ceiling wiring gate (#2146)
         run: python3 -I tests/test_live_service_ceiling_wiring_lexical.py
 
+      # #9162: the bundle surfaces hold a service-scoped token to its ceiling per step through
+      # DispatchCaller::service_scoped (stamped, threaded by the orchestrator, read by the two
+      # server.cpp binders); no unit test builds ServerImpl, so this pins the wiring. Its self-test
+      # mutates the real sources in memory.
+      - name: Bundle service-token ceiling wiring gate (#9162)
+        run: python3 -I tests/test_bundle_service_ceiling_wiring_lexical.py
+
       # The one set_known_plugins(...) line in server.cpp bounds the yuzu_fleet_plugin_init_failed
       # label; no unit test builds ServerImpl, so dropping it leaves every test green.
       - name: Plugin init failed wiring gate

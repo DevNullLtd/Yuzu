@@ -28031,8 +28031,10 @@ McpServer::HandlerFn McpServer::build_handler(
                 if (approval_ticket_just_consumed)
                     caller.approval_provenance = yuzu::server::ApprovalProvenance::Ticket;
                 // #9162: a service-scoped token is held to its ITServiceOwner ceiling twice. Here,
-                // for Execution:Execute itself (the REST twin's scoped gate runs it; this handler
-                // has no permission gate of its own), and per step at the dispatch chokepoint,
+                // for Execution:Execute itself (the REST twin's scoped gate runs the same ceiling;
+                // this handler has no permission gate of its own, and unlike REST it does not
+                // also refuse a service-scoped token while RBAC enforcement is off, which is
+                // unchanged and now only narrower), and per step at the dispatch chokepoint,
                 // which decides each pair on the MINTER's grant and reads `caller.service_scoped`
                 // to add the ceiling. Both fail closed: an unwired ceiling function or an
                 // unreadable ceiling refuses the call, nothing is sent.
@@ -28109,8 +28111,23 @@ McpServer::HandlerFn McpServer::build_handler(
                     if (auto authz_decision =
                             authorize_dispatch_fn_(caller, step.plugin, step.action);
                         !authz_decision) {
-                        deny_dispatch_authorization(step.plugin, step.action,
-                                                    authz_decision.error());
+                        // A service-scoped token's refusal may be the ITServiceOwner ceiling, which
+                        // granting the minter the pair does not cure: say so, never name a grant.
+                        if (caller.service_scoped &&
+                            authz_decision.error().reason ==
+                                yuzu::server::detail::DispatchDenialReason::Forbidden)
+                            deny_dispatch_authorization(
+                                step.plugin, step.action, authz_decision.error(),
+                                std::make_pair(
+                                    std::string("service-scoped token does not grant this step; "
+                                                "nothing was sent"),
+                                    std::string("the pair must be inside the token's "
+                                                "ITServiceOwner ceiling as well as held by its "
+                                                "minter; ask an administrator to change the "
+                                                "ceiling or use a token without a service scope")));
+                        else
+                            deny_dispatch_authorization(step.plugin, step.action,
+                                                        authz_decision.error());
                         return;
                     }
                 }

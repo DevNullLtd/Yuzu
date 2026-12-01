@@ -172,6 +172,13 @@ governed path already uses (`auth::effective_role`). `principal_role` (string)
 is left untouched — it feeds the scope-ladder audit callbacks and changing its
 meaning would corrupt audit rows.
 
+**Later field (#9162).** `DispatchCaller::service_scoped` (true for a service-scoped
+API token's session) joins these two as a field the orchestrator must thread to every
+step. It is not an approval field and only narrows: the permission binder adds the
+ITServiceOwner ceiling for a flagged caller, so a bundle step cannot exceed the token's
+ceiling on its minter's grant. It is stamped by `derive_dispatch_caller`; a NEW
+construction site that rebuilds a caller for a session must carry it.
+
 **F-fix (security, Decision 5 requirement 1) — provenance is typed, not a bare
 bool.** The original `bool approval_satisfied` would read, on a deployment
 dispatch, as "this dispatch is provably covered by an existing approval
