@@ -69,8 +69,9 @@ inline constexpr std::string_view kMgmtGroupNameConflict = "a group with that na
 inline constexpr std::string_view kMgmtGroupTokenNameConflict = "name_conflict";
 inline constexpr std::string_view kMgmtGroupTokenStoreError = "store_error";
 inline constexpr std::string_view kMgmtGroupTokenValidationRefused = "validation_refused";
-/// The delete's COMMIT was not acknowledged and the transaction status and a read of the group do
-/// not settle it, so whether the delete took effect is unknown (a delete failure row only; the
+/// The delete's COMMIT was not acknowledged and the transaction status does not settle it (it was
+/// unavailable or in progress, or it said committed and the group is still there or unreadable),
+/// so whether the delete took effect is unknown (a delete failure row only; the
 /// caller answers 503).
 inline constexpr std::string_view kMgmtGroupTokenOutcomeUnknown = "outcome_unknown";
 

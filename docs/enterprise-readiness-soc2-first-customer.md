@@ -1274,8 +1274,8 @@ change past byte 96 of a scope expression reads `x~->x~`) and a value that itsel
 reads ambiguously; a rename records only the new name, so a name that carried authority (see
 `rename-moves-service-group-authority` in the PR's governance ledger) is not recorded as the old one; a
 delete whose commit is not acknowledged is resolved by asking the database how the transaction ended
-(`aborted` is `store_error`; anything else is confirmed by reading the group, and only a group that is
-gone is recorded as the delete), and otherwise the failure row is `outcome_unknown` and the operator
+(`aborted` is `store_error`; `committed` with the group read back as gone is recorded as the delete), and
+otherwise (status unavailable or not yet known, or `committed` with the group still there) the failure row is `outcome_unknown` and the operator
 re-checks the group after a short wait (a commit still in progress can land later); when the group
 turns out to be gone after an `outcome_unknown` there are no cascade rows, and who lost access is only
 in the server error log line `management_group.role_cascade_removed: group <id> ... outcome is not

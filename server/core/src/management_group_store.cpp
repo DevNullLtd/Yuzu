@@ -669,12 +669,26 @@ std::expected<void, std::string> ManagementGroupStore::delete_group(const std::s
 ManagementGroupStore::DeleteOutcome
 ManagementGroupStore::resolve_unconfirmed_delete(const std::string& id,
                                                  const std::string& xact_id) {
-    // 1. Ask the database how the transaction ended, on a fresh lease: a fresh read of the group
-    //    cannot tell "aborted" from "not committed YET" after a client-observed connection
-    //    failure (pg_pool.hpp, with_txn_on, CHAOS-1b), the transaction status can.
+    // Ask the database how OUR transaction ended, on a fresh lease: a read of the group alone
+    // cannot say (an aborted transaction and one that has not landed yet look alike, pg_pool.hpp,
+    // with_txn_on, CHAOS-1b, and a group that is gone may have been deleted by a DIFFERENT
+    // transaction). So the group read only ever CONFIRMS a status of "committed":
+    //   aborted                    -> kRolledBack (definitive);
+    //   committed and group gone   -> kCommitted;
+    //   committed and group there  -> kUnknown (a group of the same id exists again);
+    //   committed and read failed  -> kUnknown;
+    //   anything else (no id, no connection, the call failed, NULL for an id too old, in progress)
+    //                              -> kUnknown, whatever a read would say.
+    // Not covered: a transaction id reused after a failover that lost WAL could answer "committed"
+    // for a different transaction; only the group-present check guards that.
     const XactStatusFaultForTest fault = xact_status_fault_.load();
     const std::string xid = fault == XactStatusFaultForTest::kEmptyXid ? std::string{} : xact_id;
-    if (fault != XactStatusFaultForTest::kSkip && !xid.empty()) {
+    std::string status; // empty when the lookup gave no usable answer
+    if (xid.empty()) {
+        spdlog::warn("ManagementGroupStore: no transaction id for group {}; the unconfirmed delete "
+                     "stays unknown",
+                     ::yuzu::log_id_token(id));
+    } else if (fault != XactStatusFaultForTest::kSkip) {
         if (auto lease = pool_.try_acquire_for(kReadTimeout)) {
             // kBreak: an argument the database refuses, so the failed-call branch really runs.
             pg::PgResult res = pg::exec_params(
@@ -682,14 +696,22 @@ ManagementGroupStore::resolve_unconfirmed_delete(const std::string& id,
                 std::vector<std::string>{fault == XactStatusFaultForTest::kBreak ? "not-an-xid"
                                                                                  : xid});
             if (res.status() == PGRES_TUPLES_OK && PQntuples(res.get()) == 1 &&
-                !PQgetisnull(res.get(), 0, 0) && text_col(res.get(), 0, 0) == "aborted")
-                return DeleteOutcome::kRolledBack; // definitive
+                !PQgetisnull(res.get(), 0, 0))
+                status = text_col(res.get(), 0, 0);
+            else
+                spdlog::warn("ManagementGroupStore: the transaction status lookup for group {} "
+                             "failed or answered NULL; the unconfirmed delete stays unknown",
+                             ::yuzu::log_id_token(id));
+        } else {
+            spdlog::warn("ManagementGroupStore: no connection for the transaction status lookup "
+                         "for group {}; the unconfirmed delete stays unknown",
+                         ::yuzu::log_id_token(id));
         }
     }
-    // 2. Anything else (committed, in progress, too old for the commit log, the call failed): only
-    //    a checked read that finds the group GONE settles it (kCommitted). The group still there,
-    //    or unreadable, settles nothing: a transaction that has not landed yet looks the same, and
-    //    a status of "committed" with the group present is not a delete we can record.
+    if (status == "aborted")
+        return DeleteOutcome::kRolledBack;
+    if (status != "committed")
+        return DeleteOutcome::kUnknown;
     const auto read = get_group_checked(id);
     if (read && !read->has_value())
         return DeleteOutcome::kCommitted;

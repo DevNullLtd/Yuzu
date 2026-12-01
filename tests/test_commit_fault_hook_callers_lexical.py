@@ -19,6 +19,7 @@ Self-test: python3 -I tests/test_commit_fault_hook_callers_lexical.py --selftest
 import os
 import pathlib
 import sys
+import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
@@ -26,8 +27,9 @@ import cpp_lex_helper as lexh  # noqa: E402
 
 NAME = "set_commit_fault_for_test"
 SUFFIXES = {".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".m", ".mm"}
-# Exact directory names (a prefix match on "build" would hide a source directory such as
-# build_info): vcpkg, VCS, dependency and per-OS build trees, and tests/ (its callers are allowed).
+# Exact directory NAMES, matched at any depth (a prefix match on "build" would hide a source
+# directory such as build_info, which stays scanned): vcpkg, VCS, dependency and per-OS build
+# trees, and every directory named tests (its callers are allowed), wherever it sits in the tree.
 SKIP_DIRS = {".git", "vcpkg_installed", "node_modules", "tests", "build", "build-linux",
              "build-windows", "build-macos", "build-ci", "build-tsan", "build-asan", "build-ubsan",
              "build-coverage", "subprojects", "__pycache__"}
@@ -49,16 +51,16 @@ def offenders(files):
     return out
 
 
-def collect():
+def collect(root=ROOT):
     """Walk the tree once, pruning excluded directories in place so they are never entered."""
     files = {}
-    for dirpath, dirnames, filenames in os.walk(ROOT):
+    for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
         for name in filenames:
             if os.path.splitext(name)[1] not in SUFFIXES:
                 continue
             path = pathlib.Path(dirpath) / name
-            rel = path.relative_to(ROOT).as_posix()
+            rel = path.relative_to(root).as_posix()
             try:
                 files[rel] = path.read_text(encoding="utf-8", errors="replace")
             except OSError:
@@ -72,6 +74,17 @@ def selftest():
     assert offenders({"server/core/src/x.cpp": f"void f(S& s) {{ s.{NAME}(1); }}"}) == ["server/core/src/x.cpp"]
     assert offenders({DECLARATION: ok_decl + f"\nvoid g(S& s) {{ s.{NAME}(2); }}"}) == [DECLARATION]
     assert offenders({"a.cpp": f"// {NAME}\n/* {NAME} */ const char* s = \"{NAME}\";"}) == []
+    # The walk prunes by EXACT directory name, at any depth: build_info and tests_helper stay
+    # scanned, while build, tests and a nested tests directory are skipped.
+    call = f"void f(S& s) {{ s.{NAME}(1); }}\n"
+    with tempfile.TemporaryDirectory(prefix="yuzu_test_commit_fault_") as tmp:
+        base = pathlib.Path(tmp)
+        for rel in ("build_info/a.cpp", "tests_helper/b.cpp", "src/build_info/c.cpp",
+                    "build/d.cpp", "tests/e.cpp", "src/tests/f.cpp", "src/build-linux/g.cpp"):
+            (base / rel).parent.mkdir(parents=True, exist_ok=True)
+            (base / rel).write_text(call, encoding="utf-8")
+        seen = sorted(offenders(collect(base)))
+        assert seen == ["build_info/a.cpp", "src/build_info/c.cpp", "tests_helper/b.cpp"], seen
     return 0
 
 
@@ -79,7 +92,7 @@ def main():
     if "--selftest" in sys.argv:
         selftest()
         print("OK: the commit fault hook gate catches a call, a second use in the header, and "
-              "ignores comments and string literals")
+              "ignores comments and string literals, and prunes by exact directory name")
         return 0
     selftest()
     bad = offenders(collect())

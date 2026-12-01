@@ -2026,8 +2026,8 @@ TEST_CASE("ManagementGroupStore: deleting a parent and its child at the same tim
     CHECK_FALSE((store.get_group(parent).has_value() && r_parent.has_value()));
 }
 
-TEST_CASE("ManagementGroupStore: an unacknowledged COMMIT is resolved by the transaction status, "
-          "else by a read that only counts as 'gone'",
+TEST_CASE("ManagementGroupStore: an unacknowledged COMMIT is resolved by the transaction status; "
+          "only 'committed' with the group gone is a delete",
           "[pg][management_group][delete_grants]") {
     using Fault = ManagementGroupStore::CommitFaultForTest;
     using XactStatus = ManagementGroupStore::XactStatusFaultForTest;
@@ -2062,13 +2062,16 @@ TEST_CASE("ManagementGroupStore: an unacknowledged COMMIT is resolved by the tra
         CHECK(store.get_group(gid).has_value());
         CHECK(store.get_group_roles(gid).size() == 1); // nothing was removed
     }
-    SECTION("pg_xact_status unavailable and the group is gone: committed") {
+    SECTION("pg_xact_status unavailable and the group is gone: unknown, never committed") {
+        // A group that is gone may have been deleted by a different transaction, so without a
+        // "committed" status the gone read confirms nothing.
         const auto gid = dg_group(store, "dg-status-gone");
         store.set_commit_fault_for_test(Fault::kReportUnconfirmedAfterCommit, {},
                                         XactStatus::kSkip);
         auto res = store.delete_group_recording_grants(gid, 10);
         REQUIRE(res.has_value());
-        CHECK(res->outcome == Outcome::kCommitted);
+        CHECK(res->outcome == Outcome::kUnknown);
+        CHECK_FALSE(store.get_group(gid).has_value());
     }
     SECTION("pg_xact_status unavailable and the group is still there: unknown, never rolled back") {
         // The CHAOS-1b shape: after a client-observed failure a row that is still present does
@@ -2295,7 +2298,7 @@ TEST_CASE("ManagementGroupStore: update_group keeps its answers, and a lock set 
 //    stall foreign-key checks, and the update path's own failure cases ──
 
 TEST_CASE("ManagementGroupStore: a committed status is confirmed by a read of the group, and a "
-          "failed or absent status falls back to the same read",
+          "failed or absent status never counts as a delete",
           "[pg][management_group][delete_grants]") {
     using Fault = ManagementGroupStore::CommitFaultForTest;
     using XactStatus = ManagementGroupStore::XactStatusFaultForTest;
@@ -2343,13 +2346,20 @@ TEST_CASE("ManagementGroupStore: a committed status is confirmed by a read of th
         REQUIRE(res.has_value());
         CHECK(res->outcome == Outcome::kUnknown);
     }
-    SECTION("the status call is made and FAILS (a refused argument): the read decides") {
+    SECTION("the status call is made and FAILS (a refused argument): unknown, the read is moot") {
+        // The failed lookup is observable in the log, so a regression that maps kBreak to the
+        // skipped branch (which logs nothing) fails here.
         const auto gone = dg_group(store, "dg-b-gone");
         store.set_commit_fault_for_test(Fault::kReportUnconfirmedAfterCommit, {},
                                         XactStatus::kBreak);
+        yuzu::test::LogCapture cap1(spdlog::level::warn);
         auto r1 = store.delete_group_recording_grants(gone, 10);
+        cap1.stop();
         REQUIRE(r1.has_value());
-        CHECK(r1->outcome == Outcome::kCommitted);
+        CHECK(r1->outcome == Outcome::kUnknown); // the group IS gone, and that is not enough
+        CHECK_FALSE(store.get_group(gone).has_value());
+        CHECK(cap1.text().find("transaction status lookup") != std::string::npos);
+        CHECK(cap1.text().find("failed or answered NULL") != std::string::npos);
 
         const auto there = dg_group(store, "dg-b-present");
         store.set_commit_fault_for_test(Fault::kRollBackAfterDelete, {}, XactStatus::kBreak);
@@ -2358,12 +2368,35 @@ TEST_CASE("ManagementGroupStore: a committed status is confirmed by a read of th
         CHECK(r2->outcome == Outcome::kUnknown); // never rolled back on a failed status
         CHECK(store.get_group(there).has_value());
     }
-    SECTION("no transaction id was captured: the read decides") {
-        const auto there = dg_group(store, "dg-e-present");
-        store.set_commit_fault_for_test(Fault::kRollBackAfterDelete, {}, XactStatus::kEmptyXid);
-        auto res = store.delete_group_recording_grants(there, 10);
+    SECTION("the status call is skipped: nothing is logged about a lookup") {
+        const auto gone = dg_group(store, "dg-s-gone");
+        store.set_commit_fault_for_test(Fault::kReportUnconfirmedAfterCommit, {},
+                                        XactStatus::kSkip);
+        yuzu::test::LogCapture cap(spdlog::level::warn);
+        auto res = store.delete_group_recording_grants(gone, 10);
+        cap.stop();
         REQUIRE(res.has_value());
         CHECK(res->outcome == Outcome::kUnknown);
+        CHECK(cap.text().find("transaction status lookup") == std::string::npos);
+        CHECK(cap.text().find("no transaction id") == std::string::npos);
+    }
+    SECTION("no transaction id was captured: unknown, whatever the read says") {
+        const auto there = dg_group(store, "dg-e-present");
+        store.set_commit_fault_for_test(Fault::kRollBackAfterDelete, {}, XactStatus::kEmptyXid);
+        yuzu::test::LogCapture cap(spdlog::level::warn);
+        auto res = store.delete_group_recording_grants(there, 10);
+        cap.stop();
+        REQUIRE(res.has_value());
+        CHECK(res->outcome == Outcome::kUnknown);
+        CHECK(cap.text().find("no transaction id") != std::string::npos);
+
+        const auto gone = dg_group(store, "dg-e-gone");
+        store.set_commit_fault_for_test(Fault::kReportUnconfirmedAfterCommit, {},
+                                        XactStatus::kEmptyXid);
+        auto r2 = store.delete_group_recording_grants(gone, 10);
+        REQUIRE(r2.has_value());
+        CHECK(r2->outcome == Outcome::kUnknown);
+        CHECK_FALSE(store.get_group(gone).has_value());
     }
     SECTION("a hook that throws never escapes: unknown") {
         const auto gid = dg_group(store, "dg-throwing-hook");

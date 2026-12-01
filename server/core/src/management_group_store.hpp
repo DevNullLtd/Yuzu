@@ -153,16 +153,16 @@ public:
     /// How a `delete_group_recording_grants` whose transaction reached COMMIT ended.
     enum class DeleteOutcome {
         /// The group is deleted and the grants below are what the cascade removed: COMMIT was
-        /// acknowledged, or was not and a checked read found the group gone (and the database,
-        /// asked for the transaction status, did not say aborted).
+        /// acknowledged, or was not and the database said the transaction COMMITTED
+        /// (`pg_xact_status`) and a checked read found the group gone.
         kCommitted,
         /// COMMIT was not acknowledged and the database says the transaction ABORTED
         /// (`pg_xact_status`): nothing was deleted, definitively.
         kRolledBack,
         /// COMMIT was not acknowledged and the transaction status and a read of the group do not
-        /// settle it (the status is not "aborted" and the group is still there, which a
-        /// transaction that has not landed YET also looks like, or the read failed): the group
-        /// may be deleted, now or later. `grants` and `total` are what the transaction read.
+        /// settle it (the status was unavailable, in progress or NULL; or it was "committed" and
+        /// the group is still there or unreadable): the group may be deleted, now or later.
+        /// `grants` and `total` are what the transaction read.
         kUnknown,
     };
 
@@ -209,10 +209,13 @@ public:
     /// way. The refusals are those of `delete_group` ("cannot delete root group", "group not
     /// found"). A COMMIT that is not acknowledged is NOT the fault: the value comes back with an
     /// `outcome` resolved by `pg_xact_status` on the transaction id on a fresh lease: "aborted"
-    /// is definitive (`kRolledBack`); anything else (including "committed") is confirmed by a
-    /// checked read of the group, where only "gone" counts (`kCommitted`); the group present
-    /// (a transaction that lands later also looks like that) or unreadable is `kUnknown`. A
-    /// throw while resolving is `kUnknown` too. `limit` 0 is read as 1. Extend this, never read
+    /// is definitive (`kRolledBack`); "committed" is `kCommitted` only when a checked read of the
+    /// group also finds it gone (the group present, or the read failing, is `kUnknown`); any
+    /// other answer (no id, no connection, the call failed, NULL, in progress) is `kUnknown`
+    /// whatever a read would say, because a group that is gone may have been deleted by a
+    /// different transaction. A throw while resolving is `kUnknown` too. A transaction id reused
+    /// after a failover that lost WAL could still answer "committed" for another transaction;
+    /// only the group-present check guards that. `limit` 0 is read as 1. Extend this, never read
     /// the grants in a separate statement before a `delete_group`.
     std::expected<DeletedGroupGrants, std::string>
     delete_group_recording_grants(const std::string& id, std::size_t limit);

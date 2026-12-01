@@ -2825,6 +2825,13 @@ TEST_CASE("DELETE /management-groups/{id}: an unacknowledged COMMIT that nothing
             ManagementGroupStore::CommitFaultForTest::kRollBackAfterDelete, {},
             ManagementGroupStore::XactStatusFaultForTest::kSkip);
     }
+    SECTION("the status is unavailable and the group is gone (another deleter may have done it)") {
+        // The delete did commit here, but without a "committed" status a gone group is not
+        // proof it was THIS delete, so the answer is still outcome_unknown.
+        h.mgmt_bundle->set_commit_fault_for_test(
+            ManagementGroupStore::CommitFaultForTest::kReportUnconfirmedAfterCommit, {},
+            ManagementGroupStore::XactStatusFaultForTest::kSkip);
+    }
     SECTION("the status is unavailable and the read-back fails too") {
         h.mgmt_bundle->set_commit_fault_for_test(
             ManagementGroupStore::CommitFaultForTest::kRollBackAfterDelete,

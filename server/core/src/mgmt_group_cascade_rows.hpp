@@ -16,8 +16,9 @@
 /// groups below the group AT ITS LAST LOCK PASS; a group that commits under the subtree after
 /// that waits for a locked parent). A read that fails refuses the delete (nothing is deleted).
 /// When COMMIT is not acknowledged the store resolves the outcome itself: `pg_xact_status` on the
-/// transaction id, where only `aborted` is definitive; anything else is confirmed by a checked
-/// read of the group, where only "gone" counts. It returns the outcome as
+/// transaction id: `aborted` is definitive, `committed` counts only with the group gone, and any
+/// other answer (unavailable, in progress, or committed with the group present) is unknown. It
+/// returns the outcome as
 /// `DeleteOutcome`: `kCommitted` (the rows below are written), `kRolledBack` (the failure is
 /// `store_error`, nothing was deleted) or `kUnknown` (the failure is `outcome_unknown`; no row is
 /// written and the grants are logged by `log_unrecorded_cascade`).
