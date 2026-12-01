@@ -128,6 +128,10 @@ constexpr const char* kRemovalsEpochBumpSql =
 // kept as the explicit lock bound (the upsert waits only on a concurrent writer of the same row,
 // which is another bump).
 constexpr const char* kEpochBumpLockTimeoutMs = "10000";
+// Serialises bumps (taken first in the bump transaction; released at its end). The key is a fixed
+// text, never derived from the schema name.
+constexpr const char* kRemovalsEpochBumpLockSql =
+    "SELECT pg_advisory_xact_lock(hashtextextended('device_removals_epoch_bump', 0))";
 
 // Read-degrade reason labels (mirror SoftwareInventoryStore / the alert taxonomy).
 constexpr const char* kReasonStoreNotOpen = "store_not_open";
@@ -1496,6 +1500,7 @@ std::expected<RemovalsEpochBump, EpochBumpError> DeviceInventoryStore::bump_remo
     // its new epoch changes nothing. The write-pause collation gate is deliberately NOT consulted: this
     // touches `retention_meta` only, and a restore is exactly when collation may be paused.
     std::string token;
+    std::string previous;
     bool entered = false;
     std::string err;
     const bool ok = pool_.with_txn_for(kQueryAcquireTimeout, [&](PGconn* c) -> bool {
@@ -1513,30 +1518,51 @@ std::expected<RemovalsEpochBump, EpochBumpError> DeviceInventoryStore::bump_remo
             err = PQerrorMessage(c);
             return false;
         }
+        // Serialise bumps: a transaction-scoped advisory lock taken BEFORE the previous-epoch read and
+        // the upsert, so a second bump waits (bounded by the lock timeout above) until the first has
+        // committed and then reads the epoch THAT bump produced. Without it two bumps could both read
+        // the same previous epoch and each report it as the one it replaced.
+        pg::PgResult lk = pg::exec_params(c, kRemovalsEpochBumpLockSql, std::vector<std::string>{});
+        if (lk.status() != PGRES_TUPLES_OK) {
+            err = PQerrorMessage(c);
+            return false;
+        }
+        // Reads one epoch token inside this transaction; false (with `err`) on a NULL or mis-shaped one.
+        const auto read_epoch = [&](std::string& out, const char* what) -> bool {
+            pg::PgResult ep = pg::exec_params(c, kDatabaseEpochSql, std::vector<std::string>{});
+            if (ep.status() != PGRES_TUPLES_OK) {
+                err = PQerrorMessage(c);
+                return false;
+            }
+            if (PQntuples(ep.get()) != 1 || PQnfields(ep.get()) != 1 || PQgetisnull(ep.get(), 0, 0)) {
+                err = std::string(what) + " epoch read returned no value";
+                return false;
+            }
+            std::string text = PQgetvalue(ep.get(), 0, 0);
+            if (text.size() != 19 || text.compare(0, 3, "e1:") != 0) {
+                err = std::string(what) + " epoch read returned a token of the wrong shape";
+                return false;
+            }
+            out = std::move(text);
+            return true;
+        };
+        std::string replaced;
+        if (!read_epoch(replaced, "previous"))
+            return false;
         pg::PgResult up = pg::exec_params(c, kRemovalsEpochBumpSql, std::vector<std::string>{});
         if (up.status() != PGRES_COMMAND_OK) {
             err = PQerrorMessage(c);
             return false;
         }
-        pg::PgResult ep = pg::exec_params(c, kDatabaseEpochSql, std::vector<std::string>{});
-        if (ep.status() != PGRES_TUPLES_OK) {
-            err = PQerrorMessage(c);
+        std::string text;
+        if (!read_epoch(text, "new"))
             return false;
-        }
-        if (PQntuples(ep.get()) != 1 || PQnfields(ep.get()) != 1 || PQgetisnull(ep.get(), 0, 0)) {
-            err = "epoch read returned no value";
-            return false;
-        }
-        std::string text = PQgetvalue(ep.get(), 0, 0);
-        if (text.size() != 19 || text.compare(0, 3, "e1:") != 0) {
-            err = "epoch read returned a token of the wrong shape";
-            return false;
-        }
+        previous = std::move(replaced);
         token = std::move(text);
         return true;
     });
     if (ok)
-        return RemovalsEpochBump{std::move(token)};
+        return RemovalsEpochBump{std::move(token), std::move(previous)};
     const std::string cause = !entered ? "pool acquire timeout or BEGIN failed: " + pool_.last_error()
                               : err.empty() ? std::string("commit failed")
                                             : ::yuzu::log_key_token(err);

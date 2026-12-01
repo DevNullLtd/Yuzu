@@ -201,10 +201,13 @@ struct DeviceRemovalRow {
 /// find out.
 enum class EpochBumpError { kNotOpen, kPoolTimeout, kRolledBack, kFailed };
 
-/// The new database epoch (`e1:` and 16 lowercase hex digits) a successful bump produced, read in the
-/// SAME transaction that wrote the nonce.
+/// A successful bump: `epoch` is the new database epoch (`e1:` and 16 lowercase hex digits) and
+/// `previous_epoch` the one it replaced. Both are read in the SAME transaction that wrote the nonce,
+/// after a transaction-scoped lock that serialises bumps, so `previous_epoch` is exactly the epoch the
+/// previous committed bump (or the unbumped state) left, even under concurrent bumps.
 struct RemovalsEpochBump {
     std::string epoch;
+    std::string previous_epoch;
 };
 
 } // namespace yuzu::server

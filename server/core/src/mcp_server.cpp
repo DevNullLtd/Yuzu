@@ -22212,16 +22212,16 @@ McpServer::HandlerFn McpServer::build_handler(
                 }
                 const bool persisted = yuzu::server::detail::try_persist_audit(
                     audit_fn, req, bump_action, "success", bump_target_type, bump_target_id,
-                    eb::success_detail(*previous, bumped->epoch));
-                nlohmann::json payload = eb::result_json(*previous, bumped->epoch);
+                    eb::success_detail(bumped->previous_epoch, bumped->epoch));
+                nlohmann::json payload = eb::result_json(bumped->previous_epoch, bumped->epoch);
                 // The bump took effect and is not idempotent, so a lost outcome row is reported in
                 // the result, never as an error that would invite a repeat.
                 if (!persisted) {
                     spdlog::warn("{}: bump succeeded but the outcome audit row did not persist "
                                  "(user={}, correlation_id={}, previous_epoch={}, epoch={})",
                                  bump_action, session->username,
-                                 yuzu::server::detail::ensure_correlation_id(res), *previous,
-                                 bumped->epoch);
+                                 yuzu::server::detail::ensure_correlation_id(res),
+                                 bumped->previous_epoch, bumped->epoch);
                     payload["audit_persisted"] = false;
                 }
                 mcp_audit(persisted ? "success" : "error", persisted ? "" : "audit_persist_failed");

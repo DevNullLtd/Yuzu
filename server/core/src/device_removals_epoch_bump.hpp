@@ -101,6 +101,7 @@ inline constexpr std::string_view kAckRefusal =
     case EpochBumpError::kRolledBack:
         return "the removals epoch bump failed and was rolled back; the epoch was not changed";
     case EpochBumpError::kNotOpen:
+        return "the removals epoch was not changed: the removals store is closed";
     case EpochBumpError::kPoolTimeout:
         break;
     }

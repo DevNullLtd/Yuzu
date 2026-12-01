@@ -33,10 +33,12 @@
 
 #include <expected>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <regex>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace yuzu::server;
@@ -246,6 +248,7 @@ TEST_CASE("bump_removals_epoch: the new epoch is what database_epoch reads next,
     REQUIRE(first.has_value());
     CHECK(std::regex_match(first->epoch, std::regex(kEpochShape)));
     CHECK(first->epoch != base);
+    CHECK(first->previous_epoch == base);
     CHECK(h.store.database_epoch() == first->epoch);
     REQUIRE(h.nonce().has_value());
     CHECK(h.nonce()->size() == 36); // a UUID in text form
@@ -254,7 +257,52 @@ TEST_CASE("bump_removals_epoch: the new epoch is what database_epoch reads next,
     REQUIRE(second.has_value());
     CHECK(second->epoch != first->epoch);
     CHECK(second->epoch != base);
+    CHECK(second->previous_epoch == first->epoch);
     CHECK(h.store.database_epoch() == second->epoch);
+}
+
+TEST_CASE("bump_removals_epoch: concurrent bumps form one chain, each previous_epoch is the epoch the "
+          "bump before it left",
+          "[pg][removals][epoch-bump][store]") {
+    BumpHarness h;
+    const std::string base = h.epoch();
+    constexpr int kThreads = 4;
+    constexpr int kPerThread = 5;
+    std::vector<RemovalsEpochBump> results(kThreads * kPerThread);
+    std::vector<char> ok(kThreads * kPerThread, 0);
+    std::vector<std::thread> workers;
+    for (int t = 0; t < kThreads; ++t) {
+        workers.emplace_back([&, t] {
+            for (int i = 0; i < kPerThread; ++i) {
+                const auto r = h.store.bump_removals_epoch();
+                const int slot = t * kPerThread + i;
+                if (r) {
+                    results[slot] = *r;
+                    ok[slot] = 1;
+                }
+            }
+        });
+    }
+    for (auto& w : workers)
+        w.join();
+    for (char c : ok)
+        REQUIRE(c == 1);
+
+    // One linear chain from the base: every previous_epoch is used by exactly one bump, and following
+    // previous -> epoch from the base visits every bump once and ends at the database's epoch.
+    std::map<std::string, std::string> next; // previous_epoch -> epoch
+    for (const auto& r : results) {
+        CHECK(r.epoch != r.previous_epoch);
+        CHECK(next.emplace(r.previous_epoch, r.epoch).second); // no two bumps replaced the same epoch
+    }
+    std::string cursor = base;
+    std::size_t steps = 0;
+    while (next.count(cursor) != 0 && steps <= results.size()) {
+        cursor = next[cursor];
+        ++steps;
+    }
+    CHECK(steps == results.size());
+    CHECK(cursor == h.epoch());
 }
 
 TEST_CASE("bump_removals_epoch: a bump whose statement fails changes neither the nonce nor the epoch",
@@ -348,6 +396,34 @@ TEST_CASE("epoch bump REST: a second bump is a further new epoch and names the f
     CHECK(b["previous_epoch"] == a["epoch"]);
     CHECK(b["epoch"] != a["epoch"]);
     CHECK(b["epoch"] == h.epoch());
+}
+
+TEST_CASE("epoch bump REST: the response and the outcome row name the epoch the bump replaced, not the "
+          "pre-read",
+          "[pg][removals][epoch-bump][rest]") {
+    BumpHarness h;
+    h.admin();
+    const std::string before = h.epoch();
+    // Another bump lands between the pre-read and this bump: the pre-read goes stale.
+    h.epoch_override = [&]() -> std::optional<std::string> {
+        const auto e = h.store.database_epoch();
+        REQUIRE(e.has_value());
+        h.epoch_override = nullptr;
+        const auto interloper = h.store.bump_removals_epoch();
+        REQUIRE(interloper.has_value());
+        return e;
+    };
+    const auto res = h.bump_rest();
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    const auto data = json::parse(res->body)["data"];
+    CHECK(data["previous_epoch"] != before);
+    CHECK(data["epoch"] == h.epoch());
+    const auto rows = h.bump_rows();
+    REQUIRE(rows.size() == 2);
+    CHECK(rows[0].detail == eb::attempted_detail(before));
+    CHECK(rows[1].detail ==
+          eb::success_detail(data["previous_epoch"].get<std::string>(), data["epoch"].get<std::string>()));
 }
 
 TEST_CASE("epoch bump REST: a caller who is not a durable administrator is refused with no mutation "

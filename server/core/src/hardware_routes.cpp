@@ -1174,15 +1174,15 @@ void HardwareRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
         // 200 (and by Sec-Audit-Failed), never as a 503 that would invite a repeat.
         const bool persisted = detail::emit_behavioral_audit(
             deps_.audit_fn, req, res, action, "success", target_type, target_id,
-            eb::success_detail(*previous, bumped->epoch));
-        nlohmann::json data = eb::result_json(*previous, bumped->epoch);
+            eb::success_detail(bumped->previous_epoch, bumped->epoch));
+        nlohmann::json data = eb::result_json(bumped->previous_epoch, bumped->epoch);
         if (!persisted) {
             // The epoch changed and the outcome row did not persist: the server log carries the
             // evidence (the tokens are validated epoch tokens, never secrets).
             spdlog::warn("{}: bump succeeded but the outcome audit row did not persist "
                          "(user={}, correlation_id={}, previous_epoch={}, epoch={})",
                          action, session->username, res.get_header_value("X-Correlation-Id"),
-                         *previous, bumped->epoch);
+                         bumped->previous_epoch, bumped->epoch);
             data["audit_persisted"] = false;
         }
         nlohmann::json out = {{"meta", {{"api_version", "v1"}}}};
