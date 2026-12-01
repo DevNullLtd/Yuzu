@@ -212,8 +212,8 @@ public:
     /// is definitive (`kRolledBack`); anything else (including "committed") is confirmed by a
     /// checked read of the group, where only "gone" counts (`kCommitted`); the group present
     /// (a transaction that lands later also looks like that) or unreadable is `kUnknown`. A
-    /// throw while resolving is `kUnknown` too. `limit` 0 is read as 1. Extend this, never read the grants in
-    /// a separate statement before a `delete_group`.
+    /// throw while resolving is `kUnknown` too. `limit` 0 is read as 1. Extend this, never read
+    /// the grants in a separate statement before a `delete_group`.
     std::expected<DeletedGroupGrants, std::string>
     delete_group_recording_grants(const std::string& id, std::size_t limit);
 
@@ -234,9 +234,10 @@ public:
     /// the `pg_xact_status` lookup of an unacknowledged delete COMMIT (see
     /// `XactStatusFaultForTest`; `kSkip` stands in for "in progress" and "too old"), so the group
     /// read decides. `on_fault`, when set, runs once at the point of the report, BEFORE the
-    /// outcome is resolved, so a test can break the lookups; only the delete path invokes it. The settings are atomics and
-    /// the hook is guarded by a mutex, so a call racing a request is defined; no production code
-    /// calls this (tests/test_commit_fault_hook_callers_lexical.py pins that).
+    /// outcome is resolved, so a test can break the lookups; only the delete path invokes it.
+    /// The settings are atomics and the hook is guarded by a mutex, so a call racing a request is
+    /// defined; no production code calls this
+    /// (tests/test_commit_fault_hook_callers_lexical.py pins that).
     enum class CommitFaultForTest {
         kNone,
         kRollBackAfterDelete,

@@ -15,8 +15,9 @@
 /// transaction, deletes and commits. What it guarantees is stated on that function (the set of
 /// groups below the group AT ITS LAST LOCK PASS; a group that commits under the subtree after
 /// that waits for a locked parent). A read that fails refuses the delete (nothing is deleted).
-/// When COMMIT is not acknowledged the store resolves the outcome itself (`pg_xact_status` on the
-/// transaction id, else a checked read: only "the group is gone" counts) and returns it as
+/// When COMMIT is not acknowledged the store resolves the outcome itself: `pg_xact_status` on the
+/// transaction id, where only `aborted` is definitive; anything else is confirmed by a checked
+/// read of the group, where only "gone" counts. It returns the outcome as
 /// `DeleteOutcome`: `kCommitted` (the rows below are written), `kRolledBack` (the failure is
 /// `store_error`, nothing was deleted) or `kUnknown` (the failure is `outcome_unknown`; no row is
 /// written and the grants are logged by `log_unrecorded_cascade`).

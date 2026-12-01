@@ -5302,7 +5302,8 @@ void RestApiV1::register_routes(
                 if (result.error() == "group not found") { // removed since the read above
                     (void)detail::emit_behavioral_audit(
                         bound_audit, req, res, "management_group.update", "failure",
-                        "ManagementGroup", id, mgmt_group_failure_detail("group_not_found", change_key));
+                        "ManagementGroup", id,
+                        mgmt_group_failure_detail("group_not_found", change_key));
                     res.status = 404;
                     res.set_content(detail::a4_error(res, "group not found"), "application/json");
                     return;
@@ -5353,8 +5354,8 @@ void RestApiV1::register_routes(
     // `members=<n> descendants=<n> name=<group name>`, the name last because it can
     // hold spaces; a name the audit trail cannot carry is `(not recordable)`. Failure rows are
     // `<token> <key>` (`mgmt_group_failure_detail`), the tokens `store_error`, `outcome_unknown`,
-    // `group_not_found`, `session_revoked` and `permission_revoked`. The group id is the row's target_id, and the
-    // store's database text is never returned or audited.
+    // `group_not_found`, `session_revoked` and `permission_revoked`. The group id is the row's
+    // target_id, and the store's database text is never returned or audited.
     sink.Delete(
         R"(/api/v1/management-groups/([a-f0-9]+))",
         [auth_fn, perm_fn, audit_fn, mgmt_store, mgmt_write_failed,

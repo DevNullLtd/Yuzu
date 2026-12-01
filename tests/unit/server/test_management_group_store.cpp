@@ -2064,7 +2064,8 @@ TEST_CASE("ManagementGroupStore: an unacknowledged COMMIT is resolved by the tra
     }
     SECTION("pg_xact_status unavailable and the group is gone: committed") {
         const auto gid = dg_group(store, "dg-status-gone");
-        store.set_commit_fault_for_test(Fault::kReportUnconfirmedAfterCommit, {}, XactStatus::kSkip);
+        store.set_commit_fault_for_test(Fault::kReportUnconfirmedAfterCommit, {},
+                                        XactStatus::kSkip);
         auto res = store.delete_group_recording_grants(gid, 10);
         REQUIRE(res.has_value());
         CHECK(res->outcome == Outcome::kCommitted);
@@ -2344,7 +2345,8 @@ TEST_CASE("ManagementGroupStore: a committed status is confirmed by a read of th
     }
     SECTION("the status call is made and FAILS (a refused argument): the read decides") {
         const auto gone = dg_group(store, "dg-b-gone");
-        store.set_commit_fault_for_test(Fault::kReportUnconfirmedAfterCommit, {}, XactStatus::kBreak);
+        store.set_commit_fault_for_test(Fault::kReportUnconfirmedAfterCommit, {},
+                                        XactStatus::kBreak);
         auto r1 = store.delete_group_recording_grants(gone, 10);
         REQUIRE(r1.has_value());
         CHECK(r1->outcome == Outcome::kCommitted);
@@ -2375,7 +2377,7 @@ TEST_CASE("ManagementGroupStore: a committed status is confirmed by a read of th
 }
 
 TEST_CASE("ManagementGroupStore: a re-parent holding its locks does not stall a foreign-key check "
-          "on a group it locked, and two re-parents still queue",
+          "on a group it locked",
           "[pg][management_group][update_group_race]") {
     YUZU_REQUIRE_PG_DB_TPL(db, mgmt_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 8}};
@@ -2454,6 +2456,10 @@ TEST_CASE("ManagementGroupStore: update_group failures inside the transaction ro
         const auto upd = with_parent(store, g, new_parent); // read before the pool is drained
         auto held = pool.acquire(); // the one connection of this pool
         REQUIRE(held);
+        // The failed acquire inside update_group is a real bounded wait (measured: about 0.5 s). The
+        // pool is already saturated at entry, so the wait is clamped to the pool's
+        // saturated_fast_fail (500 ms) instead of kWriteTimeout (4 s). The wait is the behaviour
+        // under test; do not replace it with a shortened timeout or a stub.
         auto res = store.update_group(upd);
         REQUIRE_FALSE(res.has_value());
         CHECK(res.error() == "pool acquire timed out");

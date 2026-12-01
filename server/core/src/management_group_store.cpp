@@ -487,11 +487,14 @@ std::expected<void, std::string> ManagementGroupStore::update_group(const Manage
     // first one's pointer and is refused.
     //
     // The lock is FOR NO KEY UPDATE, not FOR UPDATE: it conflicts with another re-parent's
-    // UPDATE (also a NO KEY UPDATE, the key column does not change) and with the delete's FOR
+    // UPDATE (also a NO KEY UPDATE while no unique-key column changes) and with the delete's FOR
     // UPDATE, but NOT with the FOR KEY SHARE a foreign-key check takes, so an `add_member` on the
     // root group (every agent registration), a group created under an ancestor or a grant
-    // inserted on one is not stalled for the length of a re-parent. The ancestor chain always
-    // reaches the root.
+    // inserted on one is not stalled for the length of a re-parent. The ancestor chain reaches the
+    // root group when the tree is under it. One exception: `name` is UNIQUE, so a re-parent whose
+    // UPDATE also changes the name takes FOR UPDATE on the MOVED group's own row at the UPDATE,
+    // which briefly blocks an `add_member`, a grant or a child create on THAT group (not on the
+    // ancestors or the new parent) until the transaction ends, bounded by the lock timeout.
     //
     // Lock order: ids ascending within one statement (`ORDER BY id FOR NO KEY UPDATE`), the same
     // order the subtree lock of `delete_group_recording_grants` takes in its first pass, so the
@@ -610,13 +613,18 @@ std::expected<void, std::string> ManagementGroupStore::update_group(const Manage
     }
     if (committed)
         return {};
-    if (reached_commit || !failure.empty())
-        spdlog::warn("ManagementGroupStore::update_group: group {} {}{}",
-                     ::yuzu::log_id_token(group.id),
-                     reached_commit ? "update not confirmed (the COMMIT was not acknowledged; "
-                                      "the update may have landed)"
-                                    : "not updated, rolled back",
-                     failure.empty() ? "" : ": " + ::yuzu::log_key_token(failure));
+    if (reached_commit || !failure.empty()) {
+        // Building the line allocates; a failure to log must not change the answer below.
+        try {
+            spdlog::warn("ManagementGroupStore::update_group: group {} {}{}",
+                         ::yuzu::log_id_token(group.id),
+                         reached_commit ? "update not confirmed (the COMMIT was not acknowledged; "
+                                          "the update may have landed)"
+                                        : "not updated, rolled back",
+                         failure.empty() ? "" : ": " + ::yuzu::log_key_token(failure));
+        } catch (...) {
+        }
+    }
     if (!entered)
         return std::unexpected("pool acquire timed out");
     switch (refusal) {
@@ -844,20 +852,28 @@ ManagementGroupStore::delete_group_recording_grants(const std::string& id, std::
         const char* resolved = out.outcome == DeleteOutcome::kCommitted    ? "committed"
                                : out.outcome == DeleteOutcome::kRolledBack ? "rolled back"
                                                                            : "unknown";
-        spdlog::error("ManagementGroupStore::delete_group_recording_grants: the transaction for "
-                      "group {} did not confirm its COMMIT; resolved as {}{}",
-                      ::yuzu::log_id_token(id), resolved,
-                      failure.empty() ? "" : " (" + ::yuzu::log_key_token(failure) + ")");
+        // Building the line allocates; the outcome resolved above must survive a logging fault.
+        try {
+            spdlog::error("ManagementGroupStore::delete_group_recording_grants: the transaction "
+                          "for group {} did not confirm its COMMIT; resolved as {}{}",
+                          ::yuzu::log_id_token(id), resolved,
+                          failure.empty() ? "" : " (" + ::yuzu::log_key_token(failure) + ")");
+        } catch (...) {
+        }
         return out;
     }
-    if (!entered)
-        spdlog::warn("ManagementGroupStore::delete_group_recording_grants: the transaction did "
-                     "not start (no connection or BEGIN failed); group {} not deleted",
-                     ::yuzu::log_id_token(id));
-    else
-        spdlog::error("ManagementGroupStore::delete_group_recording_grants: group {} not "
-                      "deleted, rolled back: {}",
-                      ::yuzu::log_id_token(id), ::yuzu::log_key_token(failure));
+    // Same reason: a logging fault must not change the answer.
+    try {
+        if (!entered)
+            spdlog::warn("ManagementGroupStore::delete_group_recording_grants: the transaction "
+                         "did not start (no connection or BEGIN failed); group {} not deleted",
+                         ::yuzu::log_id_token(id));
+        else
+            spdlog::error("ManagementGroupStore::delete_group_recording_grants: group {} not "
+                          "deleted, rolled back: {}",
+                          ::yuzu::log_id_token(id), ::yuzu::log_key_token(failure));
+    } catch (...) {
+    }
     return std::unexpected("delete failed: the delete transaction did not complete");
 }
 
