@@ -8,7 +8,8 @@ On 2026-11-30, before any push, the branch history was rewritten at the maintain
 the text of one record line, finding `C11`, which was reported privately. A rewritten commit and every
 commit above it get a new id, so record rows written before the rewrite, and some public comments and
 issue descriptions, quote ids that are not in the repository. Use the table below to translate them.
-Rows written after the rewrite quote the new ids.
+Rows written after the rewrite quote the new ids in `commit_range` and `reviewed_at_sha`; `summary` text
+carried forward from earlier rows can still quote old ids, which the table also translates.
 
 ## What changed
 
