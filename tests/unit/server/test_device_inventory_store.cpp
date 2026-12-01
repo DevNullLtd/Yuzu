@@ -6255,17 +6255,20 @@ TEST_CASE("run_retention_prune_removals: a hold past the step floor is a warning
     seed_tombstone(pool, "fresh", 1 * kDay);
     set_complete_since(pool, kOldClaim);
     CHECK(store.run_retention_prune_removals() == 0); // the part-6 decline settles the bootstrap marker
-    // One second inside the floor: the first held pass reads a plausible continuation.
+    // A minute inside the floor (wide enough that a loaded runner cannot cross it): the first held pass
+    // reads a plausible continuation, and the check below that the anchor MOVED is what proves the advance.
     {
         auto lease = pool.acquire();
         REQUIRE(lease);
         REQUIRE(yuzu::server::pg::exec_params(
                     lease.get(),
                     "UPDATE device_inventory_store.retention_meta SET value = "
-                    "(EXTRACT(EPOCH FROM now())::bigint - 86399)::text WHERE key = 'removals_prune_anchor'",
+                    "(EXTRACT(EPOCH FROM now())::bigint - 86340)::text WHERE key = 'removals_prune_anchor'",
                     std::vector<std::string>{})
                     .status() == PGRES_COMMAND_OK);
     }
+    const auto seeded_anchor = meta_text(pool, "removals_prune_anchor");
+    REQUIRE(seeded_anchor.has_value());
     std::string logs;
     {
         yuzu::test::LogCapture capture;
@@ -6292,6 +6295,11 @@ TEST_CASE("run_retention_prune_removals: a hold past the step floor is a warning
             // Both passes fail on the held claim row (-1). A decline would return 0 on the second.
             CHECK(store.run_retention_prune_removals() == -1);
             CHECK(store.run_retention_prune_removals() == -1);
+            // The held-lock failure advanced the anchor in its own transaction (it did not stay at
+            // the seeded value), so the pass after the release reads a small step.
+            const auto advanced_anchor = meta_text(pool, "removals_prune_anchor");
+            REQUIRE(advanced_anchor.has_value());
+            CHECK(std::stoll(*advanced_anchor) > std::stoll(*seeded_anchor));
             CHECK(tombstone_count(pool, "old") == 1);
             CHECK(tombstone_count(pool, "fresh") == 1);
         }

@@ -22195,13 +22195,17 @@ McpServer::HandlerFn McpServer::build_handler(
                     const bool failure_audit_ok = yuzu::server::detail::try_persist_audit(
                         audit_fn, req, bump_action, "failure", bump_target_type, bump_target_id,
                         eb::failure_detail(*previous, bumped.error()));
-                    const bool unconfirmed = bumped.error() == yuzu::server::EpochBumpError::kFailed;
-                    // retry-hint-exempt: when the outcome is unconfirmed a blind repeat produces a
-                    // further new epoch, so no delay is advertised; the remediation names the read.
+                    // kFailed: unconfirmed, a blind repeat produces a further new epoch. kNotOpen: a
+                    // closed store lasts until a restart. Neither advertises a delay.
+                    const bool no_retry_hint =
+                        bumped.error() == yuzu::server::EpochBumpError::kFailed ||
+                        bumped.error() == yuzu::server::EpochBumpError::kNotOpen;
+                    // retry-hint-exempt: no delay is advertised for an unconfirmed outcome (the
+                    // remediation names the read) or a closed store (restart).
                     res.set_content(
                         a4_error(kInternalError, eb::failure_message(bumped.error()),
                                  eb::failure_remediation(bumped.error()),
-                                 /*retry_after_ms=*/unconfirmed ? -1 : mcp::kMcpStoreFaultRetryMs,
+                                 /*retry_after_ms=*/no_retry_hint ? -1 : mcp::kMcpStoreFaultRetryMs,
                                  /*cid_override=*/{}, failure_audit_ok),
                         "application/json");
                     return;

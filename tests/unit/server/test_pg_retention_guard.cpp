@@ -1142,3 +1142,28 @@ TEST_CASE("retention guard: a held-lock failure does not advance an anchor that 
     CHECK(next.declined);
     CHECK(next.anomaly == yuzu::server::audit_retention::Anomaly::Step);
 }
+
+// The anchor is advanced only when it was READ this pass. With no stored anchor (PROCEED policy: the
+// pass runs anyway and stamps one), a held-lock failure rolls the stamp back and the advance has no
+// reading to continue from, so no anchor appears: the next pass bootstraps as it would have.
+// Kills: an advance that inserts or stamps an anchor the pass never read.
+TEST_CASE("retention guard: a held-lock failure does not write an anchor the pass never read",
+          "[pg][store][retention-guard][lock-held]") {
+    YUZU_REQUIRE_PG_DB(db);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4, .statement_timeout_ms = 0, .lock_timeout_ms = 0}};
+    setup_schema(pool);
+    set_meta(pool, "held", "1");
+    seed(pool, 3, 3'600'000);
+    seed(pool, 1, 0);
+    auto s = held_spec();
+    REQUIRE_FALSE(meta_int(pool, "t_last_pass_now").has_value()); // no stored anchor
+    {
+        LockHolder holder{pool};
+        const auto t = run_held(pool, s, holder);
+        REQUIRE(t.bounded);
+        CHECK(t.outcome.error);
+        CHECK(t.outcome.lock_held);
+        CHECK(count_rows(pool) == 4);
+    }
+    CHECK_FALSE(meta_int(pool, "t_last_pass_now").has_value()); // still none: nothing was advanced
+}

@@ -3457,8 +3457,12 @@ TEST_CASE("mcp list_hardware_ci_records: a changed_since page ends both audit de
     REQUIRE_FALSE(t.call("list_hardware_ci_records", {{"changed_since", 0}}).contains("error"));
     CHECK(t.domain_details.back() == "hardware CI records (MCP): rows=1 scope=fleet delta=1");
 
-    // the same detail as REST for the same request
-    t.rest_data("/api/v1/hardware-ci?changed_since=" + std::to_string(at));
+    // the same detail as REST for the same request, with only the surface name differing
+    t.clear_audit();
+    const json rest_page = t.rest_data("/api/v1/hardware-ci?changed_since=" + std::to_string(at));
+    CHECK(record_ids(rest_page) == std::vector<std::string>{"d-new"});
+    REQUIRE_FALSE(t.domain_details.empty());
+    CHECK(t.domain_details.back() == "hardware CI records (REST): rows=1 scope=fleet delta=1");
 
     // full pages: no token, at the default limit and at the limit boundary
     for (const json& args : {json::object(), json{{"limit", 1}}, json{{"limit", 1000}}}) {

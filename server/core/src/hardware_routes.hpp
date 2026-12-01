@@ -336,6 +336,9 @@ public:
     /// composes `is_rbac_administrator` with `kRest` and, for a write, the regime re-check); the
     /// bump is a write. EMPTY refuses: the route answers 503, never an open gate.
     using AdminFn = std::function<revocation_source::AdminDecision(const auth::Session&, bool is_write)>;
+    /// Counts one service-scoped token refused on the bump route (the securable it is counted under;
+    /// `yuzu_auth_service_scope_default_denied_total{path_class="rest"}`). Empty = not counted.
+    using ServiceScopeDeniedFn = std::function<void(const std::string& permission)>;
     /// One tracker row by id for `GET /api/v1/hardware/sync/{execution_id}`: `unexpected` = the read
     /// degraded (the route answers a retryable 503); an empty optional = no such execution.
     /// The MCP tool `get_software_sync_status` reads through the same two types.
@@ -393,6 +396,8 @@ public:
         /// The durable-administrator gate of the bump, INSTEAD OF a securable (the Guardian policy
         /// generation raise's shape). Empty answers 503.
         AdminFn admin_fn;
+        /// The service-scoped-token refusal's counter (`ServiceScopeDeniedFn`); optional.
+        ServiceScopeDeniedFn service_scope_denied_fn;
         /// The MFA step-up of the bump, with the label `step_up_policy.hpp` carries for it.
         StepUpFn step_up_fn;
         ActionsFn actions_fn;

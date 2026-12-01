@@ -51,4 +51,6 @@ TEST_CASE("pg server floor: the message names the floor and tells unreadable fro
     }
     CHECK(pg_server_version_text(160004) == "16.4");
     CHECK(pg_server_version_text(0) == "unknown");
+    CHECK(pg_server_version_text(90624) == "9.6.24"); // the pre-10 encoding: major.minor.patch
+    CHECK(pg_server_version_text(100003) == "10.3");
 }

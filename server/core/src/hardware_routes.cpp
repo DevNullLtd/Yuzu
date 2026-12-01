@@ -8,6 +8,7 @@
 /// filter/paginate/JSON logic in hardware_list_model.{hpp,cpp}.
 
 #include "hardware_routes.hpp"
+#include "rest_admin_session_denials.hpp" // deny_service_scoped_token / deny_engine_session / deny_mcp_token_session
 #include "query_int_parse.hpp" // parse_query_int / strict_stoi / strict_stoll (#4644)
 
 #include "app_shell.hpp"
@@ -1039,9 +1040,10 @@ void HardwareRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
     // device_removals_epoch_bump.hpp, shared with the MCP twin bump_device_removals_epoch.
     //
     // Gated like the Guardian policy-generation raise, not like a read: a durable
-    // is_rbac_administrator check (`deps_.admin_fn`: kRest, so any MCP-tier token is refused, plus the
-    // regime re-check) INSTEAD OF a securable, then the MFA step-up. A group-held Administrator grant,
-    // a JIT elevation, a service-scoped token and an engine session do not pass.
+    // is_rbac_administrator check INSTEAD OF a securable, then the MFA step-up. The service-scoped,
+    // engine and MCP-tier refusals run first (`rest_admin_session_denials.hpp`), each with its own
+    // audit reason; then `deps_.admin_fn` (kRest, plus the regime re-check). A group-held
+    // Administrator grant and a JIT elevation do not pass.
     // Audit order is "no audit row, no mutation": the epoch it replaces is read FIRST (a failed read
     // is a 503 with no row), an `attempted` row follows and a failure to store it refuses the bump,
     // then the outcome row. A bump is NOT idempotent (each one yields a further new epoch), so an
@@ -1074,7 +1076,24 @@ void HardwareRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
         auto session = deps_.auth_fn(req, res);
         if (!session)
             return;
-        // 1 + 2: the durable administrator, then the regime that is durably true right now (both
+        // 1: the credential classes that must never reach a REST admin action, each refused with its
+        // own specific audit reason BEFORE the predicate (the Guardian policy-generation raise's
+        // order; the ONE shared copy of each in rest_admin_session_denials.hpp): a service-scoped
+        // token, an engine session, an MCP-tier bearer (whose MCP twin is the supervised-ticket tool).
+        if (detail::deny_service_scoped_token(
+                *session, req, res, deps_.audit_fn, deps_.service_scope_denied_fn, action,
+                target_type, "service-scoped token blocked from the removals feed epoch bump",
+                "service-scoped tokens cannot bump the fleet-wide removals feed epoch", target_id,
+                ""))
+            return;
+        if (detail::deny_engine_session(*session, req, res, deps_.audit_fn, action.c_str(),
+                                        target_type.c_str(), target_id.c_str()))
+            return;
+        if (detail::deny_mcp_token_session(*session, req, res, deps_.audit_fn, action.c_str(),
+                                           target_type.c_str(), "bump_device_removals_epoch",
+                                           target_id.c_str()))
+            return;
+        // 2 + 3: the durable administrator, then the regime that is durably true right now (both
         // inside the shared decision, `is_write` selects the re-check). Denied: 403 and a `denied`
         // row. A caller the store cannot confirm: 503, never a guess.
         const auto decision = deps_.admin_fn(*session, /*is_write=*/true);
@@ -1093,16 +1112,16 @@ void HardwareRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             }
             return;
         }
-        // 3: MFA step-up (the pre-routing chokepoint evaluates the same table row first). The label
+        // 4: MFA step-up (the pre-routing chokepoint evaluates the same table row first). The label
         // is the kStepUpPolicy row's, byte for byte (test_step_up_route_inventory.cpp).
         if (deps_.step_up_fn &&
             !deps_.step_up_fn(req, res, *session, "POST /api/v1/inventory/removals/epoch-bump"))
             return;
-        // 4: a cookie session must name this site (the central pre-routing gate decides first; this
+        // 5: a cookie session must name this site (the central pre-routing gate decides first; this
         // copy is defence in depth). After the administrator gate and step-up, before the body.
         if (deps_.write_gate.refuse_cross_site(deps_.audit_fn, req, res, action))
             return;
-        // 5: the body, size-bounded (the pre-routing cap is the first bound) and strict.
+        // 6: the body, size-bounded (the pre-routing cap is the first bound) and strict.
         if (req.body.size() > eb::kBodyMaxBytes) {
             res.status = 413;
             res.set_content(detail::a4_error(res, "request body too large"), "application/json");
@@ -1126,7 +1145,7 @@ void HardwareRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             res.set_content(detail::a4_error(res, parsed.error()), "application/json");
             return;
         }
-        // 6: the epoch this replaces, read BEFORE the attempted row. A failed read is a 503 and NO
+        // 7: the epoch this replaces, read BEFORE the attempted row. A failed read is a 503 and NO
         // row: nothing was attempted, and a row naming no previous epoch would be a guess.
         const auto previous = deps_.removals_epoch_fn();
         if (!previous) {
@@ -1134,22 +1153,25 @@ void HardwareRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                         "retry once the database is available");
             return;
         }
-        // 7: "no audit row, no mutation".
+        // 8: "no audit row, no mutation".
         if (!detail::audit_attempted(deps_.audit_fn, req, res, action, target_type, target_id,
                                      eb::attempted_detail(*previous)))
             return;
-        // 8: the bump.
+        // 9: the bump.
         const auto bumped = deps_.removals_epoch_bump_fn();
         if (!bumped) {
             (void)detail::emit_behavioral_audit(deps_.audit_fn, req, res, action, "failure",
                                                 target_type, target_id,
                                                 eb::failure_detail(*previous, bumped.error()));
-            unavailable(eb::failure_message(bumped.error()),
-                        bumped.error() == EpochBumpError::kFailed ? -1 : 5000,
+            // kFailed (a refused or unreadable bump) and kNotOpen (a closed store lasts until a
+            // restart) are not retryable: no hint. A pool timeout or a rolled-back txn is.
+            const bool retryable = bumped.error() == EpochBumpError::kPoolTimeout ||
+                                   bumped.error() == EpochBumpError::kRolledBack;
+            unavailable(eb::failure_message(bumped.error()), retryable ? 5000 : -1,
                         eb::failure_remediation(bumped.error()));
             return;
         }
-        // 9: the outcome row. The bump took effect, so a row that does not persist is reported in the
+        // 10: the outcome row. The bump took effect, so a row that does not persist is reported in the
         // 200 (and by Sec-Audit-Failed), never as a 503 that would invite a repeat.
         const bool persisted = detail::emit_behavioral_audit(
             deps_.audit_fn, req, res, action, "success", target_type, target_id,

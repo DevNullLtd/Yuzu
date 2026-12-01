@@ -133,7 +133,9 @@ enum class CiReadError { kDegraded, kStatementTimeout };
 /// PURE: the `CiReadError` for a failed statement's SQLSTATE. 57014 (query_canceled, which is what
 /// the statement timeout raises) is `kStatementTimeout`; any other state, empty or null is
 /// `kDegraded`. Never matches message text. 57014 is also what `pg_cancel_backend` raises, so an
-/// operator cancelling the page's backend reads as a timeout: an accepted ambiguity.
+/// operator cancelling the page's backend reads as a timeout: an accepted ambiguity. A lock stall
+/// longer than the keyset statement timeout also surfaces as 57014 and is classified the same way
+/// (the 55P03 lock-timeout branch maps to `kDegraded`).
 [[nodiscard]] inline CiReadError ci_read_error_from_sqlstate(const char* sqlstate) noexcept {
     return sqlstate != nullptr && std::string_view(sqlstate) == "57014" ? CiReadError::kStatementTimeout
                                                                        : CiReadError::kDegraded;

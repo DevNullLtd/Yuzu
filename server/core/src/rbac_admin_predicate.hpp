@@ -61,8 +61,9 @@
 /// under it, so it is a standing fleet-wide act and an `Inventory` grant must not suffice. As the
 /// predicate's decision 2 states, a role held only through a group does NOT pass here, so an
 /// administrator who holds `Administrator` only through a group cannot bump the epoch. The REST route
-/// refuses an MCP-tier token through `kRest`; the MCP tool keeps its supervised tier, approval ticket
-/// and empty-tier deny. Neither call site adds an exception to any rule in this header.
+/// refuses an MCP-tier token through `kRest`, after the service-scoped, engine and MCP-tier refusals
+/// of `rest_admin_session_denials.hpp` (each with its own audit reason, before this predicate); the
+/// MCP tool keeps its supervised tier, approval ticket and empty-tier deny. Neither call site adds an exception to any rule in this header.
 ///
 /// SCOPE EXTENSION (#6034, the Users and roles page hint): `rbac_admin_hint` (below) is the
 /// ONE advisory composition of this predicate (on the caller's `RbacAdminSurface`), then
@@ -186,13 +187,14 @@ namespace yuzu::server {
 /// `kRest`-only tier check (below) exists to close.
 enum class RbacAdminSurface {
     kRest, ///< The REST v1 route pair (A2), the enforcement-toggle route (A1),
-           ///< the admin password reset (#5342), and the Guardian policy-generation
-           ///< raise route. An MCP-tier bearer token
+           ///< the admin password reset (#5342), the Guardian policy-generation
+           ///< raise route and the removals epoch bump (`hardware_routes.cpp`, through
+           ///< `revocation_source::decide_admin`). An MCP-tier bearer token
            ///< of ANY tier is structurally denied here — REST has no
            ///< maker-checker approval flow to fall back on.
     kMcp,  ///< The `assign_rbac_role`/`unassign_rbac_role` MCP tools (A2)
            ///< plus `set_rbac_enforcement` (A1) and
-           ///< `raise_guardian_policy_generation`. NO tier rule is applied
+           ///< `raise_guardian_policy_generation` and `bump_device_removals_epoch`. NO tier rule is applied
            ///< here — the MCP transport's own ladder (`tier_allows`,
            ///< `requires_approval`'s ticket flow, the handler's own #4309
            ///< empty-tier deny) already fully governs tier for this surface.

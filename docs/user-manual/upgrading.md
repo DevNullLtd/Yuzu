@@ -2389,15 +2389,15 @@ human roles first and follow the prerequisites in [Role-Based Access Control](rb
 
 ## ⚠️ Breaking: MFA step-up is checked once, before the route's own checks, and two more routes need a fresh proof
 
-A fresh MFA proof is required on 41 named high-risk routes (the list is in
+A fresh MFA proof is required on 42 named high-risk routes (the list is in
 [REST API](rest-api.md#step-up-envelope-on-high-risk-endpoints), which also names the three
 JIT-elevation routes) for MFA-enrolled local accounts and OIDC sessions per `--mfa-enforcement`;
 un-enrolled accounts and API-token and MCP-token callers pass (except on the two Settings MFA
 routes named below, which accept only a local session), and engine principals are denied.
 "High-risk" names these routes; it is not a claim that every high-risk operation is covered. Other
-mutating routes and all MCP tools are not MFA-step-up gated in this release. The check on those 41
+mutating routes and all MCP tools are not MFA-step-up gated in this release. The check on those 42
 routes now runs in one place, in the server's request pipeline, instead of inside each handler,
-and two of the 41 are existing routes that are newly gated; ten more are routes that are new in this release (see below). The proof each caller needs and the step-up window are unchanged. The
+and two of the 42 are existing routes that are newly gated; eleven more are routes that are new in this release (see below). The proof each caller needs and the step-up window are unchanged. The
 three JIT-elevation routes keep their own handler gate. What an operator or script can notice:
 
 - **Two routes are newly gated.** `POST /api/settings/mfa/recovery-codes` (the Settings page's
@@ -2422,18 +2422,19 @@ three JIT-elevation routes keep their own handler gate. What an operator or scri
   with nothing written. See "Breaking: MFA proofs are bound to the factor they were earned
   with" below.
 - **What is newly gated, measured against the last release (v0.14.1).** Only the two Settings MFA
-  routes above are gated for the first time by this change. Of the other 39, 25 already called the
-  step-up check from their handlers in v0.14.1. The remaining fourteen were gated in their handlers
+  routes above are gated for the first time by this change. Of the other 40, 25 already called the
+  step-up check from their handlers in v0.14.1. The remaining fifteen were gated in their handlers
   earlier in this release cycle, so they need a fresh proof too, but
   not through this change. Four are existing routes that v0.14.1 did not step-up gate: the
   dashboard API-token create and revoke routes (see "Behaviour change: dashboard API-token create
   and revoke apply MFA step-up" below), and `POST /api/approvals/{id}/approve` and
-  `POST /api/approvals/{id}/reject` (documented in their own Breaking section below). The other ten
+  `POST /api/approvals/{id}/reject` (documented in their own Breaking section below). The other eleven
   are routes that did not exist in v0.14.1: the local password change and the administrator
   password reset, the Guardian guard Edit and Delete routes,
-  `POST /api/v1/guaranteed-state/policy-generation/raise`, `PUT /api/v1/config/{key}` and the four
+  `POST /api/v1/guaranteed-state/policy-generation/raise`, `PUT /api/v1/config/{key}`, the removals feed epoch bump
+  (`POST /api/v1/inventory/removals/epoch-bump`) and the four
   CRL-source mutation routes (`POST /api/v1/crypto/revocation-sources`, `PUT` and `DELETE
-  /api/v1/crypto/revocation-sources/{id}` and `POST .../reset-high-water`). For those fourteen, this change alters the order of checks and the engine-principal denial
+  /api/v1/crypto/revocation-sources/{id}` and `POST .../reset-high-water`). For those fifteen, this change alters the order of checks and the engine-principal denial
   described below, not the proof the caller needs.
 - **Step-up comes before authorization, and after the server-wide same-site check.** A session with
   a stale or missing MFA proof is answered with the `401` step-up envelope before the route's own
@@ -2472,7 +2473,7 @@ three JIT-elevation routes keep their own handler gate. What an operator or scri
   step-up envelope, no engine quota and no step-up audit row. The checks that precede the denial are the pre-routing gates (on-behalf rejection, the rate limit,
   the `401` for no session, the engine quota `429`) and the `503` of a server with no wired
   authentication store, which every caller class gets. An engine principal cannot satisfy a TOTP
-  challenge, so it is never asked to. **The audit shape changes on these 41 routes.** The denial is
+  challenge, so it is never asked to. **The audit shape changes on these 42 routes.** The denial is
   now recorded as `mfa.step_up.required` (`result=error`, `reason=engine_principal_denied`). The
   per-route handler denial row (`result=denied`, detail `engine_session_denied`) and the older body
   text `engine principals cannot access this endpoint` are no longer produced there, and the body
@@ -2492,13 +2493,13 @@ three JIT-elevation routes keep their own handler gate. What an operator or scri
   must treat a `503` as "retry shortly" only while `error.retry_after_ms` is a number (`5000`), stop on `null`, and prompt for a code only on a `401`. See the
   [recovery runbook](../ops-runbooks/auth-db-recovery.md#step-up-returns-503-while-the-authentication-store-is-unavailable).
   The new alert `YuzuStepUpGateUnavailable` fires on it.
-- **SAML sessions cannot satisfy step-up in this release.** They receive `403` on all 41 routes (reason
+- **SAML sessions cannot satisfy step-up in this release.** They receive `403` on all 42 routes (reason
   `saml_session_no_mfa_this_release`, see #4935), unless `--mfa-step-up-window-secs` is `0` or less:
-  the disabled window is checked before the SAML refusal, so SAML sessions then pass the 39 ordinary routes (the two Settings MFA routes ignore the setting and refuse every non-local session). A
+  the disabled window is checked before the SAML refusal, so SAML sessions then pass the 40 ordinary routes (the two Settings MFA routes ignore the setting and refuse every non-local session). A
   deployment whose only interactive sign-in is SAML has no session route to any of them. The
   refusal's remediation says SAML sessions cannot satisfy step-up in this release (re-authenticating
   does not help) and to use an existing untiered, unscoped API token where the route accepts one, or
-  ask an administrator; that applies to all 41 routes, not only the token routes, and a SAML session
+  ask an administrator; that applies to all 42 routes, not only the token routes, and a SAML session
   cannot mint a token itself. A token helps only on a route that accepts one (some routes, such as
   the password-change routes, refuse a token session), so otherwise ask an administrator who signs in
   locally or through OIDC. For the token
@@ -2552,12 +2553,12 @@ The same test suite also classifies every non-Read MCP tool in a second table an
 missing or stale row; that table is data only and changes no MCP behaviour.
 
 **Action.** None required for a stock deployment. Check any script that signs in with a session
-cookie and calls one of the 41 routes: it may now see `401` where it saw `403`. Measured from
+cookie and calls one of the 42 routes: it may now see `401` where it saw `403`. Measured from
 v0.14.1, six existing routes that needed no fresh proof now need one inside the window: the two
 Settings MFA routes (gated by this change) and the four existing routes listed under "What is newly gated"
 above (gated earlier in this release cycle). The ten routes that are new in this release need one too.
 `--mfa-step-up-window-secs 0` (or less) disables
-the stale-proof requirement on the 39 ordinary routes (not on the two Settings MFA routes, which use a window of at most 300 s) and still logs a startup `WARN`. While it is in
+the stale-proof requirement on the 40 ordinary routes (not on the two Settings MFA routes, which use a window of at most 300 s) and still logs a startup `WARN`. While it is in
 force no stale proof is refused (so none is recorded), and the SAML refusal and the
 authentication-store read are skipped too, so SAML sessions also pass; engine denials and
 unwired-store refusals still apply and are still recorded. The JIT-elevation routes keep a 300 s window (the global
@@ -2575,13 +2576,13 @@ opens. Recovery means rolling forward on this build, or restoring this build's o
 The `auth` v3 migration seeds nothing and starts every existing row at factor generation `0`; the trigger
 assigns a value only from the next enrolment change. So an enrolled account that reads generation `0` (only a
 database written by an earlier build holds one) is refused `503` (audit `reason=mfa_proof_unavailable`; sticky:
-`retry_after_ms` is `null`) on the 41 step-up routes (the 39
+`retry_after_ms` is `null`) on the 42 step-up routes (the 40
 ordinary rows, approve and reject among them, and the 2 factor-credential routes) and on the 3 JIT-elevation
 routes (they probe the same factor state), and stays refused until `yuzu-server --mfa-reset <user>` clears its
-factor. The central check on the 39 ordinary rows refuses only while `--mfa-step-up-window-secs` is above 0 (at 0 it
-passes them without reading the store); approve and reject are two of those 39 but also run the approver rule in their
+factor. The central check on the 40 ordinary rows refuses only while `--mfa-step-up-window-secs` is above 0 (at 0 it
+passes them without reading the store); approve and reject are two of those 40 but also run the approver rule in their
 own handler, which refuses regardless of the setting, as do the 2 factor-credential routes and the elevation routes. Settings self-disable and recovery-code regeneration are
-two of those routes, so such an account cannot use them to recover. An administrator API token passes the 39
+two of those routes, so such an account cannot use them to recover. An administrator API token passes the 40
 ordinary rows at the central check (issuing it was the step-up moment), but is refused `403` on the 2
 factor-credential routes and cannot approve or reject; and an administrator at generation `0` cannot mint one while
 the window is above 0, because creating a token is itself an ordinary step-up row.
@@ -2589,7 +2590,7 @@ the window is above 0, because creating a token is itself an ordinary step-up ro
 **Rigs that ran an earlier build of this change.** A development or UAT database that ran an earlier iteration of this branch can already record `auth` 3 and `session_store` 3 with an older trigger body. The version number is the same, so the migration is skipped, and the server refuses to start because the boot check pins the trigger function body byte for byte. Recreate such a database. The trigger repair in the auth-store recovery runbook can restore the trigger bodies, but it does not account for any other difference an earlier iteration left, so it is not a supported way to carry a development database across.
 
 **Not affected.** Accounts that are not enrolled are not refused by the binding (nothing is seeded for them). API-token
-and MCP-token callers pass the 39 ordinary rows as before, and a reset does not touch API tokens (the 2 factor-credential
+and MCP-token callers pass the 40 ordinary rows as before, and a reset does not touch API tokens (the 2 factor-credential
 routes and approval refuse them, as described above). OIDC sessions are judged on their
 identity-provider assertion, not on the local factor generation, and the session store's rebind guard does not apply to
 them. Endpoint agents and gateways are unchanged.
@@ -2614,7 +2615,7 @@ reset the break-glass account: the next start under `sso-only` refuses to boot u
 again.
 
 **What changed.** A step-up proof of a local, MFA-enrolled account now counts only for the factor
-that was enrolled when the code was verified. The central step-up check (the 39 ordinary rows), JIT
+that was enrolled when the code was verified. The central step-up check (the 40 ordinary rows), JIT
 elevation and approve and reject all compare a generation stored with the session's proof against the
 account's current one, so disabling MFA and enrolling again, or an administrator clearing the factor
 with `yuzu-server --mfa-reset`, makes every earlier proof stop counting. The generic check also holds a
@@ -3538,8 +3539,8 @@ customer-distribution lane. Before switching lanes, read the
 | after 0.15.x (next) | 0.12.0 | 0.12.0 | **Gateway: the shipped reference configs now admit the server by its identity (#6016, release N+1; gateway restart required, breaking for own-certificate installs that take the new config).** The reference gateway configs (`gateway/config/sys.config.prod`, `deploy/docker/reference-gateway-sys.config`) set `{mgmt_peer_auth_mode, identity}` with no pin. An unset mode is still `pin` (the boot logs a WARN), so a config of your own that does not set the key is unchanged. Bring-your-own certificates, `--no-default-certs` and a server given its own `--cert`/`--key` carry no identity: **set `{mgmt_peer_auth_mode, pin}` and keep your pin before you take the new config**, or every command is refused `no_uri_san`. Upgrade the server first (the gateway needs a server that mints the identity, #6072). Read "Behaviour change: the shipped gateway configs admit the server by its identity" below. |
 | 0.16.x (next) | 0.12.0 | 0.12.0 | **Gateway: the reference gateway config now reads the CA's CRL and refuses a withdrawn server certificate (#6016 PR 4b; gateway restart required; breaking for a gateway on the reference config whose server's 8443 certificate is not issued by the install CA or lacks the URL host in its names: every management stream is refused `revocation_unknown`).** `deploy/docker/reference-gateway-sys.config` sets `{mgmt_crl_source, {url, "https://server:8443/api/v1/ca/crl"}}`; `sys.config.prod` carries it commented. This is a **gateway** release change: a `0.15.0` gateway image ignores the key (no CRL check, no warning, and `YuzuGatewayMgmtCrlNotLoaded` cannot fire because the series is absent), so mount the new config only with a gateway image that carries it, and pin `YUZU_VERSION` accordingly. Upgrade the server first: it serves the CRL on 8443 (a pre-48-hour server's 7-day CRL also works). A gateway with no source logs a WARN under `identity` or `identity_or_pin` (on a management listener that enforces peer authorization) and reads no CRL; a later release will refuse to boot there. The gateway now also needs an outbound path to the server's HTTPS port (8443) and waits up to about 5.5 seconds at start for the first CRL. Alerts: `YuzuGatewayMgmtCrlNotLoaded` (critical), `YuzuGatewayMgmtCrlStale` and `YuzuGatewayMgmtCrlRefreshStalled` (warning). |
 | 0.15.x (next) | 0.12.0 | 0.12.0 | **Breaking, fresh deployment only: stored responses of Forensics-tier plugins are served only to callers holding `Forensics:Read` (#4990).** Applies to every stored-response read path (REST, MCP, dashboard) and to the server-side consumers of those rows (bundle collation, result-set membership, policy checks, the live output stream, execution error text), with the limits listed under "Known limits" in that section; other readers see the rows as absent, with counts and caps computed over what they may read, so an empty result no longer implies no data. Viewer, Operator, PlatformEngineer and ITServiceOwner, and with RBAC off every non-administrator session, no longer see these rows. New built-in `ForensicsAnalyst` role (read-only, assign it fleet-wide with RBAC on) and new audit action `response.forensics.read`. A read whose authority cannot be determined is refused with a retryable error rather than a partial result. This release is a hard cutover: it supports initial deployment into a fresh database only and provides no upgrade path from an earlier server's database (see "Deployment contract" in the section; the agent and gateway columns above are the minimum agent and gateway versions, not a supported upgrade starting point for the database). See "Behaviour change: stored responses of Forensics-tier plugins need `Forensics:Read` (#4990, fresh deployment only)". |
-| 0.16.x (next) | 0.12.0 | 0.12.0 | **MFA step-up is enforced by one central check on 41 named routes, before the route's own checks (breaking order of checks; server restart only, no agent or gateway change, no migration).** A stale or missing MFA proof is now answered with the `401` step-up envelope before the route's own `403` (permission, `token_session`, `not_local`; a cross-site cookie write is answered `403` by the server-wide same-site check before the step-up check); engine principals receive `403` on every step-up-gated route regardless of grants (audited as `mfa.step_up.required`, no longer as the per-route handler denial row); a server with no wired authentication store answers `503` on these routes, and an unreadable store answers `503` to local sessions; `POST /api/settings/mfa/recovery-codes` and `POST /api/settings/mfa/disable` are newly gated; SAML sessions still cannot satisfy step-up (`403`, unless the window is disabled with `--mfa-step-up-window-secs 0`). The server now exits with status `1` at boot when a mutating route has no step-up classification, which can only happen on a fork or custom build (a restart policy turns it into a restart loop; the fix is a row in `step_up_policy.hpp` and a rebuild). Other mutating routes and all MCP tools are not MFA-step-up gated in this release. New metric `yuzu_auth_mfa_step_up_gate_total` and alerts `YuzuStepUpGateUnavailable` and `YuzuStepUpWindowDisabled`. See [Breaking: MFA step-up is checked once](#breaking-mfa-step-up-is-checked-once-before-the-routes-own-checks-and-two-more-routes-need-a-fresh-proof). |
-| 0.16.x (next) | 0.12.0 | 0.12.0 | **MFA proofs are bound to the factor they were earned with, and approve and reject require an enrolled factor (hard cutover: fresh database only, no upgrade path, no rollback, no rolling or mixed-version window; no agent or gateway change; #6079).** An enrolled account that reads factor generation `0` (only a database an earlier build wrote holds one, which this build does not support) is refused `503` (audit `reason=mfa_proof_unavailable`) on the 41 step-up routes (the 39 ordinary rows only while `--mfa-step-up-window-secs` is above 0; approve, reject and the 2 factor-credential routes regardless) and on the 3 JIT-elevation routes until `yuzu-server --mfa-reset <user>` clears its factor. See "Breaking: MFA proofs are bound to the factor they were earned with" above. |
+| 0.16.x (next) | 0.12.0 | 0.12.0 | **MFA step-up is enforced by one central check on 42 named routes, before the route's own checks (breaking order of checks; server restart only, no agent or gateway change, no migration).** A stale or missing MFA proof is now answered with the `401` step-up envelope before the route's own `403` (permission, `token_session`, `not_local`; a cross-site cookie write is answered `403` by the server-wide same-site check before the step-up check); engine principals receive `403` on every step-up-gated route regardless of grants (audited as `mfa.step_up.required`, no longer as the per-route handler denial row); a server with no wired authentication store answers `503` on these routes, and an unreadable store answers `503` to local sessions; `POST /api/settings/mfa/recovery-codes` and `POST /api/settings/mfa/disable` are newly gated; SAML sessions still cannot satisfy step-up (`403`, unless the window is disabled with `--mfa-step-up-window-secs 0`). The server now exits with status `1` at boot when a mutating route has no step-up classification, which can only happen on a fork or custom build (a restart policy turns it into a restart loop; the fix is a row in `step_up_policy.hpp` and a rebuild). Other mutating routes and all MCP tools are not MFA-step-up gated in this release. New metric `yuzu_auth_mfa_step_up_gate_total` and alerts `YuzuStepUpGateUnavailable` and `YuzuStepUpWindowDisabled`. See [Breaking: MFA step-up is checked once](#breaking-mfa-step-up-is-checked-once-before-the-routes-own-checks-and-two-more-routes-need-a-fresh-proof). |
+| 0.16.x (next) | 0.12.0 | 0.12.0 | **MFA proofs are bound to the factor they were earned with, and approve and reject require an enrolled factor (hard cutover: fresh database only, no upgrade path, no rollback, no rolling or mixed-version window; no agent or gateway change; #6079).** An enrolled account that reads factor generation `0` (only a database an earlier build wrote holds one, which this build does not support) is refused `503` (audit `reason=mfa_proof_unavailable`) on the 42 step-up routes (the 40 ordinary rows only while `--mfa-step-up-window-secs` is above 0; approve, reject and the 2 factor-credential routes regardless) and on the 3 JIT-elevation routes until `yuzu-server --mfa-reset <user>` clears its factor. See "Breaking: MFA proofs are bound to the factor they were earned with" above. |
 | 0.15.x (next) | 0.12.0 | 0.12.0 | **Seven runtime-config keys are administrator-only on `PUT /api/config/{key}` (breaking for non-administrator and MCP-tier callers; server restart only, no agent or gateway change, no migration).** `plugin_signing_required`, `dex_alert_routing`, `dex_blast_min_devices`, `dex_blast_window_seconds`, `dex_blast_cooldown_seconds`, `dex_cohort_export_key` and `audit_retention_days` now answer `403` to a supervised-tier MCP token and, with RBAC on, to a non-administrator role that holds `Infrastructure:Write`; every other config key is unchanged. Server restart only; see the first section on this page. |
 | 0.15.x (next) | 0.12.0 | 0.12.0 | **The runtime-configuration read shows a caller only the overrides it could write (breaking for MCP-tier and non-administrator readers; server restart only, no agent or gateway change, no migration).** `GET /api/config`, `GET /api/v1/config` and the MCP tool `get_runtime_config` leave out the `oidc_*`, `plugin_signing_required`, DEX alert and `audit_retention_days` overrides unless the caller could write them; an administrator account's `GET /api/config` body is unchanged apart from `log_level` reading `warn`. `heartbeat_timeout` is limited to 30 to 86400 seconds on every write route. Mixed-version fleets are not a concern (server-side only). |
 | 0.15.x (next) | 0.12.0 | 0.12.0 | **The Settings Engine Principals panel needs EnginePrincipal:Read (breaking for an account administrator without it; server restart only, no agent or gateway change, no migration).** See the section above. |

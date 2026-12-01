@@ -9,7 +9,7 @@ returned on the first response of a walk only (owner ruling 2026-11-24, decision
 2026-11-26 to mitigate HWCI-DELTA-PLAN-FLIP and the runtime index check now covers `device_ci_changed_at_idx` too
 (HWCI-DELTA-INDEX-NO-WARN, closed); see "Migration v6" under "Measured query plans". On 2026-11-26 the owner ruled on
 every row that needed it: HWCI-DELTA-PLAN-FLIP (the remainder), HWCI-DELTA-MARGIN-ESTIMATE,
-HWCI-DELTA-HOT-LOSS and HWCI-DELTA-AUDIT-NO-MARKER are accepted, with the
+HWCI-DELTA-HOT-LOSS and HWCI-DELTA-AUDIT-NO-MARKER (since built, #8841) are accepted, with the
 follow-up issues named in the table. HWCI-DELTA-NO-REMOVALS was accepted on that day on the condition that PR 2 follows; it is
 closed by PR 2 (issue #8842, the device removals feed), whose design record is
 `docs/security-reviews/device-removals-feed-2026-11.md`. HWCI-DELTA-MIXED-BUILDS and HWCI-DELTA-REPARSE were also ruled on that day (a

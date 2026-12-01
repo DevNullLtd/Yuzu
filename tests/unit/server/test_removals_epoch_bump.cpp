@@ -157,6 +157,15 @@ struct BumpHarness : RbacRoleHarness {
     }
 };
 
+// True when a `denied` row of the bump verb carries a detail that STARTS with `prefix` (the
+// service-scoped row appends "; cid=<id>").
+bool has_denied_detail(const BumpHarness& h, const std::string& prefix) {
+    for (const auto& a : h.bump_rows())
+        if (a.result == "denied" && a.detail.rfind(prefix, 0) == 0)
+            return true;
+    return false;
+}
+
 } // namespace
 
 // -- the pure helpers ---------------------------------------------------------------------
@@ -322,10 +331,13 @@ TEST_CASE("epoch bump REST: a second bump is a further new epoch and names the f
     CHECK(b["epoch"] == h.epoch());
 }
 
-TEST_CASE("epoch bump REST: a caller who is not a durable administrator is refused with no mutation",
+TEST_CASE("epoch bump REST: a caller who is not a durable administrator is refused with no mutation "
+          "and the denied row names the specific reason",
           "[pg][removals][epoch-bump][rest]") {
     BumpHarness h;
     const std::string before = h.epoch();
+    // The denied row's detail, as a prefix: the service-scoped row appends "; cid=<id>".
+    std::string reason_prefix{kRbacAdminGateDeniedAuditReason};
 
     SECTION("a plain user, RBAC off") {
         REQUIRE(h.auth_db->upsert_user("plainuser", "hash", "salt", auth::Role::user).has_value());
@@ -337,17 +349,26 @@ TEST_CASE("epoch bump REST: a caller who is not a durable administrator is refus
         REQUIRE(h.rbac->assign_role({"user", "operator1", "Operator"}).has_value());
         h.session_user = "operator1";
     }
+    SECTION("an Administrator held only through a group, RBAC on") {
+        h.rbac->set_rbac_enabled(true);
+        REQUIRE(h.auth_db->upsert_user("groupmember", "hash", "salt", auth::Role::user).has_value());
+        REQUIRE(h.rbac->assign_role({"group", "admins-group", "Administrator"}).has_value());
+        h.session_user = "groupmember";
+    }
     SECTION("a service-scoped token held by an administrator") {
         h.admin();
         h.session_token_scope_service = "some-service";
+        reason_prefix = "service-scoped token blocked from the removals feed epoch bump";
     }
     SECTION("an engine session") {
         h.admin();
         h.session_principal_kind = "engine";
+        reason_prefix = "engine_session_denied";
     }
     SECTION("an MCP-tier token on the REST route") {
         h.admin();
         h.rest_session_mcp_tier = "supervised";
+        reason_prefix = "MCP token blocked from admin route (mcp_tier='supervised')";
     }
 
     const auto res = h.bump_rest();
@@ -359,6 +380,12 @@ TEST_CASE("epoch bump REST: a caller who is not a durable administrator is refus
     CHECK_FALSE(h.has_row("attempted"));
     CHECK_FALSE(h.has_row("success"));
     CHECK(h.step_up_actions.empty()); // refused before the step-up
+    // Exactly one row, and its detail is the credential class's own reason, not the generic one.
+    const auto rows = h.bump_rows();
+    REQUIRE(rows.size() == 1);
+    CHECK(rows[0].detail.rfind(reason_prefix, 0) == 0);
+    CHECK(rows[0].target_type == device_removals_page::kAuditTargetType);
+    CHECK(rows[0].target_id == device_removals_page::kAuditTargetId);
 }
 
 TEST_CASE("epoch bump REST: an administrator the store cannot confirm is a 503 with a retry hint",
@@ -394,6 +421,12 @@ TEST_CASE("epoch bump REST: a stale MFA proof is the step-up's 401 and nothing c
     CHECK(h.bump_calls == 0);
     CHECK(h.epoch() == before);
     CHECK_FALSE(h.has_row("attempted"));
+    // The step-up decides BEFORE the body is read: an invalid body on the same request is still
+    // the 401, and no body-parse denied row is written.
+    const auto bad = h.bump_rest("not json");
+    REQUIRE(bad);
+    CHECK(bad->status == 401);
+    CHECK(h.bump_rows().empty());
 }
 
 TEST_CASE("epoch bump REST: a cookie session from another site is refused after the gates and before "
@@ -413,6 +446,14 @@ TEST_CASE("epoch bump REST: a cookie session from another site is refused after 
         csrf = csrf || a.action == "csrf.denied";
     CHECK(csrf);
     CHECK_FALSE(h.has_row("attempted"));
+    // The step-up ran once (before the cross-site refusal), and the refusal precedes the body: an
+    // invalid body from the other site is the same 403, with no 400 and no denied-invalid row.
+    CHECK(h.step_up_actions.size() == 1);
+    const auto bad = h.bump_rest("not json");
+    REQUIRE(bad);
+    CHECK(bad->status == 403);
+    for (const auto& a : h.bump_rows())
+        CHECK(a.detail.find("invalid request") == std::string::npos);
 }
 
 TEST_CASE("epoch bump REST: a body without the acknowledgement, a malformed one and an oversized one "
@@ -608,21 +649,35 @@ TEST_CASE("MCP bump_device_removals_epoch: a non-administrator, an engine sessio
         h.session_user = "operator1";
         const auto res = h.mcp_call_tool_approved(kTool, ack_body());
         REQUIRE(res);
-        CHECK(json::parse(res->body).contains("error"));
+        const auto body = json::parse(res->body);
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] == mcp::kPermissionDenied);
+        CHECK(has_denied_detail(h, std::string(kRbacAdminGateDeniedAuditReason)));
     }
     SECTION("engine session") {
         h.admin();
         h.session_principal_kind = "engine";
         const auto res = h.mcp_call_tool_approved(kTool, ack_body());
         REQUIRE(res);
-        CHECK(json::parse(res->body).contains("error"));
+        const auto body = json::parse(res->body);
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] == mcp::kPermissionDenied);
+        // The MCP predicate treats an engine as any non-administrator: the generic reason, not the
+        // REST route's engine-specific one (REST refuses the engine class before the predicate).
+        CHECK(has_denied_detail(h, std::string(kRbacAdminGateDeniedAuditReason)));
     }
     SECTION("service-scoped token: denied before any ticket is minted") {
         h.admin();
         h.session_token_scope_service = "some-service";
         const auto res = h.mcp_call_tool(kTool, ack_body());
         REQUIRE(res);
-        CHECK(json::parse(res->body).contains("error"));
+        const auto body = json::parse(res->body);
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] == mcp::kPermissionDenied);
+        // Refused by the generic service-scope default-deny gate before the handler runs: that
+        // gate's message, and no row of the bump verb (the handler never ran).
+        CHECK(body["error"]["message"] == "service-scoped tokens cannot call this tool");
+        CHECK(h.bump_rows().empty());
         CHECK(h.appr->pending_count() == 0);
     }
     SECTION("empty mcp_tier is denied outright, with an audit row") {
@@ -630,7 +685,9 @@ TEST_CASE("MCP bump_device_removals_epoch: a non-administrator, an engine sessio
         h.session_mcp_tier = "";
         const auto res = h.mcp_call_tool(kTool, ack_body());
         REQUIRE(res);
-        CHECK(json::parse(res->body).contains("error"));
+        const auto body = json::parse(res->body);
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] == mcp::kPermissionDenied);
         CHECK(res->body.find("requires an MCP-tier bearer token") != std::string::npos);
         bool found = false;
         for (const auto& a : h.bump_rows())

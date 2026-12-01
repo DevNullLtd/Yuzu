@@ -5,10 +5,10 @@
 /// probe checkout) and never again per store. Store-free: no libpq call, no pool, no store type, so
 /// the predicate and the message are unit-testable without a database.
 ///
-/// Why 16. The documented floor is PostgreSQL 16. The first server code that needs a feature a
-/// supported version could lack is the removals claim repair, a `MERGE` (PostgreSQL 15 and later);
-/// on 14 every prune pass would fail for good with an hourly error and nothing deleted. One shared
-/// floor replaces a per-store check, so a store added later does not decide its own minimum.
+/// Why 16. 16 is the documented floor. `MERGE` (PostgreSQL 15 and later) is only the first feature
+/// the server depends on that an older version lacks: the removals claim repair uses it, and on 14
+/// every prune pass would fail for good with an hourly error and nothing deleted. One shared floor
+/// replaces a per-store check, so a store added later does not decide its own minimum.
 ///
 /// Why at boot and not in the pool. A pool-level check would fail every connect and be retried with
 /// backoff: the server would keep running against a database it must not use. The boot probe is the
@@ -30,11 +30,16 @@ inline constexpr int kMinPgServerVersion = 160000;
     return server_version >= kMinPgServerVersion;
 }
 
-/// The major.minor text of a PQserverVersion value (160004 is "16.4": from PostgreSQL 10 on libpq
-/// encodes major * 10000 + minor). A value of 0 or below is "unknown".
+/// The version text of a PQserverVersion value. From PostgreSQL 10 on libpq encodes
+/// major * 10000 + minor (160004 is "16.4"); before 10 it encodes major * 10000 + minor * 100 +
+/// patch (90624 is "9.6.24"). A value of 0 or below is "unknown".
 [[nodiscard]] inline std::string pg_server_version_text(int server_version) {
     if (server_version <= 0)
         return "unknown";
+    if (server_version < 100000)
+        return std::to_string(server_version / 10000) + "." +
+               std::to_string((server_version / 100) % 100) + "." +
+               std::to_string(server_version % 100);
     return std::to_string(server_version / 10000) + "." + std::to_string(server_version % 10000);
 }
 

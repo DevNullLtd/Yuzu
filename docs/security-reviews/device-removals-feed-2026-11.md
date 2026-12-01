@@ -191,12 +191,12 @@ tombstone, so there is nothing further to redact.
     seeded. The bump is `POST /api/v1/inventory/removals/epoch-bump` (MCP `bump_device_removals_epoch`), which runs, in ONE transaction on the
     primary, this upsert and then the epoch read: `INSERT INTO device_inventory_store.retention_meta (key, value) VALUES ('removals_epoch_nonce', gen_random_uuid()::text) ON CONFLICT (key) DO UPDATE SET value = excluded.value`.
     A NULL or mis-shaped new epoch (a standby, a missing removal table) rolls the nonce back, so a bump that cannot name its new epoch changes
-    nothing; the transaction bounds its statement at 5 s and its lock wait at 10 s. **Gate.** A durable Administrator by the A2/A1 predicate
+    nothing; the transaction bounds its statement at 5 s, which also bounds a lock wait (the 10 s lock timeout set beside it would fire later). **Gate.** A durable Administrator by the A2/A1 predicate
     (`is_rbac_administrator`, `kRest` / `kMcp`) INSTEAD OF a securable (the Guardian policy-generation raise's shape; no new securable, so the
     RBAC catalogue is unchanged), plus the regime re-check, plus the MFA step-up (a `kRequired` row of `kStepUpPolicy`, the MCP twin a pending
     row whose REST twin is `kRequired`) and the same-site write gate. The predicate rejects a role held only through a group, a JIT elevation, a
-    service-scoped token, an engine session and (on REST) any MCP-tier token. The MCP tool maps to `Security:Write` only to land on the supervised,
-    approval-gated tier. **Audit, fail closed.** The epoch it replaces is read first (a failed read is a `503` with no row); the `attempted` row
+    service-scoped token, an engine session and (on REST) any MCP-tier token; on REST the service-scoped, engine and MCP-tier refusals run first, each recording its own `denied` reason (the shared helpers of `rest_admin_session_denials.hpp`) instead of the predicate's generic one. The MCP tool maps to `Security:Write` only to land on the supervised,
+    approval-gated tier. **Audit, fail closed.** The epoch it replaces is read first (a failed read is a `503` with no row, a deliberate choice: nothing was attempted and nothing was mutated, and a row naming no previous epoch would be a guess); the `attempted` row
     follows and a failure to store it refuses the bump; the outcome row (`success` or `failure`) closes it. Because a bump is NOT idempotent
     (each call yields a further new epoch and refuses every consumer again), an outcome row that cannot be stored after the bump took effect
     answers `200` / a success result with `audit_persisted` false, NOT a `503` that would invite a repeat (the opposite of the policy-generation

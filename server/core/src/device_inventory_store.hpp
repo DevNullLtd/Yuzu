@@ -323,7 +323,8 @@ public:
 
     /// The operator epoch bump: stores a fresh random nonce under `retention_meta` key
     /// `removals_epoch_nonce` and returns the NEW epoch, read in the same transaction (statement
-    /// timeout 5 s, lock wait 10 s, one bounded acquire). A bump never repeats an earlier one, even
+    /// timeout 5 s, which also bounds a lock wait because the 10 s lock timeout would fire later; one
+    /// bounded acquire). A bump never repeats an earlier one, even
     /// when a restore reverted an earlier bump. Every consumer holding the old epoch or a cursor
     /// issued under it is refused and re-baselines. A NULL or mis-shaped new token (a missing removal
     /// table, a standby) rolls the nonce back: a bump that cannot name its new epoch changes nothing.

@@ -98,8 +98,11 @@ ClockGuardedPruneOutcome run_clock_guarded_prune(PgPool& pool, const ClockGuarde
                     lock_wait.empty() ? std::string("the connection's lock_timeout") : lock_wait);
                 return false;
             }
+            // The failed statement's own text when it has one; the connection's last error otherwise.
+            const char* result_text = PQresultErrorMessage(res.get());
             spdlog::error("clock_guarded_prune[{}]: {} failed: {}", spec.store_label, stage,
-                          PQerrorMessage(conn));
+                          result_text != nullptr && *result_text != '\0' ? result_text
+                                                                         : PQerrorMessage(conn));
             return false;
         };
         // SINGLE-WRITER: the advisory lock is the FIRST in-txn statement, so the
@@ -364,8 +367,8 @@ ClockGuardedPruneOutcome run_clock_guarded_prune(PgPool& pool, const ClockGuarde
                            .status() == PGRES_COMMAND_OK;
             });
             if (!advanced)
-                spdlog::debug("clock_guarded_prune[{}]: could not advance the anchor after the held-lock "
-                              "failure (best effort; the next pass may decline once)",
+                spdlog::warn("clock_guarded_prune[{}]: could not advance the anchor after the held-lock "
+                             "failure (best effort; the next pass may decline once)",
                               spec.store_label);
         }
         return out;

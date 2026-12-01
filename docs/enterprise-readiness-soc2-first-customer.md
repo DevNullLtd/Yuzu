@@ -641,7 +641,7 @@ rejecting an approval request requires an interactive human session (local or OI
 principal that is not an engine principal, `Approval:Approve`, a reviewer whose account name differs from the
 submitter's (residual (e); this is not a check that two different people were involved), and an **enrolled MFA factor with a fresh proof**. API-token and MCP sessions are refused
 with a typed `403` (MCP: `-32003`). Two checks apply, in this order. The central MFA step-up check
-(41 named routes; `docs/user-manual/authentication.md`) runs first and passes an account that has no
+(42 named routes; `docs/user-manual/authentication.md`) runs first and passes an account that has no
 factor, so on top of it the approver's own factor rule applies: a local account must have an enrolled
 TOTP factor and a proof no older than the approver window and bound to the account's current factor
 generation (disabling and re-enrolling replaces the factor, so earlier proofs stop counting); an OIDC session needs the identity provider to have asserted an MFA-method `amr` on an ID

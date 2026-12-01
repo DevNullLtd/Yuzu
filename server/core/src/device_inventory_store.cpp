@@ -123,8 +123,10 @@ constexpr const char* kRemovalsEpochBumpSql =
     "INSERT INTO device_inventory_store.retention_meta (key, value) "
     "VALUES ('removals_epoch_nonce', gen_random_uuid()::text) "
     "ON CONFLICT (key) DO UPDATE SET value = excluded.value";
-// Bounds for the bump's one transaction. The statement timeout is the keyset read's; the lock wait is
-// ten seconds (the upsert waits only on a concurrent writer of the same row, which is another bump).
+// Bounds for the bump's one transaction. The statement timeout is the keyset read's (5 s) and bounds
+// the whole statement, a lock wait included: it fires before the 10 s lock timeout set here, which is
+// kept as the explicit lock bound (the upsert waits only on a concurrent writer of the same row,
+// which is another bump).
 constexpr const char* kEpochBumpLockTimeoutMs = "10000";
 
 // Read-degrade reason labels (mirror SoftwareInventoryStore / the alert taxonomy).

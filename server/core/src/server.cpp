@@ -6054,8 +6054,9 @@ public:
                         spdlog::error("[PG] Refusing to start: {}",
                                       pg::pg_server_floor_message(pg_server_version));
                         startup_failed_ = true;
-                    } else
+                    } else {
                         pg_probe_ok = true;
+                    }
                     // WARN-ONLY (owner decision pending on refusing to boot): the strict JSON
                     // dumps and PG's own invalid-UTF-8 rejection assume a UTF8 database.
                     if (pg_probe_ok) {
@@ -22760,6 +22761,14 @@ private:
                                      return revocation_source::decide_admin(
                                          session, auth_db_.get(), rbac_store_.get(),
                                          RbacAdminSurface::kRest, is_write);
+                                 },
+                             .service_scope_denied_fn =
+                                 [this](const std::string& permission) {
+                                     metrics_
+                                         .counter("yuzu_auth_service_scope_default_denied_total",
+                                                  {{"permission", permission},
+                                                   {"path_class", "rest"}})
+                                         .increment();
                                  },
                              .step_up_fn = step_up_fn,
                              // Actions lens (generic action runner): the connected

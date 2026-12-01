@@ -85,6 +85,7 @@
 #include "dispatch_denial_text.hpp" // #6065 PR-Q: describe_dispatch_denial (shared with MCP)
 #include "rest_a4_envelope_http.hpp" // detail::a4_error/a4_denial — #1470 error_json migration
 #include "service_scope_policy.hpp" // authz::service_scope_may_mutate_tag_key — #3289
+#include "rest_admin_session_denials.hpp" // the ONE copy of the service-scoped / engine / MCP-tier denials
 #include "rest_audit.hpp"            // detail::emit_behavioral_audit (Sec-Audit-Failed, #1647)
 #include "audited_write.hpp"        // detail::audit_attempted (the `attempted` row written before a mutation)
 #include "guardian_generation_raise.hpp" // parse_raise_request / raise_result_json / kRaiseAuditAction
@@ -319,30 +320,7 @@ std::string list_json(std::string_view data_json, int64_t total, int64_t start =
 // authentication path cannot silently bypass a string-keyed deny. Returns
 // true (and has already written the 403 A4 body) when the caller must stop;
 // false when the session is human and the route may proceed.
-static bool deny_engine_session(const auth::Session& s, const httplib::Request& req,
-                                httplib::Response& res, const RestApiV1::AuditFn& audit,
-                                const char* action, const char* target,
-                                const char* target_id = "") {
-    if (s.is_engine()) {
-        // #2466/#2406: surface a dropped denial-audit via Sec-Audit-Failed (the
-        // 403 stands — a denial commits no mutation, so it does not fail closed;
-        // the header carries the audit-persist gap, matching the route successes).
-        // DELIBERATE (adversarial-review K6): the header is kept on this denial
-        // even though the caller is the default-deny engine class — the coarse
-        // "audit is down" bit it exposes is marginal (during an outage every
-        // engine-principal MUTATION already fails closed fleet-wide), keeping
-        // Sec-Audit-Failed uniform across every response whose audit dropped is a
-        // monitoring virtue, and defenders get the drop server-side regardless via
-        // the audit-emit-failed metric + warn log independent of this header.
-        (void)detail::emit_behavioral_audit(audit, req, res, action, "denied", target, target_id,
-                                            "engine_session_denied");
-        res.status = 403;
-        res.set_content(detail::a4_error(res, "engine principals cannot access this endpoint"),
-                        "application/json");
-        return true;
-    }
-    return false;
-}
+using detail::deny_engine_session; // rest_admin_session_denials.hpp: the ONE copy
 
 // A2 (Doomgoose external review, PR #4985 round-2, CRITICAL/BLOCKING — #520):
 // an MCP-tier bearer token of ANY tier must never reach this REST admin
@@ -354,11 +332,13 @@ static bool deny_engine_session(const auth::Session& s, const httplib::Request& 
 // TRANSPORT presented the credential, not whether the credential holds
 // authority. A CC7.2 audit-evidence accuracy concern, so this is its own
 // helper with its own audit detail, called BEFORE the predicate (mirrors
-// `deny_engine_session`'s own belt-and-suspenders placement). Used at FOUR of
-// the FIVE REST routes gated on `is_rbac_administrator`: the original A2 pair,
-// A1's enforcement-toggle route, which reuses this helper verbatim, and the
+// `deny_engine_session`'s own belt-and-suspenders placement). Used at FIVE of
+// the SIX REST routes gated on `is_rbac_administrator`: the original A2 pair,
+// A1's enforcement-toggle route, which reuses this helper verbatim, the
 // Guardian policy-generation raise, which passes its own MCP tool name through
-// `tool_names`. (The fifth, the #5342 admin password reset, refuses EVERY token
+// `tool_names`, and the removals epoch bump in `hardware_routes.cpp` (the same
+// shared helper, `rest_admin_session_denials.hpp`). (The sixth, the #5342 admin
+// password reset, refuses EVERY token
 // session, MCP-tier ones included, with its own `token_session` gate first,
 // so it never reaches this belt.) A1 reuses it
 // rather than forking a second one (see rbac_admin_predicate.hpp's own doc
@@ -366,25 +346,7 @@ static bool deny_engine_session(const auth::Session& s, const httplib::Request& 
 // narrower A1 fix that predated A2's merge). Returns true (having already
 // written the 403 A4 body) when the caller must stop; false when the session
 // carries no mcp_tier and the route may proceed.
-static bool deny_mcp_token_session(
-    const auth::Session& s, const httplib::Request& req, httplib::Response& res,
-    const RestApiV1::AuditFn& audit, const char* action, const char* target,
-    const char* tool_names = "assign_rbac_role/unassign_rbac_role/set_rbac_enforcement",
-    const char* target_id = "") {
-    if (!s.mcp_tier.empty()) {
-        (void)detail::emit_behavioral_audit(
-            audit, req, res, action, "denied", target, target_id,
-            "MCP token blocked from admin route (mcp_tier='" + s.mcp_tier + "')");
-        res.status = 403;
-        res.set_content(
-            detail::a4_error(res, std::string("MCP tokens cannot perform admin operations; use "
-                                              "the MCP tool ") +
-                                      tool_names + " instead"),
-            "application/json");
-        return true;
-    }
-    return false;
-}
+using detail::deny_mcp_token_session; // rest_admin_session_denials.hpp: the ONE copy
 
 /// #4990: the fail-closed REST step for the `response.forensics.read` row. Writes it only when the
 /// rows about to be served include a Forensics-tier plugin's (nothing to audit is a pass); on a
@@ -4249,55 +4211,22 @@ void RestApiV1::register_routes(
         auto session = auth_fn(req, res);
         if (!session)
             return true; // auth_fn already wrote the response (401/etc).
-        if (session->token_scope_service.empty())
-            return false;
-        // #4981 fix-round (sre finding): MCP's structural C8 default-deny gate
-        // (mcp_server.cpp, ServiceScopeClass::denied) increments
-        // yuzu_auth_service_scope_default_denied_total on the SAME class of
-        // denial reached via a completely different code path — this REST
-        // chokepoint denied fleet-wide reach to ~9 routes with no metric at
-        // all until now. Same metric name/path_class shape, `path_class="rest"`
-        // here instead of "mcp". `permission` is sometimes passed "" by a
-        // caller wanting a blanket deny with no single named securable (this
-        // PR's own scope/preview call is one) — "unspecified" avoids shipping
-        // an empty Prometheus label value.
-        if (metrics_registry) {
-            metrics_registry
-                ->counter("yuzu_auth_service_scope_default_denied_total",
-                         {{"permission", permission.empty() ? "unspecified" : permission},
-                          {"path_class", "rest"}})
-                .increment();
-        }
-        // cid minted BEFORE the audit call (not after, as an earlier round
-        // had it) so the persisted row carries the same id the response
-        // header echoes — the OpenAPI spec's correlation_id field documents
-        // this as a general A4 contract ("also echoed... in the audit row
-        // detail field"), which this helper's audit_detail didn't actually
-        // uphold until this fix (Gate 8 compliance-officer finding: the
-        // /inventory/software route's old hand-rolled deny embedded cid in
-        // its detail string; consolidating it into this shared helper lost
-        // that trail for every caller, not just the one that surfaced it).
-        const auto cid = detail::make_correlation_id();
-        (void)detail::try_persist_audit(audit_fn, req, action, "denied", target_type, target_id,
-                                        audit_detail + "; cid=" + cid);
-        // erase-then-set: httplib's Response::headers is a multimap and
-        // set_header alone is a bare emplace, so a caller that already set
-        // X-Correlation-Id (several do, before reaching this deny) would
-        // otherwise ship BOTH values on the wire (Gate 8 wave 2 finding —
-        // verified against httplib's write_headers, which serializes every
-        // entry unconditionally).
-        res.headers.erase("X-Correlation-Id");
-        res.set_header("X-Correlation-Id", cid);
-        res.status = 403;
-        // Every current caller gates on GuaranteedState:Read by default (gov
-        // Gate 4 consistency review: every other 403 this permission gate
-        // produces, via require_permission, carries .permission — this was
-        // the one that didn't). A non-GuaranteedState caller (e.g.
-        // Inventory:Read) passes its own securable explicitly.
-        res.set_content(
-            detail::error_json_a4(403, message, cid, detail::A4ErrorOpts{.permission = permission}),
-            "application/json");
-        return true;
+        // The deny itself (cid-before-audit, erase-then-set header, A4 body) is the ONE shared copy
+        // in rest_admin_session_denials.hpp; this closure only adds the auth and the metric.
+        // #4981 fix-round (sre finding): MCP's structural C8 default-deny gate increments
+        // yuzu_auth_service_scope_default_denied_total on the SAME class of denial; this REST
+        // chokepoint counts it too, `path_class="rest"`. A caller passing `permission` "" wants a
+        // blanket deny with no single named securable; the helper counts it as "unspecified".
+        return detail::deny_service_scoped_token(
+            *session, req, res, audit_fn,
+            std::function<void(const std::string&)>([metrics_registry](const std::string& perm) {
+                if (metrics_registry)
+                    metrics_registry
+                        ->counter("yuzu_auth_service_scope_default_denied_total",
+                                  {{"permission", perm}, {"path_class", "rest"}})
+                        .increment();
+            }),
+            action, target_type, audit_detail, message, target_id, permission);
     };
 
     // #4035 hardening (governance)'s bespoke `resolve_dex_visible` resolver
