@@ -131,8 +131,8 @@ The generation identifies the committed membership even if PostgreSQL failover r
 previous materialization of the same pending set. A generation mismatch reloads the IDs.
 A set without a generation uses the ordinary joined read. An expired, unpinned set
 is refused as a `from_result_set:` scope even before the GC sweep removes it (`get`, `members`,
-`list_by_owner` and `resolve_alias` still return it; follow-up in ADR-0036); expiry is judged on the serving replica's
-clock, the clock that writes `ttl_at` and that the GC sweep deletes by. The caller's current
+`list_by_owner` and `resolve_alias` still return it, as tracked in ADR-0036). PostgreSQL supplies the clock for writing `ttl_at`,
+checking expiry and collecting expired sets. The caller's current
 device visibility still bounds the result.
 
 Reusing cached IDs is sound only because a set's members never change while its generation
