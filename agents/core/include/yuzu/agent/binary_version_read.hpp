@@ -22,10 +22,11 @@
  * state, so it sets its own for the life of the read. Linux: the idle I/O class, and CAP_DAC_READ_SEARCH
  * dropped from the effective set at the start (a thread inherits its creator's sets) and raised around the
  * opens ONLY, so no byte is read or parsed with it. The reader writes that one bit only: any other capability
- * the thread inherits (on the packaged unit CAP_SYS_PTRACE, ADR-3009) is left as it is, so it is effective
- * while the header is read and parsed (the scope is hygiene, not a boundary). macOS: dataless materialisation
- * off and the throttled disk class. Windows: hard-error dialogs off, background mode and the exposed
- * cloud-files view (without which the worker's handles hide the recall and offline bits it must refuse on).
+ * the thread inherits (on the packaged unit CAP_SYS_PTRACE, ADR-3009) is left as it is, so that capability
+ * stays effective while the header is read and parsed (the capability scope is hygiene, not a boundary).
+ * macOS: dataless materialisation off and the throttled disk class. Windows: hard-error dialogs off,
+ * background mode and the exposed cloud-files view (without which the worker's handles hide the recall and
+ * offline bits it must refuse on).
  *
  * THE OPEN. POSIX: from "/", one no-follow directory open per component, then the leaf, O_NONBLOCK, regular
  * files only. Windows: the volume root, then each directory parent-handle-relative with the populated-cloud
@@ -34,7 +35,7 @@
  * before any data-right open exists); only then the one data open (open_file_read_at), whose handle must show
  * the same identity and clean attributes before its first read. A directory leaf answers `denied` on Windows,
  * not `not_regular`: that first open asks for a non-directory, and Windows reports the refusal as access
- * denied. Both are the same gap.
+ * denied. Either outcome is the same `version_unreadable` gap.
  *
  * THE TORN-READ CHECK (#8264). A file can be rewritten in place while it is read, and its size and time do
  * not always show it. After the parse every range it read is read a second time and compared byte for byte (a
