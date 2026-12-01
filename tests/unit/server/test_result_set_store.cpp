@@ -1352,19 +1352,35 @@ TEST_CASE("ResultSetStore: a header restore receives a fresh membership generati
     const auto set = store.create_materialized(req("alice"), {"dev-1"});
     REQUIRE(set.has_value());
     const std::string by_id = " WHERE id='" + set->id + "'";
-    const std::string read = "SELECT membership_generation::text FROM result_set_store.result_sets" + by_id;
+    const std::string read =
+        "SELECT membership_generation::text FROM result_set_store.result_sets" + by_id;
     const auto original = query_scalar(db.dsn(), read);
     REQUIRE_FALSE(original.empty());
-    exec_sql(db.dsn(), "UPDATE result_set_store.result_sets SET membership_generation='" +
-                       original + "'" + by_id);
-    CHECK(query_scalar(db.dsn(), read) != original);
-    exec_sql(db.dsn(), "UPDATE result_set_store.result_sets SET membership_generation=NULL" + by_id);
-    CHECK(query_scalar(db.dsn(), "SELECT membership_generation IS NULL FROM result_set_store.result_sets" + by_id) == "t");
+
+    SECTION("a header update with the saved generation") {
+        exec_sql(db.dsn(), "UPDATE result_set_store.result_sets SET membership_generation='" +
+                               original + "'" + by_id);
+        CHECK(query_scalar(db.dsn(), read) != original);
+        exec_sql(db.dsn(), "UPDATE result_set_store.result_sets SET membership_generation=NULL" + by_id);
+        CHECK(query_scalar(db.dsn(), "SELECT membership_generation IS NULL "
+                                     "FROM result_set_store.result_sets" + by_id) == "t");
+    }
+
+    SECTION("restoring only the saved header invalidates warmed membership") {
+        REQUIRE(member_set_owned_ok(store, set->id, "alice") ==
+                std::unordered_set<std::string>{"dev-1"});
+        exec_sql(db.dsn(), "BEGIN; CREATE TEMP TABLE saved_header ON COMMIT DROP AS "
+                           "SELECT * FROM result_set_store.result_sets" + by_id +
+                           "; DELETE FROM result_set_store.result_sets" + by_id +
+                           "; INSERT INTO result_set_store.result_sets SELECT * FROM saved_header; COMMIT");
+        CHECK(query_scalar(db.dsn(), read) != original);
+        CHECK(member_set_owned_ok(store, set->id, "alice").empty());
+    }
 }
 
-// The constructor verifies the v7 triggers. A store opened while one is disabled, or demoted to
+// The constructor verifies the member and header triggers. A store opened while one is disabled, or demoted to
 // ENABLE ORIGIN (what pg_restore's DISABLE/ENABLE TRIGGER ALL leaves), or missing, or bound to an
-// altered function, retains nothing; restoring v7's state lets the next opened store cache again.
+// altered function, retains nothing; restoring the trigger definitions lets the next opened store cache again.
 TEST_CASE("ResultSetStore: a store opened without the re-stamp triggers in force serves "
           "membership uncached",
           "[pg][result_set][member_cache]") {
