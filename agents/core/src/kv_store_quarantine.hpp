@@ -27,13 +27,15 @@
 ///    that sidecar at its live name; `sidecar_left_by_a_move` finds a -wal or -journal that holds
 ///    data, or whose kind or size cannot be read, in a directory that holds an aside store
 ///    (`is_aside_main_name`), before the next open can remove it. It does not look for a -shm or
-///    for an empty sidecar.
+///    for an empty sidecar. Its result says whether the kind and size of `db` were read, and
+///    `stopped_move_refusal` words the caller's refusal from it.
 
 #include <sqlite_quarantine.hpp>
 
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <format>
 #include <iterator>
 #include <optional>
 #include <string>
@@ -83,12 +85,13 @@ using NativeName = std::basic_string_view<std::filesystem::path::value_type>;
     return digit_last;
 }
 
-/// How an entry's kind is read, without following a link. A parameter so that a unit case can
-/// make the read fail.
-using KindOf = std::filesystem::file_type (*)(const std::filesystem::path&);
+/// How an entry's kind is read, without following a link. `ec` is what the read reported: it is
+/// set when the read fails, and may also be set for a name that is not there, so it is only used
+/// beside a kind that is `unexaminable`. A parameter so that a unit case can make the read fail.
+using KindOf = std::filesystem::file_type (*)(const std::filesystem::path&, std::error_code&);
 
-[[nodiscard]] inline std::filesystem::file_type kind_no_follow(const std::filesystem::path& p) {
-    std::error_code ec;
+[[nodiscard]] inline std::filesystem::file_type kind_no_follow(const std::filesystem::path& p,
+                                                               std::error_code& ec) {
     return std::filesystem::symlink_status(p, ec).type();
 }
 
@@ -96,6 +99,13 @@ using KindOf = std::filesystem::file_type (*)(const std::filesystem::path&);
 [[nodiscard]] constexpr bool unexaminable(std::filesystem::file_type kind) noexcept {
     return kind == std::filesystem::file_type::none || kind == std::filesystem::file_type::unknown;
 }
+
+/// What `sidecar_left_by_a_move` found.
+struct LeftByAMove {
+    std::filesystem::path sidecar; ///< the -wal or -journal at its live name
+    bool db_unread = false;        ///< the kind or the size of `db` could not be read
+    std::error_code db_error;      ///< set only with `db_unread`: what that read reported
+};
 
 /// A -wal or -journal that holds data at its live name beside no `db`, in a directory that already
 /// has an aside store; else nullopt. An aside store here is a regular file, examined without
@@ -108,39 +118,44 @@ using KindOf = std::filesystem::file_type (*)(const std::filesystem::path&);
 /// -wal only: the first write of a new store puts its own -journal beside a still empty file. A
 /// directory that cannot be listed reads as having an aside store. A sidecar whose kind or size
 /// cannot be read counts as one that holds data, and a `db` whose kind or size cannot be read
-/// counts as an empty one.
-[[nodiscard]] inline std::optional<std::filesystem::path>
+/// counts as an empty one: the result then has `db_unread` set, and `db_error` is what that read
+/// reported.
+[[nodiscard]] inline std::optional<LeftByAMove>
 sidecar_left_by_a_move(const std::filesystem::path& db, KindOf kind_of = kind_no_follow) {
     namespace fs = std::filesystem;
+    LeftByAMove found;
     std::error_code ec;
-    const auto db_kind = kind_of(db);
+    const auto db_kind = kind_of(db, ec);
     const bool absent = db_kind == fs::file_type::not_found;
-    bool no_content = absent || unexaminable(db_kind);
+    found.db_unread = unexaminable(db_kind);
+    bool no_content = absent || found.db_unread;
     if (!no_content && db_kind == fs::file_type::regular) {
         const auto size = fs::file_size(db, ec);
-        no_content = ec || size == 0;
+        found.db_unread = static_cast<bool>(ec);
+        no_content = found.db_unread || size == 0;
     }
     if (!no_content)
         return std::nullopt;
-    std::optional<fs::path> left;
+    if (found.db_unread)
+        found.db_error = ec; // only then: a name with nothing at it can set `ec` as well
     for (const std::string_view suffix : {std::string_view{"-wal"}, std::string_view{"-journal"}}) {
         if (!absent && suffix == "-journal")
             continue;
         fs::path side = db;
         side += suffix;
-        const auto side_kind = kind_of(side);
+        std::error_code sec;
+        const auto side_kind = kind_of(side, sec);
         bool holds = unexaminable(side_kind);
         if (!holds && side_kind == fs::file_type::regular) {
-            std::error_code sec;
             const auto size = fs::file_size(side, sec);
             holds = sec || size > 0;
         }
         if (holds) {
-            left = std::move(side);
+            found.sidecar = std::move(side);
             break;
         }
     }
-    if (!left)
+    if (found.sidecar.empty())
         return std::nullopt;
     // Matched on native strings, so no directory entry's name is ever narrowed (a name the code
     // page cannot hold would throw).
@@ -152,11 +167,37 @@ sidecar_left_by_a_move(const std::filesystem::path& db, KindOf kind_of = kind_no
          it.increment(list_ec)) {
         if (!is_aside_main_name(it->path().filename().native(), aside.native()))
             continue;
-        const auto kind = kind_of(it->path());
+        std::error_code kind_ec;
+        const auto kind = kind_of(it->path(), kind_ec);
         if (kind == fs::file_type::regular || unexaminable(kind))
-            return left;
+            return found;
     }
-    return list_ec ? left : std::nullopt;
+    if (list_ec)
+        return found;
+    return std::nullopt;
+}
+
+/// The refusal for what `sidecar_left_by_a_move` found. `db_shown` and `sidecar_shown` are `db`
+/// and the found sidecar as UTF-8 text, made by the caller (on Windows from the wide form, never
+/// by path::string()). Where `db` was not read the text says only that, with the error's number
+/// and not its message text, which need not be UTF-8.
+[[nodiscard]] inline std::string stopped_move_refusal(const LeftByAMove& found,
+                                                      std::string_view db_shown,
+                                                      std::string_view sidecar_shown) {
+    if (found.db_unread) {
+        const std::string error = found.db_error ? std::format("error {}", found.db_error.value())
+                                                 : std::string{"no error number"};
+        return std::format("kv_store.db at {} was not opened: its kind or size could not be read "
+                           "({}). Nothing was changed. Do not move, rename or delete any file in "
+                           "the data directory: fix what stops that read, then restart the agent",
+                           db_shown, error);
+    }
+    return std::format("{} holds data, but kv_store.db is missing or empty and the directory "
+                       "holds an aside store: a move aside may have stopped part way, and "
+                       "this file may hold a store's latest changes. Nothing was changed: "
+                       "move this file out of the data directory and keep it, then restart "
+                       "the agent",
+                       sidecar_shown);
 }
 
 /// Move `db` (and its non-empty sidecars) aside and prune the old aside sets.

@@ -358,6 +358,8 @@ struct KvSecured {
 // fresh one. Idempotent on every open; at most one move and one retry per open.
 //  - First, before anything can create kv_store.db: a -wal or -journal with data that a stopped
 //    move left behind (sidecar_left_by_a_move) refuses the open and is named. Nothing is changed.
+//    Where that check could not read the kind or size of kv_store.db, the refusal says so, gives
+//    the error number and names no sidecar (stopped_move_refusal builds both texts).
 //  - A refusal that is not about a foreign or linked kv_store.db is returned as it is, and nothing
 //    is moved: a main file that could not be opened to check it, a sidecar that could be neither
 //    removed nor re-created beside the agent's own kv_store.db, or a sidecar left in place beside
@@ -393,12 +395,9 @@ struct KvSecured {
 KvSecured secure_or_recover_kv_db_files(const std::filesystem::path& db,
                                         yuzu::win::OwnerOnlyDbDacl& dacl) {
     if (const auto left = kv_quarantine::sidecar_left_by_a_move(db)) {
-        return {std::format("{} holds data, but kv_store.db is missing or empty and the directory "
-                            "holds an aside store: a move aside may have stopped part way, and "
-                            "this file may hold a store's latest changes. Nothing was changed: "
-                            "move this file out of the data directory and keep it, then restart "
-                            "the agent",
-                            yuzu::win::from_wide(left->c_str())),
+        // Both paths as UTF-8 text from the wide form: never path::string().
+        return {kv_quarantine::stopped_move_refusal(*left, yuzu::win::from_wide(db.c_str()),
+                                                    yuzu::win::from_wide(left->sidecar.c_str())),
                 false};
     }
     auto secured = secure_kv_db_files(db, dacl);

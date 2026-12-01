@@ -1602,6 +1602,13 @@ void make_store_with_key(const fs::path& db) {
     REQUIRE(s->set("p", "k", "v"));
 }
 
+// The sidecar the stopped-move check finds beside `db`, if any.
+std::optional<fs::path> left_sidecar(const fs::path& db,
+                                     kvq::KindOf kind_of = kvq::kind_no_follow) {
+    const auto left = kvq::sidecar_left_by_a_move(db, kind_of);
+    return left ? std::optional<fs::path>{left->sidecar} : std::nullopt;
+}
+
 } // namespace
 
 TEST_CASE("KvStore quarantine: a refused store is moved aside unread and the store opens empty",
@@ -1903,7 +1910,7 @@ TEST_CASE("KvStore quarantine: a sidecar that cannot be moved stops the whole mo
         CHECK(slurp_file(dir.path / "kv_store.db.planted-100-wal") == "wal");
         CHECK(slurp_file(journal) == "journal");
         CHECK_FALSE(fs::exists(db));
-        CHECK(kvq::sidecar_left_by_a_move(db) == std::optional<fs::path>{journal});
+        CHECK(left_sidecar(db) == std::optional<fs::path>{journal});
         CHECK(still_aside(moved) ==
               std::vector<std::string>{aside_note(wal, "kv_store.db.planted-100-wal"),
                                        aside_note(db, "kv_store.db.planted-100")});
@@ -2019,7 +2026,7 @@ TEST_CASE("KvStore quarantine: a sidecar a stopped move left behind is found whi
     const fs::path db = dir.path / "kv_store.db";
     const fs::path wal{db.string() + "-wal"};
     const fs::path journal{db.string() + "-journal"};
-    const auto found = [&] { return kvq::sidecar_left_by_a_move(db); };
+    const auto found = [&] { return left_sidecar(db); };
 
     put_file(wal, "wal");
     CHECK_FALSE(found().has_value()); // no aside store here: nothing was ever moved
@@ -2085,32 +2092,36 @@ TEST_CASE("KvStore quarantine: an entry whose kind cannot be read counts in the 
     const fs::path wal{db.string() + "-wal"};
     const fs::path aside = dir.path / "kv_store.db.planted-100";
     const auto found = [&](kvq::KindOf kind_of = kvq::kind_no_follow) {
-        return kvq::sidecar_left_by_a_move(db, kind_of);
+        return left_sidecar(db, kind_of);
     };
     // Each stand-in answers one fixed kind for one name and reads every other path for real.
-    const kvq::KindOf aside_none = [](const fs::path& p) {
+    const kvq::KindOf aside_none = [](const fs::path& p, std::error_code& ec) {
         return p.filename() == "kv_store.db.planted-100" ? fs::file_type::none
-                                                         : kvq::kind_no_follow(p);
+                                                         : kvq::kind_no_follow(p, ec);
     };
-    const kvq::KindOf aside_unknown = [](const fs::path& p) {
+    const kvq::KindOf aside_unknown = [](const fs::path& p, std::error_code& ec) {
         return p.filename() == "kv_store.db.planted-100" ? fs::file_type::unknown
-                                                         : kvq::kind_no_follow(p);
+                                                         : kvq::kind_no_follow(p, ec);
     };
-    const kvq::KindOf aside_not_found = [](const fs::path& p) {
+    const kvq::KindOf aside_not_found = [](const fs::path& p, std::error_code& ec) {
         return p.filename() == "kv_store.db.planted-100" ? fs::file_type::not_found
-                                                         : kvq::kind_no_follow(p);
+                                                         : kvq::kind_no_follow(p, ec);
     };
-    const kvq::KindOf db_none = [](const fs::path& p) {
-        return p.filename() == "kv_store.db" ? fs::file_type::none : kvq::kind_no_follow(p);
+    const kvq::KindOf db_none = [](const fs::path& p, std::error_code& ec) {
+        if (p.filename() != "kv_store.db")
+            return kvq::kind_no_follow(p, ec);
+        ec = std::make_error_code(std::errc::permission_denied); // what the failed read reports
+        return fs::file_type::none;
     };
-    const kvq::KindOf db_regular = [](const fs::path& p) {
-        return p.filename() == "kv_store.db" ? fs::file_type::regular : kvq::kind_no_follow(p);
+    const kvq::KindOf db_regular = [](const fs::path& p, std::error_code& ec) {
+        return p.filename() == "kv_store.db" ? fs::file_type::regular : kvq::kind_no_follow(p, ec);
     };
-    const kvq::KindOf wal_none = [](const fs::path& p) {
-        return p.filename() == "kv_store.db-wal" ? fs::file_type::none : kvq::kind_no_follow(p);
+    const kvq::KindOf wal_none = [](const fs::path& p, std::error_code& ec) {
+        return p.filename() == "kv_store.db-wal" ? fs::file_type::none : kvq::kind_no_follow(p, ec);
     };
-    const kvq::KindOf wal_regular = [](const fs::path& p) {
-        return p.filename() == "kv_store.db-wal" ? fs::file_type::regular : kvq::kind_no_follow(p);
+    const kvq::KindOf wal_regular = [](const fs::path& p, std::error_code& ec) {
+        return p.filename() == "kv_store.db-wal" ? fs::file_type::regular
+                                                 : kvq::kind_no_follow(p, ec);
     };
 
     SECTION("an entry under an aside name whose kind query fails") {
@@ -2143,6 +2154,10 @@ TEST_CASE("KvStore quarantine: an entry whose kind cannot be read counts in the 
         put_file(wal, "wal");
         CHECK_FALSE(found().has_value()); // read for real: a store with content
         CHECK(found(db_none) == std::optional<fs::path>{wal});
+        const auto left = kvq::sidecar_left_by_a_move(db, db_none);
+        REQUIRE(left.has_value());
+        CHECK(left->db_unread);
+        CHECK(left->db_error == std::make_error_code(std::errc::permission_denied));
     }
     SECTION("beside a database whose kind query fails a -journal is not looked for") {
         put_file(db, "live");
@@ -2155,16 +2170,52 @@ TEST_CASE("KvStore quarantine: an entry whose kind cannot be read counts in the 
         put_file(fs::path{db.string() + "-journal"}, "journal");
         // Nothing at the name: read for real it is absent, and the -journal counts.
         CHECK(found().has_value());
+        const auto absent = kvq::sidecar_left_by_a_move(db);
+        REQUIRE(absent.has_value());
+        CHECK_FALSE(absent->db_unread); // a name with nothing at it was read
+        CHECK(absent->db_error == std::error_code{});
         // Read as a file, its size query fails: empty, not absent, so only a -wal counts.
         CHECK_FALSE(found(db_regular).has_value());
         put_file(wal, "wal");
         CHECK(found(db_regular) == std::optional<fs::path>{wal});
+        const auto left = kvq::sidecar_left_by_a_move(db, db_regular);
+        REQUIRE(left.has_value());
+        CHECK(left->db_unread);
+        CHECK(left->db_error != std::error_code{}); // what the size query reported
     }
     SECTION("an entry under an aside name that is no longer there") {
         put_file(aside, "aside");
         put_file(wal, "wal");
         CHECK(found() == std::optional<fs::path>{wal});
         CHECK_FALSE(found(aside_not_found).has_value());
+    }
+}
+
+TEST_CASE("KvStore quarantine: the stopped-move refusal names the sidecar, or kv_store.db when "
+          "that was not read",
+          "[kv_store][quarantine]") {
+    kvq::LeftByAMove found;
+    SECTION("kv_store.db read as missing or empty") {
+        CHECK(kvq::stopped_move_refusal(found, "DB", "WAL") ==
+              "WAL holds data, but kv_store.db is missing or empty and the directory holds an "
+              "aside store: a move aside may have stopped part way, and this file may hold a "
+              "store's latest changes. Nothing was changed: move this file out of the data "
+              "directory and keep it, then restart the agent");
+    }
+    SECTION("kv_store.db not read, with an error number") {
+        found.db_unread = true;
+        found.db_error = std::error_code{5, std::system_category()};
+        CHECK(kvq::stopped_move_refusal(found, "DB", "WAL") ==
+              "kv_store.db at DB was not opened: its kind or size could not be read (error 5). "
+              "Nothing was changed. Do not move, rename or delete any file in the data "
+              "directory: fix what stops that read, then restart the agent");
+    }
+    SECTION("kv_store.db not read, with no error number") {
+        found.db_unread = true;
+        CHECK(kvq::stopped_move_refusal(found, "DB", "WAL") ==
+              "kv_store.db at DB was not opened: its kind or size could not be read (no error "
+              "number). Nothing was changed. Do not move, rename or delete any file in the data "
+              "directory: fix what stops that read, then restart the agent");
     }
 }
 

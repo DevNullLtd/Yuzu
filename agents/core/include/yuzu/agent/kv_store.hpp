@@ -165,7 +165,9 @@ public:
      * undo cannot finish, the warnings say where each file is). A move can succeed and the open
      * still fail afterwards: for a foreign-owned or hard-linked kv_store.db, for example,
      * beside an empty planted sidecar that cannot be removed. A -wal or -journal with data that a
-     * stopped move left beside no kv_store.db fails the open and is not removed.
+     * stopped move left beside no kv_store.db fails the open and is not removed. For this a
+     * kv_store.db whose kind or size cannot be read counts as an empty one, and the error then
+     * says that the read failed, gives the error number and names no sidecar.
      *
      * A sharing violation, a busy database or any other failure never moves a file. Other
      * platforms are unchanged.
