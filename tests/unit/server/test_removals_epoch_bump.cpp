@@ -185,17 +185,21 @@ int chain_steps(const std::string& base, const std::vector<RemovalsEpochBump>& r
             return -1;
     std::string cursor = base;
     int steps = 0;
-    while (next.count(cursor) != 0 && steps <= static_cast<int>(results.size())) {
-        cursor = next[cursor];
+    for (auto it = next.find(cursor); it != next.end() && steps <= static_cast<int>(results.size());
+         it = next.find(cursor)) {
+        cursor = it->second;
         ++steps;
     }
     last = cursor;
     return steps;
 }
 
-// The bump's advisory lock as pg_locks shows it: a granted holder or an ungranted waiter.
+// The bump's advisory lock as pg_locks shows it: a granted holder or an ungranted waiter. pg_locks is
+// cluster-wide, so the rows are scoped to THIS test's database (a concurrent test on another clone takes
+// the same key).
 constexpr const char* kBumpLockRowsSql =
     "SELECT count(*) FROM pg_locks l WHERE l.locktype = 'advisory' AND l.objsubid = 1 AND "
+    "l.database = (SELECT oid FROM pg_database WHERE datname = current_database()) AND "
     "((l.classid::bigint << 32) | l.objid::bigint) = hashtextextended('device_removals_epoch_bump', 0) "
     "AND l.granted = $1::boolean";
 
@@ -468,17 +472,21 @@ TEST_CASE("chaos CH-1: killing the lock holder with waiters queued drains them a
             std::this_thread::sleep_for(std::chrono::milliseconds(25));
     }
     // Kill the holder from another connection: its transaction ends and the lock goes to the queue.
+    bool killed = false;
     {
         auto lease = h.auth_db.pool().acquire();
         if (lease) {
             pg::PgResult k = pg::exec_params(lease.get(), "SELECT pg_terminate_backend($1::int)",
                                              std::vector<std::string>{std::to_string(holder_pid)});
-            (void)k;
+            killed = k.status() == PGRES_TUPLES_OK && PQntuples(k.get()) == 1 &&
+                     std::string(PQgetvalue(k.get(), 0, 0)) == "t";
         }
     }
     for (auto& w : workers)
         w.join();
 
+    INFO("queued waiters seen before the kill: " << (all_queued ? "all six" : "fewer than six"));
+    CHECK(killed);
     CHECK(all_queued);
     for (char c : ok)
         CHECK(c == 1);
@@ -488,8 +496,9 @@ TEST_CASE("chaos CH-1: killing the lock holder with waiters queued drains them a
     CHECK(pool.in_use() == 0);
     CHECK(lock_rows(true) == 0);
     CHECK(lock_rows(false) == 0);
-    REQUIRE(h.nonce().has_value());
-    CHECK(h.nonce()->size() == 36);
+    const auto nonce = h.nonce();
+    REQUIRE(nonce.has_value());
+    CHECK(nonce->size() == 36);
 }
 
 TEST_CASE("chaos CH-5: under a repeatable read default a concurrent bump fails loud and never reports a "
@@ -504,6 +513,17 @@ TEST_CASE("chaos CH-5: under a repeatable read default a concurrent bump fails l
     REQUIRE(pool.valid());
     DeviceInventoryStore store(pool);
     REQUIRE(store.is_open());
+    {
+        // The premise: a connection of this pool really runs under REPEATABLE READ. Without it the test
+        // below would be a copy of the read-committed chain test and could pass vacuously.
+        auto lease = pool.acquire();
+        REQUIRE(lease);
+        pg::PgResult iso =
+            pg::exec_params(lease.get(), "SHOW default_transaction_isolation", std::vector<std::string>{});
+        REQUIRE(iso.status() == PGRES_TUPLES_OK);
+        REQUIRE(PQntuples(iso.get()) == 1);
+        REQUIRE(std::string(PQgetvalue(iso.get(), 0, 0)) == "repeatable read");
+    }
 
     constexpr int kThreads = 4;
     constexpr int kPerThread = 3;
@@ -544,7 +564,9 @@ TEST_CASE("chaos CH-5: under a repeatable read default a concurrent bump fails l
     }
     INFO("succeeded=" << succeeded.size() << " failed=" << failed);
     CHECK_FALSE(succeeded.empty());
-    // Whatever succeeded is one exact chain: no stale previous_epoch is ever reported.
+    // Whatever succeeded is one exact chain: no stale previous_epoch is ever reported. This pins the
+    // loud-failure classification under REPEATABLE READ (first-updater-wins gives 40001, a rollback);
+    // it is not coverage of the advisory lock, which a read-committed run (CH-1 and the chain test) pins.
     std::string last;
     CHECK(chain_steps(base, succeeded, last) == static_cast<int>(succeeded.size()));
     CHECK(last == h.epoch());
