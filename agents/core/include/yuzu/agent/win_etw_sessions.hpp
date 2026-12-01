@@ -55,7 +55,7 @@ struct EtwSessionsRead {
     std::uint32_t win_error = 0;     ///< QueryAllTracesW's return; 0 or 234 (ERROR_MORE_DATA) carry sessions
     std::uint32_t session_count = 0; ///< LoggerCount: the sessions the caller may query, which can exceed sessions.size()
     std::vector<EtwSession> sessions;
-    std::uint32_t max_loggers_error = 0; ///< the limit query's return; 0 means max_loggers is valid
+    std::uint32_t max_loggers_error = 0; ///< the limit query's return; 0 means the query succeeded; max_loggers 0 is still no limit
     std::uint32_t max_loggers = 0;       ///< the kernel's logger limit (TraceMaxLoggersQuery)
     bool caller_unrestricted = false;    ///< token is LocalSystem or an enabled Administrators member
 };
