@@ -1875,6 +1875,19 @@ TEST_CASE("KvStore quarantine: a sidecar that cannot be moved stops the whole mo
         for (const fs::path& live : {db, wal, journal})
             CHECK_FALSE(fs::exists(live));
     }
+    // Where an undo can stop. The notes name exactly the files still under an aside name, in the
+    // order the undo left them: each gives that name and the name the file came from.
+    const auto still_aside = [](const kvq::MovedAside& moved) {
+        std::vector<std::string> out;
+        for (const std::string& n : moved.notes)
+            if (n.find(" is still at ") != std::string::npos)
+                out.push_back(n);
+        return out;
+    };
+    const auto aside_note = [&](const fs::path& live, const char* aside_name) {
+        return std::format("the file from {} is still at {}", live.string(),
+                           (dir.path / aside_name).string());
+    };
     SECTION("the undo cannot finish either") {
         c.ops.move = [&](const fs::path& f, const fs::path& t, std::error_code& ec) {
             if (f == journal || t == wal) // the -wal cannot come back
@@ -1891,29 +1904,10 @@ TEST_CASE("KvStore quarantine: a sidecar that cannot be moved stops the whole mo
         CHECK(slurp_file(journal) == "journal");
         CHECK_FALSE(fs::exists(db));
         CHECK(kvq::sidecar_left_by_a_move(db) == std::optional<fs::path>{journal});
-        // One note for each file still under an aside name: that name and the name it came from.
-        const auto noted = [&](const fs::path& live, const char* aside_name) {
-            return std::ranges::find(moved.notes, std::format("the file from {} is still at {}",
-                                                              live.string(),
-                                                              (dir.path / aside_name).string())) !=
-                   moved.notes.end();
-        };
-        CHECK(noted(wal, "kv_store.db.planted-100-wal"));
-        CHECK(noted(db, "kv_store.db.planted-100"));
+        CHECK(still_aside(moved) ==
+              std::vector<std::string>{aside_note(wal, "kv_store.db.planted-100-wal"),
+                                       aside_note(db, "kv_store.db.planted-100")});
     }
-    // The two other places an undo can stop. The notes name exactly the files still aside, in the
-    // order the undo left them.
-    const auto still_aside = [](const kvq::MovedAside& moved) {
-        std::vector<std::string> out;
-        for (const std::string& n : moved.notes)
-            if (n.find(" is still at ") != std::string::npos)
-                out.push_back(n);
-        return out;
-    };
-    const auto aside_note = [&](const fs::path& live, const char* aside_name) {
-        return std::format("the file from {} is still at {}", live.string(),
-                           (dir.path / aside_name).string());
-    };
     SECTION("the undo stops after one sidecar went back") {
         const fs::path shm{db.string() + "-shm"};
         put_file(shm, "shm"); // moves after the -wal, so it goes back first

@@ -17,8 +17,9 @@ agent's own, without having read an owner. This gate pins:
      main_ours = true;` exactly once, and `main_ours = true;` exactly twice (the other one is for a
      main file the pass has just created).
   3. Neither of the two caller files negates a `foreign_owner(` call.
-  4. kv_store.cpp: `if (!new_file_reads_as_ours(db, dacl)) { return {` exactly once, ahead of the
-     call of move_refused_store_aside(): the first statement of the guard is its return.
+  4. kv_store.cpp: `if (!new_file_reads_as_ours(db, dacl)) { return {std::format(` exactly once,
+     ahead of the call of move_refused_store_aside(): the first statement of the guard is its
+     return, whose first value is a `std::format(` text: the refusal.
   5. kv_store.cpp: unexamined_main_refusal() is called exactly three times.
   6. kv_store.cpp: the statement right after the second pass tests `again.main_access_denied` and
      sets that refusal, and the next one returns it: `return {std::move(again.refusal), true};`.
@@ -61,7 +62,7 @@ MOVE_RETURN = ("return file.get() != INVALID_HANDLE_VALUE && "
                "dacl.owner_probe().owner_accepted(file.get());")
 MAIN_OWNED = "if (is_main && why.empty() && probe.owner_accepted(h.get())) main_ours = true;"
 NEGATED = r"![ (]*(?:[A-Za-z_]\w*(?:\(\))?(?:\.|->|::))*foreign_owner\("
-MOVE_GUARD = "if (!new_file_reads_as_ours(db, dacl)) { return {"
+MOVE_GUARD = "if (!new_file_reads_as_ours(db, dacl)) { return {std::format("
 REFUSAL_CALL = r"(?<!std::string )\bunexamined_main_refusal\("
 SECOND_PASS = ("auto again = secure_kv_db_files(db, dacl); if (!again.refusal && "
                "again.main_access_denied) again.refusal = unexamined_main_refusal(db); "
@@ -71,8 +72,8 @@ END_PASS = ("const auto secured = secure_kv_db_files(db_path, dacl); if (secured
             "if (secured.main_access_denied) "
             "return std::unexpected(KvStoreError{unexamined_main_refusal(db_path)});")
 SIDECAR_GUARD = "if (!main_ours)"
-GUARD_OPENS = SIDECAR_GUARD + " { result.refusal = "
-GUARD_CLOSES = "; return result; }"
+SIDECAR_GUARD_OPENS = SIDECAR_GUARD + " { result.refusal = "
+SIDECAR_GUARD_CLOSES = "; return result; }"
 VOLUME_CHECK = ("if (::GetVolumeInformationByHandleW(file, nullptr, 0, nullptr, nullptr, "
                 "&volume_flags, nullptr, 0) && (volume_flags & FILE_PERSISTENT_ACLS) == 0) { "
                 "if (read_error != nullptr) *read_error = ERROR_NOT_SUPPORTED; "
@@ -81,7 +82,7 @@ VOLUME_CHECK = ("if (::GetVolumeInformationByHandleW(file, nullptr, 0, nullptr, 
 MOVE_PROBLEM = "new_file_reads_as_ours() must have exactly one `return`"
 MAIN_PROBLEM = "must set `main_ours` from probe.owner_accepted()"
 NEGATED_PROBLEM = "negates a foreign_owner( call"
-GUARD_PROBLEM = "must guard the move with new_file_reads_as_ours()"
+MOVE_GUARD_PROBLEM = "must guard the move with new_file_reads_as_ours()"
 CALLS_PROBLEM = "must call unexamined_main_refusal() exactly three times"
 SECOND_PROBLEM = "must test main_access_denied right after the second pass"
 END_PROBLEM = "must test main_access_denied in the end-of-open pass"
@@ -130,7 +131,7 @@ def problems(sources):
                        "read; use owner_accepted()")
     if kv.count(MOVE_GUARD) != 1 or \
             not 0 <= kv.find(MOVE_GUARD) < kv.find("move_refused_store_aside("):
-        out.append(f"kv_store.cpp {GUARD_PROBLEM}: `{MOVE_GUARD}` exactly once, ahead of "
+        out.append(f"kv_store.cpp {MOVE_GUARD_PROBLEM}: `{MOVE_GUARD}` exactly once, ahead of "
                    "move_refused_store_aside()")
     if len(re.findall(REFUSAL_CALL, kv)) != 3:
         out.append(f"kv_store.cpp {CALLS_PROBLEM}")
@@ -143,7 +144,8 @@ def problems(sources):
     shared = function_of(header, "SecuredDbFiles secure_db_files(")
     guard = function_of(shared, SIDECAR_GUARD)
     if shared.count(SIDECAR_GUARD) != 1 or \
-            not guard.startswith(GUARD_OPENS) or not guard.endswith(GUARD_CLOSES) or \
+            not guard.startswith(SIDECAR_GUARD_OPENS) or \
+            not guard.endswith(SIDECAR_GUARD_CLOSES) or \
             not 0 <= shared.find(SIDECAR_GUARD) < shared.find("delete_planted_file(file)"):
         out.append(f"win_owner_only_db_dacl.hpp {SIDECAR_PROBLEM}: `{SIDECAR_GUARD}` exactly once "
                    "in secure_db_files(), its block setting result.refusal and ending in "
@@ -171,9 +173,9 @@ MUTATIONS = [
      [MOVE_PROBLEM]),
     # The move no longer guarded by the probe, in two forms.
     ("kv_store.cpp", r"if \(!new_file_reads_as_ours\(db, dacl\)\) \{", "if (false) {",
-     [GUARD_PROBLEM]),
+     [MOVE_GUARD_PROBLEM]),
     ("kv_store.cpp", r"if \(!new_file_reads_as_ours\(db, dacl\)\) \{",
-     "if (false && !new_file_reads_as_ours(db, dacl)) {", [GUARD_PROBLEM]),
+     "if (false && !new_file_reads_as_ours(db, dacl)) {", [MOVE_GUARD_PROBLEM]),
     # One of the three calls dropped: the first pass returns no refusal.
     ("kv_store.cpp", r"return \{unexamined_main_refusal\(db\), false\};", "return {};",
      [CALLS_PROBLEM]),
@@ -185,7 +187,11 @@ MUTATIONS = [
     # The move's guard no longer returns: the move below it is reached.
     ("kv_store.cpp",
      r"(if \(!new_file_reads_as_ours\(db, dacl\)\) \{(?:\s*//[^\n]*\n)*\s*)return \{",
-     r"\1(void)KvSecured{", [GUARD_PROBLEM]),
+     r"\1(void)KvSecured{", [MOVE_GUARD_PROBLEM]),
+    # The move's guard returns no refusal ahead of its real return: the open goes on.
+    ("kv_store.cpp",
+     r"(if \(!new_file_reads_as_ours\(db, dacl\)\) \{(?:\s*//[^\n]*\n)*\s*)return \{std::format\(",
+     r"\1return {}; return {std::format(", [MOVE_GUARD_PROBLEM]),
     # The end-of-open pass's test dropped.
     ("kv_store.cpp", r"if \(secured\.main_access_denied\)", "if (false)", [END_PROBLEM]),
     # The pass's guard ahead of its delete removed.
