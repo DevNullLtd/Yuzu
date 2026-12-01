@@ -23781,9 +23781,10 @@ void RestApiV1::register_routes(
     //     via a synthetic `events-dropped` envelope on the next
     //     provider invocation, and counted in
     //     `yuzu_server_sse_api_queue_overflow_total{route="events"}`.
-    //   * Replay-gap detection: if the request carries a cursor above 0
-    //     and the bus's ring buffer has already evicted events NEWER than
-    //     it (its oldest buffered id is above since_id + 1), emit a synthetic
+    //   * Replay-gap detection: if the request carries a valid cursor above 0
+    //     (a malformed Last-Event-ID is live-only) and the bus's non-empty
+    //     ring buffer has already evicted events NEWER than it (its oldest
+    //     buffered id is above since_id + 1), emit a synthetic
     //     `replay-gap` envelope as the first frame so the agentic
     //     worker knows state may be inconsistent rather than silently
     //     receiving a partial history.

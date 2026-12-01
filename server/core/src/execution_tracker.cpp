@@ -4502,7 +4502,7 @@ std::expected<int, std::string> ExecutionTracker::poll_event_outbox_once() {
 
     auto lease = pool_.try_acquire_for(kReadTimeout);
     if (!lease)
-        return std::unexpected(std::string("event_outbox poll: pool acquire timeout — ") +
+        return std::unexpected(std::string("event_outbox poll: no database connection — ") +
                                pool_.last_error());
     PGconn* conn = lease.get();
 
