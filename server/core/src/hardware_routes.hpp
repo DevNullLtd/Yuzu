@@ -29,9 +29,12 @@
 #include "forensics_visibility.hpp"  // ForensicsVisibilityFn (#4990)
 #include "hardware_action_form.hpp"  // ActionFormSpec
 #include "hardware_ci_page_model.hpp" // hardware_ci_page::Reader (the bulk CI page)
+#include "device_removals_epoch_bump.hpp" // EpochBumpFn + the shared bump body/audit/result text
+#include "device_removals_page_model.hpp" // device_removals_page::Reader (the removals feed)
 #include "hardware_list_model.hpp"
 #include "inventory_routes.hpp"      // InventoryDeviceRow / InventoryDevicesResult reuse
 #include "quarantine_visible.hpp"    // QuarantineListFn (list pill)
+#include "revocation_source_service.hpp" // revocation_source::AdminDecision (the shared administrator verdict)
 #include "audited_write.hpp"         // WriteGate (same-site gate for the sync POSTs)
 #include "software_sync_decision.hpp" // software_sync::{Selector, Resolved, DispatchResult}
 #include "software_sync_runner.hpp"   // software_sync::Runner (the shared fleet-run sequence)
@@ -324,6 +327,18 @@ public:
     using SyncPermFn = std::function<bool(const httplib::Request&, httplib::Response&,
                                           const std::string& securable_type,
                                           const std::string& operation)>;
+    /// The MFA step-up gate (`mfa_step_up.hpp`'s `StepUpFn`, restated so this header needs not
+    /// include it): writes 401 and returns false when an enrolled caller's proof is stale. Empty =
+    /// pass-through (a test seam; server.cpp always wires the shared closure).
+    using StepUpFn = std::function<bool(const httplib::Request&, httplib::Response&,
+                                        const auth::Session&, const std::string& action_label)>;
+    /// The durable-administrator decision for the session (`revocation_source::decide_admin`, which
+    /// composes `is_rbac_administrator` with `kRest` and, for a write, the regime re-check); the
+    /// bump is a write. EMPTY refuses: the route answers 503, never an open gate.
+    using AdminFn = std::function<revocation_source::AdminDecision(const auth::Session&, bool is_write)>;
+    /// Counts one service-scoped token refused on the bump route (the securable it is counted under;
+    /// `yuzu_auth_service_scope_default_denied_total{path_class="rest"}`). Empty = not counted.
+    using ServiceScopeDeniedFn = std::function<void(const std::string& permission)>;
     /// One tracker row by id for `GET /api/v1/hardware/sync/{execution_id}`: `unexpected` = the read
     /// degraded (the route answers a retryable 503); an empty optional = no such execution.
     /// The MCP tool `get_software_sync_status` reads through the same two types.
@@ -360,6 +375,32 @@ public:
         /// `nullopt` on any failure). Empty is an UNWIRED provider and a first page answers 503,
         /// never a first response without the field (`hardware_ci_page::with_watermark`).
         hardware_ci_page::Watermark ci_watermark_fn;
+        /// GET /api/v1/inventory/removals: the keyset read of the removal tombstones (production
+        /// binds `DeviceInventoryStore::list_device_removals`), the epoch second the feed is complete
+        /// from (`removals_complete_since`) and the watermark the FIRST response carries
+        /// (`removals_watermark`); the database epoch every request reads is `removals_epoch_fn`
+        /// below. Any of the four empty is an UNWIRED provider and the route
+        /// answers 503, never an empty page. The route shares `ci_read_slots` and `ci_read_busy_fn`
+        /// with the bulk CI read and takes no collation gate (it never orders by `agent_id`).
+        device_removals_page::Reader removals_reader;
+        device_removals_page::CompleteSince removals_complete_since_fn;
+        device_removals_page::Watermark removals_watermark_fn;
+        /// The database epoch the feed reads on EVERY request (production binds
+        /// `DeviceInventoryStore::database_epoch`; `nullopt` = a failed read). Empty is an UNWIRED
+        /// provider and the route answers 503, never a page without an epoch.
+        device_removals_page::EpochProvider removals_epoch_fn;
+        /// POST /api/v1/inventory/removals/epoch-bump: the operator bump (production binds
+        /// `DeviceInventoryStore::bump_removals_epoch`). Empty answers 503. `removals_epoch_fn` above
+        /// reads the epoch the `attempted` and `failure` rows name; the `success` row and the
+        /// response take `previous_epoch` from the bump itself (read inside its transaction).
+        device_removals_epoch_bump::EpochBumpFn removals_epoch_bump_fn;
+        /// The durable-administrator gate of the bump, INSTEAD OF a securable (the Guardian policy
+        /// generation raise's shape). Empty answers 503.
+        AdminFn admin_fn;
+        /// The service-scoped-token refusal's counter (`ServiceScopeDeniedFn`); optional.
+        ServiceScopeDeniedFn service_scope_denied_fn;
+        /// The MFA step-up of the bump, with the label `step_up_policy.hpp` carries for it.
+        StepUpFn step_up_fn;
         ActionsFn actions_fn;
         ClassifyFn classify_fn;
         SchemaFn schema_fn;

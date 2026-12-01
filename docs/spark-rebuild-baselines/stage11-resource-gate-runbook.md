@@ -106,10 +106,12 @@ Creates `C:\YuzuResGate\watch-01.txt`..`watch-20.txt`, 20 `HKCU\SOFTWARE\YuzuRes
 registry guards, and 20 service-status watches against real, already-running
 Windows services (Spooler, Themes, BITS, ...) - read-only, nothing is
 started/stopped. Creates + deploys a `resgate-baseline` Baseline covering all 60
-rules and pushes `full_sync` (governance Gate 4, 2026-08-18: an earlier version of
-this script - and this line - assumed a bare `full_sync` was enough; it is not,
-since `guardian_push_fn_` only delivers rules that are members of a *deployed*
-Baseline, and this profile had the same gap `arm-errored` was found and fixed for).
+rules. The Baseline deploy fires its own fleet-wide `full_sync`, so the script sends no
+separate push (governance Gate 4, 2026-08-18: an earlier version of this script - and
+this line - assumed a bare `full_sync` was enough; it is not, since `guardian_push_fn_`
+only delivers rules that are members of a *deployed* Baseline, and this profile had the
+same gap `arm-errored` was found and fixed for. A push before the deploy is also refused
+on a fresh rig, because no enabled rule with a structured spec is a member of a deployed Baseline yet).
 
 **Errored profile (F11) - deny-ACL setup FIRST, as Administrator, before `arm-errored`:**
 
@@ -188,7 +190,8 @@ python docs/spark-rebuild-baselines/generate_resgate_load.py teardown
 python docs/spark-rebuild-baselines/generate_resgate_load.py teardown-errored
 ```
 
-Deletes the rules + pushes `full_sync`. Does **not** remove
+Deletes the rules, then pushes `full_sync` with `acknowledge_empty_rule_set` set, because emptying the
+agents is the point. Does **not** remove
 `C:\YuzuResGate\` / `C:\YuzuResGateDenied\` or the registry keys under either
 `HKCU\SOFTWARE\YuzuResGate` or `HKLM\SOFTWARE\YuzuResGateDenied` - harmless leftovers,
 clean up by hand (`Remove-Item -Recurse`, `Remove-Item -Path HKLM:\...\YuzuResGateDenied

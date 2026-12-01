@@ -55,6 +55,7 @@
 #include "baseline_store.hpp"            // #2146 Batch B1: BaselineStore (get_guardian_device_compliance)
 #include "revocation_source_admin_gate.hpp" // ADR-0070 R1: decide_admin + RevocationSourceService (shared REST+MCP)
 #include "guardian_generation_raise.hpp"   // raise_guardian_policy_generation: shared REST+MCP parse/audit-detail/result builders
+#include "guardian_push_builder.hpp"      // kPushEmitVerdictsNote (the flagged-push payload note)
 #include "store_errors.hpp"              // #2146 Batch B1: is_conflict_error/strip_conflict_prefix (create/update)
 #include "software_catalogue_model.hpp" // M.9: shared REST+MCP software catalogue model
 #include "software_catalog_rules.hpp"   // M.10b: kEcosystemFamilies + expand_ecosystem_tokens (ecosystem enums/pipe list)
@@ -531,10 +532,16 @@ ExecMutationMcpError exec_mutation_mcp_error(ExecutionMutation what,
     case S::kAlreadyFinished:
         return {kInvalidParams, "execution already finished (nothing was changed)", {}, -1};
     case S::kStoreFailed:
+        // Not confirmed: the write is stored if only the COMMIT acknowledgement was lost.
         return {kInternalError,
-                cancel ? "cancel failed; execution store degraded"
-                       : "rerun record could not be created; execution store degraded",
-                "retry once the server reports ready", mcp::kMcpStoreFaultRetryMs};
+                cancel ? "cancel could not be confirmed; execution store degraded"
+                       : "rerun record could not be confirmed; execution store degraded",
+                cancel ? "once the server reports ready, call get_execution_status before "
+                         "retrying: the cancel may have been stored"
+                       : "once the server reports ready, call get_execution_children on the "
+                         "original before retrying: a record may have been stored, and another "
+                         "call creates a second one",
+                mcp::kMcpStoreFaultRetryMs};
     case S::kEffectThrew:
         // The effect threw: whether it landed is unknown, so no retry hint on the wire and none
         // in the prose (a blind retry could repeat a write that already happened).
@@ -543,8 +550,10 @@ ExecMutationMcpError exec_mutation_mcp_error(ExecutionMutation what,
                          "cancelled"
                        : "rerun failed unexpectedly; a rerun record may or may not have been "
                          "created",
-                "read the execution to see its current state before issuing another call", -1,
-                /*envelope=*/true};
+                cancel ? "read the execution to see its current state before issuing another call"
+                       : "call get_execution_children on the original to see whether a record was "
+                         "created before issuing another call",
+                -1, /*envelope=*/true};
     case S::kDone:
         break;
     }
@@ -1241,14 +1250,18 @@ static const ToolDef kTools[] = {
      "engine-role-disallow branch is unreachable at this call site). "
      "Idempotent — assigning a grant that already exists is a no-op. Approval-gated (supervised "
      "MCP tier maker-checker) as ManagementGroup:Write. Additive: extends the grant set, "
-     "overwrites nothing.",
+     "overwrites nothing. Audit-first: an `attempted` audit row is stored before the role is "
+     "assigned; if it cannot be stored the call is refused with a retryable internal error and "
+     "nothing is assigned (at the supervised tier the approval ticket is already spent, so a "
+     "retry needs a new approval as well as a working audit log). audit_persisted:false in a "
+     "success means only the closing outcome row was lost.",
      R"j({"type":"object","properties":{)j"
      R"j("group_id":{"type":"string","minLength":1,"maxLength":256,"description":"Management group id"},)j"
      R"j("principal_type":{"type":"string","enum":["user","group","engine"],"default":"user"},)j"
      R"j("principal_id":{"type":"string","minLength":1,"maxLength":256},)j"
      R"j("role_name":{"type":"string","enum":["Operator","Viewer"],"description":"Only Operator and Viewer can be delegated"})j"
      R"j(},"required":["group_id","principal_id","role_name"]})j",
-     R"j({"type":"object","properties":{"assigned":{"type":"boolean"}},"required":["assigned"]})j"},
+     R"j({"type":"object","properties":{"assigned":{"type":"boolean"},"audit_persisted":{"type":"boolean","description":"Present (false) only when the closing success row could not be stored; the role was assigned."}},"required":["assigned"]})j"},
 
     {"get_execution_status",
      "Check status of a running or completed command execution. While status is "
@@ -2112,28 +2125,65 @@ static const ToolDef kTools[] = {
      R"j({"type":"object","properties":{"deleted":{"const":true},"rule_id":{"type":"string"}},"required":["deleted","rule_id"]})j"},
 
     {"push_guardian_rules",
-     "Push the current enabled Guard set to in-scope agents. Mirrors POST "
-     "/api/v1/guaranteed-state/push exactly — same scope-to-agents fan-out, same "
-     "GuaranteedState:Push gate. NOT idempotent: each call re-derives and re-dispatches "
-     "against the current rule set and policy generation, and full_sync forces a full "
-     "re-sync (the agent rebuilds its rule set from the push instead of merging into it), "
-     "so two calls in quick succession both "
-     "dispatch (this is by design — a push is an action, not a state to converge on; a "
-     "concurrent/replayed push simply re-delivers the same-or-newer generation, which "
-     "agents accept idempotently on THEIR side, but the tool call itself is not safe to "
-     "retry blindly assuming no-op). With full_sync=false the agent merges the pushed rules "
-     "and does not retry a still-unresolved rule the push omits (it holds its policy "
-     "generation instead); only a full push or a push naming the rule does, and this tool "
-     "does not bump the policy generation, so a delta at the generation an agent already "
-     "holds is not followed by an automatic full push. Fleet-wide; requires the distinct GuaranteedState:Push "
-     "verb (not Write), denied outright to a service-scoped API token. REST's twin applies "
-     "an MFA step-up check; MCP applies none. Requires a tiered bearer token (a tierless "
-     "credential is refused at /mcp/v1/ admission).",
+     "Push the current enabled Guard set to in-scope agents. Same scope-to-agents fan-out and "
+     "same GuaranteedState:Push gate as POST /api/v1/guaranteed-state/push, and the same strict "
+     "typing of scope, full_sync and emit_verdicts (a present value of the wrong JSON type is "
+     "refused, with -32602 here and 400 there); unlike REST it applies no MFA step-up. NOT "
+     "idempotent: each call re-derives and re-dispatches against the current rule set and policy "
+     "generation, and full_sync forces a full re-sync (the agent rebuilds its rule set from the "
+     "push instead of merging into it). A repeat "
+     "re-delivers the whole rule set and, with "
+     "emit_verdicts, sends a fresh verdict burst; repeats that overlap an in-flight pass, and "
+     "verdicts still waiting in the agent's send queue for the same rule and verdict kind, "
+     "coalesce, so on an agent that honours the flag N calls can produce fewer than N bursts "
+     "but never zero. With full_sync=false the agent merges the pushed rules and does not retry a "
+     "still-unresolved rule the push omits (it holds its policy generation instead); only a full "
+     "push or a push naming the rule does, and this tool does not bump the policy generation, so "
+     "a delta at the generation an agent already holds is not followed by an automatic full "
+     "push. After a database restore, raise the policy generation first "
+     "(raise_guardian_policy_generation), then send a full_sync push with emit_verdicts, never a "
+     "delta: a delta after a restore applies older rule content. Fleet-wide; requires the "
+     "distinct GuaranteedState:Push verb (not Write), denied outright to a service-scoped API "
+     "token. Requires a tiered bearer token (a tierless credential is refused at /mcp/v1/ "
+     "admission). Result: agents is the number of agents the push was dispatched to; agents: 0 "
+     "means nothing was dispatched, so repeating the call is harmless. push_id names this push in "
+     "the audit log: its attempted row records the intended target set (a count and a SHA-256 "
+     "digest, not agent names) and its closing row records reached, the same number as agents. "
+     "An attempted row with no closing row for the same push_id means the server stopped before "
+     "the outcome was written: treat every agent in the intended set as possibly reached and "
+     "send the push again (an agent that already holds the rule set is left in the same state, "
+     "but emit_verdicts sends a fresh burst every time). -32602 is a refusal: fix "
+     "the argument (or re-deploy the rules) before calling again. An internal error that carries "
+     "retry_after_ms (an unavailable audit log, Guardian store, push id or target digest: nothing was sent) may be "
+     "retried after that delay; one without it (the Baseline store is not wired) is a "
+     "configuration fault, so do not retry. emit_verdicts=true is the "
+     "census resync: each "
+     "agent that receives the push sends a fresh verdict (guard.compliant or drift.detected) "
+     "from every healthy rule the push would otherwise leave untouched, so a server census row "
+     "lost with the server's state is written again. It is meant to be sent once, after the "
+     "server's state was lost, never in a loop and never automatically. Cost: about one event "
+     "per healthy rule per in-scope agent. Apart from those errors, never retry blindly, a "
+     "timeout included: a repeat sends a fresh burst, so read the result first. "
+     "Verify with get_guardian_rule_status or list_guardian_events, not "
+     "the fleet status counts: get_guardian_status reports compliant_rules and drifted_rules as "
+     "0 regardless of the census. Effective only on agents that run the Spark detection path, "
+     "which no released agent does today; other agents ignore it. The result of a flagged "
+     "push carries a note saying so: agents "
+     "counts dispatches, not honoured requests. The server does not pace the burst; send about "
+     "1,000 agents per push (an estimate; scope by tag) and watch the ingest signals in the "
+     "Guaranteed State manual, section Cost and pacing. "
+     "Also refused with -32602, nothing "
+     "sent: emit_verdicts with no scope unless acknowledge_fleet_wide is true, and full_sync "
+     "when no enabled rule with a spec is a deployed Baseline member unless "
+     "acknowledge_empty_rule_set is true.",
      R"j({"type":"object","properties":{)j"
      R"j("scope":{"type":"string","maxLength":2048,"default":"","description":"Scope DSL expression selecting target agents; empty = fleet-wide"},)j"
-     R"j("full_sync":{"type":"boolean","default":false,"description":"Force a full re-sync of the enabled rule set to in-scope agents. When false the push is a merge that does not retry a still-unresolved rule it omits"})j"
+     R"j("full_sync":{"type":"boolean","default":false,"description":"Force a full re-sync of the enabled rule set to in-scope agents. When false the push is a merge that does not retry a still-unresolved rule it omits"},)j"
+     R"j("emit_verdicts":{"type":"boolean","default":false,"description":"true asks each receiving agent for a fresh verdict from every healthy rule the push would otherwise leave untouched, so a server census row lost with the server's state is written again. Effective only on agents that run the Spark detection path, which no released agent does today; other agents ignore it. Costs about one event per healthy rule per agent; send once, never in a loop, never retry blindly. The server does not pace the burst; send about 1,000 agents per push (an estimate; scope by tag) and watch the ingest signals in the Guaranteed State manual, section Cost and pacing. Verify with get_guardian_rule_status. A non-boolean value is refused with -32602. With an empty or absent scope it is refused with -32602 unless acknowledge_fleet_wide is true"},)j"
+     R"j("acknowledge_fleet_wide":{"type":"boolean","default":false,"description":"Must be true to send emit_verdicts true with an empty or absent scope, which asks every agent in the fleet for a verdict burst. Ignored otherwise. A non-boolean value is refused with -32602"},)j"
+     R"j("acknowledge_empty_rule_set":{"type":"boolean","default":false,"description":"Must be true to send a full_sync push when no enabled rule with a structured spec is a member of a deployed Baseline, which converges every agent in scope to zero guards. The causes are: no rule row, no deployed Baseline, an empty or malformed snapshot, no member rule, every member disabled, every enabled member one the push drops (a rule_id outside the allowed characters or length, or a definition nested too deeply), or every enabled member without a structured spec, with an unrecognised spark or assertion type, or with a spark and assertion that do not fit (sent, but an agent arms nothing). The denied audit row counts rules, effective_rules and members; members above 0 with effective_rules 0 means the deployed rules arm nothing. Ignored otherwise. A non-boolean value is refused with -32602"})j"
      R"j(}})j",
-     R"j({"type":"object","properties":{"queued":{"const":true},"rules":{"type":"integer"},"agents":{"type":"integer"},"scope":{"type":"string"},"full_sync":{"type":"boolean"}},"required":["queued","rules","agents","scope","full_sync"]})j"},
+     R"j({"type":"object","properties":{"queued":{"const":true},"rules":{"type":"integer"},"agents":{"type":"integer","description":"Agents the push was dispatched to, not a delivery receipt and not a count of agents that honoured the request; 0 when nothing was dispatched."},"scope":{"type":"string"},"full_sync":{"type":"boolean"},"emit_verdicts":{"type":"boolean","description":"The emit_verdicts value the push used"},"push_id":{"type":"string","description":"Opaque id of this push, also written to its audit rows (attempted, then success or denied) as push_id=. An attempted row with no closing row for the same id means the server stopped before the outcome was written"},"note":{"type":"string","description":"Present only when emit_verdicts was true: agents counts dispatches, not honoured requests, because an agent that does not run the Spark detection path (every released agent today) ignores emit_verdicts. Verify per rule with get_guardian_rule_status"},"audit_persisted":{"type":"boolean","description":"Present (false) only when the push was dispatched but the closing audit row could not be stored; the attempted row stands"}},"required":["queued","rules","agents","scope","full_sync","emit_verdicts","push_id"]})j"},
 
     {"get_guardian_policy_generation",
      "Read the persisted Guardian policy generation, the fleet-wide counter that "
@@ -2183,6 +2233,47 @@ static const ToolDef kTools[] = {
      R"j("rules":{"type":"integer","minimum":0,"description":"Count of all Guard rows the server holds now, enabled or not; agents converge only to the enabled rules that are members of deployed Baselines"},)j"
      R"j("deployed_baselines":{"type":"integer","minimum":0},"ceiling":{"type":"integer","description":"Largest accepted target_generation"})j"
      R"j(},"required":["previous_generation","generation","raised","rules","deployed_baselines","ceiling"]})j"},
+
+    {"bump_device_removals_epoch",
+     "Bump the device removals feed's database epoch. Mirrors POST "
+     "/api/v1/inventory/removals/epoch-bump. Use it ONLY after a restore that the epoch cannot "
+     "see by itself (two promotions on the same timeline number, a snapshot reverted under a "
+     "stopped primary, a base backup restored without recovery, a data-only restore into the same "
+     "table, TRUNCATE ... RESTART IDENTITY on the removal table), once the database is back. "
+     "Returns the new epoch and the one it replaced. Every consumer of list_device_removals (or "
+     "GET /api/v1/inventory/removals) that holds the old epoch, or a cursor issued under it, is "
+     "refused on its next pull with -32602 and must re-baseline with a full walk, so the call is "
+     "not neutral: acknowledge_consumers_rebaseline must be true to confirm you understand that. "
+     "NOT idempotent: every call produces a further new epoch and refuses every consumer again, "
+     "so do not repeat it to check; read the current epoch from a list_device_removals page "
+     "instead. Requires the caller to hold a durable Administrator role (same dedicated gate as "
+     "raise_guardian_policy_generation, not a plain permission check) and the supervised MCP tier "
+     "(Security:Write, approval-gated: the first call returns an approval ticket, re-call with the "
+     "returned approval_id to consume it; a call refused after the ticket is consumed spends it). "
+     "Denied outright to a service-scoped API token. A tierless credential is refused at /mcp/v1/ "
+     "admission; for a human session use the REST twin, which applies an MFA step-up to an "
+     "enrolled local account whose proof is stale (see the MFA documentation). Every call is "
+     "audited: an 'attempted' row is written before the change and the outcome row after it. If "
+     "the outcome row cannot be stored after the bump took effect, the result carries "
+     "audit_persisted false. Failures: a -32603 with retry_after_ms 5000 means nothing changed "
+     "by this call (the current epoch could not be read, the database was unavailable, the bump was "
+     "rolled back, or it waited more than 5 seconds behind another bump, which may itself have "
+     "taken effect, so read the epoch from a list_device_removals page first) and the call may be "
+     "repeated after the delay with a fresh approval ticket; a -32603 with NO retry_after_ms means the "
+     "commit did not confirm and the outcome is unconfirmed, so read the epoch from a "
+     "list_device_removals page before repeating; a -32603 with NO retry_after_ms whose message says "
+     "the removals store is closed changed nothing and needs a server restart. The result's "
+     "previous_epoch is read inside the bump's own transaction under a lock that serialises bumps, so it "
+     "is exact even when two administrators bump at once.",
+     R"j({"type":"object","properties":{)j"
+     R"j("acknowledge_consumers_rebaseline":{"type":"boolean","enum":[true],"description":"Must be true: confirms every removals consumer holding the current epoch, or a cursor issued under it, is refused and re-baselines with a full walk"},)j"
+     R"j("approval_id":{"type":"string","maxLength":128,"description":"Approval ticket id from a prior kApprovalRequired response; supply after administrator approval to execute"})j"
+     R"j(},"required":["acknowledge_consumers_rebaseline"],"additionalProperties":false})j",
+     R"j({"type":"object","properties":{)j"
+     R"j("epoch":{"type":"string","description":"The new database epoch (e1: and 16 hex digits); consumers pass it as the epoch parameter of the next pull"},)j"
+     R"j("previous_epoch":{"type":"string","description":"The epoch this bump replaced"},)j"
+     R"j("audit_persisted":{"const":false,"description":"Present (false) only when the bump took effect but its closing audit row could not be stored; the attempted row stands. Do not repeat the call"})j"
+     R"j(},"required":["epoch","previous_epoch"]})j"},
 
     {"get_guardian_agent_status",
      "Per-agent Guaranteed State status rollup: total_rules/errored_rules real and "
@@ -2776,71 +2867,77 @@ static const ToolDef kTools[] = {
     // LIVE read. Legacy dispatch branch (the registry lane does not dispatch). The row classifies
     // with the route's FIRST gate (GuaranteedState:Read); the handler enforces both scoped pairs.
     {"get_device_live",
-     "Read ONE device's live state from the agent right now: kind 'uptime' (the uptime as "
-     "display text and seconds) or 'processes' (running processes with pid, name, executable "
-     "path and SHA-256). Take agent_id from list_agents; for many devices use "
-     "execute_instruction, never a loop of this tool. "
-     "THIS IS NOT A PASSIVE READ. Every call DISPATCHES a command to the device ('processes' "
-     "hashes every running executable on the endpoint and COSTS DEVICE CPU, so do not poll it), "
-     "writes audit rows, and the result is stored in the server's response store for the "
-     "retention period (90 days by default). Treat each call as an action: never retry one "
-     "that returned no retry_after_ms. "
-     "SYNCHRONOUS: the call blocks until the device answers (about 20 seconds at most when the "
-     "store is quick, never past the 25 second deadline plus one interval and one read) "
-     "and holds one server request slot meanwhile (at most 2 per principal, 4 server-wide; over "
-     "that it answers a retryable cap error and sends nothing). The answer is given only after "
-     "the device has finished: partial output without a final row is never returned, except "
-     "that an answer already over the size cap is cut and flagged truncated at once. A chunk "
-     "the server failed to store cannot be detected, so the surviving rows may be returned as "
-     "a complete answer. "
-     "Needs BOTH "
-     "GuaranteedState:Read and Execution:Execute, each scoped to this device; a 'readonly' "
-     "token and a 'supervised' token are refused (a live probe has no approval ticket), and "
-     "so is every call while the server runs in read-only mode. "
-     "Behavioural data: process paths can contain user names, so the output is personal data "
-     "and the caller is responsible for handling it as such. On every OS a processes row can "
-     "carry an empty sha256 and path (protected or kernel processes, network, device or "
-     "non-fixed images) or a hash_unavailable:<cause> marker in the sha256 field; a Linux "
-     "unprivileged agent additionally cannot read other users' images, and Linux kernel "
-     "threads have no executable link even for a privileged agent. "
-     "Audit: the 'requested' row (device.live.uptime or device.live.processes) is written "
-     "before anything is sent and is FAIL CLOSED while the audit store is on: if it cannot be "
-     "stored nothing is sent. With audit switched off the call proceeds. A success row "
-     "that is lost afterwards is flagged on the answer as audit_persisted false. A refusal "
-     "for argument shape, tier, permission, a cap or shutdown writes no such row. "
-     "Output is bounded: at most 1000 process rows and 1 MiB of device output, with "
-     "'truncated' set when either cut applies; count 0 with truncated true means the size "
-     "cap cut everything (the first row alone exceeds it) and a retry returns the same. "
-     "Rows left after a cut are the start of what was read (already the newest stored "
-     "output when the store read left the oldest out), so they may not be a prefix of the full answer. "
-     "Errors: most errors carry a 'reason' (a cap, a permission or session withdrawn after "
-     "the request was audited, an unreadable gate, a dispatch denial token such as "
-     "forbidden or approval_required, an offline or withheld device, a poll outcome, or "
-     "exception); an audit store fault (audit_failed), a missing server dependency "
-     "(not_configured), an argument or kind refusal, a tier, approval-gate or read-only "
-     "refusal, and a render fault (render_failed) carry none. ONLY an error that carries "
-     "retry_after_ms is "
-     "worth retrying (a device timeout, a response store read fault, a cap, an audit store "
-     "fault, an offline device (no_agents_reached), or a store that could not be read: "
-     "gate_unreadable, containment_unreadable, route_unreadable, os_gate_unreadable). A device "
-     "that began to answer but did not finish (incomplete) is retryable with a longer wait (25000 ms; "
-     "120000 ms for processes, whose first run may still be hashing). Never retry "
-     "quarantined, plugin_not_found, kill_switched_os, device_failed, device_error (which "
-     "includes a device that returned nothing usable), a dispatch denial token or "
-     "permission_revoked. shutting_down means the server is stopping: retry later or against "
-     "another replica. Mirrors POST /api/v1/dex/devices/{id}/live.",
+     "Read ONE device's live state from the agent right now; kind picks one of 11 reads (see its "
+     "schema; the other 11 dashboard kinds are not served). agent_id comes from list_agents; for many devices use execute_instruction, not a loop of this "
+     "tool. THIS IS NOT A PASSIVE READ. Every call DISPATCHES a command to the device ('processes' "
+     "hashes every running executable on the endpoint and COSTS DEVICE CPU: do not poll it), writes "
+     "audit rows, and the result is stored in the response store for the retention period (90 days by "
+     "default). SYNCHRONOUS: "
+     "blocks until the device answers (about 20 seconds, never past the 25 second deadline plus one "
+     "interval and one read) and holds one request slot (at most 2 per principal, 4 server-wide; over "
+     "that it answers a retryable cap error and sends nothing). The answer is given only after the "
+     "device has finished: partial output without a final row is never returned, except that an answer "
+     "already over the size cap is cut and flagged truncated at once. A chunk the server failed to "
+     "store cannot be detected, so surviving rows may read as complete. Needs "
+     "GuaranteedState:Read and Execution:Execute, each scoped to this device, and a global "
+     "Inventory:Read, decided by the dispatch chokepoint (a dispatch denial token otherwise); "
+     "'readonly' and 'supervised' tokens and server read-only mode are refused. Behavioural "
+     "data: process paths can contain user names; treat output as personal data. A processes row "
+     "can carry an empty sha256 and path (protected, kernel, network, device or non-fixed images) or a "
+     "hash_unavailable:<cause> marker; an unprivileged Linux agent cannot read other users' images, "
+     "and Linux kernel threads have no executable link even for a privileged agent. Every answer has "
+     "'notes' (at most 16 of 256 bytes; notes_omitted counts the rest): device lines that are not data "
+     "rows (an error line, a battery not present, an OS placeholder). "
+     "'result_status' grades the plugin's answer (undeclared, ok, constrained, unavailable, "
+     "permission_denied, least to most severe): with empty rows, constrained, unavailable or "
+     "permission_denied means the read failed, not that nothing is there. No data row is count 0 for hw_drivers, battery, "
+     "thermal, smart and volumes (device_error if no line at all), device_error for the rest. Audit: "
+     "the 'requested' row (device.live.<kind>) is written before anything is sent and is FAIL "
+     "CLOSED while the audit store is on: if it cannot be stored nothing is sent. With audit off it "
+     "proceeds. A success row lost afterwards is flagged as audit_persisted false. A refusal for "
+     "argument shape, tier, permission, a cap or shutdown writes no such row. Output is bounded: 1 MiB "
+     "of device output and a per-kind row cap (the output schema's maxItems), with 'truncated' set "
+     "by either cut or by over 20000 non-data lines; truncated true with count 0 means no data row survived the cut and a "
+     "retry returns the same. Rows left after a cut are the start of what was read (already the newest "
+     "stored output when the store read left the oldest out), so they may not be a prefix of the full "
+     "answer. Errors: most carry a 'reason' (a cap, a permission or session withdrawn after the audit "
+     "row, an unreadable gate, a dispatch denial token, an offline or withheld device, a poll outcome, "
+     "or exception); audit_failed, not_configured, an argument or kind refusal, a tier, approval-gate "
+     "or read-only refusal and render_failed carry none. ONLY an error that carries retry_after_ms is "
+     "worth retrying (a device timeout, a store fault, a cap, an offline device (no_agents_reached), "
+     "or an unreadable gate or route read: gate_unreadable, "
+     "containment_unreadable, route_unreadable, os_gate_unreadable). A device that began to answer but "
+     "did not finish (incomplete) is retryable with a longer wait (25000 ms; 120000 ms for every kind "
+     "but uptime and disk). Never retry quarantined, plugin_not_found, "
+     "kill_switched_os, no_targets, device_failed, device_error (also a device that returned nothing usable), "
+     "a dispatch denial token or permission_revoked. shutting_down: the server is stopping, retry "
+     "later or elsewhere. Mirrors POST /api/v1/dex/devices/{id}/live.",
      R"j({"type":"object","properties":{)j"
      R"j("agent_id":{"type":"string","minLength":1,"maxLength":256,"description":"Exact agent/device id (never __all__)"},)j"
-     R"j("kind":{"type":"string","enum":["uptime","processes"],"description":"uptime: uptime display text and seconds. processes: running processes with pid, name, path and SHA-256 (hashes executables on the device)"})j"
+     R"j("kind":{"type":"string","enum":["uptime","processes","disk","hw_disks","hw_memory","hw_processors","hw_drivers","battery","thermal","smart","volumes"],"description":"uptime: uptime display text and seconds. processes: running processes with pid, name, path and SHA-256 (hashes executables on the device). disk: total and free bytes of the root volume. hw_disks, hw_memory, hw_processors, hw_drivers, battery, thermal, smart, volumes: hardware and power rows"})j"
      R"j(},"required":["agent_id","kind"],"additionalProperties":false})j",
      R"j({"type":"object","properties":{"agent_id":{"type":"string"},)j"
-     R"j("kind":{"type":"string","enum":["uptime","processes"]},)j"
+     R"j("kind":{"type":"string","enum":["uptime","processes","disk","hw_disks","hw_memory","hw_processors","hw_drivers","battery","thermal","smart","volumes"]},)j"
+     R"j("result_status":{"type":"string","enum":["undeclared","ok","constrained","unavailable","permission_denied"],"description":"The plugin's own typed status for its answer, the worst over the rows read, least to most severe in enum order. Not an outcome: constrained, unavailable or permission_denied with empty rows means the read failed or covered part, not an empty device."},)j"
      R"j("uptime_display":{"type":"string"},"uptime_seconds":{"type":"integer"},)j"
      R"j("processes":{"type":"array","maxItems":1000,"items":{"type":"object","properties":{)j"
      R"j("pid":{"type":"integer"},"name":{"type":"string"},"sha256":{"type":"string"},"path":{"type":"string"}},)j"
      R"j("required":["pid","name","sha256","path"]}},)j"
+     R"j("filesystems":{"type":"array","maxItems":16,"items":{"type":"object","properties":{)j"
+     R"j("path":{"type":"string"},"total_bytes":{"type":"integer"},"free_bytes":{"type":"integer"},"percent_used":{"type":"integer"}},)j"
+     R"j("required":["path","total_bytes","free_bytes","percent_used"]}},)j"
+     R"j("columns":{"type":"array","maxItems":8,"items":{"type":"string"}},)j"
+     R"j("rows":{"type":"array","maxItems":1000,"items":{"type":"array","maxItems":8,"items":{"type":"string"}}},)j"
+     R"j("raw_rows":{"type":"array","maxItems":1000,"items":{"type":"string"}},)j"
+     R"j("notes":{"type":"array","maxItems":16,"items":{"type":"string","maxLength":256}},"notes_omitted":{"type":"integer"},)j"
      R"j("count":{"type":"integer"},"truncated":{"type":"boolean"},)j"
-     R"j("audit_persisted":{"type":"boolean"}},"required":["agent_id","kind","count","truncated"]})j"},
+     R"j("audit_persisted":{"type":"boolean"}},"required":["agent_id","kind","result_status","count","truncated"],)j"
+     R"j("allOf":[{"if":{"properties":{"kind":{"enum":["hw_disks","hw_memory","hw_processors","thermal","volumes"]}},"required":["kind"]},)j"
+     R"j("then":{"properties":{"rows":{"maxItems":256},"raw_rows":{"maxItems":256}}}},)j"
+     R"j({"if":{"properties":{"kind":{"const":"smart"}},"required":["kind"]},)j"
+     R"j("then":{"properties":{"rows":{"maxItems":128},"raw_rows":{"maxItems":128}}}},)j"
+     R"j({"if":{"properties":{"kind":{"const":"battery"}},"required":["kind"]},)j"
+     R"j("then":{"properties":{"rows":{"maxItems":64},"raw_rows":{"maxItems":64}}}}]})j"},
 
     {"compare_app_perf_versions",
      "Before/after app performance for an upgrade (the /auto VERIFY evidence): did "
@@ -2969,6 +3066,8 @@ static const ToolDef kTools[] = {
      "SCOPE: a caller whose Execution:Read is limited to a management group (or absent, or "
      "unresolvable) receives no progress notifications and a final result without "
      "agents_success/agents_failure; poll get_execution_status for the counts it may see. "
+     "A final result that follows a database write reported failed but committed also carries "
+     "neither count, whoever the caller is; read them with get_execution_status. "
      "FALLBACK when not streaming: poll query_responses with the "
      "returned execution_id - an EMPTY result means the run is still in flight, so wait ~2-5s "
      "and retry a few times (or call get_execution_status to confirm a terminal state), or "
@@ -4131,33 +4230,51 @@ static const ToolDef kTools[] = {
     // ?format=csv export path has no MCP twin — a worker that wants CSV
     // evidence uses the REST endpoint directly.
     {"export_access_review",
-     "Stateless cross-principal grant export (SOC 2 CC6.2) — every user/group/engine-"
-     "principal's DIRECT role grants right now, with effective_permission_count, last "
-     "activity, classification, lifecycle_state, and provenance. Mirrors GET "
+     "Stateless cross-principal grant export (SOC 2 CC6.2) — every DIRECT role grant right "
+     "now, fleet-wide AND on a management group, one row per principal per scope (an IdP or "
+     "RBAC group's members are not listed), with scope, scope_group_id, scope_group_name, "
+     "effective_permission_count, last activity, classification, lifecycle_state, and "
+     "provenance. Mirrors GET "
      "/api/v1/access-reviews/export exactly, JSON ONLY (the REST twin's ?format=csv has no "
      "MCP equivalent — use the REST endpoint directly for a CSV download). Deliberately "
      "gated on a GLOBAL AccessReview:Read (a dedicated securable seeded to Administrator + "
      "the Reviewer role, NOT AuditLog:Read), not a management-group-confined read — a scoped "
-     "slice would be useless as fleet-wide CC6.2 evidence. rbac_enforcement "
+     "slice would be useless as fleet-wide CC6.2 evidence; a group-scoped grant is listed "
+     "with its group, not filtered by it. For fleet-wide grants only use "
+     "list_rbac_role_assignments. An empty rows array means the grant tables hold no grants; "
+     "a failed read is an internal error with a retry hint, never a partial list. The "
+     "same retryable error (about 5 seconds) is returned when three access-review builds are "
+     "already running on the server: nothing is queued, so wait and call again. The "
+     "grant list is one database snapshot; permission counts and display metadata are read "
+     "separately. To review the grants, call open_access_review next. rbac_enforcement "
      "(enabled|disabled|degraded) stamps whether RBAC actually governs this grant population "
      "right now — degraded means the read could not confirm state, so gates deny "
      "defensively, NOT that an admin turned RBAC off. Self-audited as "
      "access_review.exported; if that audit write fails the export still stands and the "
      "result carries audit_persisted:false. Requires AccessReview:Read.",
      R"({"type":"object","properties":{}})",
-     R"j({"type":"object","properties":{"count":{"type":"integer"},"rows":{"type":"array","items":{"type":"object","properties":{"principal_type":{"type":"string"},"principal_id":{"type":"string"},"display_name":{"type":"string"},"owner_or_email":{"type":"string"},"roles":{"type":"array","items":{"type":"string"}},"effective_permission_count":{"type":"integer"},"last_activity_ms":{"type":"integer"},"last_activity_kind":{"type":"string"},"classification":{"type":"string"},"lifecycle_state":{"type":"string"},"source":{"type":"string"}}}},"rbac_enforcement":{"type":"string","enum":["enabled","disabled","degraded"]},"audit_persisted":{"type":"boolean","description":"Present (false) only when the audit write for this read itself failed"}},"required":["count","rows","rbac_enforcement"]})j"},
+     R"j({"type":"object","properties":{"count":{"type":"integer"},"rows":{"type":"array","items":{"type":"object","properties":{"principal_type":{"type":"string"},"principal_id":{"type":"string"},"scope":{"type":"string","enum":["fleet","management_group"]},"scope_group_id":{"type":"string"},"scope_group_name":{"type":"string"},"display_name":{"type":"string"},"owner_or_email":{"type":"string"},"roles":{"type":"array","items":{"type":"string"}},"effective_permission_count":{"type":"integer"},"last_activity_ms":{"type":"integer"},"last_activity_kind":{"type":"string"},"classification":{"type":"string"},"lifecycle_state":{"type":"string"},"source":{"type":"string"}},"required":["principal_type","principal_id","scope","scope_group_id","scope_group_name"]}},"rbac_enforcement":{"type":"string","enum":["enabled","disabled","degraded"]},"audit_persisted":{"type":"boolean","description":"Present (false) only when the audit write for this read itself failed"}},"required":["count","rows","rbac_enforcement"]})j"},
 
     {"open_access_review",
      "Open a review campaign — freeze the CURRENT cross-principal grant population "
-     "(export_access_review expanded to one row per (principal, role) grant) into a new, "
-     "durable campaign for reviewer attestation. A grant created after this call returns is "
+     "(export_access_review expanded to one grant per (principal, scope, role), management-"
+     "group role grants included) into a new, "
+     "durable campaign for reviewer attestation; then call get_access_review and "
+     "record_attestation (which requires scope and, for a management group, "
+     "scope_group_id, copied from the campaign row). A grant created after this call returns is "
      "out of scope for THIS campaign (review it in the next one); a grant revoked afterward "
      "stays reviewable (frozen, not re-derived from live state). The fleet's current RBAC "
      "enforcement state (enabled|disabled|degraded) is stamped onto the campaign at this same "
      "moment — see get_access_review. Mirrors POST "
      "/api/v1/access-reviews. Self-audited as access_review.campaign_opened. If the audit "
      "row cannot be saved the campaign is still open and the result carries "
-     "audit_persisted:false. This records "
+     "audit_persisted:false. If the grant read fails, or three access-review builds are already "
+     "running on the server, it returns a retryable internal error and creates no campaign: call "
+     "again after about 5 seconds. If a grant in the population could never be attested (an "
+     "empty, over-long or NUL-bearing principal_type, principal_id or role_name, or an over-long "
+     "scope_group_id) it returns invalid-params naming the first such grant and, when there are "
+     "several, how many in all, creates no campaign and is not retryable: find that grant in "
+     "export_access_review and correct it (a group role is removed over REST only). This records "
      "evidence and does not itself change any access grant — destructiveHint:false. "
      "Requires AccessReview:Attest.",
      R"j({"type":"object","properties":{)j"
@@ -4228,8 +4345,8 @@ static const ToolDef kTools[] = {
      "carries its current decision, a decision_seq (0 while pending) and history, the latest "
      "decisions recorded for that grant (at most 100) oldest first as {seq, decision, "
      "previous_decision, reviewer, justification, justification_truncated, decided_at_ms}; "
-     "previous_decision \"\" means not recorded (the decision predates the history), never "
-     "pending. The response grows with every re-recorded decision, up to 100 decisions per "
+     "previous_decision is the decision that entry replaced (pending for a grant's first). "
+     "The response grows with every re-recorded decision, up to 100 decisions per "
      "grant; a history lists at most the latest 100, so decision_seq greater than the number "
      "of history entries means earlier ones are not shown. Only the latest history entry "
      "carries its whole justification; an earlier entry carries at most its first 64 "
@@ -4240,25 +4357,25 @@ static const ToolDef kTools[] = {
      "group's name when the campaign opened, \"\" when unavailable. Pass scope and scope_group_id "
      "to record_attestation exactly as listed here. "
      "campaign.rbac_enforcement (enabled|disabled|degraded) is the fleet's RBAC state frozen "
-     "AT OPEN (empty string for a campaign opened before this field existed). Mirrors GET "
+     "AT OPEN. Mirrors GET "
      "/api/v1/access-reviews/{id}. Self-audited as access_review.get. Requires "
      "AccessReview:Read.",
      R"j({"type":"object","properties":{)j"
      R"j("campaign_id":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_-]{1,64}$","description":"Campaign id as returned by open_access_review: 1 to 64 characters from A-Z, a-z, 0-9, underscore and hyphen"})j"
      R"j(},"required":["campaign_id"]})j",
-     R"j({"type":"object","properties":{"campaign":{"type":"object","properties":{"campaign_id":{"type":"string"},"title":{"type":"string"},"status":{"type":"string","enum":["open","closed"]},"created_by":{"type":"string"},"created_at_ms":{"type":"integer","description":"Database clock, epoch ms, at the start of the transaction that opened the campaign"},"closed_by":{"type":"string"},"closed_at_ms":{"type":"integer","description":"0 while open; otherwise the database clock, epoch ms, at the start of the closing transaction. A decision that overlapped the close can carry a later decided_at_ms: order decisions by seq"},"rbac_enforcement":{"type":"string","enum":["","enabled","disabled","degraded"]}}},"attestations":{"type":"array","items":{"type":"object","properties":{"principal_type":{"type":"string","enum":["user","group","engine"]},"principal_id":{"type":"string"},"role_name":{"type":"string"},"scope":{"type":"string","enum":["fleet","management_group"]},"scope_group_id":{"type":"string"},"scope_group_name":{"type":"string"},"decision":{"type":"string","enum":["pending","attested","flagged_revoke"]},"reviewer":{"type":"string"},"decided_at_ms":{"type":"integer"},"justification":{"type":"string"},"grant_snapshot":{"type":["object","null"]},"decision_seq":{"type":"integer"},"history":{"type":"array","items":{"type":"object","properties":{"seq":{"type":"integer"},"decision":{"type":"string","enum":["attested","flagged_revoke"]},"previous_decision":{"type":"string","enum":["","pending","attested","flagged_revoke"]},"reviewer":{"type":"string"},"justification":{"type":"string"},"justification_truncated":{"type":"boolean"},"decided_at_ms":{"type":"integer"}},"required":["seq","decision","previous_decision","reviewer","justification","justification_truncated","decided_at_ms"]}}},"required":["principal_type","principal_id","role_name","scope","scope_group_id","scope_group_name","decision","reviewer","decided_at_ms","justification","grant_snapshot","decision_seq","history"]}},"pending_count":{"type":"integer"}},"required":["campaign","attestations","pending_count"]})j"},
+     R"j({"type":"object","properties":{"campaign":{"type":"object","properties":{"campaign_id":{"type":"string"},"title":{"type":"string"},"status":{"type":"string","enum":["open","closed"]},"created_by":{"type":"string"},"created_at_ms":{"type":"integer","description":"Database clock, epoch ms, at the start of the transaction that opened the campaign"},"closed_by":{"type":"string"},"closed_at_ms":{"type":"integer","description":"0 while open; otherwise the database clock, epoch ms, at the start of the closing transaction. A decision that overlapped the close can carry a later decided_at_ms: order decisions by seq"},"rbac_enforcement":{"type":"string","enum":["enabled","disabled","degraded"]}}},"attestations":{"type":"array","items":{"type":"object","properties":{"principal_type":{"type":"string","enum":["user","group","engine"]},"principal_id":{"type":"string"},"role_name":{"type":"string"},"scope":{"type":"string","enum":["fleet","management_group"]},"scope_group_id":{"type":"string"},"scope_group_name":{"type":"string"},"decision":{"type":"string","enum":["pending","attested","flagged_revoke"]},"reviewer":{"type":"string"},"decided_at_ms":{"type":"integer"},"justification":{"type":"string"},"grant_snapshot":{"type":["object","null"]},"decision_seq":{"type":"integer"},"history":{"type":"array","items":{"type":"object","properties":{"seq":{"type":"integer"},"decision":{"type":"string","enum":["attested","flagged_revoke"]},"previous_decision":{"type":"string","enum":["pending","attested","flagged_revoke"]},"reviewer":{"type":"string"},"justification":{"type":"string"},"justification_truncated":{"type":"boolean"},"decided_at_ms":{"type":"integer"}},"required":["seq","decision","previous_decision","reviewer","justification","justification_truncated","decided_at_ms"]}}},"required":["principal_type","principal_id","role_name","scope","scope_group_id","scope_group_name","decision","reviewer","decided_at_ms","justification","grant_snapshot","decision_seq","history"]}},"pending_count":{"type":"integer"}},"required":["campaign","attestations","pending_count"]})j"},
 
     {"list_access_reviews",
      "List every review campaign's metadata (NOT its attestations — use get_access_review "
      "for those), newest-first, capped at the most recent 500. Metadata only, with no "
      "decided or pending counts: use get_access_review (pending_count and the attestation rows) "
      "to see how complete a campaign is. Each campaign's rbac_enforcement "
-     "(enabled|disabled|degraded) is the fleet's RBAC state frozen AT OPEN (empty string for "
-     "a campaign opened before this field existed). Mirrors GET /api/v1/access-reviews. "
+     "(enabled|disabled|degraded) is the fleet's RBAC state frozen AT OPEN. Mirrors GET "
+     "/api/v1/access-reviews. "
      "Self-audited as access_review.list; if that audit write fails the list still stands and "
      "the result carries audit_persisted:false. Requires AccessReview:Read.",
      R"({"type":"object","properties":{}})",
-     R"j({"type":"object","properties":{"count":{"type":"integer"},"campaigns":{"type":"array","items":{"type":"object","properties":{"campaign_id":{"type":"string"},"title":{"type":"string"},"status":{"type":"string","enum":["open","closed"]},"created_by":{"type":"string"},"created_at_ms":{"type":"integer","description":"Database clock, epoch ms, at the start of the transaction that opened the campaign"},"closed_by":{"type":"string"},"closed_at_ms":{"type":"integer","description":"0 while open; otherwise the database clock, epoch ms, at the start of the closing transaction. A decision that overlapped the close can carry a later decided_at_ms: order decisions by seq"},"rbac_enforcement":{"type":"string","enum":["","enabled","disabled","degraded"]}}}},"audit_persisted":{"type":"boolean","description":"Present (false) only when the audit write for this read itself failed"}},"required":["count","campaigns"]})j"},
+     R"j({"type":"object","properties":{"count":{"type":"integer"},"campaigns":{"type":"array","items":{"type":"object","properties":{"campaign_id":{"type":"string"},"title":{"type":"string"},"status":{"type":"string","enum":["open","closed"]},"created_by":{"type":"string"},"created_at_ms":{"type":"integer","description":"Database clock, epoch ms, at the start of the transaction that opened the campaign"},"closed_by":{"type":"string"},"closed_at_ms":{"type":"integer","description":"0 while open; otherwise the database clock, epoch ms, at the start of the closing transaction. A decision that overlapped the close can carry a later decided_at_ms: order decisions by seq"},"rbac_enforcement":{"type":"string","enum":["enabled","disabled","degraded"]}}}},"audit_persisted":{"type":"boolean","description":"Present (false) only when the audit write for this read itself failed"}},"required":["count","campaigns"]})j"},
 
     {"close_access_review",
      "Close an open review campaign. Does NOT require every attestation to be decided "
@@ -4889,10 +5006,11 @@ static const ToolDef kTools[] = {
      R"j({"type":"object","properties":{"cancelled":{"const":true},"audit_persisted":{"type":"boolean","description":"Present (false) only when the audit write for this action itself failed"}},"required":["cancelled"]})j"},
 
     // Fleet-wide RBAC role assignment listing — MCP twin of GET
-    // /api/v1/rbac/roles/assignments, reusing the SAME
-    // RbacStore::list_all_principal_roles_checked() bulk read
-    // build_access_review() (access_review_model.cpp) already uses for the
-    // SOC 2 CC6.2 grant-table export. Gated on the SAME dedicated
+    // /api/v1/rbac/roles/assignments, reading the FLEET-WIDE table only
+    // (RbacStore::list_all_principal_roles_checked()): roles held through a
+    // management group are NOT listed here. The SOC 2 CC6.2 export
+    // (export_access_review, through AccessReviewGrantOwner) is the complete
+    // population. Gated on the SAME dedicated
     // AccessReview:Read securable that store method was built for (not
     // Security:Write like assign_rbac_role/unassign_rbac_role above, which
     // mint/revoke standing authority — a stronger decision than reading the
@@ -4900,10 +5018,12 @@ static const ToolDef kTools[] = {
     // governance note above (KEK rotation tools) — minimizes rebase conflict
     // with any concurrent PR inserting tools earlier in this array.
     {"list_rbac_role_assignments",
-     "List every current RBAC role assignment fleet-wide: every "
-     "(principal_type, principal_id, role_name) grant row on record, across "
-     "all three principal types (user/group/engine), in one bulk read — the "
-     "grant table itself, not a per-roster-member derivation. Read-only. "
+     "List the FLEET-WIDE RBAC role assignments: every "
+     "(principal_type, principal_id, role_name) grant row on the RBAC principal-role "
+     "table, across all three principal types (user/group/engine), in one bulk read — "
+     "the grant table itself, not a per-roster-member derivation. It does NOT list "
+     "roles held through a management group: for the complete grant population "
+     "(fleet-wide and per management group) call export_access_review. Read-only. "
      "Mirrors GET /api/v1/rbac/roles/assignments. Self-audited as "
      "rbac.assignments.list. Requires AccessReview:Read.",
      R"({"type":"object","properties":{}})",
@@ -5893,6 +6013,9 @@ static const char* const kWriteToolsRaw[] = {
     // Policy-generation raise: Security:Write (see its kToolSecurity row), so it is a
     // write tool and approval-gated at the supervised tier.
     "raise_guardian_policy_generation",
+    // Device removals feed epoch bump: Security:Write (see its kToolSecurity row), so it is a
+    // write tool and approval-gated at the supervised tier.
+    "bump_device_removals_epoch",
     // B4 (#2146 API-parity) — management-group mutations; get_management_group
     // and list_management_group_roles are read-only and deliberately absent.
     "create_management_group", "update_management_group",
@@ -6387,6 +6510,11 @@ static const ToolSecurityEntry kToolSecurityRows[] = {
     // approval-gated tier without adding a new RBAC operation. No ServiceScopeClass,
     // so a service-scoped token is denied outright (the default).
     {"raise_guardian_policy_generation", {"Security", "Write"}},
+    // Device removals feed epoch bump: same shape as the row above. {"Security","Write"} drives the
+    // generic C8 tier/approval gate only (supervised tier, approval ticket); the actual authorization
+    // decision is is_rbac_administrator, run inside the handler. No new securable. No
+    // ServiceScopeClass, so a service-scoped token is denied outright (the default).
+    {"bump_device_removals_epoch", {"Security", "Write"}},
     // Agentic demo/read helpers.
     {"get_fleet_posture_fast", {"Infrastructure", "Read"}},
     {"classify_operational_question", {"Infrastructure", "Read"}},
@@ -7115,7 +7243,7 @@ static const std::unordered_map<std::string, ToolAnnotation> kToolAnnotation = {
     // and NOT idempotent (each call is another device command and another stored result).
     // openWorldHint stays false like execute_instruction: the target is a managed device, not an
     // administrator-registered outside host.
-    {"get_device_live", {ToolEffect::Additive, false, "Probe one device's live uptime or processes"}},
+    {"get_device_live", {ToolEffect::Additive, false, "Probe one device's live state (uptime, processes, disk, hardware)"}},
     {"get_dex_app", {ToolEffect::ReadOnly, true, "Get DEX app blast radius"}},
     {"list_dex_apps", {ToolEffect::ReadOnly, true, "List DEX app stability"}},
     {"get_dex_catalogue", {ToolEffect::ReadOnly, true, "Get DEX signal catalogue"}},
@@ -7279,6 +7407,10 @@ static const std::unordered_map<std::string, ToolAnnotation> kToolAnnotation = {
     // (raised=false), and re-raising to the same target reaches the same state.
     {"raise_guardian_policy_generation",
      {ToolEffect::Destructive, true, "Raise Guardian policy generation"}},
+    // bump_device_removals_epoch: every removals consumer holding the old epoch or a cursor issued
+    // under it is refused and must re-baseline, so Destructive. NOT idempotent: each call stores a
+    // fresh random nonce and so yields a further new epoch.
+    {"bump_device_removals_epoch", {ToolEffect::Destructive, false, "Bump device removals epoch"}},
     {"open_access_review", {ToolEffect::Additive, false, "Open access review campaign"}},
     // record_attestation: the current decision is replaced and a grant can never return to
     // pending → Destructive. The earlier decision is kept in the grant's history (the read
@@ -7442,6 +7574,24 @@ static_assert(std::is_same_v<decltype(ToolDeps::ci_page_reader),
 static_assert(std::is_same_v<decltype(ToolDeps::ci_watermark_fn),
                              decltype(HardwareRoutes::Deps::ci_watermark_fn)>,
               "ToolDeps::ci_watermark_fn drifted from HardwareRoutes::Deps::ci_watermark_fn");
+static_assert(std::is_same_v<decltype(ToolDeps::removals_reader),
+                             decltype(HardwareRoutes::Deps::removals_reader)>,
+              "ToolDeps::removals_reader drifted from HardwareRoutes::Deps::removals_reader");
+static_assert(std::is_same_v<decltype(ToolDeps::removals_complete_since_fn),
+                             decltype(HardwareRoutes::Deps::removals_complete_since_fn)>,
+              "ToolDeps::removals_complete_since_fn drifted from "
+              "HardwareRoutes::Deps::removals_complete_since_fn");
+static_assert(std::is_same_v<decltype(ToolDeps::removals_watermark_fn),
+                             decltype(HardwareRoutes::Deps::removals_watermark_fn)>,
+              "ToolDeps::removals_watermark_fn drifted from "
+              "HardwareRoutes::Deps::removals_watermark_fn");
+static_assert(std::is_same_v<decltype(ToolDeps::removals_epoch_fn),
+                             decltype(HardwareRoutes::Deps::removals_epoch_fn)>,
+              "ToolDeps::removals_epoch_fn drifted from HardwareRoutes::Deps::removals_epoch_fn");
+static_assert(std::is_same_v<decltype(ToolDeps::removals_epoch_bump_fn),
+                             decltype(HardwareRoutes::Deps::removals_epoch_bump_fn)>,
+              "ToolDeps::removals_epoch_bump_fn drifted from "
+              "HardwareRoutes::Deps::removals_epoch_bump_fn");
 static_assert(std::is_same_v<ToolDeps::DexScoreFn, HardwareRoutes::DexScoreFn>,
               "ToolDeps::DexScoreFn drifted from HardwareRoutes::DexScoreFn");
 static_assert(std::is_same_v<ToolDeps::CryptoAccessFn, McpServer::CryptoAccessFn>,
@@ -7887,7 +8037,8 @@ int mcp_error_for_store_msg(const std::string& msg) {
 // population, or an already-closed campaign: client input, not a server
 // fault, so it maps to kInvalidParams like the REST twin's 404. The
 // "bad_request: " prefix (campaign_id shape, an embedded NUL, an oversized
-// justification or scope_group_id) is client input the store refused before touching the pool,
+// justification or scope_group_id, and, at open_campaign, a grant whose principal_type,
+// principal_id or role_name is empty, over-long or NUL-bearing) is client input the store refused before touching the pool,
 // so it is kInvalidParams too, like the REST twin's 400. The "forbidden: "
 // prefix (the reviewer is the subject of the grant) is kPermissionDenied, like
 // the REST twin's 403. Any other message is a genuine read/write failure ->
@@ -16505,6 +16656,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 }
                 httplib::Response probe; // throwaway: the fleet-wide arm, never sent
                 bool authorized = perm_fn(req, probe, "ManagementGroup", "Write");
+                const bool fleet_wide = authorized; // asked again at the re-check
                 if (!authorized)
                     authorized = group_owner_admits(*mgmt_store, group_id, *session,
                                                     RbacAdminSurface::kMcp);
@@ -16555,6 +16707,91 @@ McpServer::HandlerFn McpServer::build_handler(
                     return;
                 }
 
+                // The REST twin's two refusals before any row (its own wording), so a value that
+                // can never be stored burns no `attempted` row: a principal type outside the
+                // closed set (a fixed text, never an echo of the value) and the store's
+                // one-to-1024-byte rule. "engine" is let through so the store gives its own
+                // refusal. On this surface the length rule is defence in depth: the tool schema
+                // and the earlier field checks already bound every field, so no call reaches it.
+                if (principal_type != "user" && principal_type != "group" &&
+                    principal_type != "engine") {
+                    res.set_content(a4_error(kInvalidParams,
+                                             "principal_type must be user, group or engine"),
+                                    "application/json");
+                    return;
+                }
+                if (!mgmt_group_role_fields_ok(principal_type, principal_id, role_name)) {
+                    res.set_content(a4_error(kInvalidParams,
+                                             std::string(kMgmtGroupRoleFieldsInvalidText)),
+                                    "application/json");
+                    return;
+                }
+
+                // Audit-first (ADR-0033 section 9, "no audit row, no mutation"), the twin of
+                // POST /api/v1/management-groups/{id}/roles and of add_management_group_member.
+                // A group that does not exist is answered before any row is written: a refusal
+                // burns no `attempted` row. An unreadable group is a store fault, not "absent".
+                const auto exists = mgmt_store->get_group_checked(group_id);
+                if (!exists) {
+                    spdlog::warn("assign_management_group_role group read failure: {}",
+                                 ::yuzu::log_key_token(exists.error()));
+                    mcp_audit("failure", "store_error");
+                    res.set_content(a4_error(kInternalError, "management group store unavailable",
+                                             "retry shortly",
+                                             /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs),
+                                    "application/json");
+                    return;
+                }
+                if (!exists->has_value()) {
+                    mcp_audit("denied", "group not found");
+                    res.set_content(a4_error(kInvalidParams, "group not found"),
+                                    "application/json");
+                    return;
+                }
+
+                const std::string key = principal_id + ":" + role_name;
+                if (!mcp_audit_attempted_or_refuse("management_group.assign_role", group_id, key,
+                                                   "audit unavailable; role not assigned"))
+                    return;
+                // The attempted row can wait on the audit pool: authenticate and authorise
+                // again, so a credential revoked or a grant removed meanwhile adds nothing. The
+                // permission is the one the call started with (fleet-wide Write, or
+                // ITServiceOwner of this group).
+                // A request that carries two credentials of one user resolves the other one once
+                // the first is revoked: the user name still matches, so the MCP tier is compared
+                // too (the tier gate at the top of this tool was decided on the first credential,
+                // and the owner arm below has no tier rule of its own).
+                const auto fresh = auth_fn(req, res);
+                if (!fresh || fresh->username != session->username ||
+                    fresh->mcp_tier != session->mcp_tier ||
+                    // Defence in depth: once the two tiers are equal this repeats the first gate.
+                    !tier_allows(fresh->mcp_tier, "ManagementGroup", "Write")) {
+                    (void)mg_audit_bound("management_group.assign_role", "failure", group_id,
+                                         mgmt_group_failure_detail("session_revoked", key));
+                    if (res.status < 400) { // auth_fn writes its own 401; cover one that did not
+                        res.status = 401;
+                        res.set_content(a4_error(kPermissionDenied, "authentication required",
+                                                 "authenticate again and retry the call"),
+                                        "application/json");
+                    }
+                    return;
+                }
+                {
+                    httplib::Response again; // throwaway: the fleet-wide arm, never sent
+                    // Never wider than the first decision: the fleet-wide permission is asked
+                    // again only when it admitted the call, as on the REST twin.
+                    const bool still_allowed =
+                        (fleet_wide && perm_fn(req, again, "ManagementGroup", "Write")) ||
+                        group_owner_admits(*mgmt_store, group_id, *fresh, RbacAdminSurface::kMcp);
+                    if (!still_allowed) {
+                        (void)mg_audit_bound("management_group.assign_role", "failure", group_id,
+                                             mgmt_group_failure_detail("permission_revoked", key));
+                        res.set_content(a4_error(kPermissionDenied, "forbidden"),
+                                        "application/json");
+                        return;
+                    }
+                }
+
                 GroupRoleAssignment assignment;
                 assignment.group_id = group_id;
                 assignment.principal_type = principal_type;
@@ -16565,9 +16802,12 @@ McpServer::HandlerFn McpServer::build_handler(
                 if (!result) {
                     const auto info = classify_mgmt_group_error(result.error());
                     const bool store_fault = info.retry_after_ms > 0;
-                    // A well-formed id naming no group fails the role foreign key: not
-                    // found (the sibling tools' answer), no failure row, no retry hint.
+                    // The group vanished between the check above and the insert (the role
+                    // foreign key failed): not found and no retry hint, plus a `failure` row with
+                    // a fixed token so the `attempted` row is never left without an outcome.
                     if (store_fault && mgmt_group_confirmed_absent(*mgmt_store, group_id)) {
+                        (void)mg_audit_bound("management_group.assign_role", "failure", group_id,
+                                             mgmt_group_failure_detail("group_not_found", key));
                         mcp_audit("denied", "group not found");
                         res.set_content(a4_error(kInvalidParams, "group not found"),
                                         "application/json");
@@ -16575,13 +16815,14 @@ McpServer::HandlerFn McpServer::build_handler(
                     }
                     if (store_fault)
                         spdlog::warn("assign_management_group_role store failure: {}",
-                                     result.error());
-                    // A store fault is audited with a fixed detail and answered with a fixed
-                    // message; a store validation message (no libpq text) is passed through.
-                    const std::string fault_detail = store_fault ? "store_error" : result.error();
-                    const bool audit_ok =
-                        audit_fn(req, "management_group.assign_role", "failure", "ManagementGroup",
-                                 group_id, fault_detail);
+                                     ::yuzu::log_key_token(result.error()));
+                    // A store fault and a store validation refusal (the engine principal) both
+                    // get a fixed token on the row; the caller sees the fault text or, for a
+                    // validation refusal, the store's own message (no libpq text).
+                    const std::string token = store_fault ? "store_error" : "validation_refused";
+                    const bool audit_ok = mg_audit_bound("management_group.assign_role", "failure",
+                                                         group_id,
+                                                         mgmt_group_failure_detail(token, key));
                     res.set_content(
                         a4_error(info.code,
                                  store_fault ? std::string("management group store unavailable")
@@ -16589,12 +16830,11 @@ McpServer::HandlerFn McpServer::build_handler(
                                  store_fault ? "retry shortly" : "",
                                  /*retry_after_ms=*/info.retry_after_ms, {}, audit_ok),
                         "application/json");
-                    mcp_audit("failure", fault_detail);
+                    mcp_audit("failure", token);
                     return;
                 }
                 const bool audit_ok =
-                    audit_fn(req, "management_group.assign_role", "success", "ManagementGroup",
-                             group_id, principal_id + ":" + role_name);
+                    mg_audit_bound("management_group.assign_role", "success", group_id, key);
                 JObj payload;
                 payload.add("assigned", true);
                 if (!audit_ok)
@@ -21312,7 +21552,18 @@ McpServer::HandlerFn McpServer::build_handler(
                         "application/json");
                     return;
                 }
-                const std::string scope = param_str(args, "scope");
+                // #5718: a present, non-string scope is refused rather than read as "", which the
+                // fan-out treats as FLEET-WIDE (REST answers a clean 400 for the same input).
+                // Absent is "".
+                const auto scope_opt = param_string_strict(args, "scope");
+                if (!scope_opt) {
+                    res.set_content(
+                        // retry-hint-exempt: caller-input type rejection, not a store/query fault.
+                        error_response(id, kInvalidParams, "scope must be a JSON string"),
+                        "application/json");
+                    return;
+                }
+                const std::string scope = *scope_opt;
                 // A wrong-typed full_sync made args.value() throw out of the handler (a bare empty-body HTTP
                 // 500); reject it as -32602 instead (#4644).
                 const auto full_sync_opt = param_bool_strict(args, "full_sync", false);
@@ -21324,7 +21575,162 @@ McpServer::HandlerFn McpServer::build_handler(
                     return;
                 }
                 const bool full_sync = *full_sync_opt;
-                const auto rule_count = guaranteed_state_store->rule_count();
+                // #5718: a present, non-boolean emit_verdicts is refused rather than read as false,
+                // so a typo cannot silently skip the census resync. Same shape as full_sync above.
+                const auto emit_verdicts_opt = param_bool_strict(args, "emit_verdicts", false);
+                if (!emit_verdicts_opt) {
+                    res.set_content(
+                        // retry-hint-exempt: caller-input type rejection, not a store/query fault.
+                        error_response(id, kInvalidParams, "emit_verdicts must be a JSON boolean"),
+                        "application/json");
+                    return;
+                }
+                const bool emit_verdicts = *emit_verdicts_opt;
+                // #5718 (UP-103, UP-10): two acknowledgements for the two pushes that reach
+                // furthest. A present non-boolean is refused, like the fields above.
+                const auto ack_fleet_opt = param_bool_strict(args, "acknowledge_fleet_wide", false);
+                if (!ack_fleet_opt) {
+                    res.set_content(
+                        // retry-hint-exempt: caller-input type rejection, not a store/query fault.
+                        error_response(id, kInvalidParams,
+                                       "acknowledge_fleet_wide must be a JSON boolean"),
+                        "application/json");
+                    return;
+                }
+                const auto ack_empty_opt =
+                    param_bool_strict(args, "acknowledge_empty_rule_set", false);
+                if (!ack_empty_opt) {
+                    res.set_content(
+                        // retry-hint-exempt: caller-input type rejection, not a store/query fault.
+                        error_response(id, kInvalidParams,
+                                       "acknowledge_empty_rule_set must be a JSON boolean"),
+                        "application/json");
+                    return;
+                }
+                // UP-103: an empty scope is fleet-wide (guardian::push_scope_is_fleet_wide, the
+                // test the fan-out itself uses). Decided before the push id is minted: one denied
+                // row, nothing sent. When the acknowledgement is what admits the push, the
+                // attempted row records it.
+                bool ack_fleet_wide_used = false;
+                if (emit_verdicts && yuzu::server::guardian::push_scope_is_fleet_wide(scope)) {
+                    if (!*ack_fleet_opt) {
+                        const bool fleet_audit_ok = yuzu::server::detail::try_persist_audit(
+                            audit_fn, req, "guaranteed_state.push", "denied", "GuaranteedState", "",
+                            yuzu::server::guardian::kPushFleetWideVerdictsDeniedDetail);
+                        // retry-hint-exempt: a client-input error; naming a scope, or adding the
+                        // acknowledgement, is what cures it, not repeating the same call.
+                        res.set_content(
+                            a4_error(kInvalidParams,
+                                     yuzu::server::guardian::kPushFleetWideVerdictsRefusal,
+                                     /*remediation=*/"name a scope (for example a tag), or re-call "
+                                                     "with acknowledge_fleet_wide set to true if "
+                                                     "the whole fleet is intended",
+                                     /*retry_after_ms=*/-1, /*cid_override=*/{}, fleet_audit_ok),
+                            "application/json");
+                        return;
+                    }
+                    ack_fleet_wide_used = true;
+                }
+                // UP-10: a full_sync push converges every agent in scope to exactly the rules it
+                // sends, so when no ENABLED rule with a structured spec is a member of a deployed
+                // Baseline it converges them to zero guards. The set is read through
+                // guardian::read_push_effective_set, which uses the same filter_deployed_members
+                // as the fan-out; a degraded read refuses the push, with or without the
+                // acknowledgement. A delta push reads neither the rules nor the deployed set here.
+                bool ack_empty_rule_set_used = false;
+                std::size_t rule_count = 0;
+                if (full_sync) {
+                    if (!baseline_store_) {
+                        spdlog::warn("guaranteed_state.push: Baseline store not wired");
+                        const bool unwired_audit_ok = yuzu::server::detail::try_persist_audit(
+                            audit_fn, req, "guaranteed_state.push", "denied", "GuaranteedState", "",
+                            yuzu::server::guardian::kPushEmptyRuleSetCountsUnreadableDetail);
+                        // retry-hint-exempt: an unwired Baseline store is a boot-time configuration
+                        // fault; repeating the call cannot cure it, so no retry is advertised.
+                        res.set_content(
+                            a4_error(kInternalError, "Baseline store unavailable; nothing was sent",
+                                     /*remediation=*/{}, /*retry_after_ms=*/-1,
+                                     /*cid_override=*/{}, unwired_audit_ok),
+                            "application/json");
+                        return;
+                    }
+                    if (!baseline_store_->is_open()) {
+                        spdlog::warn("guaranteed_state.push: Baseline store not open");
+                        const bool closed_audit_ok = yuzu::server::detail::try_persist_audit(
+                            audit_fn, req, "guaranteed_state.push", "denied", "GuaranteedState", "",
+                            yuzu::server::guardian::kPushEmptyRuleSetCountsUnreadableDetail);
+                        res.set_content(
+                            a4_error(kInternalError, "Guardian store degraded; nothing was sent",
+                                     "retry shortly", /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs,
+                                     /*cid_override=*/{}, closed_audit_ok),
+                            "application/json");
+                        return;
+                    }
+                    const auto effective = yuzu::server::guardian::read_push_effective_set(
+                        [&] { return guaranteed_state_store->list_rules(); },
+                        [&] { return baseline_store_->deployed_member_rule_ids(); });
+                    if (!effective) {
+                        using Source = yuzu::server::guardian::BundleLoadError::Source;
+                        spdlog::warn("guaranteed_state.push: {} read failed: {}",
+                                     effective.error().source == Source::rules
+                                         ? "rule"
+                                         : (effective.error().source == Source::deployed
+                                                ? "deployed Baseline member"
+                                                : "push source"),
+                                     ::yuzu::log_key_token(effective.error().detail));
+                        const bool count_audit_ok = yuzu::server::detail::try_persist_audit(
+                            audit_fn, req, "guaranteed_state.push", "denied", "GuaranteedState",
+                            "", yuzu::server::guardian::kPushEmptyRuleSetCountsUnreadableDetail);
+                        res.set_content(
+                            a4_error(kInternalError, "Guardian store degraded; nothing was sent",
+                                     "retry shortly", /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs,
+                                     /*cid_override=*/{}, count_audit_ok),
+                            "application/json");
+                        return;
+                    }
+                    if (yuzu::server::guardian::push_effective_set_is_empty(*effective)) {
+                        if (!*ack_empty_opt) {
+                            spdlog::info("guaranteed_state.push: empty rule set refused; rules={} "
+                                         "effective_rules={} members={}",
+                                         effective->rules, effective->effective_rules,
+                                         effective->members);
+                            const bool empty_audit_ok = yuzu::server::detail::try_persist_audit(
+                                audit_fn, req, "guaranteed_state.push", "denied", "GuaranteedState",
+                                "",
+                                yuzu::server::guardian::push_empty_rule_set_denied_detail(
+                                    effective->rules, effective->effective_rules, effective->members));
+                            // retry-hint-exempt: a client-input error; re-deploying the rules or
+                            // adding the acknowledgement is what cures it, not repeating the call.
+                            res.set_content(
+                                a4_error(kInvalidParams,
+                                         yuzu::server::guardian::kPushEmptyRuleSetRefusal,
+                                         /*remediation=*/"restore or re-deploy the rules, give "
+                                                         "them a structured spec (a spark and an "
+                                                         "assertion, each with a type; both "
+                                                         "types must be ones the server "
+                                                         "publishes, which get_guardian_schemas "
+                                                         "lists, and the assertion must belong to "
+                                                         "its spark: registry-change takes "
+                                                         "registry-value-equals, file-change "
+                                                         "takes file-exists or file-hash-equals, "
+                                                         "service-status-change takes "
+                                                         "service-running or service-stopped), or "
+                                                         "re-call with acknowledge_empty_rule_set "
+                                                         "set to true if a push to an empty rule "
+                                                         "set is intended",
+                                         /*retry_after_ms=*/-1, /*cid_override=*/{},
+                                         empty_audit_ok),
+                                "application/json");
+                            return;
+                        }
+                        ack_empty_rule_set_used = true;
+                    }
+                    // The rule total of the checked read the guard just took, not a second
+                    // unchecked read.
+                    rule_count = effective->rules;
+                } else {
+                    rule_count = guaranteed_state_store->rule_count();
+                }
                 // Same log-injection defence as REST's push handler: strip control
                 // bytes and backslash-escape quotes before embedding in the audit
                 // detail string (SIEM parser integrity, SOC 2 audit-trail).
@@ -21344,17 +21750,93 @@ McpServer::HandlerFn McpServer::build_handler(
                     }
                     return out;
                 };
+                // #5718 (G8-CO-B): one push id per operator push, shared by the attempted row, the
+                // outcome row and the payload (guardian_push_intent.hpp). A failed CSPRNG refuses
+                // the push, it never falls back to a weaker id.
+                const auto minted_push_id = yuzu::server::guardian::mint_push_id();
+                if (!minted_push_id) {
+                    const bool push_id_audit_ok = yuzu::server::detail::try_persist_audit(
+                        audit_fn, req, "guaranteed_state.push", "denied", "GuaranteedState", "",
+                        "push id unavailable");
+                    res.set_content(
+                        a4_error(kInternalError, "push id unavailable; nothing was sent",
+                                 "retry the push", /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs,
+                                 /*cid_override=*/{}, push_id_audit_ok),
+                        "application/json");
+                    return;
+                }
+                const std::string& push_id = *minted_push_id;
+                const std::string push_id_suffix = " push_id=" + push_id;
+                // When an acknowledgement is what admitted the push, the attempted row says so (a
+                // fixed token, no caller text), as on the REST route.
+                const std::string ack_tokens =
+                    std::string(ack_fleet_wide_used ? yuzu::server::guardian::kPushAckFleetWideToken
+                                                    : "") +
+                    (ack_empty_rule_set_used ? yuzu::server::guardian::kPushAckEmptyRuleSetToken
+                                             : "");
                 int pushed = 0;
                 if (guardian_push_fn_) {
-                    pushed = guardian_push_fn_(scope, full_sync);
+                    // #5718: "no audit row, no mutation", as REST's push route and the sibling
+                    // raise_guardian_policy_generation tool. The attempted row is written before
+                    // any send; a failure to store it refuses the push with a retryable error and
+                    // nothing is dispatched. The outcome row follows. A -32602 on a wrong-typed
+                    // argument is decided above and writes no row at all; the two acknowledgement
+                    // refusals (UP-103, UP-10) are decided above too and write one `denied` row.
+                    //
+                    // The row is written from inside the fan-out, through the on_intent hook,
+                    // because the target set is resolved there: the fan-out calls it once with the
+                    // list it is about to send to, and the row carries that list's count and
+                    // digest next to the push id. An answer of -1 or -2 is decided before that
+                    // point and leaves only the denied row below.
+                    const auto on_intent = [&](const std::vector<std::string>& targets) -> bool {
+                        const auto digest = yuzu::server::guardian::push_targets_digest(targets);
+                        if (!digest) {
+                            const bool digest_audit_ok = yuzu::server::detail::try_persist_audit(
+                                audit_fn, req, "guaranteed_state.push", "denied", "GuaranteedState",
+                                "", "target digest unavailable" + push_id_suffix);
+                            res.set_content(
+                                a4_error(kInternalError,
+                                         "target digest unavailable; nothing was sent",
+                                         "retry the push",
+                                         /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs,
+                                         /*cid_override=*/{}, digest_audit_ok),
+                                "application/json");
+                            return false;
+                        }
+                        if (!yuzu::server::detail::try_persist_audit(
+                                audit_fn, req, "guaranteed_state.push", "attempted",
+                                "GuaranteedState", "",
+                                "rules=" + std::to_string(rule_count) + " full_sync=" +
+                                    (full_sync ? "true" : "false") + " scope=\"" +
+                                    sanitize_audit_string(scope) + "\" emit_verdicts=" +
+                                    (emit_verdicts ? "true" : "false") + ack_tokens +
+                                    push_id_suffix + " targets=" + std::to_string(targets.size()) +
+                                    " targets_sha256=" + *digest)) {
+                            res.set_content(
+                                a4_error(kInternalError,
+                                         "audit log unavailable; the change was not made",
+                                         "retry once the audit log is available",
+                                         /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs,
+                                         /*cid_override=*/{}, /*audit_ok=*/false),
+                                "application/json");
+                            return false;
+                        }
+                        return true;
+                    };
+                    pushed = guardian_push_fn_(scope, full_sync, emit_verdicts, on_intent);
+                    // The hook refused: it has already written the error answer and nothing was
+                    // sent.
+                    if (pushed == yuzu::server::guardian::kPushAuditRefused)
+                        return;
                     // -2 is the ADR-0038 degraded-store sentinel (distinct from -1's
                     // "unparseable scope") — a guaranteed-state read degrade must
                     // render an internal/retryable error, never the misleading
                     // "invalid scope expression".
                     if (pushed == -2) {
-                        (void)yuzu::server::detail::try_persist_audit(
+                        const bool degraded_audit_ok = yuzu::server::detail::try_persist_audit(
                             audit_fn, req, "guaranteed_state.push", "denied", "GuaranteedState",
-                            "", "store degraded scope=\"" + sanitize_audit_string(scope) + "\"");
+                            "", "store degraded scope=\"" + sanitize_audit_string(scope) + "\"" +
+                                    push_id_suffix);
                         // The -2 sentinel covers every store the fan-out reads, so the
                         // human message names them all; code, retry hint and the audit
                         // detail prefix stay fixed.
@@ -21363,33 +21845,46 @@ McpServer::HandlerFn McpServer::build_handler(
                                      "guaranteed-state store degraded: a store the push depends "
                                      "on is degraded (guaranteed-state, Baseline, tag, "
                                      "custom-property or management-group)",
-                                     {}, /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs),
+                                     {}, /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs,
+                                     /*cid_override=*/{}, degraded_audit_ok),
                             "application/json");
                         return;
                     }
                     if (pushed < 0) {
-                        (void)yuzu::server::detail::try_persist_audit(
+                        const bool scope_audit_ok = yuzu::server::detail::try_persist_audit(
                             audit_fn, req, "guaranteed_state.push", "denied", "GuaranteedState",
-                            "", "invalid scope=\"" + sanitize_audit_string(scope) + "\"");
+                            "", "invalid scope=\"" + sanitize_audit_string(scope) + "\"" +
+                                    push_id_suffix);
                         // retry-hint-exempt: an unparseable scope expression is a
                         // client-input error, not a store fault.
-                        res.set_content(
-                            error_response(id, kInvalidParams, "invalid scope expression"),
-                            "application/json");
+                        res.set_content(a4_error(kInvalidParams, "invalid scope expression",
+                                                 /*remediation=*/{}, /*retry_after_ms=*/-1,
+                                                 /*cid_override=*/{}, scope_audit_ok),
+                                        "application/json");
                         return;
                     }
                 }
+                // `reached` is the same number as `agents`: the targets the fan-out handed to its
+                // send path, not a count of agents that received or honoured the push.
                 const bool audit_ok = yuzu::server::detail::try_persist_audit(
                     audit_fn, req, "guaranteed_state.push", "success", "GuaranteedState", "",
                     "rules=" + std::to_string(rule_count) +
                         " full_sync=" + (full_sync ? "true" : "false") + " scope=\"" +
-                        sanitize_audit_string(scope) + "\" agents=" + std::to_string(pushed));
+                        sanitize_audit_string(scope) + "\" agents=" + std::to_string(pushed) +
+                        " emit_verdicts=" + (emit_verdicts ? "true" : "false") + push_id_suffix +
+                        " reached=" + std::to_string(pushed));
                 JObj payload;
                 payload.add("queued", true)
                     .add("rules", static_cast<int64_t>(rule_count))
                     .add("agents", static_cast<int64_t>(pushed))
                     .add("scope", scope)
-                    .add("full_sync", full_sync);
+                    .add("full_sync", full_sync)
+                    .add("emit_verdicts", emit_verdicts)
+                    .add("push_id", push_id);
+                // Additive and present only for a flagged push: `agents` counts dispatches, and
+                // no released agent honours the flag (guardian_push_builder.hpp).
+                if (emit_verdicts)
+                    payload.add("note", yuzu::server::guardian::kPushEmitVerdictsNote);
                 if (!audit_ok)
                     payload.add("audit_persisted", false);
                 res.set_content(
@@ -21580,8 +22075,8 @@ McpServer::HandlerFn McpServer::build_handler(
                         "policy_generation",
                         yuzu::server::guardian::empty_rule_set_denied_detail(target, *rules,
                                                                              *baselines));
-                    // retry-hint-exempt: a client-input error that a retry without the
-                    // acknowledgement cannot cure.
+                    // retry-hint-exempt: a client-input error; re-deploying the rules or adding
+                    // the acknowledgement is what cures it, not repeating the same call.
                     res.set_content(
                         a4_error(kInvalidParams, yuzu::server::guardian::kEmptyRuleSetRefusal,
                                  /*remediation=*/"restore or re-deploy the rules, or re-call "
@@ -21674,6 +22169,192 @@ McpServer::HandlerFn McpServer::build_handler(
                 const nlohmann::json payload = yuzu::server::guardian::raise_result_json(
                     raised->previous, raised->resulting, raised->raised, *rules, *baselines);
                 mcp_audit("success");
+                res.set_content(success_response(id, tool_result(payload.dump(), kObjectOutputSchema)),
+                                "application/json");
+                return;
+            }
+
+            if (tool_name == "bump_device_removals_epoch") {
+                // Operator recovery after a restore the removals feed's epoch cannot see by itself.
+                // Gated on is_rbac_administrator (rbac_admin_predicate.hpp), NOT perm_fn, exactly like
+                // raise_guardian_policy_generation: a bump refuses every removals consumer holding
+                // the old epoch, a fleet-wide act that an ordinary Inventory permission must not
+                // unlock. The {"Security","Write"} kToolSecurityRows entry drives the generic C8
+                // tier/approval gate only (supervised tier, approval ticket); the predicate is the
+                // actual authorization decision. The REST twin is
+                // POST /api/v1/inventory/removals/epoch-bump (hardware_routes.cpp); the pure half
+                // (acknowledgement, audit text, result) is device_removals_epoch_bump.hpp, shared.
+                namespace eb = yuzu::server::device_removals_epoch_bump;
+                const std::string bump_action(eb::kAuditAction);
+                const std::string bump_target_type(
+                    yuzu::server::device_removals_page::kAuditTargetType);
+                const std::string bump_target_id(yuzu::server::device_removals_page::kAuditTargetId);
+                if (!tier_allows(tier, "Security", "Write")) {
+                    res.set_content(
+                        a4_error(kTierDenied, "MCP tier does not allow this operation", kTierRemediation),
+                        "application/json"); // retry-hint-exempt: tier denial
+                    return;
+                }
+                if (deny_fleet_wide_service_scoped(
+                        bump_action, bump_target_type,
+                        "device removals epoch bump denied to a service-scoped token (MCP "
+                        "bump_device_removals_epoch)",
+                        "service-scoped tokens may not bump the fleet-wide device removals epoch",
+                        bump_target_id))
+                    return;
+                if (!rbac_store || !rbac_store->is_open()) {
+                    // retry-hint-exempt: the RBAC store was never wired or opened, a
+                    // configuration fault rather than a transient one.
+                    res.set_content(error_response(id, kInternalError, "RBAC store not available"),
+                                    "application/json");
+                    return;
+                }
+                const auto bump_gate = is_rbac_administrator(*session, auth_db, rbac_store,
+                                                             RbacAdminSurface::kMcp);
+                if (deny_unless_rbac_administrator(
+                        bump_gate,
+                        [&] {
+                            spdlog::warn("{}: {} (user={})", bump_action,
+                                         kRbacAdminGateUnavailableAuditReason, session->username);
+                            (void)audit_fn(req, bump_action, "denied", bump_target_type,
+                                           bump_target_id,
+                                           std::string(kRbacAdminGateUnavailableAuditReason));
+                            // retry-hint-exempt: N/A, a4_error below carries retry_after_ms.
+                            res.set_content(
+                                a4_error(kInternalError, kRbacAdminGateUnavailableMessage,
+                                         "retry shortly",
+                                         /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs),
+                                "application/json");
+                        },
+                        [&] {
+                            (void)audit_fn(req, bump_action, "denied", bump_target_type,
+                                           bump_target_id,
+                                           std::string(kRbacAdminGateDeniedAuditReason));
+                            res.set_content(a4_error(kPermissionDenied, kRbacAdminGateDeniedMessage),
+                                            "application/json"); // retry-hint-exempt: permission denial
+                        }))
+                    return;
+                // The predicate's branch selection reads a replica-local cached enforcement view
+                // that can lag a real commit, so the caller is re-verified against the regime that
+                // is durably true right now, as raise_guardian_policy_generation does.
+                {
+                    const auto regime = rbac_store->check_caller_authorized_under_current_regime(
+                        session->username);
+                    if (regime == RbacRegimeAuthority::kUnavailable) {
+                        spdlog::warn("{}: {} (user={})", bump_action,
+                                     kRbacRegimeAuthorityUnavailableAuditReason, session->username);
+                        (void)audit_fn(req, bump_action, "denied", bump_target_type, bump_target_id,
+                                       std::string(kRbacRegimeAuthorityUnavailableAuditReason));
+                        // retry-hint-exempt: N/A, a4_error below carries retry_after_ms.
+                        res.set_content(
+                            a4_error(kInternalError,
+                                     "service unavailable - cannot confirm administrator authority",
+                                     "retry shortly",
+                                     /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs),
+                            "application/json");
+                        return;
+                    }
+                    if (regime != RbacRegimeAuthority::kAuthorized) {
+                        (void)audit_fn(req, bump_action, "denied", bump_target_type, bump_target_id,
+                                       "caller does not hold authority under the regime that is "
+                                       "durably true right now");
+                        res.set_content(a4_error(kPermissionDenied, "administrator role required"),
+                                        "application/json"); // retry-hint-exempt: permission denial
+                        return;
+                    }
+                }
+                // Empty mcp_tier guard (#4309 gap class): such a caller has neither the MFA step-up
+                // the REST twin applies nor an approval ticket.
+                if (session->mcp_tier.empty()) {
+                    (void)audit_fn(req, bump_action, "denied", bump_target_type, bump_target_id,
+                                   "empty mcp_tier, denied outright (auth_source=" +
+                                       session->auth_source + ")");
+                    res.set_content(
+                        a4_error(kPermissionDenied,
+                                 "bump_device_removals_epoch requires an MCP-tier bearer token; use "
+                                 "POST /api/v1/inventory/removals/epoch-bump instead",
+                                 "use the equivalent REST v1 route from an authenticated browser "
+                                 "session, or mint an MCP bearer token with an appropriate tier"),
+                        "application/json"); // retry-hint-exempt: permission denial
+                    return;
+                }
+                if (!tool_deps_.removals_epoch_bump_fn || !tool_deps_.removals_epoch_fn || !audit_fn) {
+                    // retry-hint-exempt: an unwired provider is a configuration fault, not a
+                    // transient one.
+                    res.set_content(error_response(id, kInternalError,
+                                                   "device removals epoch bump unavailable"),
+                                    "application/json");
+                    return;
+                }
+                // The gate's ticket id is not an argument of the request body.
+                nlohmann::json bump_args = args.is_object() ? args : nlohmann::json::object();
+                bump_args.erase("approval_id");
+                if (const auto parsed = eb::parse_request(bump_args); !parsed) {
+                    // Defence in depth: the input-schema check rejects a malformed request before
+                    // this handler runs, so in practice this arm is not reached.
+                    // retry-hint-exempt: a malformed or unacknowledged request is a client-input
+                    // error, not a store fault.
+                    res.set_content(error_response(id, kInvalidParams, parsed.error()),
+                                    "application/json");
+                    return;
+                }
+                // The epoch this replaces, read BEFORE the attempted row: a failed read refuses the
+                // call with no row (nothing was attempted).
+                const auto previous = tool_deps_.removals_epoch_fn();
+                if (!previous) {
+                    res.set_content(
+                        a4_error(kInternalError,
+                                 "the current removals epoch could not be read; the epoch was not "
+                                 "changed",
+                                 "retry once the database is available",
+                                 /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs),
+                        "application/json");
+                    return;
+                }
+                // "No audit row, no mutation": the attempted row is written first, and a failed
+                // write refuses the change. The outcome row follows below.
+                if (!yuzu::server::detail::try_persist_audit(audit_fn, req, bump_action, "attempted",
+                                                             bump_target_type, bump_target_id,
+                                                             eb::attempted_detail(*previous))) {
+                    res.set_content(
+                        a4_error(kInternalError, "audit log unavailable; the change was not made",
+                                 "retry once the audit log is available",
+                                 /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs,
+                                 /*cid_override=*/{}, /*audit_ok=*/false),
+                        "application/json");
+                    return;
+                }
+                const auto bumped = tool_deps_.removals_epoch_bump_fn();
+                if (!bumped) {
+                    const bool failure_audit_ok = yuzu::server::detail::try_persist_audit(
+                        audit_fn, req, bump_action, "failure", bump_target_type, bump_target_id,
+                        eb::failure_detail(*previous, bumped.error()));
+                    // The delay (or none) is the shared classifier's, the one the REST twin uses.
+                    // retry-hint-exempt: no delay is advertised for an unconfirmed outcome (the
+                    // remediation names the read) or a closed store (restart).
+                    res.set_content(
+                        a4_error(kInternalError, eb::failure_message(bumped.error()),
+                                 eb::failure_remediation(bumped.error()),
+                                 /*retry_after_ms=*/eb::retry_after_ms(bumped.error()),
+                                 /*cid_override=*/{}, failure_audit_ok),
+                        "application/json");
+                    return;
+                }
+                const bool persisted = yuzu::server::detail::try_persist_audit(
+                    audit_fn, req, bump_action, "success", bump_target_type, bump_target_id,
+                    eb::success_detail(bumped->previous_epoch, bumped->epoch));
+                nlohmann::json payload = eb::result_json(bumped->previous_epoch, bumped->epoch);
+                // The bump took effect and is not idempotent, so a lost outcome row is reported in
+                // the result, never as an error that would invite a repeat.
+                if (!persisted) {
+                    spdlog::warn("{}: bump succeeded but the outcome audit row did not persist "
+                                 "(user={}, correlation_id={}, previous_epoch={}, epoch={})",
+                                 bump_action, session->username,
+                                 yuzu::server::detail::ensure_correlation_id(res),
+                                 bumped->previous_epoch, bumped->epoch);
+                    payload["audit_persisted"] = false;
+                }
+                mcp_audit(persisted ? "success" : "error", persisted ? "" : "audit_persist_failed");
                 res.set_content(success_response(id, tool_result(payload.dump(), kObjectOutputSchema)),
                                 "application/json");
                 return;
@@ -22324,7 +23005,7 @@ McpServer::HandlerFn McpServer::build_handler(
             }
 
             // ── get_device_live (#2146, api-parity PR B): the MCP twin of POST
-            // /api/v1/dex/devices/{id}/live, one device's LIVE uptime or process list. ──────────
+            // /api/v1/dex/devices/{id}/live, one device's LIVE read of any of the eleven kinds of the kind table. ──────────
             //
             // Registry row: the Read pair GuaranteedState:Read (the route's first gate), so the
             // generic C8 gate classifies it; THIS branch enforces. It decides both scoped pairs
@@ -22369,8 +23050,8 @@ McpServer::HandlerFn McpServer::build_handler(
 
                 // The metric label `kind` is read ahead of every refusal, as the REST route labels
                 // it at entry: a refused call is still counted under the kind it asked for. The
-                // value is never trusted (`kind_label` collapses anything but the two served kinds
-                // to `unknown`) and it is validated again, strictly, below.
+                // value is never trusted (`kind_label` maps it to one of the 22 kind names or `unknown`
+                // and never returns the text itself) and it is validated again, strictly, below.
                 if (args.is_object()) {
                     if (const auto early = args.find("kind"); early != args.end() && early->is_string())
                         kind = early->get<std::string>();
@@ -22430,7 +23111,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 }
                 const auto kind_it = args.find("kind");
                 if (kind_it == args.end() || !kind_it->is_string()) {
-                    refuse_input("kind is required and must be a string (uptime or processes)");
+                    refuse_input("kind is required and must be a string (" + live::rest_kind_list(" or ") + ")");
                     return;
                 }
                 kind = kind_it->get<std::string>();
@@ -22477,11 +23158,11 @@ McpServer::HandlerFn McpServer::build_handler(
                     return;
                 }
                 // The kind is resolved through the REST kind table, so the two surfaces serve the
-                // same pair of kinds and the dashboard-only kinds are not reachable here.
+                // same kinds and the dashboard-only kinds are not reachable here.
                 const auto lk = live::resolve_rest_kind(kind);
                 if (!lk) {
                     outcome = live::LiveOutcome::kBadKind;
-                    res.set_content(a4_error(kInvalidParams, "kind must be uptime or processes", {}, -1, cid), // retry-hint-exempt: a permanent refusal of this input, not a store fault
+                    res.set_content(a4_error(kInvalidParams, "kind must be " + live::rest_kind_list(" or "), {}, -1, cid), // retry-hint-exempt: a permanent refusal of this input, not a store fault
                                     "application/json");
                     return;
                 }
@@ -22747,7 +23428,8 @@ McpServer::HandlerFn McpServer::build_handler(
                     outcome = polled.outcome;
                     switch (polled.outcome) {
                     case live::LiveOutcome::kOk: {
-                        const auto rendered = live::live_result_json(kind, polled.output, 1000);
+                        const auto rendered = live::live_result_json(kind, polled.output, lk->mcp_max_rows,
+                                                                     polled.result_status);
                         if (!rendered) { // retry-hint-exempt: unreachable, the kind was resolved to a rest_v1 kind above
                             outcome = live::LiveOutcome::kInternal;
                             const bool row_ok = domain_row("failure", "reason=render_failed");
@@ -22822,7 +23504,7 @@ McpServer::HandlerFn McpServer::build_handler(
                     case live::LiveOutcome::kStoreDegraded:
                         // Every read of the response store degraded: the device may well have
                         // answered, so this is retryable and is not the device's timeout. A
-                        // processes read may still be hashing, so its hint is the run budget.
+                        // slow kind may still be running, so its hint is the slow price.
                         res.set_content(
                             a4_error(kInternalError, "response store read degraded", "retry shortly",
                                      mcp::live_read_store_degraded_retry_ms(kind), cid, true,
@@ -22846,7 +23528,7 @@ McpServer::HandlerFn McpServer::build_handler(
                         // Output arrived and no terminal row followed (the partial output was
                         // discarded): retryable, but NOT as soon as a quick kind's timeout. The
                         // device was working, so its first run may still be hashing; the hint is the
-                        // poll's own wall deadline (the plugin's 120 s budget for processes), so a
+                        // poll's own wall deadline (the slow-kind price for a kind the table flags slow), so a
                         // retry does not land inside it.
                         res.set_content(
                             a4_error(kInternalError, std::string(polled.detail),
@@ -34347,7 +35029,8 @@ McpServer::HandlerFn McpServer::build_handler(
                 if (deny_if_engine_session())
                     return;
                 auto rows_res = build_access_review(auth_db, rbac_store, engine_principal_store_,
-                                                    engine_credential_store_, directory_sync);
+                                                    engine_credential_store_, directory_sync,
+                                                    access_review_grant_owner_);
                 if (!rows_res) {
                     // FAIL LOUD — never a silent partial/empty result. An empty
                     // response on a CC6.2 evidence export reads as "nothing to
@@ -34371,6 +35054,9 @@ McpServer::HandlerFn McpServer::build_handler(
                     arr.add(JObj()
                                 .add("principal_type", r.principal_type)
                                 .add("principal_id", r.principal_id)
+                                .add("scope", std::string(scope_kind(r.scope_group_id)))
+                                .add("scope_group_id", r.scope_group_id)
+                                .add("scope_group_name", r.scope_group_name)
                                 .add("display_name", r.display_name)
                                 .add("owner_or_email", r.owner_or_email)
                                 .raw("roles", roles.str())
@@ -34388,7 +35074,9 @@ McpServer::HandlerFn McpServer::build_handler(
                 const bool audit_ok = audit_fn(req, "access_review.exported", "success",
                                                "AccessReview", "",
                                                "rows=" + std::to_string(rows.size()) +
-                                                   " rbac_enforcement=" + rbac_enforcement);
+                                                   " rbac_enforcement=" + rbac_enforcement +
+                                                   " group_scoped_rows=" +
+                                                   std::to_string(count_group_scoped_rows(rows)));
                 JObj payload;
                 payload.add("count", static_cast<int64_t>(rows.size()))
                     .raw("rows", arr.str())
@@ -34438,7 +35126,8 @@ McpServer::HandlerFn McpServer::build_handler(
                     return;
                 }
                 auto rows_res = build_access_review(auth_db, rbac_store, engine_principal_store_,
-                                                    engine_credential_store_, directory_sync);
+                                                    engine_credential_store_, directory_sync,
+                                                    access_review_grant_owner_);
                 if (!rows_res) {
                     mcp_audit("failure", rows_res.error());
                     (void)audit_fn(req, "access_review.campaign_opened", "failure", "AccessReview",
@@ -34481,7 +35170,9 @@ McpServer::HandlerFn McpServer::build_handler(
                 const bool audit_ok =
                     audit_fn(req, "access_review.campaign_opened", "success", "AccessReview",
                             *open_res, "grants=" + std::to_string(frozen.size()) +
-                                           " rbac_enforcement=" + rbac_enforcement);
+                                           " rbac_enforcement=" + rbac_enforcement +
+                                           " group_scoped_grants=" +
+                                           std::to_string(count_group_scoped_grants(frozen)));
                 JObj payload;
                 payload.add("campaign_id", *open_res)
                     .add("grant_count", static_cast<int64_t>(frozen.size()));
@@ -34738,7 +35429,9 @@ McpServer::HandlerFn McpServer::build_handler(
                     // grant_snapshot is raw-embedded, not escaped: this store's only
                     // writer (open_access_review/POST /api/v1/access-reviews) always
                     // freezes it as a JObj().str() JSON object.
-                    // Oldest first; previous_decision "" is "not recorded", never "pending".
+                    // Oldest first; previous_decision "" is "not recorded", never "pending". The
+                    // served enum omits "" on purpose (see the REST twin): a fresh database never
+                    // stores it, and an excluded database's value is passed through, not remapped.
                     JArr history;
                     for (const auto& h : a.history)
                         history.add(JObj()

@@ -54,6 +54,7 @@
 #include "approval_continuation.hpp"
 #include "command_capability.hpp"
 #include "forensics_plugin_set.hpp"
+#include "live_model.hpp" // the live kind table the pairs below are read from
 #include "sensitive_instruction_params.hpp"
 
 #include <catch2/catch_test_macros.hpp>
@@ -428,6 +429,51 @@ TEST_CASE("capability catalogue: app_control.wdac_policy and app_control.applock
         CHECK_FALSE(it->system_reserved);
         CHECK(it->execute_gate == ExecuteGate::None);
     }
+}
+
+/// The premise of serving a live kind over REST and MCP: the chokepoint decides the caller's
+/// grant on the pair's OWN securable, and "no behaviour change for a role that can already run
+/// commands" holds only while every served pair is a read with no mutation and no execute gate.
+/// Every row of the live kind table (all 22 kinds, plus the process_tree secondary dispatch) is
+/// pinned to ReadOnly / Mutability::None / ExecuteGate::None / low risk, on an expected securable.
+TEST_CASE("capability catalogue: every live-read pair is ReadOnly, Mutability::None, ExecuteGate::None and "
+          "on its recorded securable",
+          "[server][dispatch][capability][live]") {
+    const std::vector<std::pair<std::string, std::string>> expected_securable{
+        {"uptime", "Inventory"},          {"processes", "Inventory"},
+        {"process_tree", "Inventory"},    {"services", "Infrastructure"},
+        {"users", "UserManagement"},      {"netconfig", "Infrastructure"},
+        {"arp", "Infrastructure"},        {"dns_cache", "Infrastructure"},
+        {"listening", "Infrastructure"},  {"connections", "Infrastructure"},
+        {"capture_sources", "Infrastructure"}, {"disk", "Inventory"},
+        {"hw_disks", "Inventory"},        {"hw_memory", "Inventory"},
+        {"hw_processors", "Inventory"},   {"hw_drivers", "Inventory"},
+        {"battery", "Inventory"},         {"thermal", "Inventory"},
+        {"smart", "Inventory"},           {"volumes", "Inventory"},
+        {"adapters", "Infrastructure"},   {"wifi", "Infrastructure"}};
+    CHECK(expected_securable.size() == yuzu::server::live::dashboard_kind_tokens().size());
+    auto registry = build_registry(all_labeled_sources());
+    const auto check_pair = [&](std::string_view plugin, std::string_view action,
+                                std::string_view securable) {
+        INFO(plugin << "/" << action);
+        const auto row = registry.classify(plugin, action);
+        REQUIRE(row.has_value());
+        CHECK(row->dispatch_class == DispatchClass::ReadOnly);
+        CHECK(row->mutability == Mutability::None);
+        CHECK(row->execute_gate == ExecuteGate::None);
+        CHECK(row->operation == authz::Operation::Read);
+        CHECK(row->risk_tier == authz::RiskTier::Low);
+        CHECK_FALSE(row->system_reserved);
+        CHECK(row->securable == securable);
+    };
+    for (const auto& [token, securable] : expected_securable) {
+        const auto lk = yuzu::server::live::resolve_dashboard_kind(token);
+        REQUIRE(lk);
+        INFO(token);
+        check_pair(lk->plugin, lk->action, securable);
+    }
+    // process_tree's secondary dispatch (network_diag/connections) is the connections kind's pair.
+    check_pair("network_diag", "connections", "Infrastructure");
 }
 
 TEST_CASE("capability catalogue: system_reserved is true only for core_dispatch_capabilities.hpp "

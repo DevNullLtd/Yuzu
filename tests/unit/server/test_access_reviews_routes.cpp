@@ -400,7 +400,25 @@ TEST_CASE("reviews routes: grants audits access_review.exported with format=view
     CHECK(h.audits[0].result == "success");
     CHECK(h.audits[0].tt == "AccessReview");
     CHECK(h.audits[0].ti.empty());
-    CHECK(h.audits[0].detail == "format=view rows=3 rbac_enforcement=disabled");
+    CHECK(h.audits[0].detail == "format=view rows=3 rbac_enforcement=disabled group_scoped_rows=0");
+}
+
+// #6969 B12 (Access page site): `rows` counts EXPORT ROWS and `group_scoped_rows` those at group
+// scope, so the second is never more than the first.
+TEST_CASE("reviews routes: the grants audit counts the group-scoped rows (#6969 B12)",
+          "[access-reviews][routes][6969]") {
+    Harness h;
+    h.wire();
+    access_reviews::GrantsView g;
+    g.rbac_enforcement = "enabled";
+    g.rows.resize(3);
+    g.rows[1].scope_group_id = "grp-1";
+    g.rows[2].scope_group_id = "grp-2";
+    h.grants_result = g;
+    const auto res = h.get(kGrants);
+    REQUIRE(res);
+    REQUIRE(h.audits.size() == 1);
+    CHECK(h.audits[0].detail == "format=view rows=3 rbac_enforcement=enabled group_scoped_rows=2");
 }
 
 TEST_CASE("reviews routes: a dropped or throwing audit write sets Sec-Audit-Failed once and still renders",

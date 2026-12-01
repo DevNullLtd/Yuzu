@@ -5,12 +5,13 @@
 #
 # WHY THIS EXISTS
 # ---------------
-# The unit grants the agent CAP_DAC_READ_SEARCH as an ambient capability, the agent clears
-# its inheritable and ambient sets at start so exec'd children do not inherit it, and a root
-# ExecStartPre helper copies the DMI tables into the agent's state directory. None of that
-# can be seen from a unit test: a typo in a directive name, a missing NoNewPrivileges, or a
-# removed clear_child_capabilities() call all leave every compile and unit suite green. This
-# script installs the shipped unit file under unique runtime names and reads the kernel's view
+# The unit grants the agent CAP_DAC_READ_SEARCH and CAP_SYS_PTRACE as ambient capabilities and
+# blocks ptrace, process_vm_writev and pidfd_getfd (ADR-3009), the agent clears its inheritable
+# and ambient sets at start so exec'd children do not inherit them, and a root ExecStartPre
+# helper copies the DMI tables into the agent's state directory. None of that can be seen from a
+# unit test: a typo in a directive name, a missing NoNewPrivileges, or a removed
+# clear_child_capabilities() call all leave every compile and unit suite green. This script
+# installs the shipped unit file under unique runtime names and reads the kernel's view
 # (/proc/<pid>/status) of what a process really holds. The shipped file is compared byte for byte
 # to a verbatim copy; the unit that runs differs from it in its Wants= and After= lines only,
 # which name the salted broker socket instead of the real yuzu-fw-snapshot.socket.
@@ -21,22 +22,34 @@
 #     * the unit's helper path is the path build-deb.sh and yuzu-agent.spec install the helper
 #       to (with its mode); the test drop-ins run the unit's own two ExecStartPre lines
 #   control unit (a plain shell child, oneshot):
-#     * CapAmb = CapEff = CapBnd = 0x4 and NoNewPrivs = 1   (positive control: proves the
-#       "child holds nothing" assertions below can fail)
+#     * CapAmb = CapEff = CapBnd = 0x80004, NoNewPrivs = 1 and Seccomp = 2   (positive control:
+#       proves the "child holds nothing" assertions below can fail)
+#     * readlink of /proc/1/exe (another account's process) succeeds
+#     * ptrace (invalid request on pid 0), process_vm_writev (its own pid, no iovecs) and
+#       pidfd_getfd (descriptor -1, by number) all answer EPERM
 #     * a 1-byte read of the 0400 DMI serial file succeeds (when the file exists)
 #     * snapshot success over a pre-existing loose directory with a stale dmi.tmp (0755 -> 0700,
 #       files 0600, byte-identical to the source, no dmi.tmp left)
 #     * snapshot refresh with a partial source removes the pair (all-or-none, never stale)
-#     * both documented opt-outs (taken verbatim from docs/user-manual/upgrading.md): the
-#       capability-only one drops the capability and still publishes the snapshot; the
-#       capability-and-snapshot one drops the capability and removes the snapshot
+#     * the four documented opt-outs (taken verbatim from docs/user-manual/upgrading.md): the
+#       ptrace-only one leaves CapAmb = CapEff = CapBnd = 0x4, the cross-account readlink fails
+#       and the block stays; the block-removal one gives Seccomp = 0, the three probes answer
+#       ESRCH, 0 and EBADF (ENOSYS before Linux 5.6) and the capabilities are unchanged; the
+#       capability-only one drops both capabilities and still publishes the snapshot; the
+#       capability-and-snapshot one drops both capabilities and removes the snapshot
+#     * an operator drop-in that sets only an allow list (SystemCallFilter=@system-service) merges
+#       with the shipped deny list instead of replacing it: one WARN line for each of the three
+#       calls that stops answering EPERM (a warning, never a failure: what the merge leaves blocked
+#       is the host's systemd to define); the reset recipe printed in the upgrading guide, taken
+#       verbatim, leaves Seccomp = 2 and all three calls answering EPERM
 #     * the snapshot helper, run directly: no arguments, a state dir the account cannot write,
 #       and a non-regular source each exit 0 with a stderr diagnostic and publish nothing
 #   agent unit (the real binary):
-#     * CapEff = CapPrm = CapBnd = 0x4 exactly, NoNewPrivs = 1
+#     * CapEff = CapPrm = CapBnd = 0x80004 exactly, NoNewPrivs = 1, Seccomp = 2
 #     * every thread has CapInh = CapAmb = 0 once plugins have loaded
 #     * the startup log line reports the same effective mask as /proc
-#     * with capset denied by seccomp (SystemCallFilter=~capset) the agent refuses to start:
+#     * with capset denied by seccomp (SystemCallFilter=~capset, merged with the shipped deny
+#       list) the agent refuses to start:
 #       exit 1 (EXIT_FAILURE), the exact refusal line, no plugin loaded (the fail-closed path)
 #     * the real firmware tables, when the host has them, are copied byte-identically; on a
 #       host with none, a stale snapshot is removed and the agent still starts
@@ -67,15 +80,16 @@
 # NOT RUN, AND WHY. No child process is exec'd by the agent here: the check is server-less, so
 # no instruction can be dispatched to make it spawn one. A child's capabilities follow from the
 # per-thread CapInh = CapAmb = 0 assertion by the kernel rule (capabilities(7)): a non-root exec
-# of a file without file capabilities gives P' = (I & F_I) | A' = 0. The EINVAL branch of
-# clear_child_capabilities (a kernel without ambient capability support) cannot be injected by
-# a unit setting and is covered by reading only.
+# of a file without file capabilities gives P' = (I & F_I) | A' = 0. What a host binary carrying
+# file capabilities holds is a recorded measurement (ADR-3009), not an assertion here. The
+# EINVAL branch of clear_child_capabilities (a kernel without ambient capability support) cannot
+# be injected by a unit setting and is covered by reading only.
 #
 # The test drop-ins override paths (and, for the refusal case, the seccomp filter and log file)
 # only. A guard asserts the path drop-ins contain no User/Group/NoNewPrivileges/Capability/
-# Protect/Private directive (and, for the broker units, no Restrict/System/IPAddress/Memory/Lock/
-# Accept/Socket/MaxConn/Runtime/Tasks directive: the one ListenStream path is the only socket
-# override), so the shipped hardening is what runs.
+# Protect/Private/SystemCall directive (and, for the broker units, no Restrict/System/IPAddress/
+# Memory/Lock/Accept/Socket/MaxConn/Runtime/Tasks directive: the one ListenStream path is the only
+# socket override), so the shipped hardening is what runs.
 #
 # This prints PASS/FAIL lines and capability hex only. It never prints firmware bytes or
 # serial numbers (CI logs are public).
@@ -102,7 +116,8 @@ SNAP_SOCKET_FILE=$REPO_ROOT/deploy/systemd/yuzu-fw-snapshot.socket
 SNAP_SERVICE_FILE=$REPO_ROOT/deploy/systemd/yuzu-fw-snapshot@.service
 SNAP_SCRIPT=$REPO_ROOT/deploy/systemd/yuzu-fw-snapshot.sh
 REAL_SNAP_SOCKET=yuzu-fw-snapshot.socket
-CAP_READ_SEARCH=0000000000000004
+CAP_AGENT=0000000000080004        # CAP_DAC_READ_SEARCH | CAP_SYS_PTRACE: what the shipped unit grants
+CAP_READ_SEARCH=0000000000000004  # after the ptrace-only opt-out
 CAP_NONE=0000000000000000
 SVC_USER=yuzu-agent
 
@@ -231,6 +246,7 @@ else
 fi
 
 # --- account and staging -----------------------------------------------------------------
+command -v python3 >/dev/null || precondition "python3 is required for the control probe and the broker client"
 getent passwd "$SVC_USER" >/dev/null ||
     as_root useradd --system --user-group --no-create-home --shell /usr/sbin/nologin "$SVC_USER" ||
     getent passwd "$SVC_USER" >/dev/null   # a concurrent runner may have created it first
@@ -252,13 +268,32 @@ as_root install -m 0755 "$HELPER" "$run_dir/yuzu-agent-dmi-snapshot.sh"
 as_root tee "$run_dir/ctl.sh" >/dev/null <<'EOF'
 #!/bin/sh
 d=$1
-grep -E '^(Cap|NoNewPrivs)' /proc/self/status > "$d/status.txt"
+grep -E '^(Cap|NoNewPrivs|Seccomp)' /proc/self/status > "$d/status.txt"
+readlink /proc/1/exe >/dev/null 2>&1   # pid 1 belongs to another account
+echo $? > "$d/pid1_exe_rc"
+python3 -I "${0%/*}/probe.py" > "$d/probes.txt" 2>&1
 if [ -e /sys/class/dmi/id/product_serial ]; then
     head -c1 /sys/class/dmi/id/product_serial >/dev/null 2>&1
     echo $? > "$d/serial_rc"
 fi
 EOF
 as_root chmod 0755 "$run_dir/ctl.sh"
+# One line per blocked call. No argument names a real process or descriptor, so an unfiltered call
+# changes nothing: it answers ESRCH, 0 and EBADF (ENOSYS before Linux 5.6, which has no pidfd_getfd).
+# pidfd_getfd goes by number (438 on x86-64 and aarch64): glibc before 2.36 has no wrapper.
+as_root tee "$run_dir/probe.py" >/dev/null <<'EOF'
+import ctypes, errno, os
+libc = ctypes.CDLL(None, use_errno=True)
+L = ctypes.c_long
+libc.ptrace.restype = libc.process_vm_writev.restype = libc.syscall.restype = L
+def show(name, rc):
+    e = ctypes.get_errno()
+    print("%s=%s" % (name, rc if rc >= 0 else errno.errorcode.get(e, e)))
+show("ptrace", libc.ptrace(9999, 0, None, None))
+show("process_vm_writev", libc.process_vm_writev(os.getpid(), None, L(0), None, L(0), L(0)))
+show("pidfd_getfd", libc.syscall(L(438), L(-1), L(0), L(0)))
+EOF
+as_root chmod 0644 "$run_dir/probe.py"
 
 # The shipped unit, byte for byte, is kept for the comparison only. The two units that run are
 # copies whose Wants= and After= name the salted broker socket, never the real one.
@@ -322,7 +357,7 @@ as_root systemctl daemon-reload
 
 # Guard: the test drop-ins must not touch the hardening under test.
 for u in "$id" "$ctl"; do
-    if as_root grep -Eqi '^(User|Group|NoNewPrivileges|Capabilit|Ambient|Protect|Private)' \
+    if as_root grep -Eqi '^(User|Group|NoNewPrivileges|Capabilit|Ambient|Protect|Private|SystemCall)' \
             "$sysd/$u.service.d/00-capcheck-paths.conf"; then
         fail "drop-in guard: $u path drop-in overrides hardening"
     else
@@ -347,12 +382,20 @@ seed_stale() { # $1 = state dir; leaves a loose 0755 dmi/ with a stale file and 
     as_root chown "$SVC_USER:$SVC_USER" "$1/dmi/DMI"
 }
 start_ctl() {
-    as_root rm -f "$ctl_state/status.txt" "$ctl_state/serial_rc"
+    as_root rm -f "$ctl_state/status.txt" "$ctl_state/serial_rc" "$ctl_state/pid1_exe_rc" "$ctl_state/probes.txt"
     # The shipped unit rate-limits starts (StartLimitBurst=5 per 300s); this runs more than 5.
     as_root systemctl reset-failed "$ctl.service" >/dev/null 2>&1 || true
     as_root systemctl start "$ctl.service" || fail "control unit failed to start"
 }
 ctl_field() { as_root cat "$ctl_state/status.txt" 2>/dev/null | awk -v k="$1:" '$1 == k {print $2}'; }
+pid1_exe_rc() { as_root cat "$ctl_state/pid1_exe_rc" 2>/dev/null || echo missing; }
+ctl_probe() { as_root cat "$ctl_state/probes.txt" 2>/dev/null | sed -n "s/^$1=//p"; }
+check_blocked() { # $1 = label: the shipped block answers EPERM for each of the three calls
+    local c
+    for c in ptrace process_vm_writev pidfd_getfd; do
+        eq "$1: $c is blocked" "$(ctl_probe "$c")" "EPERM"
+    done
+}
 perm() { as_root stat -c '%a %U' "$1" 2>/dev/null || echo "missing"; }
 check_snapshot_published() { # $1 = label; dmi/ holds both fixtures, owned and moded as documented
     eq "$1: dmi/ owner and mode" "$(perm "$ctl_state/dmi")" "700 $SVC_USER"
@@ -366,12 +409,13 @@ check_snapshot_published() { # $1 = label; dmi/ holds both fixtures, owned and m
     done
     absent "$1: dmi.tmp is absent" "$ctl_state/dmi.tmp"
 }
-# ini_block NEED LACK: the first ```ini block of the upgrading guide that contains NEED and not
-# LACK (LACK empty = no exclusion), verbatim apart from leading indentation.
+# ini_block NEED LACK: the first ```ini block of the upgrading guide that contains NEED and does not
+# match the extended regular expression LACK (LACK empty = no exclusion), verbatim apart from leading
+# indentation.
 ini_block() {
     awk -v need="$1" -v lack="$2" '
         /^[[:space:]]*```ini/ {inblk = 1; blk = ""; next}
-        /^[[:space:]]*```/    {if (inblk && index(blk, need) && (lack == "" || !index(blk, lack))) {printf "%s", blk; exit} inblk = 0; next}
+        /^[[:space:]]*```/    {if (inblk && index(blk, need) && (lack == "" || blk !~ lack)) {printf "%s", blk; exit} inblk = 0; next}
         inblk                 {sub(/^[[:space:]]+/, ""); blk = blk $0 "\n"}
     ' "$UPGRADING_DOC"
 }
@@ -387,10 +431,13 @@ remove_optout() {
 
 # --- (i) positive control ----------------------------------------------------------------
 start_ctl
-eq "control: CapAmb" "$(ctl_field CapAmb)" "$CAP_READ_SEARCH"
-eq "control: CapEff" "$(ctl_field CapEff)" "$CAP_READ_SEARCH"
-eq "control: CapBnd" "$(ctl_field CapBnd)" "$CAP_READ_SEARCH"
+eq "control: CapAmb" "$(ctl_field CapAmb)" "$CAP_AGENT"
+eq "control: CapEff" "$(ctl_field CapEff)" "$CAP_AGENT"
+eq "control: CapBnd" "$(ctl_field CapBnd)" "$CAP_AGENT"
 eq "control: NoNewPrivs" "$(ctl_field NoNewPrivs)" "1"
+eq "control: Seccomp (filter)" "$(ctl_field Seccomp)" "2"
+eq "control: readlink of /proc/1/exe (another account) exit code" "$(pid1_exe_rc)" "0"
+check_blocked "control"
 if [[ -e /sys/class/dmi/id/product_serial ]]; then
     eq "control: 1-byte read of the 0400 DMI serial file exit code" \
        "$(as_root cat "$ctl_state/serial_rc" 2>/dev/null || echo missing)" "0"
@@ -410,10 +457,16 @@ start_ctl
 absent "partial source: dmi/ removed (all-or-none)" "$ctl_state/dmi"
 absent "partial source: dmi.tmp removed" "$ctl_state/dmi.tmp"
 
-# --- (iv) the two documented opt-outs, taken verbatim from the upgrading guide -----------
-# The guide's capability-only block (AmbientCapabilities= alone) keeps the snapshot; its
+# --- (iv) the four documented opt-outs, taken verbatim from the upgrading guide ----------
+# The ptrace-only block drops CAP_SYS_PTRACE alone; the block-removal block lifts the system call
+# filter alone. The capability-only block (AmbientCapabilities= alone) keeps the snapshot; the
 # capability-and-snapshot block (the one with the rm -rf line) removes it.
-optout_cap=$(ini_block 'AmbientCapabilities=' 'rm -rf')
+optout_ptrace=$(ini_block 'CapabilityBoundingSet=CAP_DAC_READ_SEARCH' '')
+# The recipe block (the allow-list reset, printed before the opt-outs) also contains
+# 'SystemCallFilter=', so the block-removal lookup excludes it by its '~ptrace' line.
+optout_filter=$(ini_block 'SystemCallFilter=' '~ptrace')
+optout_recipe=$(ini_block '~ptrace' '')
+optout_cap=$(ini_block 'AmbientCapabilities=' 'rm -rf|CapabilityBoundingSet=')
 optout_both=$(ini_block 'rm -rf' '')
 if [[ $optout_cap == *'AmbientCapabilities='* ]]; then
     pass "capability-only opt-out text found in upgrading guide"
@@ -425,6 +478,72 @@ if [[ $optout_both == *'AmbientCapabilities='* && $optout_both == *'ExecStartPre
 else
     fail "capability-and-snapshot opt-out text found in upgrading guide"
 fi
+
+if [[ $optout_ptrace == *'AmbientCapabilities=CAP_DAC_READ_SEARCH'* ]]; then
+    pass "ptrace-only opt-out text found in upgrading guide"
+else
+    fail "ptrace-only opt-out text found in upgrading guide"
+fi
+if [[ $optout_filter == *'SystemCallFilter=' ]]; then   # $() drops the final newline
+    pass "block-removal opt-out text found in upgrading guide"
+else
+    fail "block-removal opt-out text found in upgrading guide"
+fi
+if [[ $optout_recipe == *$'SystemCallFilter=\nSystemCallFilter=@system-service\nSystemCallFilter=~ptrace process_vm_writev pidfd_getfd' ]]; then
+    pass "allow-list recipe text found in upgrading guide"
+else
+    fail "allow-list recipe text found in upgrading guide"
+fi
+
+apply_optout "$optout_ptrace"
+start_ctl
+eq "ptrace-only opt-out: CapAmb" "$(ctl_field CapAmb)" "$CAP_READ_SEARCH"
+eq "ptrace-only opt-out: CapEff" "$(ctl_field CapEff)" "$CAP_READ_SEARCH"
+eq "ptrace-only opt-out: CapBnd" "$(ctl_field CapBnd)" "$CAP_READ_SEARCH"
+rc=$(pid1_exe_rc)
+if [[ $rc =~ ^[0-9]+$ && $rc -ne 0 ]]; then
+    pass "ptrace-only opt-out: readlink of /proc/1/exe fails (exit $rc)"
+else
+    fail "ptrace-only opt-out: readlink of /proc/1/exe did not fail (exit '$rc')"
+fi
+check_blocked "ptrace-only opt-out"
+remove_optout
+
+apply_optout "$optout_filter"
+start_ctl
+eq "block-removal opt-out: Seccomp" "$(ctl_field Seccomp)" "0"
+eq "block-removal opt-out: CapAmb" "$(ctl_field CapAmb)" "$CAP_AGENT"
+eq "block-removal opt-out: CapEff" "$(ctl_field CapEff)" "$CAP_AGENT"
+eq "block-removal opt-out: CapBnd" "$(ctl_field CapBnd)" "$CAP_AGENT"
+eq "block-removal opt-out: ptrace answers" "$(ctl_probe ptrace)" "ESRCH"
+eq "block-removal opt-out: process_vm_writev answers" "$(ctl_probe process_vm_writev)" "0"
+getfd=$(ctl_probe pidfd_getfd)
+if [[ $getfd == EBADF || $getfd == ENOSYS ]]; then
+    pass "block-removal opt-out: pidfd_getfd answers ($getfd)"
+else
+    fail "block-removal opt-out: pidfd_getfd (got '$getfd', want EBADF or ENOSYS)"
+fi
+remove_optout
+
+# An operator's own allow list merges with the shipped deny list. Measured on systemd 259 the filter
+# became `~pidfd_getfd ptrace`, so process_vm_writev stopped being blocked. What a merge leaves
+# blocked belongs to the host's systemd, so this drop-in only WARNS, once per call that stops
+# answering EPERM. The guide's recipe (reset, the allow list, the shipped line again) is asserted.
+apply_optout $'[Service]\nSystemCallFilter=@system-service'
+start_ctl
+for call in ptrace process_vm_writev pidfd_getfd; do
+    got=$(ctl_probe "$call")
+    [[ $got == EPERM ]] ||
+        echo "WARN: allow-list drop-in alone: $call answers '$got', not EPERM: the merged filter does not block it" \
+             "on this host's systemd (docs/user-manual/upgrading.md, 'If you already have a SystemCallFilter= drop-in')"
+done
+remove_optout
+
+apply_optout "$optout_recipe"
+start_ctl
+eq "allow-list recipe: Seccomp" "$(ctl_field Seccomp)" "2"
+check_blocked "allow-list recipe"
+remove_optout
 
 apply_optout "$optout_cap"
 write_fixtures
@@ -505,10 +624,11 @@ else
         fail "agent main process not found"
     else
         field() { awk -v k="$1:" '$1 == k {print $2}' "/proc/$pid/status"; }
-        eq "agent: CapEff" "$(field CapEff)" "$CAP_READ_SEARCH"
-        eq "agent: CapPrm" "$(field CapPrm)" "$CAP_READ_SEARCH"
-        eq "agent: CapBnd" "$(field CapBnd)" "$CAP_READ_SEARCH"
+        eq "agent: CapEff" "$(field CapEff)" "$CAP_AGENT"
+        eq "agent: CapPrm" "$(field CapPrm)" "$CAP_AGENT"
+        eq "agent: CapBnd" "$(field CapBnd)" "$CAP_AGENT"
         eq "agent: NoNewPrivs" "$(field NoNewPrivs)" "1"
+        eq "agent: Seccomp (filter)" "$(field Seccomp)" "2"
 
         threads=0 bad=0
         for t in /proc/"$pid"/task/*/status; do
@@ -561,7 +681,7 @@ as_root systemctl stop "$id.service" >/dev/null 2>&1 || true
 
 # --- agent unit: fail-closed refusal -----------------------------------------------------
 # Deny capset with a seccomp filter (systemd applies it last, just before execve, so its own
-# capability setup is unaffected). clear_child_capabilities() then fails and the agent must
+# capability setup is unaffected; the line merges with the shipped deny list). clear_child_capabilities() then fails and the agent must
 # refuse to start rather than run with inheritable/ambient capabilities children could keep.
 # Its own log file: file: does not truncate and agent.log holds the earlier run.
 as_root tee "$sysd/$id.service.d/60-capset-deny.conf" >/dev/null <<EOF
@@ -736,7 +856,6 @@ snap_client() { # $1 = account, $2 = socket, $3 = send junk (1/0), $4 = mode (li
     as_root runuser -u "$1" -- python3 -c "$SNAP_CLIENT" "$2" "$3" "$4" 2>&1
 }
 kv() { printf '%s\n' "$1" | sed -n "s/^$2=//p" | head -n 1; }
-command -v python3 >/dev/null || precondition "python3 is required for the broker client"
 command -v runuser >/dev/null || precondition "runuser is required for the broker client"
 
 as_root systemctl start "$snap.socket" || fail "broker socket failed to start"

@@ -216,6 +216,32 @@ TEST_CASE("dpkg status: field names match case-insensitively and values are trim
     CHECK(parsed->front().maintainer == "Me <m@x>");
 }
 
+TEST_CASE("dpkg status: Multi-Arch is same whatever its case, and no other value is; a duplicate is corrupt",
+          "[dpkg][pkgdb]") {
+    const std::string head = "Package: a\nStatus: install ok installed\n";
+    const auto same = [&](const std::string& fields) {
+        auto b = generous();
+        const auto r = parse_dpkg_status(head + fields, b);
+        REQUIRE(r.has_value());
+        REQUIRE(r->size() == 1);
+        return r->front().multi_arch_same;
+    };
+    CHECK(same("Multi-Arch: same\n"));
+    CHECK(same("Multi-Arch: Same\n")); // dpkg reads the value with strncasecmp
+    CHECK(same("Multi-Arch: SAME\n"));
+    CHECK(same("MULTI-ARCH:\t same \t\n")); // the field name in another case, the value trimmed
+    CHECK_FALSE(same("Multi-Arch: foreign\n"));
+    CHECK_FALSE(same("Multi-Arch: allowed\n"));
+    CHECK_FALSE(same("Multi-Arch: no\n"));
+    CHECK_FALSE(same("Multi-Arch:\n"));
+    CHECK_FALSE(same(""));
+
+    auto b = generous();
+    const auto twice = parse_dpkg_status(head + "Multi-Arch: same\nmulti-arch: no\n", b);
+    REQUIRE_FALSE(twice.has_value());
+    CHECK(twice.error() == PkgDbCause::corrupt);
+}
+
 TEST_CASE("dpkg status: edited real stanza keeps every state word (half-installed, unpacked, "
           "half-configured, triggers-awaited, triggers-pending, config-files, hold, unknown, reinstreq)",
           "[dpkg][pkgdb]") {

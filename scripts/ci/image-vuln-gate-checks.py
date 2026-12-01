@@ -225,16 +225,18 @@ ENTRY_KEYS = ("id", "paths", "purls", "statement", "expired_at", "approved_by",
 LIST_KEYS = ("paths", "purls")
 GRYPE_ENTRY_KEYS = ("id", "package_name", "package_version", "package_type", "statement", "expired_at",
                     "approved_by", "approved_on", "approval_ref")
-# grype 0.121.3 matches an ignore rule's package version and type by equality,
-# but its package NAME as an anchored regular expression: checked 2026-11-20
-# against a real match, `er+lang`, `erl[a]ng`, `erlang|zzz`, `e\wlang` and
-# `^erlang$` all suppressed package `erlang`, `erlang++` (an invalid pattern)
-# suppressed nothing, while `e.lang`, `rlang` and `erlan` did not match (`.` is
-# read literally). So a name may hold only characters grype reads literally:
-# no `+`, brackets, `|`, `\`, `^`, `$`, `*`, `?`, parentheses or braces. A
-# package whose name needs one (libstdc++) cannot be accepted here; its finding
-# fails the gate until it is fixed. No field may hold whitespace either, so an
-# entry cannot be read as wider than one package version.
+# grype 0.121.3 (grype/match/ignore.go) compares an ignore rule's package
+# version and type by equality. It compares the package NAME by equality too,
+# unless the name holds a character it reads as regular-expression syntax (a
+# plain `.` is not one), when it matches the name as an anchored regular
+# expression: checked 2026-11-20 against a real match, `er+lang`, `erl[a]ng`,
+# `erlang|zzz`, `e\wlang` and `^erlang$` all suppressed package `erlang`,
+# `erlang++` (an invalid pattern) suppressed nothing, while `e.lang`, `rlang`
+# and `erlan` did not match. So a name may hold only characters grype reads
+# literally: no `+`, brackets, `|`, `\`, `^`, `$`, `*`, `?`, parentheses or
+# braces. A package whose name needs one (libstdc++) cannot be accepted here;
+# its finding fails the gate until it is fixed. No field may hold whitespace
+# either, so an entry cannot be read as wider than one package version.
 GRYPE_PACKAGE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,213}$")
 GRYPE_PACKAGE_VERSION = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+:~-]{0,127}$")
 GRYPE_PACKAGE_TYPE = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
@@ -591,7 +593,7 @@ def grype_scope_errors(tag, e, errors):
             errors.append(f"{tag}: no `{k}` ({what}; never a bare id: an entry is one package version)")
         elif not rx.match(v):
             errors.append(f"{tag}: {k} {v!r} must be {what}, with no whitespace, glob or regular-expression "
-                          f"character (grype reads a package name as a regular expression)")
+                          f"character (grype reads a name holding such a character as a regular expression)")
     t = e.get("package_type")
     if t is not None and not GRYPE_PACKAGE_TYPE.match(t):
         errors.append(f"{tag}: package_type {t!r} must be a grype package type (lower-case, e.g. apk, binary)")
@@ -846,6 +848,19 @@ def _alarm(signum, frame):
     raise Deadline()
 
 
+class _DropAuthOnRedirectAway(urllib.request.HTTPRedirectHandler):
+    """Follow a redirect, but never forward an Authorization header to another scheme or host (the retry of the manifest GET carries the registry token)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None:
+            a, b = urllib.parse.urlsplit(newurl), urllib.parse.urlsplit(req.full_url)
+            if (a.scheme, a.netloc) != (b.scheme, b.netloc):
+                new.remove_header("Authorization")
+                print("registry redirect to another scheme or host: bearer token not forwarded", file=sys.stderr)
+        return new
+
+
 def cmd_resolve_digest(ref, timeout=30, deadline=RESOLVE_DEADLINE):
     if not 1 <= deadline <= 3600:
         print(f"resolve-digest: deadline {deadline} is outside 1..3600 seconds", file=sys.stderr)
@@ -870,11 +885,12 @@ def _resolve_digest(ref, timeout):
     host, repo, tag = m.groups()
     url = f"https://{host}/v2/{repo}/manifests/{tag}"
     headers = {"Accept": MANIFEST_ACCEPT}
+    opener = urllib.request.build_opener(_DropAuthOnRedirectAway)
     try:
         for attempt in (1, 2):
             req = urllib.request.Request(url, headers=headers, method="GET")
             try:
-                with urllib.request.urlopen(req, timeout=timeout) as r:
+                with opener.open(req, timeout=timeout) as r:
                     body = r.read(4 * 1024 * 1024 + 1)
                     digest = r.headers.get("Docker-Content-Digest", "")
                 break
@@ -1385,28 +1401,36 @@ def cmd_grype_components(path, names):
         print(f"grype components: cannot read {e}", file=sys.stderr)
         return 1
     # A component counts only as grype's own binary identification of it
-    # (purl pkg:generic/<name>@<version>, as grype 0.121.3 reports the
+    # (purl pkg:generic/<name>@<version>, qualifiers aside, as grype 0.121.3 reports the
     # gateway's beam.smp), so an OS package of the same name cannot stand in.
     found = {}
     for comp in comps:
         if not isinstance(comp, dict):
             continue
         name, ver, purl = comp.get("name"), comp.get("version"), comp.get("purl")
+        # A purl may carry qualifiers or a subpath after the version
+        # (`?arch=x86_64`, `#sub`); they do not make the component another one.
+        if isinstance(purl, str):
+            purl = purl.split("?", 1)[0].split("#", 1)[0]
         if isinstance(name, str) and isinstance(ver, str) and ver and isinstance(purl, str) \
                 and purl == f"pkg:generic/{name}@{ver}":
-            found.setdefault(name, ver)
+            found.setdefault(name, []).append(ver)
     missing, wrong = [], []
     for spec in names:
         n, _, want = spec.partition("=")
-        if n not in found:
+        vers = sorted(set(found.get(n, ())))
+        if not vers:
             missing.append(n)
-        elif want and found[n] != want:
-            wrong.append(f"{n} {found[n]} (expected {want})")
+        elif want and vers != [want]:
+            # Every catalogued copy must be the pinned one: a second, older
+            # runtime in the image is matched by the gate scan but would
+            # otherwise pass this coverage check on the first one found.
+            wrong.append(f"{n} {', '.join(vers)} (expected {want})")
         else:
-            print(f"component_{n}={found[n]}")
+            print(f"component_{n}={vers[0] if len(vers) == 1 else ','.join(vers)}")
     if wrong:
-        print(f"grype catalogued {', '.join(wrong)}: a version grype misread, or an image whose runtime is not "
-              f"the one the gate's table pins", file=sys.stderr)
+        print(f"grype catalogued {', '.join(wrong)}: a version grype misread, a second copy of the runtime at "
+              f"another version, or an image whose runtime is not the one the gate's table pins", file=sys.stderr)
     if missing:
         print(f"grype did not catalogue {', '.join(missing)} (as pkg:generic, with a version) in the image, so it "
               f"could not "

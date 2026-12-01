@@ -185,7 +185,9 @@ struct ResponseDeadlineSweepOutcome {
     int64_t unknown_targets{0};
     std::vector<Run> runs; ///< runs this pass changed, in the order swept
     std::vector<std::string> execution_ids; ///< the ids of `runs`
-    int64_t failed_runs{0};                 ///< runs whose transaction failed and rolled back
+    /// Runs whose transaction was reported failed: rolled back, or stored with only the
+    /// commit acknowledgement lost (#3844).
+    int64_t failed_runs{0};
     bool held{false}; ///< expiry held back after missed passes, a restart or a clock change
     bool skipped{false};       ///< another replica held the sweep lock
     bool clock_anomaly{false}; ///< declined on an implausible database clock reading
@@ -475,7 +477,7 @@ public:
 
     /// ADR-1007 — optional observability sink for the per-device
     /// concurrency-claim path (skip counts, force-releases) and, since #3834,
-    /// the read-degrade counter of the six `_checked` readers
+    /// the read-degrade counter of the six `_checked` readers and `overlay_server_outcomes`
     /// (`yuzu_server_execution_tracker_read_degrade_total{method,reason}`).
     /// nullptr (the default) means no metrics — matches every sibling store's
     /// `set_metrics` idiom (a post-construction setter, not a constructor
@@ -484,7 +486,7 @@ public:
     void set_metrics(yuzu::MetricsRegistry* m) noexcept { metrics_ = m; }
 
     /// #3834 — register (describe) and pre-seed to 0 every `(method, reason)` series of
-    /// `yuzu_server_execution_tracker_read_degrade_total` (5 methods x 3 reasons = 15), so a healthy
+    /// `yuzu_server_execution_tracker_read_degrade_total` (7 methods x 3 reasons = 21), so a healthy
     /// store reads "wired, nothing degraded" on a dashboard instead of "series absent" and
     /// `increase()` has a baseline (docs/observability-conventions.md). The label sets live in
     /// `execution_tracker.cpp`, and the constants the emit sites use are indexed out of the very
@@ -492,9 +494,11 @@ public:
     /// site uses those constants (a convention: `note_read_degrade` accepts any string). Call once
     /// at boot, next to `set_metrics()`. Static: it needs no store.
     ///
-    /// The six readers it covers: `get_coverage_checked`, `query_executions_checked`, `get_execution_checked`,
-    /// `get_agent_statuses_checked`, `get_agent_statuses_for_executions_checked`,
-    /// `get_children_checked`. The counter is bumped INSIDE those bodies, so the unchecked wrappers
+    /// The seven readers it covers: `get_coverage_checked`, `query_executions_checked`,
+    /// `get_execution_checked`, `get_agent_statuses_checked`,
+    /// `get_agent_statuses_for_executions_checked`, `get_children_checked` and
+    /// `overlay_server_outcomes`.
+    /// The counter is bumped INSIDE those bodies, so the unchecked wrappers
     /// that delegate to them (`query_executions`, `get_agent_statuses`,
     /// `get_agent_statuses_for_executions`, `get_children`) are counted too; the unchecked
     /// `get_execution()` has its own body and is NOT counted. A success-empty read (including an
@@ -744,9 +748,9 @@ public:
     create_rerun_checked(const std::string& original_id, const std::string& user, bool failed_only);
 
     /// Returns false on a pool/query failure (governance PR review,
-    /// 2026-08-31) — the execution was NOT actually cancelled; callers must
-    /// not report success (an audit "success" row or an HTTP 200) on a
-    /// false return. `[[nodiscard]]` for the same reason as
+    /// 2026-08-31): the cancel is not confirmed (it may have applied if only the
+    /// COMMIT acknowledgement was lost). Callers must not report success (an
+    /// audit "success" row or an HTTP 200) on a false return. `[[nodiscard]]` for the same reason as
     /// `set_agents_targeted` above.
     ///
     /// `false` conflates two different facts: a real pool/statement failure,
@@ -762,7 +766,8 @@ public:
     enum class MarkCancelledOutcome {
         kCancelled, ///< a running row transitioned to cancelled.
         kNoOp,      ///< unknown id, or already terminal — nothing to do, not a failure.
-        kFailed,    ///< pool exhaustion or a failed statement; NOT actually cancelled.
+        kFailed,    ///< pool exhaustion, a failed statement or an unacknowledged COMMIT (which
+                    ///< may have cancelled the row); never report it as cancelled.
     };
     /// Same transaction/guard as `mark_cancelled`, but reports which of the
     /// three outcomes actually happened instead of collapsing two of them to
@@ -1113,27 +1118,48 @@ public:
     /// HA WS-2a-2 (ADR-2002 §5) cross-replica event delivery — ONE poll pass.
     /// Reads the durably-SETTLED tail of `event_outbox` that ORIGINATED on OTHER
     /// replicas and re-publishes each event onto THIS replica's in-memory
-    /// `ExecutionEventBus`, under its durable global `event_id` — so a live SSE
-    /// subscriber on this replica sees events produced on any replica. Meant to
-    /// be called on a tight cadence (~2s) from the maint thread; it is the SOLE
-    /// caller, so the in-memory cursor below needs no lock.
+    /// `ExecutionEventBus` (which assigns its own per-channel id) — so a live SSE
+    /// subscriber on this replica sees events produced on any replica. It also
+    /// publishes some of this replica's OWN events from a transaction whose COMMIT
+    /// was reported failed (which ones: `publish_unconfirmed_commits`). It counts each event it
+    /// publishes in `yuzu_exec_outbox_poll_published_total`. Meant to be called on a tight
+    /// cadence (~2s) from the maint thread; it is the SOLE caller, so the
+    /// in-memory cursor below needs no lock.
     ///
-    /// Cursor: an in-memory xid8 HORIZON (`poll_horizon_`), init'd on the first
-    /// pass to the current all-committed xmin (skipping all pre-boot history — a
-    /// reconnecting subscriber replays history from the durable outbox by
-    /// execution_id, a SEPARATE path, not this live poll). Each pass reads
-    /// `w_xid IN [horizon, xmin)` skip-own, ORDER BY (w_xid, event_id), and
-    /// advances the horizon to xmin. See the DERIVATION at the definition for why
-    /// the xmin horizon — not a bare `event_id` cursor nor an `(w_xid,event_id)`
-    /// keyset — is the loss-free cursor (endorsed by the 2026-09-02 architect
-    /// review), and why the batch cap is a hard compile-time floor.
+    /// Cursor: an in-memory xid8 HORIZON (`poll_horizon_`), set at construction
+    /// to the then all-committed xmin (or on the first pass if that read failed),
+    /// skipping earlier history. Each pass reads `w_xid IN [horizon, xmin)`
+    /// skip-own, ORDER BY (w_xid, event_id), and advances the horizon to xmin. If
+    /// the database's xmin is below the horizon (a lossy failover or restore), the
+    /// horizon moves down to it and the poll does not go back for earlier rows. After a
+    /// change of database history, rows at or above it can still arrive again or late
+    /// (see FAILOVER / RESTORE at the definition).
+    /// See the DERIVATION at the definition for why the xmin horizon — not a bare
+    /// `event_id` cursor nor an `(w_xid,event_id)` keyset — is the loss-free
+    /// cursor, and why the batch cap is a compile-time floor.
     ///
     /// Returns the count of events re-published this pass (0 on an empty window /
     /// no bus attached / closed store / the first init pass), or `unexpected` on
-    /// a pool-acquire timeout or query failure — a failure does NOT advance the
-    /// horizon, so the window is re-read next pass (a duplicate, never a gap;
-    /// ADR-2002 §5 is at-least-once). The caller counts a degrade metric.
+    /// a pool-acquire timeout or query failure. A failed window read does NOT advance the
+    /// horizon, so the window is re-read next pass (a duplicate, not a gap, unless the
+    /// failures outlast the outbox's 24 h retention). One gap remains: if the
+    /// construction-time cursor read failed, rows that settle before a later first-pass read
+    /// succeeds are never delivered. A failed late publish is returned too, but only after
+    /// the window has been delivered; its commits stay remembered. The caller counts a
+    /// degrade metric.
     [[nodiscard]] std::expected<int, std::string> poll_event_outbox_once();
+
+    /// Test seam: the next `n` outbox transactions that commit are reported as failed,
+    /// as when the COMMIT acknowledgement is lost. Exact only while one thread writes.
+    void report_commits_as_failed_for_test(int n) noexcept { commit_failures_to_report_ = n; }
+    /// Test seam: remember `xid` (xid8 as decimal text) as an unconfirmed commit. Does not
+    /// apply the size bound.
+    void remember_unconfirmed_xid_for_test(std::string xid) {
+        std::lock_guard lock(unconfirmed_mu_);
+        unconfirmed_xids_.push_back(std::move(xid));
+    }
+    /// Test seam: place the poll cursor (xid8 as decimal text). Polling thread only.
+    void set_poll_horizon_for_test(std::string horizon) { poll_horizon_ = std::move(horizon); }
 
     /// #4982 Part B — recovers an execution row permanently wedged at
     /// `status='running'`, `agents_targeted=0`: Part 1
@@ -1269,10 +1295,11 @@ private:
     /// Events a recount appended to the outbox, to publish in-process after commit (defined in
     /// the .cpp, which keeps the JSON type out of this header).
     struct RefreshEvents;
-    /// The recount, terminal transition and outbox appends on the CALLER's transaction.
+    /// The recount, terminal transition and outbox appends on the CALLER's transaction,
+    /// which must be a `with_outbox_txn` body: `outbox_xid` is its argument.
     /// (`pg_conn` is libpq's `PGconn`, named by its struct tag to keep libpq out of here.)
     bool refresh_counts_in_txn(pg_conn* conn, const std::string& execution_id,
-                               RefreshEvents& events,
+                               RefreshEvents& events, std::string& outbox_xid,
                                const std::vector<std::string>* only_agents = nullptr,
                                bool force_incomplete = false);
     /// A final status write failed twice: remembered so the sweep says `unknown`.
@@ -1329,6 +1356,23 @@ private:
     // keeps the libpq `PGconn` type out of this header). Its contract and the
     // ID-ORDERING note for future consumers live at its definition.
 
+    /// How every transaction that appends to `event_outbox` is meant to run (by convention;
+    /// nothing enforces it). `body` hands its outbox_xid argument to every append. If the body
+    /// succeeded but the transaction is reported failed, the COMMIT may still have landed and
+    /// the writer will not publish: the xid is remembered for `publish_unconfirmed_commits`.
+    bool with_outbox_txn(const std::function<bool(pg_conn*, std::string& outbox_xid)>& body);
+    /// For remembered xids that have settled (committed or rolled back): publishes their
+    /// completion events, without run counts, and any device's own final result the
+    /// database still stores for an unfinished run, then forgets those xids. It reads on its
+    /// own pool lease and publishes after returning it, so the caller must hold none.
+    std::expected<int, std::string> publish_unconfirmed_commits();
+    /// Counts one event published by the poll.
+    void note_published();
+    /// Guards `unconfirmed_xids_`: writers add and evict, the poll thread removes settled ones.
+    std::mutex unconfirmed_mu_;
+    std::vector<std::string> unconfirmed_xids_;
+    std::atomic<int> commit_failures_to_report_{0}; // test seam
+
     pg::PgPool& pool_;
     bool open_{false};
     /// #3678: dispatches this process sent without a recorded `dispatch_seq` advance (see
@@ -1338,7 +1382,7 @@ private:
     /// HA WS-2a-2: this process's outbox instance identity (a boot-time random
     /// hex string). Stamped as `origin_replica` on every durable append so the
     /// cross-replica poll loop can SKIP this replica's own rows (already
-    /// published in-process) and re-publish only other replicas' events. A
+    /// published in-process; the exception is `publish_unconfirmed_commits`). A
     /// LOCAL per-process id, deliberately NOT the cluster/node identity WS-3/WS-4
     /// will introduce (fenced leader epoch, gateway routing) — those are a
     /// broader concern and this may fold into them later. Empty only if secure

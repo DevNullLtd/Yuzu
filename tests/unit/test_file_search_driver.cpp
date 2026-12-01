@@ -2,8 +2,9 @@
  * test_file_search_driver.cpp -- the request parser, the in-memory state and the one-slice driver of the
  * on-demand file search plugin (agents/plugins/file_search/src/file_search_{request,state,driver}.hpp),
  * proven over fakes only: an in-memory tree with a fake clock (MemTree), a mount table parsed from text, a
- * fake bounded runner and fake legs. No real filesystem, process, thread, clock or sleep is used; a
- * "worker that never returns" is a work function the fake runner keeps and never calls.
+ * fake bounded runner and fake legs. No real filesystem, process, clock or sleep is used; a "worker that never
+ * returns" is a work function the fake runner keeps and never calls or, where it must be inside a call when it
+ * is given up on, a thread gated on promises (Hang).
  *
  * MUTATION NOTES (each case FAILS if the named production rule is removed):
  *  - controls: a depth bound, a missing scope tag or a walk that skips the user directory fails the
@@ -28,6 +29,12 @@
  *    partial, cancelled volume fails the cancelled case.
  *  - limits and caps: a governor built from invalid limits, a sequence past kMaxSlices, a per-directory
  *    match cap or a byte budget that drops a row instead of ending the slice fails its own case.
+ *  - load: a busy slice that reaches a leg, records a stall, issues a cursor with no progress, counts a budget
+ *    stop, loses the latches or forgets the load columns fails the device load cases.
+ *  - given up: a worker given up on before its leg that is not charged to its volume, or that builds a leg or
+ *    lists, fails the given-up case; readings that stop answering and cost a slice, record a stall or an
+ *    abandoned worker, or are not named unchecked, fail the stopped-readings case; a given-up worker that lists
+ *    past the directory it was blocked in fails the blocked listing case.
  *  - cursor: issuing a cursor the validator refuses, or one with no spelling, fails the unencodable case;
  *    emitting the walk position's names readable in a cursor row fails the no-name case.
  */
@@ -2190,10 +2197,19 @@ TEST_CASE("file_search driver: the leg and the user roots are made only inside t
     CHECK(rig.state.abandoned_count() == 1);
     CHECK(rig.state.is_stalled(key));
 
-    // the held work is what builds the leg and reads the roots, when it finally runs
+    // the held work, run after the bound passed, was given up on: it builds nothing
     REQUIRE(rig.held);
     const WorkResult late = rig.held();
     CHECK_FALSE(late.threw);
+    CHECK(rig.legs.empty());
+    CHECK(rig.user_root_reads == 0);
+
+    // inside the bound it is the work that builds the leg and reads the roots, not the pool thread before it
+    rig.mode = Rig::Mode::run;
+    std::size_t made_before_work = 1;
+    rig.during_run = [&] { made_before_work = rig.legs.size() + static_cast<std::size_t>(rig.user_root_reads); };
+    CHECK(checked_slice(make_request(kCtl), rig.b).status == Status::ok);
+    CHECK(made_before_work == 0);
     CHECK(rig.legs == Strs{"/r"});
     CHECK(rig.user_root_reads == 1);
 }
@@ -2237,4 +2253,540 @@ TEST_CASE("file_search driver: a leg factory that blocks is a timed-out slice, t
     CHECK(row_of(next, "volume|").find("volume|/|ext4|partial|stalled|") == 0);
 
     release->set_value(); // the test lets the factory go before it ends
+}
+
+// ---- the device load check ----
+
+namespace {
+
+using yuzu::shared::DeviceLoadReading;
+using yuzu::shared::PowerSource;
+
+/// A reading of a device with the processor at `cpu` percent and everything else idle and readable.
+DeviceLoadReading load_at(double cpu) { return {cpu, 0.0, 0.0, {PowerSource::no_battery, -1}}; }
+
+/// A load reader for a rig: `reading(n)` answers the n-th reading of a slice (0 is the check before it).
+struct Load {
+    std::function<DeviceLoadReading(int)> reading;
+    int factories{0};
+    void attach(Rig& rig) {
+        rig.b.make_load_reader = [this] {
+            ++factories;
+            return fsr::LoadReader{[this, n = 0]() mutable { return reading(n++); }};
+        };
+    }
+};
+
+/// Every listing takes 20 ms and a reading is due every 10 ms, so a walk reads the load at each step.
+void read_often(Rig& rig) {
+    rig.b.limits.load.interval = std::chrono::milliseconds{10};
+    rig.fs.list_step = std::chrono::milliseconds{20};
+}
+
+/// Twenty directories of one control file each.
+void add_control_dirs(Rig& rig) {
+    for (int i = 10; i < 30; ++i)
+        rig.fs.add_file("/r/d" + std::to_string(i) + "/yuzu-fs-control-" + std::to_string(i) + ".bin", "");
+}
+
+bool uncounted(const SliceCounters& c) {
+    return c.slices == 0 && c.budget_stops == 0 && c.stalled == 0 && c.unstable == 0 && c.timed_out == 0 &&
+           c.rejected == 0 && c.failed == 0 && c.gaps == 0;
+}
+
+/// The trailer alone, retryable, nothing counted.
+void check_device_busy(const SliceResult& r) {
+    CHECK(r.status == Status::busy);
+    CHECK(r.reason == "device_busy");
+    REQUIRE(r.rows.size() == 1);
+    CHECK(starts(r.rows[0], "search|busy|device_busy|"));
+    CHECK(r.cursor.empty());
+    CHECK(uncounted(r.counters));
+}
+
+bool coverage_says(const SliceResult& r, const std::string& columns) {
+    return row_of(r, "coverage|").ends_with(columns);
+}
+
+/// A worker that hangs, with no clock: the runner runs the work on its own thread and gives up on it as soon as
+/// the work calls hang(); release() lets it go and waits for it to end.
+struct Hang {
+    std::promise<void> there, go;
+    std::shared_future<void> gate{go.get_future().share()};
+    std::atomic<bool> arrived{false};
+    std::future<void> worker;
+
+    void arrive() {
+        if (!arrived.exchange(true))
+            there.set_value();
+    }
+    void hang() {
+        arrive();
+        gate.wait();
+    }
+    BoundedRunner<WorkResult> runner() {
+        return [this](std::chrono::milliseconds, std::function<WorkResult()> work) {
+            const std::future<void> at_hang = there.get_future(); // taken before any thread can set it
+            worker = std::async(std::launch::async, [this, work = std::move(work)] {
+                static_cast<void>(work());
+                arrive(); // work that never hung must fail the case, not block it
+            });
+            at_hang.wait();
+            return RunOutcome<WorkResult>{RunStatus::timed_out, std::nullopt};
+        };
+    }
+    /// Lets a held worker go and waits for it to end; nothing when it already has.
+    void release() {
+        if (!worker.valid())
+            return;
+        go.set_value();
+        worker.get();
+    }
+};
+
+} // namespace
+
+TEST_CASE("file_search driver: a busy device refuses the slice before any search work",
+          "[file_search][file_search_driver]") {
+    Rig rig;
+    rig.fs.add_file("/r/yuzu-fs-control-1.bin", "");
+    Load load{[](int) { return load_at(100); }};
+    load.attach(rig);
+    const SliceResult r = checked_slice(make_request(kCtl), rig.b);
+    check_device_busy(r);
+    CHECK(r.load.refused);
+    CHECK(rig.state.load_latched() == fsr::kLoadCpu); // a refused start keeps its latch
+    CHECK(rig.legs.empty());
+    CHECK(rig.user_root_reads == 0);
+    CHECK(rig.fs.listed.empty());
+    CHECK_FALSE(rig.slot.load());
+    // with a load check the measuring window is waited for on top of the grace, never taken out of it
+    CHECK(rig.last_timeout == rig.b.limits.slice + rig.b.limits.load.precheck_window + kSliceGrace);
+}
+
+TEST_CASE("file_search driver: refused attempts keep the cursor and its sequence and record no stall",
+          "[file_search][file_search_driver]") {
+    Rig rig;
+    for (int i = 0; i < 6; ++i)
+        rig.fs.add_file("/r/yuzu-fs-control-" + std::to_string(i) + ".bin", "");
+    rig.b.limits.max_entries = 3;
+    double cpu = 0;
+    Load load{[&cpu](int) { return load_at(cpu); }};
+    load.attach(rig);
+    const SliceResult first = checked_slice(make_request(kCtl), rig.b);
+    REQUIRE_FALSE(first.cursor.empty());
+    const Request next = make_request(kCtl, "/r", "files", first.cursor);
+
+    cpu = 100;
+    std::string refused_seq;
+    for (unsigned attempt = 0; attempt < rig.b.limits.max_stalls; ++attempt) {
+        const SliceResult refused = checked_slice(next, rig.b);
+        check_device_busy(refused);
+        refused_seq = split(refused.rows[0])[4];
+    }
+    CHECK(rig.state.lineage_count() == 0);
+
+    cpu = 0;
+    const SliceResult clear = checked_slice(next, rig.b);
+    CHECK(clear.status == Status::ok);
+    CHECK(count_rows(Run{{clear}}, "match|") > 0);
+    CHECK(refused_seq == "seq=1");
+    CHECK(split(row_of(clear, "search|"))[4] == refused_seq);
+}
+
+TEST_CASE("file_search driver: a device that stays busy ends the slice early, resumably and with nothing lost",
+          "[file_search][file_search_driver]") {
+    Rig reference;
+    add_control_dirs(reference);
+    const Run unpaced = search(reference, kCtl);
+
+    Rig rig;
+    add_control_dirs(rig);
+    read_often(rig);
+    bool busy = true;
+    Load load{[&busy](int n) { return load_at(busy && n > 0 ? 100 : 0); }};
+    load.attach(rig);
+    const SliceResult first = checked_slice(make_request(kCtl), rig.b);
+    CHECK(first.status == Status::ok);
+    CHECK(first.reason == "device_busy");
+    CHECK(first.load.yielded);
+    REQUIRE_FALSE(first.cursor.empty());
+    CHECK(starts(row_of(first, "volume|"), "volume|/|ext4|partial|device_busy|"));
+    CHECK(starts(row_of(first, "search|"), "search|ok|device_busy|"));
+    CHECK(coverage_says(first, "|load_busy=cpu|load_unchecked=none"));
+    CHECK(first.counters.slices == 1);
+    CHECK(first.counters.budget_stops == 0);
+    CHECK(count_rows(Run{{first}}, "match|") < found(unpaced).size());
+
+    busy = false;
+    Run all{{first}};
+    while (!all.last().cursor.empty() && all.slices.size() < 50)
+        all.slices.push_back(checked_slice(make_request(kCtl, "/r", "files", all.last().cursor), rig.b));
+    CHECK(found(all) == found(unpaced));
+    CHECK(complete(all));
+}
+
+TEST_CASE("file_search driver: a device that stays busy ends a slice still re-reading its resume path",
+          "[file_search][file_search_driver]") {
+    Rig rig;
+    rig.fs.add_file("/r/a/b/c/d/e/f/g/yuzu-fs-control-1.bin", "");
+    rig.fs.add_file("/r/a/b/c/d/e/f/g/yuzu-fs-control-2.bin", "");
+    read_often(rig);
+    bool busy = false;
+    std::size_t listed_at_third = 0;
+    Load load{[&](int n) {
+        if (busy && n == 3)
+            listed_at_third = rig.fs.listed.size();
+        return load_at(busy && n > 0 ? 100 : 0);
+    }};
+    load.attach(rig);
+    rig.b.limits.max_entries = 8; // seven directories and the first file
+    const SliceResult first = checked_slice(make_request(kCtl), rig.b);
+    REQUIRE_FALSE(first.cursor.empty());
+    rig.b.limits.max_entries = fsr::GovernorLimits{}.max_entries;
+    const Request next = make_request(kCtl, "/r", "files", first.cursor);
+
+    busy = true;
+    rig.fs.listed.clear();
+    check_device_busy(checked_slice(next, rig.b));
+    REQUIRE(listed_at_third == 3);
+    // only the listing whose pacing took the third reading: nothing deeper on the resume path
+    CHECK(rig.fs.listed == Strs{"/r", "/r/a", "/r/a/b", "/r/a/b/c"});
+    CHECK(rig.state.lineage_count() == 0);
+
+    busy = false;
+    const SliceResult clear = checked_slice(next, rig.b);
+    CHECK(clear.status == Status::ok);
+    CHECK(found(Run{{clear}}) == Strs{"/r/a/b/c/d/e/f/g/yuzu-fs-control-2.bin"});
+}
+
+TEST_CASE("file_search driver: an early end before any progress answers like a refusal and records no stall",
+          "[file_search][file_search_driver]") {
+    Rig rig;
+    rig.fs.add_file("/r/yuzu-fs-control-1.bin", "");
+    rig.b.limits.load.interval = std::chrono::milliseconds{10};
+    rig.b.limits.load.yield_after = 1;
+    rig.b.now = [&rig] { // time passes at every read, so a reading falls due before the root's first entry
+        rig.fs.clock += std::chrono::milliseconds{20};
+        return rig.fs.clock;
+    };
+    Load load{[](int n) { return load_at(n > 0 ? 100 : 0); }};
+    load.attach(rig);
+    for (unsigned attempt = 0; attempt < rig.b.limits.max_stalls; ++attempt) {
+        rig.state.set_load_latched(0);
+        const SliceResult r = checked_slice(make_request(kCtl), rig.b);
+        check_device_busy(r);
+        CHECK(r.load.yielded);
+        CHECK_FALSE(r.load.refused);
+    }
+    CHECK(rig.fs.listed.size() == rig.b.limits.max_stalls); // each attempt reached the root listing
+    CHECK(rig.facts_calls.empty());
+    CHECK(rig.state.lineage_count() == 0);
+}
+
+TEST_CASE("file_search driver: a walk that completes on the reading that makes a yield due did not end early",
+          "[file_search][file_search_driver]") {
+    Rig rig; // an empty root: the one reading falls due before its listing, and nothing is left to cut
+    rig.b.limits.load.interval = std::chrono::milliseconds{10};
+    rig.b.limits.load.yield_after = 1;
+    rig.b.now = [&rig] {
+        rig.fs.clock += std::chrono::milliseconds{20};
+        return rig.fs.clock;
+    };
+    Load load{[](int n) { return load_at(n > 0 ? 100 : 0); }};
+    load.attach(rig);
+    const SliceResult r = checked_slice(make_request(kCtl), rig.b);
+    CHECK(r.status == Status::ok);
+    CHECK(r.reason == "none");
+    CHECK(r.cursor.empty());
+    CHECK(r.load.busy == fsr::kLoadCpu);
+    CHECK_FALSE(r.load.yielded);
+}
+
+TEST_CASE("file_search driver: a slowed slice that makes no progress on its resume path records no stall",
+          "[file_search][file_search_driver]") {
+    Rig rig;
+    rig.fs.add_file("/r/a/b/c/d/e/f/g/yuzu-fs-control-1.bin", "");
+    rig.fs.add_file("/r/a/b/c/d/e/f/g/yuzu-fs-control-2.bin", "");
+    rig.b.limits.max_entries = 8; // seven directories and the first file
+    const SliceResult first = checked_slice(make_request(kCtl), rig.b);
+    REQUIRE_FALSE(first.cursor.empty());
+    const Request next = make_request(kCtl, "/r", "files", first.cursor);
+
+    // every listing takes 300 ms of a one second slice: the deadline falls on the way back down the resume path
+    rig.b.limits.max_entries = fsr::GovernorLimits{}.max_entries;
+    rig.b.limits.slice = std::chrono::milliseconds{1'000};
+    rig.b.limits.load.interval = std::chrono::milliseconds{10};
+    rig.fs.list_step = std::chrono::milliseconds{300};
+    bool busy = true;
+    Load load{[&busy](int n) { return load_at(busy && n == 1 ? 100 : 0); }}; // one busy reading, no yield
+    load.attach(rig);
+    const SliceResult slowed = checked_slice(next, rig.b);
+    check_device_busy(slowed);
+    CHECK(slowed.load.busy == fsr::kLoadCpu);
+    CHECK_FALSE(slowed.load.yielded);
+    CHECK(rig.state.lineage_count() == 0);
+
+    busy = false; // the control: the same lack of progress on a quiet device is a stall
+    const SliceResult quiet = checked_slice(next, rig.b);
+    CHECK(quiet.status == Status::failed);
+    CHECK(quiet.reason == "no_progress");
+    CHECK(rig.state.lineage_count() == 1);
+}
+
+TEST_CASE("file_search driver: a slice that was slowed but recovered ends on its own budget and says what was busy",
+          "[file_search][file_search_driver]") {
+    Rig rig;
+    add_control_dirs(rig);
+    read_often(rig);
+    rig.b.limits.max_entries = 8;
+    Load load{[](int n) { return load_at(n == 1 ? 100 : 0); }};
+    load.attach(rig);
+    const SliceResult r = checked_slice(make_request(kCtl), rig.b);
+    CHECK(r.status == Status::ok);
+    CHECK(r.reason == "budget_entries");
+    CHECK_FALSE(r.load.yielded);
+    CHECK(r.counters.budget_stops == 1);
+    CHECK(coverage_says(r, "|load_busy=cpu|load_unchecked=none"));
+    CHECK(rig.state.load_latched() == 0);
+}
+
+TEST_CASE("file_search driver: an unreadable signal is named and never blocks; with nothing readable the pace is the usual one",
+          "[file_search][file_search_driver]") {
+    using Sleeps = std::vector<std::chrono::milliseconds>;
+    const auto run = [](Load* load, Sleeps& sleeps) {
+        Rig rig;
+        add_control_dirs(rig);
+        rig.fs.list_step = std::chrono::milliseconds{200};
+        rig.b.sleep = [&rig, &sleeps](std::chrono::milliseconds d) {
+            sleeps.push_back(d);
+            rig.fs.clock += d;
+        };
+        if (load != nullptr)
+            load->attach(rig);
+        return checked_slice(make_request(kCtl), rig.b);
+    };
+    Load no_disk{[](int) {
+        auto r = load_at(0);
+        r.disk_ms.reset();
+        return r;
+    }};
+    Sleeps one_sleeps;
+    const SliceResult one = run(&no_disk, one_sleeps);
+    CHECK(one.status == Status::ok);
+    CHECK(count_rows(Run{{one}}, "match|") > 0);
+    CHECK(coverage_says(one, "|load_busy=none|load_unchecked=disk"));
+
+    Sleeps golden, blind_sleeps;
+    const SliceResult none = run(nullptr, golden);
+    Load nothing{[](int) { return DeviceLoadReading{}; }};
+    const SliceResult blind = run(&nothing, blind_sleeps);
+    CHECK(coverage_says(none, "|load_busy=none|load_unchecked=all"));
+    CHECK(coverage_says(blind, "|load_busy=none|load_unchecked=all"));
+    CHECK(blind.reason == none.reason);
+    REQUIRE_FALSE(golden.empty());
+    Sleeps want{std::chrono::milliseconds{1'000}}; // the one measuring window, then the same naps
+    want.insert(want.end(), golden.begin(), golden.end());
+    CHECK(blind_sleeps == want);
+}
+
+TEST_CASE("file_search driver: a cancelled slice prints what its worker checked",
+          "[file_search][file_search_driver]") {
+    Rig rig;
+    rig.fs.add_file("/r/yuzu-fs-control-1.bin", "");
+    Load load{[](int) { return load_at(0); }};
+    load.attach(rig);
+    rig.b.stop_requested = [] { return true; };
+    const SliceResult r = checked_slice(make_request(kCtl), rig.b);
+    CHECK(r.reason == "cancelled");
+    CHECK(coverage_says(r, "|load_busy=none|load_unchecked=none"));
+}
+
+TEST_CASE("file_search driver: the load latches carry from one slice to the next",
+          "[file_search][file_search_driver]") {
+    Rig rig;
+    add_control_dirs(rig);
+    read_often(rig);
+    double cpu = 100;
+    bool admit_first = true; // the first slice is admitted, then reads busy
+    Load load{[&](int n) { return load_at(admit_first && n == 0 ? 0 : cpu); }};
+    load.attach(rig);
+    const SliceResult first = checked_slice(make_request(kCtl), rig.b);
+    admit_first = false;
+    REQUIRE(first.reason == "device_busy");
+    REQUIRE_FALSE(first.cursor.empty());
+    CHECK(rig.state.load_latched() == fsr::kLoadCpu);
+    const Request next = make_request(kCtl, "/r", "files", first.cursor);
+
+    cpu = 80; // between the clear and the busy limit: refused only because the device was busy before
+    check_device_busy(checked_slice(next, rig.b));
+    cpu = 60;
+    const SliceResult admitted = checked_slice(next, rig.b);
+    CHECK(admitted.status == Status::ok);
+    CHECK(rig.state.load_latched() == 0);
+}
+
+TEST_CASE("file_search driver: the load reader is made on the worker, and a slice with no result keeps the latches",
+          "[file_search][file_search_driver]") {
+    Load quiet{[](int) { return load_at(0); }}; // would clear the latch if its report were kept
+    SECTION("a worker that times out") {
+        Rig rig;
+        rig.fs.add_file("/r/yuzu-fs-control-1.bin", "");
+        quiet.attach(rig);
+        rig.state.set_load_latched(fsr::kLoadCpu);
+        rig.mode = Rig::Mode::timeout;
+        const SliceResult r = checked_slice(make_request(kCtl), rig.b);
+        CHECK(r.reason == "timed_out");
+        CHECK(quiet.factories == 0); // not before the runner's work
+        CHECK(coverage_says(r, "|load_busy=none|load_unchecked=all"));
+        CHECK(rig.state.load_latched() == fsr::kLoadCpu);
+        static_cast<void>(rig.held()); // the abandoned worker returns late: it touches no state
+        CHECK(quiet.factories == 1);
+        CHECK(rig.state.load_latched() == fsr::kLoadCpu);
+        CHECK(rig.legs.empty()); // its check came back clear, after the bound: no search is started
+        CHECK(rig.fs.listed.empty());
+    }
+    SECTION("a worker that throws after its check") {
+        Rig rig;
+        rig.fs.add_file("/r/yuzu-fs-control-1.bin", "");
+        quiet.attach(rig);
+        rig.state.set_load_latched(fsr::kLoadCpu);
+        rig.list_hook = [](const std::string&) { throw std::runtime_error("listing"); };
+        const SliceResult r = checked_slice(make_request(kCtl), rig.b);
+        CHECK(r.reason == "internal_error");
+        CHECK(quiet.factories == 1);
+        CHECK(coverage_says(r, "|load_busy=none|load_unchecked=all"));
+        CHECK(rig.state.load_latched() == fsr::kLoadCpu);
+    }
+}
+
+TEST_CASE("file_search driver: the slice maximum and an unstable search win over a busy device",
+          "[file_search][file_search_driver]") {
+    bool busy = false;
+    Load load{[&busy](int n) { return load_at(busy && n > 0 ? 100 : 0); }};
+    SECTION("the slice maximum") {
+        Rig rig;
+        rig.fs.add_file("/r/yuzu-fs-control-1.bin", "");
+        rig.fs.add_file("/r/yuzu-fs-control-2.bin", "");
+        read_often(rig);
+        rig.b.limits.load.yield_after = 1;
+        load.attach(rig);
+        busy = true;
+        const std::string cursor = encode_volume_cursor(cursor_at(rig, 0, kMaxSlices - 1), rig.b.cursor_key);
+        const SliceResult r = checked_slice(make_request(kCtl, "/r", "files", cursor), rig.b);
+        CHECK(r.load.yielded);
+        CHECK(r.status == Status::failed);
+        CHECK(r.reason == "max_slices");
+        CHECK(starts(row_of(r, "volume|"), "volume|/|ext4|partial|max_slices|"));
+    }
+    SECTION("unstable") {
+        Rig rig;
+        for (int i = 0; i < 6; ++i)
+            rig.fs.add_file("/r/noise" + std::to_string(i), "");
+        read_often(rig);
+        rig.b.limits.load.yield_after = 1;
+        rig.b.limits.max_entries = 2;
+        rig.bump_root_identity = true; // every resumed slice restarts
+        load.attach(rig);
+        std::string cursor;
+        for (unsigned i = 0; i < rig.b.limits.max_restarts; ++i) {
+            const SliceResult r = checked_slice(make_request(kCtl, "/r", "files", cursor), rig.b);
+            REQUIRE_FALSE(r.cursor.empty());
+            cursor = r.cursor;
+        }
+        busy = true;
+        const SliceResult last = checked_slice(make_request(kCtl, "/r", "files", cursor), rig.b);
+        CHECK(last.load.yielded);
+        CHECK(last.status == Status::failed);
+        CHECK(last.reason == "unstable");
+        CHECK(starts(row_of(last, "volume|"), "volume|/|ext4|partial|unstable|"));
+    }
+}
+
+TEST_CASE("file_search driver: a worker given up on before its leg is charged to its volume and starts no search",
+          "[file_search][file_search_driver]") {
+    Rig rig;
+    rig.fs.add_file("/r/yuzu-fs-control-1.bin", "");
+    const std::string key = rig.plan().units[0].key();
+    Hang hang;
+    // The first reading of a slice has no rate, so the check waits the measuring window.
+    Load load{[](int n) { return n == 0 ? DeviceLoadReading{} : load_at(0); }};
+    load.attach(rig);
+    bool hung = false;
+    rig.b.sleep = [&hang, &hung, nap = rig.b.sleep](std::chrono::milliseconds d) {
+        if (!std::exchange(hung, true))
+            hang.hang(); // the first window outlasts the bound
+        nap(d);
+    };
+    const yuzu::test::ScopeExit let_go{[&hang] { hang.release(); }}; // a failed case must not block on the worker
+    const auto run_here = rig.b.run_bounded;
+    rig.b.run_bounded = hang.runner();
+    const SliceResult first = checked_slice(make_request(kCtl), rig.b);
+    CHECK(first.reason == "timed_out");
+    CHECK(rig.state.abandoned_count() == 1);
+    CHECK(rig.state.is_stalled(key));
+
+    hang.release(); // the window ends and the second reading is clear, but the worker was given up on
+    CHECK(rig.legs.empty());
+    CHECK(rig.fs.listed.empty());
+
+    rig.b.run_bounded = run_here;
+    const SliceResult next = checked_slice(make_request(kCtl), rig.b);
+    CHECK(rig.state.abandoned_count() == 0);
+    CHECK(found(Run{{next}}) == Strs{"/r/yuzu-fs-control-1.bin"});
+}
+
+TEST_CASE("file_search driver: readings that stop answering cost no slice and are named unchecked",
+          "[file_search][file_search_driver]") {
+    Rig rig;
+    add_control_dirs(rig);
+    read_often(rig);
+    int unanswered = 0;
+    Load load{[&unanswered](int n) { // clear before the slice, then what a read that did not complete looks like
+        if (n == 0)
+            return load_at(0);
+        ++unanswered;
+        return DeviceLoadReading{};
+    }};
+    load.attach(rig);
+    const SliceResult r = checked_slice(make_request(kCtl), rig.b);
+    REQUIRE(unanswered > 0);
+    CHECK(r.status == Status::ok);
+    CHECK(found(Run{{r}}).size() == 20);
+    CHECK(coverage_says(r, "|load_busy=none|load_unchecked=all"));
+    CHECK(r.counters.timed_out == 0);
+    CHECK(rig.state.abandoned_count() == 0);
+    CHECK(rig.state.lineage_count() == 0);
+    CHECK(rig.last_timeout == rig.b.limits.slice + rig.b.limits.load.precheck_window + kSliceGrace);
+}
+
+TEST_CASE("file_search driver: a worker blocked in a listing after clear load readings is charged to its volume",
+          "[file_search][file_search_driver]") {
+    Rig rig;
+    add_control_dirs(rig);
+    read_often(rig);
+    const std::string key = rig.plan().units[0].key();
+    Hang hang;
+    int readings = 0;
+    Load quiet{[&readings](int n) {
+        readings = n + 1;
+        return load_at(0);
+    }};
+    quiet.attach(rig);
+    Strs asked; // every listing the worker starts
+    rig.list_hook = [&](const std::string& dir) {
+        asked.push_back(dir);
+        if (dir != "/r") // the walk's own readings come back first
+            hang.hang();
+    };
+    const yuzu::test::ScopeExit let_go{[&hang] { hang.release(); }}; // a failed case must not block on the worker
+    rig.b.run_bounded = hang.runner();
+    const SliceResult r = checked_slice(make_request(kCtl), rig.b);
+    CHECK(r.reason == "timed_out");
+    CHECK(rig.state.abandoned_count() == 1);
+    CHECK(rig.state.is_stalled(key));
+    CHECK(readings > 1); // the check before the slice and at least one reading of the walk
+
+    hang.release(); // the listing returns: the worker was given up on, so it lists nothing further
+    CHECK(asked.size() == 2); // the root and the directory it was blocked in
 }

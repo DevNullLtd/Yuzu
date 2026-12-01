@@ -2021,3 +2021,19 @@ TEST_CASE("resolve_and_dispatch_confined: a broadcast list that may be incomplet
     CHECK_FALSE(some.resolution_failed);
     CHECK(some.sent == 1);
 }
+
+// The per-device live read names one id, so it takes the Ids arm: a degraded membership read never
+// marks it partial and never makes it a failed resolution (target_resolution_failed is not expected
+// from that route; docs and the OpenAPI text say so, and this pins it).
+TEST_CASE("resolve_and_dispatch_confined: a named id is never a failed resolution, even when the "
+          "membership read is degraded",
+          "[server][dispatch][scope][coverage]") {
+    RecordingSink sink;
+    sink.fleet.clear();
+    auto raw = sink.make();
+    raw.membership_degraded = [] { return true; };
+    const auto out = resolve_and_dispatch_confined({"dev-A"}, "", unfiltered(), false, kNoContainment,
+                                                   no_group_no_scope_resolvers(), raw);
+    CHECK_FALSE(out.membership_partial);
+    CHECK_FALSE(out.resolution_failed);
+}

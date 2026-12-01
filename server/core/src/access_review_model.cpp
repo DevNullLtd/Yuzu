@@ -1,5 +1,7 @@
 #include "access_review_model.hpp"
 
+#include "access_review_grant_owner.hpp"
+
 #include "api_token_store.hpp"
 #include "data_export.hpp"
 #include "directory_sync.hpp"
@@ -16,6 +18,7 @@
 #include <map>
 #include <sstream>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -24,6 +27,9 @@ namespace yuzu::server {
 // The scope id cap is the management-group id contract (see kScopeGroupIdMaxLen), so a group id the
 // group store accepts can always be frozen and attested.
 static_assert(kScopeGroupIdMaxLen == kMgmtGroupIdMaxBytes);
+// Likewise the other three key fields: what the group role write accepts is what an attest accepts.
+static_assert(kPrincipalIdMaxLen == kMgmtGroupPrincipalIdMaxBytes &&
+              kRoleNameMaxLen == kMgmtGroupRoleNameMaxBytes);
 
 namespace {
 
@@ -75,23 +81,31 @@ void fill_orphan(AccessReviewRow& row) {
 
 } // namespace
 
-std::expected<std::vector<AccessReviewRow>, std::string>
+std::expected<AccessReviewPopulation, std::string>
 build_access_review(AuthDB* users, RbacStore* rbac, EnginePrincipalStore* engines,
-                    ApiTokenStore* tokens, DirectorySync* dirsync) {
+                    ApiTokenStore* tokens, DirectorySync* dirsync,
+                    const AccessReviewGrantOwner* grants) {
     if (!users)
         return std::unexpected("auth store unavailable");
+    // R1: no owner is a failure, never "fleet grants only" (the #6969 defect).
+    if (!grants)
+        return std::unexpected("grant owner unavailable");
     if (!rbac || !rbac->is_open())
         return std::unexpected("rbac store unavailable");
     if (!engines || !engines->is_open())
         return std::unexpected("engine principal store unavailable");
 
-    // ── UP-1: the grant table is the spine ─────────────────────────────────
-    // EVERY (principal_type, principal_id, role_name) row on record, in one
-    // bulk read — not a per-roster-member fan-out. A roster walk can never
-    // see a grant whose principal was deleted, or an OIDC/SSO principal
-    // never materialized into a roster; this can't miss any of those,
-    // because it reads the grants directly.
-    auto grants_r = rbac->list_all_principal_roles_checked();
+    // ── UP-1: the grant tables are the spine ───────────────────────────────
+    // EVERY role grant on record, fleet-wide AND at management-group scope, in one statement on
+    // one snapshot (the owner) — not a per-roster-member fan-out. A roster walk can never see a
+    // grant whose principal was deleted, or an OIDC/SSO principal never materialized into a
+    // roster; this can't miss any of those, because it reads the grants directly.
+    // Taken BEFORE the read and held by the returned population, so the grants, the rows and the
+    // caller's serialisation of them are all inside the budget (#6969).
+    auto lease = grants->begin_population_build();
+    if (!lease)
+        return std::unexpected(lease.error());
+    auto grants_r = grants->read_all_checked();
     if (!grants_r)
         return std::unexpected("failed to read grants: " + grants_r.error());
 
@@ -164,18 +178,29 @@ build_access_review(AuthDB* users, RbacStore* rbac, EnginePrincipalStore* engine
     for (const auto& e : *engines_r)
         engine_by_id.emplace(e.principal_id, &e);
 
-    // ── Group grants by (principal_type, principal_id) ─────────────────────
-    // `std::map<pair<...>>` gives deterministic (type, id)-lexicographic
-    // output order for free; `grants_r` is already `ORDER BY principal_type,
-    // principal_id, role_name` but nothing here depends on that.
-    std::map<std::pair<std::string, std::string>, std::vector<std::string>> grouped;
-    for (const auto& g : *grants_r)
-        grouped[{g.principal_type, g.principal_id}].push_back(g.role_name);
+    // ── Grants by (principal_type, principal_id, scope_group_id) ───────────
+    // One row per principal per scope. `std::map` gives deterministic (type, id, scope)
+    // lexicographic output order for free, and "" (fleet-wide) sorts before any group id.
+    struct Bucket {
+        std::vector<std::string> roles;
+        std::string scope_group_name;
+        bool scope_group_found{true};
+    };
+    std::map<std::tuple<std::string, std::string, std::string>, Bucket> grouped;
+    for (const auto& g : *grants_r) {
+        auto& b = grouped[{g.principal_type, g.principal_id, g.scope_group_id}];
+        b.roles.push_back(g.role_name);
+        // A role row and its group name come from one statement, so every role of one scope
+        // carries the same name; the last write is the same value.
+        b.scope_group_name = g.scope_group_name;
+        b.scope_group_found = b.scope_group_found && g.scope_group_found;
+    }
 
-    std::vector<AccessReviewRow> out;
+    AccessReviewPopulation out(std::move(*lease));
     out.reserve(grouped.size());
-    for (auto& [key, role_names] : grouped) {
-        const auto& [ptype, pid] = key;
+    for (auto& [key, bucket] : grouped) {
+        const auto& [ptype, pid, scope_id] = key;
+        auto& role_names = bucket.roles;
 
         // Perf fix: union the per-role memoized permission sets rather than
         // re-querying `role_permissions` per role per principal.
@@ -189,6 +214,9 @@ build_access_review(AuthDB* users, RbacStore* rbac, EnginePrincipalStore* engine
         AccessReviewRow row;
         row.principal_type = ptype;
         row.principal_id = pid;
+        row.scope_group_id = scope_id;
+        row.scope_group_name = std::move(bucket.scope_group_name);
+        row.scope_group_found = bucket.scope_group_found;
         row.roles = std::move(role_names);
         row.effective_permission_count = static_cast<int>(distinct.size());
 
@@ -289,6 +317,16 @@ std::string csv_join_roles(const std::vector<std::string>& roles) {
 
 } // namespace
 
+std::size_t count_group_scoped_rows(const std::vector<AccessReviewRow>& rows) noexcept {
+    return static_cast<std::size_t>(std::count_if(
+        rows.begin(), rows.end(), [](const AccessReviewRow& r) { return !r.scope_group_id.empty(); }));
+}
+
+std::size_t count_group_scoped_grants(const std::vector<GrantRef>& frozen) noexcept {
+    return static_cast<std::size_t>(std::count_if(
+        frozen.begin(), frozen.end(), [](const GrantRef& g) { return !g.scope_group_id.empty(); }));
+}
+
 std::string to_csv(const std::vector<AccessReviewRow>& rows, const std::string& rbac_enforcement) {
     std::ostringstream ss;
     // Locale-independent numeric formatting (cpp-expert NICE): under a
@@ -303,12 +341,14 @@ std::string to_csv(const std::vector<AccessReviewRow>& rows, const std::string& 
     // `access_review_rbac_enforcement()`, never externally influenced, so
     // csv_field's RFC-4180/CWE-1236 handling does not apply here.
     ss << "# rbac_enforcement=" << rbac_enforcement << "\r\n";
-    ss << "principal_type,principal_id,display_name,owner_or_email,roles,"
-          "effective_permission_count,last_activity_ms,last_activity_kind,"
+    ss << "principal_type,principal_id,scope,scope_group_id,scope_group_name,display_name,"
+          "owner_or_email,roles,effective_permission_count,last_activity_ms,last_activity_kind,"
           "classification,lifecycle_state,source\r\n";
     for (const auto& r : rows) {
         ss << csv_field(r.principal_type) << ',' << csv_field(r.principal_id) << ','
-           << csv_field(r.display_name) << ',' << csv_field(r.owner_or_email) << ','
+           << scope_kind(r.scope_group_id) << ',' << csv_field(r.scope_group_id) << ','
+           << csv_field(r.scope_group_name) << ',' << csv_field(r.display_name) << ','
+           << csv_field(r.owner_or_email) << ','
            << csv_field(csv_join_roles(r.roles)) << ',' << r.effective_permission_count << ','
            << r.last_activity_ms << ',' << csv_field(r.last_activity_kind) << ','
            << csv_field(r.classification) << ',' << csv_field(r.lifecycle_state) << ','

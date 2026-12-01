@@ -93,12 +93,18 @@ constexpr int kMaxStuckHelpers = 2; // helpers left behind per action, at most (
 
 // SHA-1 of an OPEN descriptor: a regular file of at most kMaxImageHashBytes, read within `deadline`
 // (cooperative; the caller bounds the call itself, see hash_image_bounded). Any failure, including
-// a read error part-way, is "not hashed" (empty): never the SHA-1 of a truncated prefix.
-std::string sha1_of_fd(int fd, std::chrono::steady_clock::time_point deadline) {
+// a read error part-way, is "not hashed" (empty): never the SHA-1 of a truncated prefix. An image
+// over the cap (by its size, or by the bytes actually read) sets `*too_large` so the caller can say
+// `hash_unavailable:too_large` instead of leaving an empty field.
+std::string sha1_of_fd(int fd, std::chrono::steady_clock::time_point deadline, bool* too_large = nullptr) {
     struct stat st{};
-    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
-        static_cast<std::uint64_t>(st.st_size) > kMaxImageHashBytes)
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))
         return {};
+    if (static_cast<std::uint64_t>(st.st_size) > kMaxImageHashBytes) {
+        if (too_large)
+            *too_large = true;
+        return {};
+    }
     const EvpCtx ctx{EVP_MD_CTX_new()};
     if (!ctx || EVP_DigestInit_ex(ctx.get(), EVP_sha1(), nullptr) != 1)
         return {};
@@ -113,8 +119,12 @@ std::string sha1_of_fd(int fd, std::chrono::steady_clock::time_point deadline) {
         if (n == 0)
             break;
         total += static_cast<std::uint64_t>(n);
-        if (total > kMaxImageHashBytes ||
-            EVP_DigestUpdate(ctx.get(), buf, static_cast<size_t>(n)) != 1)
+        if (total > kMaxImageHashBytes) {
+            if (too_large)
+                *too_large = true;
+            return {};
+        }
+        if (EVP_DigestUpdate(ctx.get(), buf, static_cast<size_t>(n)) != 1)
             return {};
     }
     unsigned char hash[EVP_MAX_MD_SIZE];
@@ -189,7 +199,10 @@ std::string hash_image_bounded(int pid, const std::string& path,
             const auto key = yuzu::shared::image_identity_key(st);
             if (auto hit = cache->get(key))
                 return *hit;
-            auto hex = sha1_of_fd(fd.fd(), deadline);
+            bool too_large = false;
+            auto hex = sha1_of_fd(fd.fd(), deadline, &too_large);
+            if (too_large)
+                return std::string{yuzu::shared::kHashUnavailableTooLarge}; // never cached: not a hash
             if (!hex.empty())
                 cache->put(key, hex);
             return hex;

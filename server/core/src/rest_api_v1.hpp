@@ -22,6 +22,7 @@
 #include "dex_score_policy_writer.hpp" // DexScorePolicyWriteDeps: PUT/DELETE /dex/score-policy
 #include "dex_perf_api.hpp" // ADR-0031 WS-A4: the public in-process DEX app-perf-over-time API seam
 #include "device_api.hpp" // ADR-0031 WS-A4 wave 2: the public in-process DEVICE API seam
+#include "guardian_push_intent.hpp" // #5718: PushIntentFn -- GuardianPushFn's fourth parameter
 #include "guardian_api.hpp" // ADR-0031 WS-A4 (ninth family): the public in-process Guardian-read API seam
 #include "network_perf_model.hpp"
 #include "event_emit.hpp"     // EmitEventFn: the httplib adapter half (execution_mutation.hpp takes only the request-free hook)
@@ -84,6 +85,7 @@ class SoftwareInventoryStore;
 // use the MEMBER threaded via set_engine_principal_store. Forward-declared;
 // the .cpp includes engine_principal_store.hpp.
 class EnginePrincipalStore;
+class AccessReviewGrantOwner; // #6969, borrowed (access-review grant population)
 // Periodic Access Reviews (SOC 2 CC6.2). AccessReviewStore is the campaign
 // persistence (open/attest/close); DirectorySync is optional read-model
 // enrichment (user email best-effort). Both forward-declared (pointer-only in
@@ -343,7 +345,18 @@ public:
     /// in-scope agents, build the GuaranteedStatePush from the store, and deliver via
     /// the agent dispatch path. Returns the number of agents pushed to, or -1 on an
     /// invalid scope expression. Injected from server.cpp where the registry/scope live.
-    using GuardianPushFn = std::function<int(const std::string& scope, bool full_sync)>;
+    /// `emit_verdicts` (#5718) is the per-push census-resync flag: it asks each agent for a
+    /// fresh verdict from every healthy, unchanged rule. It rides GuaranteedStatePush field 4
+    /// and is never persisted.
+    ///
+    /// `on_intent` (#5718, G8-CO-B): called ONCE by the fan-out with the resolved target list,
+    /// after every read the push depends on and before the first send; the route writes its
+    /// `attempted` audit row from it (guardian_push_intent.hpp). It returning false (the row
+    /// could not be stored; the route has already answered 503) makes the fan-out send nothing
+    /// and return `guardian::kPushAuditRefused` (-3). An empty `on_intent` is skipped.
+    using GuardianPushFn = std::function<int(const std::string& scope, bool full_sync,
+                                             bool emit_verdicts,
+                                             const guardian::PushIntentFn& on_intent)>;
     // ADR-0031 WS-A4 (fifth family): the former `DexFleetFn` register_routes
     // param is RETIRED. The DEX read handlers now route through the `DexApi`
     // seam, which obtains the fleet denominator via its OWN FleetFn (wired into
@@ -739,6 +752,15 @@ public:
     /// engine-principal routes answer 503.
     void set_engine_principal_store(EnginePrincipalStore* store) { engine_principal_store_ = store; }
 
+    /// #6969 - the cross-store grant owner the access-review export and campaign open read the
+    /// grant population through (fleet-wide AND management-group role grants, one statement).
+    /// Borrowed; MUST outlive this object and be set BEFORE `register_routes()`, same timing
+    /// contract as `set_engine_principal_store`. Unset (nullptr) = the export and the open
+    /// answer 503, never a fleet-grants-only list.
+    void set_access_review_grant_owner(const AccessReviewGrantOwner* owner) {
+        access_review_grant_owner_ = owner;
+    }
+
     /// PR 4.3 — see `UserExistsFn`'s doc comment above. MUST be called
     /// BEFORE `register_routes()`, same timing contract as
     /// `set_engine_principal_store`.
@@ -913,6 +935,7 @@ private:
     AuditAsSessionFn audit_as_session_fn_;
     std::function<bool()> draining_fn_; // see set_draining_fn
     EnginePrincipalStore* engine_principal_store_{nullptr};
+    const AccessReviewGrantOwner* access_review_grant_owner_{nullptr}; // #6969, borrowed
     UserExistsFn user_exists_fn_;
     const ForensicsPluginSet* forensics_plugins_{nullptr}; // #4990 - see set_forensics_plugin_set
     ForensicsVisibilityFn forensics_visibility_fn_;         // #4990 - see set_forensics_visibility_fn

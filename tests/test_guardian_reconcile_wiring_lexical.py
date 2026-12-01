@@ -14,11 +14,11 @@ the behavioural guard and this gate is the cheap tripwire that stays beside it):
 
   FLOW = the body of `void run(` in server/core/src/guardian_reconcile_flow.hpp (comments
   removed, string-literal contents reduced to [A-Za-z0-9_], whitespace collapsed): invariants
-  a-h, j-o, r, s, w below.
+  a-h, j-o, r, s, w, ad below.
   WIRING = server.cpp: the `set_guardian_reconcile_fn(` call, the `GuardianReconcileFlowDeps`
   construction feeding it, the maintenance tick, the cache-invalidation wrapper, the two stores'
   post-mutation hooks, the push fan-out and the member declaration order: invariants i, o
-  (second half), p, q, t, u, v, x, y, z, aa.
+  (second half), p, q, t, u, v, x, y, z, aa, ab, ac.
   WRITERS = server/core/src/baseline_store.cpp: the BaselineStore writer guard, "bw" below.
 
 LETTERS. "p" names two invariants over server.cpp, "p (invalidation)" (the fan-out invalidates) and
@@ -207,8 +207,24 @@ Invariants over the WIRING (server.cpp):
      comes BEFORE the generation read (`current_policy_generation(`): an invalid-scope push must
      not withhold in-flight reconciles, and the fan-out order stays safe.
      The callable handed to `GuardianRoutes` is pinned too: it is exactly
-     `guardian_push_fn_ ? guardian_push_fn_(scope, full_sync) : -1`, so an unwired push reads as
-     -1 ("not wired or failed") and never as -2 ("a store read degraded").
+     `guardian_push_fn_ ? guardian_push_fn_(scope, full_sync, false, {}) : -1`, so an unwired push reads as
+     -1 ("not wired or failed") and never as -2 ("a store read degraded"). The third argument is the
+     PLAIN literal `false` (#5718): a Baseline deploy or delete can never ask an agent for verdicts,
+     so `true` or any identifier there is red. (The gate strips comments, so the literal must be code.)
+     The fourth argument is the empty push-intent hook `{}` (#5718, G8-CO-B): a Baseline deploy or
+     delete writes no attempted audit row and carries no push id.
+  ab. The `emit_verdicts` flag (#5718) reaches the wire through ONE builder call. The
+     `guardian_push_fn_` lambda declares `bool emit_verdicts`, calls `guardian::build_operator_push(`
+     exactly once with its arguments ending `full_sync, generation, emit_verdicts, &metrics_`, never
+     calls `build_agent_push(` (which cannot write the field), and labels the dispatched counter
+     `reason` with `guardian::push_dispatch_reason(emit_verdicts)`, so a flagged push counts only as
+     `census_resync`. Extend that call, never add a second builder call.
+  ac. `yuzu_server_guardian_pushes_dispatched_total` is pre-seeded to 0 for EVERY value of
+     `guardian::kGuardianPushDispatchReasons` by one loop in server.cpp, not under a constant-false
+     `if` (the family has a closed `reason` set, docs/observability-conventions.md).
+  ad. (FLOW) The heartbeat reconcile flow body contains neither `emit_verdicts` nor
+     `build_operator_push`: the reconcile re-push is a plain `build_agent_push` and can never carry
+     the census-resync flag.
 
 Invariants over the WRITERS (baseline_store.cpp):
 
@@ -249,7 +265,7 @@ tests/test_guardian_heartbeat_wiring_lexical.py. Sources are read as UTF-8. Pyth
 the other no-build lexical gates (#5428).
 
 Usage: python3 tests/test_guardian_reconcile_wiring_lexical.py
-       LEXICAL_GATE_PART=light|heavy python3 -I tests/test_guardian_reconcile_wiring_lexical.py   (CI halves)
+       LEXICAL_GATE_PART=light|heavy|heavy2 python3 -I tests/test_guardian_reconcile_wiring_lexical.py   (CI thirds)
        SERVER_CPP=<path> FLOW_HPP=<path> PUSH_BUILDER_CPP=<path> \\
            python3 -I tests/test_guardian_reconcile_wiring_lexical.py        (point at copies)
 """
@@ -491,6 +507,11 @@ def flow_problems(src):
     if decide and shed_body is not None and not (
             re.search(r"\bShedCause::InFlightCap\b", shed_body) and re.search(r"\bshed_cause\b", shed_body)):
         out.append("the Shed case no longer words its log by shed_cause (k)")
+
+    # (ad) the reconcile re-push can never carry the census-resync flag.
+    if re.search(r"\bemit_verdicts\b|\bbuild_operator_push\b", b):
+        out.append("the reconcile flow mentions emit_verdicts or build_operator_push: the heartbeat re-push must "
+                   "stay a plain build_agent_push and never carry the census-resync flag (ad)")
 
     # (l) the push is labelled with the FRESH generation.
     fresh_read = re.search(r"guardian_generation_cache_\.get_fresh\(\)", b)
@@ -1057,6 +1078,62 @@ def problems(src):
         if calls and gen_read and not calls[-1].start() < gen_read.start():
             out.append("the guardian_push_fn_ cache invalidation no longer comes BEFORE the generation read (y)")
 
+    # (ab) the census-resync flag reaches the wire through ONE operator-push builder call.
+    if push_body is not None:
+        if not re.search(r"\bbool emit_verdicts\b", push_fn.group(0)):
+            out.append("the guardian_push_fn_ lambda no longer declares `bool emit_verdicts` (ab)")
+        op_calls = list(re.finditer(r"\bguardian::build_operator_push\(", push_body))
+        if len(op_calls) != 1:
+            out.append("guardian_push_fn_ no longer calls guardian::build_operator_push( exactly once (ab)")
+        else:
+            op_end = match_close(push_body, op_calls[0].end() - 1, "(", ")")
+            op_args = "" if op_end < 0 else push_body[op_calls[0].end():op_end]
+            if not re.search(r"full_sync, ?generation, ?emit_verdicts, ?& ?metrics_ ?$", op_args.strip()):
+                out.append("the guardian::build_operator_push( call no longer ends `full_sync, generation, "
+                           "emit_verdicts, &metrics_` (ab)")
+        if re.search(r"\bbuild_agent_push\(", push_body):
+            out.append("guardian_push_fn_ calls build_agent_push( again, which can never write the "
+                       "emit_verdicts wire field (ab)")
+        if not re.search(r'\.counter\( ?"yuzu_server_guardian_pushes_dispatched_total", ?\{ ?\{ ?"reason", ?'
+                         r"guardian::push_dispatch_reason\( ?emit_verdicts ?\) ?\} ?\} ?\) ?\. ?increment\( ?\)", push_body):
+            out.append("the pushes_dispatched counter is no longer labelled "
+                       "`reason` = guardian::push_dispatch_reason(emit_verdicts) (ab)")
+        if len(re.findall(r'"yuzu_server_guardian_pushes_dispatched_total"', push_body)) != 1:
+            out.append("guardian_push_fn_ no longer names yuzu_server_guardian_pushes_dispatched_total exactly once: "
+                       "a flagged push counts only as census_resync, never also under another reason (ab)")
+
+    # (ab, #5718 G8-CO-B) the push-intent hook: the operator route's `attempted` audit row is written from
+    # inside the fan-out, from the resolved target list, ONCE and BEFORE the first send; a refused row sends
+    # nothing. Extend that call, never write the row elsewhere or after the send loop.
+    if push_body is not None:
+        hook = list(re.finditer(r"\bif ?\( ?on_intent ?&& ?! ?on_intent\( ?targets ?\) ?\) ?(?:\{ ?)?"
+                                r"return guardian::kPushAuditRefused ?; ?(?:\} ?)?", push_body))
+        if len(hook) != 1 or len(re.findall(r"\bon_intent\b", push_body)) != 2:
+            out.append("guardian_push_fn_ no longer calls the push-intent hook exactly once as "
+                       "`if (on_intent && !on_intent(targets)) return guardian::kPushAuditRefused;` (ab)")
+        else:
+            at = hook[0].start()
+            send = re.search(r"\bsend_system_reserved\(", push_body)
+            build = re.search(r"\bguardian::build_operator_push\(", push_body)
+            scopes = re.search(r"\bguardian::preflight_rule_scopes\(", push_body)
+            if not (send and build and scopes and scopes.start() < at < build.start() < send.start()):
+                out.append("the push-intent hook no longer runs after the rule-scope preflight and BEFORE the "
+                           "first build_operator_push / send_system_reserved: the attempted audit row would "
+                           "not precede the send (ab)")
+            if push_body[:at].count("{") - push_body[:at].count("}") != 1:
+                out.append("the push-intent hook is nested inside a branch or loop: it must run once, on every "
+                           "path that reaches the send loop (ab)")
+
+    # (ac) the closed `reason` set is pre-seeded to 0 by one loop.
+    seeds = [m.start() for m in re.finditer(
+        r"\bfor ?\( ?(?:const )?(?:auto ?&?|char ?\*) ?(\w+) ?: ?guardian::kGuardianPushDispatchReasons ?\) ?\{? ?"
+        r'metrics_ ?\. ?counter\( ?"yuzu_server_guardian_pushes_dispatched_total", ?\{ ?\{ ?"reason", ?\1 ?\} ?\} ?\) ?;', t)]
+    if len(seeds) != 1:
+        out.append("yuzu_server_guardian_pushes_dispatched_total is no longer pre-seeded exactly once by a loop over "
+                   "guardian::kGuardianPushDispatchReasons (ac)")
+    elif under_dead_condition(t, braces, seeds[0]):
+        out.append("the yuzu_server_guardian_pushes_dispatched_total pre-seed loop sits under a dead condition (ac)")
+
     # (v)/(x) the two post-mutation hooks: each wired exactly once, with a lambda that does nothing but call the
     # wrapper, not under a dead condition; and cleared again at stop() time.
     for setter, what, letter in (("set_on_rule_mutation", "GuaranteedStateStore::set_on_rule_mutation", "(v)"),
@@ -1098,11 +1175,12 @@ def problems(src):
     # (y) the dashboard (GuardianRoutes) push callable reports "push not wired" as -1, never -2: -2
     # means "a store read degraded", and the routes audit and toast the two differently.
     dash = re.findall(r"\[this\] ?\( ?const std::string& scope, ?bool full_sync ?\) ?-> ?int ?\{ ?"
-                      r"return guardian_push_fn_ ?\? ?guardian_push_fn_\( ?scope, ?full_sync ?\) ?: ?-1 ?; ?\}", t)
+                      r"return guardian_push_fn_ ?\? ?guardian_push_fn_\( ?scope, ?full_sync, ?false, ?\{ ?\} ?\) ?: ?-1 ?; ?\}", t)
     if len(dash) != 1:
         out.append("the GuardianRoutes push callable is no longer exactly "
-                   "`[this](scope, full_sync) -> int { return guardian_push_fn_ ? guardian_push_fn_(scope, full_sync) : -1; }` (y)")
-    if re.search(r"guardian_push_fn_\( ?scope, ?full_sync ?\) ?: ?-2", t):
+                   "`[this](scope, full_sync) -> int { return guardian_push_fn_ ? guardian_push_fn_(scope, full_sync, false, {}) : -1; }` "
+                   "(the third argument must be the plain literal false, the fourth the empty hook {}) (y)")
+    if re.search(r"guardian_push_fn_\( ?scope, ?full_sync(?:, ?[^)]*)? ?\) ?: ?-2", t):
         out.append("a push callable returns -2 (a degraded store read) when guardian_push_fn_ is unset: "
                    "unset must be -1 (y)")
 
@@ -1484,7 +1562,7 @@ MUTATIONS += [
 ]
 
 # Invariants that live in server.cpp; every other lettered entry above mutates the flow header.
-SERVER_LETTERS = ("(i)", "(p)", "(q)", "(v)", "(x)", "(y)", "(z)")
+SERVER_LETTERS = ("(i)", "(p)", "(q)", "(v)", "(x)", "(y)", "(z)", "(ab)", "(ac)")
 # (aa) is over server.cpp too, but it is checked by declaration_order_problems alone (not part of
 # problems()), in the light half, so its mutations (ORDER_MUTATIONS, below) stay out of this
 # lettered list and out of the heavy full-problems() sweep.
@@ -1594,11 +1672,21 @@ MUTATIONS += [
      _sub('metrics_.counter("yuzu_server_guardian_reconcile_exceptions_total");',
           'if (false) metrics_.counter("yuzu_server_guardian_reconcile_exceptions_total");'), "(x)"),
     ("dashboard push callable reports an unwired push as -2",
-     _wsub("guardian_push_fn_ ? guardian_push_fn_(scope, full_sync) : -1;",
-           "guardian_push_fn_ ? guardian_push_fn_(scope, full_sync) : -2;"), "(y)"),
+     _wsub("guardian_push_fn_ ? guardian_push_fn_(scope, full_sync, false, {}) : -1;",
+           "guardian_push_fn_ ? guardian_push_fn_(scope, full_sync, false, {}) : -2;"), "(y)"),
     ("dashboard push callable no longer falls back when unwired",
-     _wsub("guardian_push_fn_ ? guardian_push_fn_(scope, full_sync) : -1;",
-           "guardian_push_fn_(scope, full_sync);"), "(y)"),
+     _wsub("guardian_push_fn_ ? guardian_push_fn_(scope, full_sync, false, {}) : -1;",
+           "guardian_push_fn_(scope, full_sync, false, {});"), "(y)"),
+    # #5718: no dashboard path can set the flag.
+    ("dashboard push callable passes true for emit_verdicts",
+     _wsub("guardian_push_fn_ ? guardian_push_fn_(scope, full_sync, false, {}) : -1;",
+           "guardian_push_fn_ ? guardian_push_fn_(scope, full_sync, true, {}) : -1;"), "(y)"),
+    ("dashboard push callable passes an identifier for emit_verdicts",
+     _wsub("guardian_push_fn_ ? guardian_push_fn_(scope, full_sync, false, {}) : -1;",
+           "guardian_push_fn_ ? guardian_push_fn_(scope, full_sync, full_sync, {}) : -1;"), "(y)"),
+    ("dashboard push callable drops the emit_verdicts argument",
+     _wsub("guardian_push_fn_ ? guardian_push_fn_(scope, full_sync, false, {}) : -1;",
+           "guardian_push_fn_ ? guardian_push_fn_(scope, full_sync) : -1;"), "(y)"),
     # (p)/(y) the fan-out
     ("push fan-out stops dropping the caches", _sub(PUSH_ANCHOR, "                const auto now_s"), "(p)"),
     ("push fan-out repeats the pair instead of calling the wrapper",
@@ -1619,6 +1707,56 @@ MUTATIONS += [
      _sub("if (!scope.empty() && !(scope.starts_with(\"group:\") && mgmt_group_store_)) {", "if (!scope.empty()) {"), "(y)"),
     ("hoisted scope parse always runs (an empty scope would be refused)",
      _sub("if (!scope.empty() && !(scope.starts_with(\"group:\") && mgmt_group_store_)) {", "if (true) {"), "(y)"),
+]
+
+# (ab)/(ac)/(ad) #5718: the census-resync flag has one builder call, one counter label, one seed
+# loop, and the heartbeat reconcile flow cannot reach any of it.
+_PUSH_REASON_COUNTER = '{{"reason", guardian::push_dispatch_reason(emit_verdicts)}})'
+_PUSH_REASON_SEED = (r"for \(const char\* reason : guardian::kGuardianPushDispatchReasons\)\s*"
+                     r"metrics_\.counter\(\s*\"yuzu_server_guardian_pushes_dispatched_total\",\s*"
+                     r"\{\{\"reason\", reason\}\}\);")
+MUTATIONS += [
+    ("push fan-out builds the push with build_agent_push (it can never write the flag)",
+     _sub("guardian::build_operator_push(", "guardian::build_agent_push("), "(ab)"),
+    ("push fan-out ignores its emit_verdicts argument in the builder call",
+     _wsub("full_sync, generation, emit_verdicts, &metrics_);", "full_sync, generation, false, &metrics_);"), "(ab)"),
+    ("push fan-out swaps the two adjacent bool arguments",
+     _wsub("full_sync, generation, emit_verdicts, &metrics_);", "emit_verdicts, generation, full_sync, &metrics_);"), "(ab)"),
+    ("push fan-out labels every push policy_change again",
+     _wsub(_PUSH_REASON_COUNTER, '{{"reason", "policy_change"}})'), "(ab)"),
+    ("push fan-out labels a flagged push census_resync AND counts it a second time",
+     _after("guardian_push_fn_ = [this]", "++sent;",
+            "++sent; metrics_.counter(\"yuzu_server_guardian_pushes_dispatched_total\", {{\"reason\", \"policy_change\"}}).increment();"),
+     "(ab)"),
+    ("push fan-out makes a second operator-push builder call",
+     _after("guardian_push_fn_ = [this]", "++sent;",
+            "++sent; (void)guardian::build_operator_push(rules, agent_os, nullptr, full_sync, generation, emit_verdicts, &metrics_);"),
+     "(ab)"),
+    ("push fan-out lambda stops declaring emit_verdicts",
+     _resub(r"bool emit_verdicts,\s*const guardian::PushIntentFn& on_intent\) -> int \{",
+            "bool other_flag, const guardian::PushIntentFn& on_intent) -> int {"), "(ab)"),
+    ("push-intent hook removed from the fan-out",
+     _resub(r"if \(on_intent && !on_intent\(targets\)\)\s*return guardian::kPushAuditRefused;", "(void)0;"), "(ab)"),
+    ("push-intent hook no longer refuses with kPushAuditRefused",
+     _resub(r"return guardian::kPushAuditRefused;", "(void)0;"), "(ab)"),
+    ("push-intent hook handed a different list than the one the loop sends to",
+     _resub(r"!on_intent\(targets\)", "!on_intent(std::vector<std::string>{})"), "(ab)"),
+    ("push-intent hook moved into the per-agent send loop",
+     _resub(r"if \(on_intent && !on_intent\(targets\)\)\s*return guardian::kPushAuditRefused;(.*?)for \(const auto& aid : targets\) \{",
+            r"\1for (const auto& aid : targets) { if (on_intent && !on_intent(targets)) return guardian::kPushAuditRefused;"), "(ab)"),
+    ("pushes_dispatched pre-seed loop removed", _resub(_PUSH_REASON_SEED, "(void)0;"), "(ac)"),
+    ("pushes_dispatched pre-seed loop under if (false)",
+     _resub("(" + _PUSH_REASON_SEED + ")", r"if (false) \1"), "(ac)"),
+    ("pushes_dispatched pre-seed loop seeds only the pre-existing label",
+     _sub("reason : guardian::kGuardianPushDispatchReasons)", 'reason : std::array<const char*, 1>{"policy_change"})'), "(ac)"),
+]
+
+# (ad) over the FLOW header: the reconcile re-push stays a plain build_agent_push.
+MUTATIONS += [
+    ("reconcile flow builds its push with build_operator_push",
+     _sub("auto push = guardian::build_agent_push(", "auto push = guardian::build_operator_push("), "(ad)"),
+    ("reconcile flow declares an emit_verdicts of its own",
+     _sub("bool scope_degraded = false;", "bool scope_degraded = false; const bool emit_verdicts = true;"), "(ad)"),
 ]
 
 # (s) the delivered-push branch.
@@ -1868,6 +2006,10 @@ BENIGN_FLOW = [
 ]
 
 BENIGN_FLOW += [
+    ("(ad) a comment and a string that merely mention emit_verdicts and build_operator_push",
+     _sub("bool scope_degraded = false;",
+          'bool scope_degraded = false; // never emit_verdicts, never build_operator_push(\n'
+          ' const char* note = "emit_verdicts build_operator_push";')),
     # (w) tolerated spellings of the epoch pin: they do not change what it does.
     ("(w) bundle_epoch spelled with std::uint64_t and a this-> prefix",
      _sub(EPOCH_READ, "const std::uint64_t bundle_epoch = this->guardian_rule_bundle_cache_.epoch();")),
@@ -1880,6 +2022,10 @@ BENIGN_FLOW += [
 ]
 
 BENIGN_SERVER = [
+    # (ab)/(ac) a comment or string that merely mentions the tokens neither trips nor satisfies them.
+    ("(ab) a comment mentions build_agent_push( and a string mentions the seed loop",
+     _after("guardian_push_fn_ = [this]", "++sent;",
+            '++sent; // build_agent_push( never writes emit_verdicts\n const char* note = "kGuardianPushDispatchReasons";')),
     # (u) exact bodies must accept reflow and comments, only values matter.
     ("scope dependency call re-wrapped, one argument per line",
      _wafter(FLOW_CTOR, "evaluate_scope_for_agent(agent_id, expr, tag_store_.get(), custom_properties_store_.get());",
@@ -2068,31 +2214,145 @@ std::size_t BaselineStore::drop_stray_members() {
 ]
 
 
-# The sweep over every server.cpp wiring mutation costs most of the run (about 10 s of 13), so CI runs
-# this file as two meson tests, LEXICAL_GATE_PART=light (everything else) and LEXICAL_GATE_PART=heavy
-# (that sweep), each under the 30 s budget. Unset runs everything. A new test method
-# lands in "light" by default, so nothing can silently fall out of both.
-_HEAVY_TESTS = frozenset({"test_wiring_mutations_are_caught"})
+# The #5718 push-intent test seam. `ScopedPushIntentFaultForTest` makes mint_push_id and
+# push_targets_digest answer nullopt for the whole process, so a production file that constructed one
+# would turn every operator push into a refusal. It is declared in guardian_push_intent.hpp, defined
+# in guardian_push_builder.cpp and constructed only from tests/. Every file under server/core/src (any
+# depth; .hpp .cpp .h .cc) is scanned; code that names it is flagged (comments are removed by lex()).
+# In the two home files only the declaration (the class body, in the header) and the two
+# `ScopedPushIntentFaultForTest::` definitions (constructor and destructor, in the .cpp) are allowed:
+# any other use there, including a production call inside guardian_push_builder.cpp, is flagged too.
+PUSH_SEAM_NAME = "ScopedPushIntentFaultForTest"
+PUSH_SEAM_HEADER = "guardian_push_intent.hpp"
+PUSH_SEAM_DEFINITION = "guardian_push_builder.cpp"
+SERVER_SRC_DIR = ROOT / "server" / "core" / "src"
+_SEAM_RE = r"\b" + PUSH_SEAM_NAME + r"\b"
+_SEAM_CLASS_BODY = re.compile(r"class " + PUSH_SEAM_NAME + r" \{.*?\};")
+_SEAM_DEFINITIONS = re.compile(PUSH_SEAM_NAME + r"\s*::\s*~?\s*" + PUSH_SEAM_NAME + r"\s*\(")
+
+
+def push_seam_problems(sources):
+    """`sources` maps a path relative to server/core/src (posix separators) to its text. Names every
+    file whose code mentions the seam, except for the allowed declaration in guardian_push_intent.hpp
+    and the two definitions in guardian_push_builder.cpp (a string literal is kept by lex(), so naming
+    the seam in one is flagged too)."""
+    found = []
+    for name, text in sorted(sources.items()):
+        code = lex(text)
+        if name == PUSH_SEAM_HEADER:
+            code = _SEAM_CLASS_BODY.sub(" ", code)
+        elif name == PUSH_SEAM_DEFINITION:
+            code = _SEAM_DEFINITIONS.sub(" ", code)
+        if re.search(_SEAM_RE, code):
+            found.append(f"{name} names {PUSH_SEAM_NAME} outside its declaration and definitions: the "
+                         "push-intent fault seam is test-only and must be constructed only from tests/")
+    return found
+
+
+def _read_server_sources():
+    return {p.relative_to(SERVER_SRC_DIR).as_posix(): p.read_text(encoding="utf-8", errors="replace")
+            for ext in ("*.hpp", "*.cpp", "*.h", "*.cc")
+            for p in sorted(SERVER_SRC_DIR.rglob(ext))}
+
+
+# The sweep over every server.cpp wiring mutation costs most of the run (about 16 s of 23 on a
+# developer host: roughly 0.16 s for each of 105 mutations), so CI runs this file as THREE meson tests,
+# LEXICAL_GATE_PART=light (everything else), heavy (the first half of the sweep) and heavy2 (the second
+# half), each at most about 8 s against a 30 s budget (the repo rule is under 50%, with headroom for
+# 3-6x amplification on the shared runners, docs/testing/unit-test-conventions.md). Unset (or "all")
+# runs everything. _PART_TESTS is the ONE table that assigns every test method to exactly one part;
+# parts_problems() requires it to be exhaustive and disjoint, and setUp fails EVERY test (in every
+# part, `all` included) when it is not, so a new test method that no part lists cannot silently run in
+# none of the parts. A new test method must be added to _PART_TESTS by hand.
+_SERVER_SPLIT = (len(SERVER_MUTATIONS) + 1) // 2
+_PART_TESTS = {
+    "light": frozenset({
+        "test_a_commented_out_decide_does_not_satisfy_the_gate",
+        "test_baseline_writer_mutations_are_caught",
+        "test_baseline_writers_are_clean",
+        "test_benign_baseline_text_is_not_flagged",
+        "test_benign_declaration_text_is_not_flagged",
+        "test_benign_text_is_not_flagged",
+        "test_declaration_order_is_clean",
+        "test_declaration_order_mutations_are_caught",
+        "test_every_lettered_mutation_is_routed_to_exactly_one_source",
+        "test_flow_is_clean",
+        "test_flow_mutations_are_caught",
+        "test_meson_blocks_match_the_parts",
+        "test_push_builder_is_clean",
+        "test_push_builder_mutations_are_caught",
+        "test_push_intent_fault_seam_is_not_named_in_production_code",
+        "test_push_intent_fault_seam_tripwire_catches_a_production_use",
+        "test_the_parts_partition_every_test",
+        "test_wiring_is_clean",
+        "test_wiring_mutation_halves_cover_the_sweep",
+    }),
+    "heavy": frozenset({"test_wiring_mutations_are_caught_first_half"}),
+    "heavy2": frozenset({"test_wiring_mutations_are_caught_second_half"}),
+}
 _PART = os.environ.get("LEXICAL_GATE_PART", "all")
+MESON_BUILD = Path(os.environ.get("TESTS_MESON_BUILD", ROOT / "tests" / "meson.build"))
 
 
-def heavy_names_missing(cls, names=_HEAVY_TESTS):
-    """The names in `names` that are not test methods of `cls`. A renamed heavy test would otherwise
-    leave the `heavy` half running zero tests and exiting 0."""
-    return sorted(n for n in names if not callable(getattr(cls, n, None)))
+def meson_part_problems(meson_text, parts=None):
+    """Why tests/meson.build and _PART_TESTS disagree about the CI parts of THIS file: a `_PART_TESTS`
+    key with no meson test block (that part would never run in CI), a block whose
+    `LEXICAL_GATE_PART` value is not a key (setUp fails it, but only once CI runs it), a block with
+    no `LEXICAL_GATE_PART` at all (it would run `all`, duplicating the parts), or two blocks for one
+    part. A block is a `test(` at column 0 up to the next `)` at column 0 that names this file."""
+    parts = _PART_TESTS if parts is None else parts
+    found, seen = [], {}
+    for m in re.finditer(r"^test\((.*?)^\)", meson_text, re.S | re.M):
+        block = m.group(1)
+        if "test_guardian_reconcile_wiring_lexical.py" not in block:
+            continue
+        name = re.search(r"'([^']*)'", block)
+        label = name.group(1) if name else "<unnamed>"
+        env = re.search(r"env:\s*\{[^}]*'LEXICAL_GATE_PART'\s*:\s*'([^']*)'", block)
+        if not env:
+            found.append(f"meson test {label!r} sets no LEXICAL_GATE_PART, so it would run every part")
+            continue
+        seen.setdefault(env.group(1), []).append(label)
+    for part, labels in sorted(seen.items()):
+        if part not in parts:
+            found.append(f"meson test {labels[0]!r} sets LEXICAL_GATE_PART={part!r}, which is not a "
+                         f"_PART_TESTS key ({', '.join(sorted(parts))})")
+        if len(labels) > 1:
+            found.append(f"LEXICAL_GATE_PART={part!r} is set by {len(labels)} meson tests")
+    for part in sorted(set(parts) - set(seen)):
+        found.append(f"_PART_TESTS part {part!r} has no meson test block, so CI would never run it")
+    return found
+
+
+def parts_problems(cls, parts=None):
+    """Why `parts` (name -> set of test-method names) is not a true partition of the test methods of
+    `cls`: an empty part, a name that is not a test method (a rename would leave a part running
+    nothing and exiting 0), a test method listed in no part, or one listed in more than one."""
+    parts = _PART_TESTS if parts is None else parts
+    methods = set(unittest.TestLoader().getTestCaseNames(cls))
+    found = []
+    for part, names in sorted(parts.items()):
+        if not names:
+            found.append(f"part {part!r} lists no tests")
+        for n in sorted(set(names) - methods):
+            found.append(f"part {part!r} names no such test method {n!r}")
+    listed = [n for names in parts.values() for n in names]
+    for n in sorted(methods - set(listed)):
+        found.append(f"test method {n!r} is in no part, so no CI part would run it")
+    for n in sorted({n for n in listed if listed.count(n) > 1}):
+        found.append(f"test method {n!r} is listed in more than one part")
+    return found
 
 
 class GuardianReconcileWiringLexical(unittest.TestCase):
     def setUp(self):
-        if _PART not in ("all", "light", "heavy"):
-            self.fail(f"LEXICAL_GATE_PART must be all, light or heavy, not {_PART!r}")
-        missing = heavy_names_missing(type(self))
-        if missing:
-            self.fail(f"_HEAVY_TESTS names no such test method(s): {missing} (a rename would make the heavy "
-                      f"half run nothing)")
-        heavy = self._testMethodName in _HEAVY_TESTS
-        if (_PART == "light" and heavy) or (_PART == "heavy" and not heavy):
-            self.skipTest(f"runs in the other LEXICAL_GATE_PART (this one is {_PART})")
+        if _PART != "all" and _PART not in _PART_TESTS:
+            self.fail(f"LEXICAL_GATE_PART must be all, {', '.join(sorted(_PART_TESTS))}, not {_PART!r}")
+        bad = parts_problems(type(self))
+        if bad:
+            self.fail("_PART_TESTS is not a true partition of the test methods: " + "; ".join(bad))
+        if _PART != "all" and self._testMethodName not in _PART_TESTS[_PART]:
+            self.skipTest(f"runs in another LEXICAL_GATE_PART (this one is {_PART})")
         self.src = SERVER_CPP.read_text(encoding="utf-8")
         self.flow_src = FLOW_HPP.read_text(encoding="utf-8")
         self.push_src = PUSH_BUILDER_CPP.read_text(encoding="utf-8")
@@ -2121,8 +2381,17 @@ class GuardianReconcileWiringLexical(unittest.TestCase):
     def test_wiring_is_clean(self):
         self._check_clean(problems(self.src))
 
-    def test_wiring_mutations_are_caught(self):
-        self._check_caught(SERVER_MUTATIONS, self.src, problems)
+    def test_wiring_mutations_are_caught_first_half(self):
+        self._check_caught(SERVER_MUTATIONS[:_SERVER_SPLIT], self.src, problems)
+
+    def test_wiring_mutations_are_caught_second_half(self):
+        self._check_caught(SERVER_MUTATIONS[_SERVER_SPLIT:], self.src, problems)
+
+    def test_wiring_mutation_halves_cover_the_sweep(self):
+        # The two heavy halves are slices of ONE list cut at ONE index: together exactly the sweep, each non-empty.
+        first, second = SERVER_MUTATIONS[:_SERVER_SPLIT], SERVER_MUTATIONS[_SERVER_SPLIT:]
+        self.assertTrue(first and second)
+        self.assertEqual(first + second, SERVER_MUTATIONS)
 
     def test_every_lettered_mutation_is_routed_to_exactly_one_source(self):
         # FLOW_MUTATIONS is defined as the complement of SERVER_LETTERS, so the routing cannot be
@@ -2130,8 +2399,8 @@ class GuardianReconcileWiringLexical(unittest.TestCase):
         # added to exactly one of them by hand (this test is red until it is), which is what stops a
         # mutation being run against the wrong file or silently skipped.
         flow_set = {"(a)", "(b)", "(c)", "(d)", "(e)", "(f)", "(g)", "(h)", "(j)", "(k)", "(l)", "(m)",
-                    "(n)", "(o)", "(r)", "(s)", "(w)"}
-        server_set = {"(i)", "(p)", "(q)", "(v)", "(x)", "(y)", "(z)"}
+                    "(n)", "(o)", "(r)", "(s)", "(w)", "(ad)"}
+        server_set = {"(i)", "(p)", "(q)", "(v)", "(x)", "(y)", "(z)", "(ab)", "(ac)"}
         self.assertEqual(flow_set & server_set, set())
         self.assertEqual({m[2] for m in MUTATIONS}, flow_set | server_set)
         self.assertEqual({m[2] for m in FLOW_MUTATIONS}, flow_set)
@@ -2172,6 +2441,54 @@ class GuardianReconcileWiringLexical(unittest.TestCase):
     def test_push_builder_mutations_are_caught(self):
         self._check_caught(PUSH_MUTATIONS, self.push_src, push_builder_problems)
 
+    def test_push_intent_fault_seam_is_not_named_in_production_code(self):
+        sources = _read_server_sources()
+        self.assertIn(PUSH_SEAM_HEADER, sources, "the seam's home file moved")
+        self.assertIn(PUSH_SEAM_DEFINITION, sources, "the seam's definition file moved")
+        self.assertIn(PUSH_SEAM_NAME, sources[PUSH_SEAM_HEADER], "the seam is gone: update the gate")
+        self.assertIn(PUSH_SEAM_NAME + "::", sources[PUSH_SEAM_DEFINITION], "the seam definitions moved")
+        # The scan reaches nested directories: it finds a file below the top level.
+        self.assertTrue(any("/" in n for n in sources), "the scan did not recurse")
+        self._check_clean(push_seam_problems(sources))
+
+    def test_push_intent_fault_seam_tripwire_catches_a_production_use(self):
+        base = {PUSH_SEAM_HEADER: "class ScopedPushIntentFaultForTest {\npublic:\n"
+                                  "  ScopedPushIntentFaultForTest(bool a, bool b);\n"
+                                  "  ~ScopedPushIntentFaultForTest();\n"
+                                  "  ScopedPushIntentFaultForTest(const ScopedPushIntentFaultForTest&) = delete;\n"
+                                  "private:\n  bool prev_;\n};\n",
+                PUSH_SEAM_DEFINITION: "// comment names ScopedPushIntentFaultForTest\n"
+                                      "ScopedPushIntentFaultForTest::ScopedPushIntentFaultForTest(bool a, bool b) {}\n"
+                                      "ScopedPushIntentFaultForTest::~ScopedPushIntentFaultForTest() {}\n"
+                                      "int build() { return 0; }\n",
+                "rest_api_v1.cpp": "// a comment may name ScopedPushIntentFaultForTest\nint x;\n",
+                "mcp_server.cpp": "/* block comment: ScopedPushIntentFaultForTest */\nint y;\n"}
+        self.assertEqual(push_seam_problems(base), [])  # the declaration, the two definitions and comments are fine
+        for name, mutate in (
+            ("a production file constructs it",
+             lambda b: {**b, "server.cpp": "void f() { yuzu::server::guardian::ScopedPushIntentFaultForTest g(true, true); }\n"}),
+            ("it is constructed in a header",
+             lambda b: {**b, "rest_api_v1.hpp": "inline void h() { ScopedPushIntentFaultForTest g(true, false); }\n"}),
+            ("code after a block comment is still seen",
+             lambda b: {**b, "mcp_server.cpp": b["mcp_server.cpp"] + "/* c */ ScopedPushIntentFaultForTest g(false, true);\n"}),
+            ("a string literal naming it is flagged too",
+             lambda b: {**b, "agent_registry.cpp": 'const char* s = "ScopedPushIntentFaultForTest";\n'}),
+            ("a nested path is scanned",
+             lambda b: {**b, "capability_decls/x.hpp": "inline void h() { ScopedPushIntentFaultForTest g(true, true); }\n"}),
+            ("a .cc file is scanned",
+             lambda b: {**b, "extra.cc": "void f() { ScopedPushIntentFaultForTest g(true, true); }\n"}),
+            ("a production use inside the definition file is flagged",
+             lambda b: {**b, PUSH_SEAM_DEFINITION: b[PUSH_SEAM_DEFINITION] +
+                        "void push() { ScopedPushIntentFaultForTest g(true, true); }\n"}),
+            ("a use after the class in the declaring header is flagged",
+             lambda b: {**b, PUSH_SEAM_HEADER: b[PUSH_SEAM_HEADER] +
+                        "inline void h() { ScopedPushIntentFaultForTest g(true, true); }\n"}),
+        ):
+            with self.subTest(mutation=name):
+                got = push_seam_problems(mutate(base))
+                self.assertEqual(len(got), 1, got)
+                self.assertIn("test-only", got[0])
+
     def test_benign_text_is_not_flagged(self):
         for name, mutate in BENIGN_FLOW:
             with self.subTest(benign=name):
@@ -2184,12 +2501,35 @@ class GuardianReconcileWiringLexical(unittest.TestCase):
                 self.assertNotEqual(mutated, self.src, "benign edit changed nothing (stale pattern)")
                 self.assertEqual(problems(mutated), [])
 
-    def test_the_heavy_half_names_real_tests(self):
-        self.assertTrue(_HEAVY_TESTS)  # emptying it must not pass vacuously
-        self.assertEqual(heavy_names_missing(type(self)), [])
-        # The check itself: a name that is not a test method is reported.
-        self.assertEqual(heavy_names_missing(type(self), {"test_wiring_mutations_are_caught", "test_renamed"}),
-                         ["test_renamed"])
+    def test_the_parts_partition_every_test(self):
+        self.assertEqual(parts_problems(type(self)), [])  # the live table, also asserted in setUp
+        self.assertEqual(set(_PART_TESTS), {"light", "heavy", "heavy2"})
+        # The check itself, on synthetic tables: each defect is reported.
+        ok = {"a": {"test_flow_is_clean"}, "b": {"test_flow_mutations_are_caught"}}
+        every = set(unittest.TestLoader().getTestCaseNames(type(self)))
+        rest = every - {"test_flow_is_clean", "test_flow_mutations_are_caught"}
+        good = {"a": {"test_flow_is_clean"} | rest, "b": {"test_flow_mutations_are_caught"}}
+        self.assertEqual(parts_problems(type(self), good), [])
+        self.assertTrue(any("in no part" in p for p in parts_problems(type(self), ok)))
+        self.assertTrue(any("no such test method" in p for p in parts_problems(type(self), {**good, "c": {"test_renamed"}})))
+        self.assertTrue(any("more than one part" in p for p in parts_problems(type(self), {**good, "c": {"test_flow_is_clean"}})))
+        self.assertTrue(any("lists no tests" in p for p in parts_problems(type(self), {**good, "c": set()})))
+
+    def test_meson_blocks_match_the_parts(self):
+        text = MESON_BUILD.read_text(encoding="utf-8")
+        self.assertEqual(meson_part_problems(text), [])  # the real tree
+        # The check itself, on mutated copies of the real text: each defect is reported.
+        def caught(old, new, fragment):
+            self.assertIn(old, text, "stale pattern")
+            got = meson_part_problems(text.replace(old, new, 1))
+            self.assertTrue(any(fragment in g for g in got), (fragment, got))
+        caught("'LEXICAL_GATE_PART': 'heavy2'", "'LEXICAL_GATE_PART': 'heavy3'", "not a _PART_TESTS key")
+        caught("'LEXICAL_GATE_PART': 'heavy2'", "'LEXICAL_GATE_PART': 'heavy'", "set by 2 meson tests")
+        caught("'LEXICAL_GATE_PART': 'heavy2'", "'LEXICAL_GATE_PART': 'heavy'", "has no meson test block")
+        caught("env: {'LEXICAL_GATE_PART': 'light'},", "", "sets no LEXICAL_GATE_PART")
+        # A part whose block is gone entirely, and a table key with no block, are both reported.
+        self.assertTrue(any("no meson test block" in g
+                            for g in meson_part_problems(text, {**_PART_TESTS, "heavy3": frozenset({"x"})})))
 
     def test_baseline_writers_are_clean(self):
         self._check_clean(baseline_writer_problems(self.baseline_src))

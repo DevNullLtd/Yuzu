@@ -31,6 +31,8 @@
 /// (or the DSN's `sslrootcert=`), NOT the Windows certificate store that
 /// `cert_store.cpp` handles — provision the root there when a TLS DSN ships.
 
+#include "pg_raii.hpp"
+
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -85,12 +87,16 @@ public:
         /// acquiring thread indefinitely.
         int connect_timeout_s = 10;
         /// Server-side per-statement timeout (ms), injected as a startup GUC
-        /// (`-c statement_timeout=`) via the `options` keyword unless the
-        /// conninfo sets its own `options`. Bounds a wedged query — including
+        /// (`-c statement_timeout=`) via the `options` keyword, placed BEFORE any
+        /// `options` (or PGOPTIONS) text the operator set: the server keeps the
+        /// last value of a setting, so an operator who names `statement_timeout`
+        /// themselves wins, and other options leave this in place. Bounds a
+        /// wedged query, including
         /// the `PgTxn`-dtor ROLLBACK on a half-open connection. 0 disables
         /// (libpq default = no timeout). (#1368 UP-2/4)
         int statement_timeout_ms = 30000;
-        /// Server-side lock-acquisition timeout (ms), injected the same way.
+        /// Server-side lock-acquisition timeout (ms), injected the same way (the
+        /// operator's own `lock_timeout` in `options` wins).
         /// Bounds the migration-runner advisory-lock wait so a wedged
         /// lock-holder fails the boot closed instead of hanging forever — the
         /// runner inherits this from its pooled lease. 0 disables. (#1368 CH-10)
@@ -412,7 +418,9 @@ private:
     int tcp_user_timeout_ms_{10000};
     bool valid_{false};
     bool conninfo_has_timeout_{false};
-    bool conninfo_has_options_{false};
+    /// The `options` the connection string sets, else PGOPTIONS (empty = none). Only used to MERGE the
+    /// pool's timeouts into it; never logged (it can carry an operator's GUCs).
+    std::string conninfo_options_;
     bool conninfo_has_keepalives_{false};
     bool conninfo_has_tcp_user_timeout_{false};
     std::chrono::milliseconds saturated_fast_fail_{500};
@@ -444,5 +452,30 @@ private:
     /// fixed seed gives every instance the identical sequence (gov fjarvis L1).
     std::minstd_rand jitter_rng_{std::random_device{}()};
 };
+
+/// The `options` startup parameter for a connection that must carry the pool's timeouts: the two
+/// `-c` settings first (each only when its value is above 0), then `operator_options` unchanged,
+/// joined by single spaces with nothing trailing (a pooler refuses a trailing space). The server
+/// keeps the last value of a setting, so an operator who names a timeout themselves, in any
+/// spelling and also as 0, wins without any parsing of their text; the operator's text is last, so
+/// a value ending in a backslash swallows nothing. Empty when both timeouts are off (the caller
+/// then passes no `options` keyword at all and the DSN's own text and PGOPTIONS apply as they are).
+/// Shared by `PgPool` and the leader elector's own connection.
+[[nodiscard]] std::string merge_pool_timeout_options(int statement_timeout_ms, int lock_timeout_ms,
+                                                     const std::string& operator_options);
+
+/// Open ONE dedicated connection (not a pool lease) that carries the pool's two timeouts the same way
+/// the pool does: `merge_pool_timeout_options(statement_ms, lock_ms, operator_options_of(dsn))` as the
+/// `options` keyword on top of the DSN (`expand_dbname`), or a plain `PQconnectdb(dsn)` when the merge
+/// is empty. Returns the connection as libpq left it: the caller checks `PQstatus`. Used by the leader
+/// elector, whose connection must be bounded from its first protocol message.
+[[nodiscard]] PgConn connect_dedicated_with_timeouts(const std::string& dsn, int statement_timeout_ms,
+                                                     int lock_timeout_ms);
+
+/// The `options` the DSN sets, else PGOPTIONS, else empty (a DSN that does not parse falls back to
+/// PGOPTIONS like one without `options`). A DSN with `options=''` is read as having none, and
+/// `options` from a `service=` file entry are not read (the explicit keyword the connection then
+/// passes replaces them). Never log the result: it can carry an operator's settings.
+[[nodiscard]] std::string operator_options_of(const std::string& conninfo);
 
 } // namespace yuzu::server::pg

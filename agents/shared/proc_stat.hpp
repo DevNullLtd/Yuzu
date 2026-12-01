@@ -101,15 +101,25 @@ struct RowSettle {
     std::string_view hash_cause{};     ///< non-empty: replace the hash with `hash_unavailable:<hash_cause>`
 };
 
-/// A mismatch always drops the path, but only a real digest is converted to a cause token: an
-/// existing `hash_unavailable:timeout` / `skipped` marker (or an empty hash) keeps its own, more
-/// specific reading. `Reused`, `Unverified` and `Exited` are distinct tokens (`pid_reused`, `pid_unverified`, `pid_exited`).
+/// True for a hash field that says nothing about WHOSE image it is: an empty hash, or a marker that
+/// describes the bounded helper (`hash_unavailable:timeout`, `hash_unavailable:skipped`; the same
+/// strings as helper_budget.hpp's kHashUnavailableTimeout / kHashUnavailableSkipped). Everything
+/// else (a digest, `hash_unavailable:too_large`, any other cause) is a claim about one image.
+[[nodiscard]] inline bool is_image_neutral_hash(std::string_view hash) {
+    return hash.empty() || hash == "hash_unavailable:timeout" || hash == "hash_unavailable:skipped";
+}
+
+/// A mismatch always drops the path. The hash is a KEEP-list: an empty hash or a helper marker
+/// (`timeout`, `skipped`) keeps its own reading, because it makes no claim about whose image it is.
+/// Anything else (a real digest, `hash_unavailable:too_large`, or a cause added later) states a
+/// property of an image that may belong to another process, so it is converted to a cause token.
+/// `Reused`, `Unverified` and `Exited` are distinct tokens (`pid_reused`, `pid_unverified`, `pid_exited`).
 [[nodiscard]] inline RowSettle settle_row_for(PidState state, std::string_view hash) {
     if (state == PidState::Same)
         return {};
     RowSettle r;
     r.drop_path = true;
-    if (is_sha256_digest(hash))
+    if (!is_image_neutral_hash(hash))
         r.hash_cause = state == PidState::Reused       ? "pid_reused"
                        : state == PidState::Unverified ? "pid_unverified"
                                                        : "pid_exited";

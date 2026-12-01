@@ -30,6 +30,7 @@
 #include "agent_registry.hpp"
 #include "device_routes.hpp" // #2240: device_agent_row_json, the REST builder the MCP rows mirror
 #include "guardian_backend_fleet_tags.hpp" // #2240: the closed token table the device schema enums mirror
+#include "guardian_push_builder.hpp" // kKnownGuardPairs: the refusal remediation names every pair
 #include "analytics_event_store.hpp" // real-AuthRoutes integration test (C1)
 #include "api_token_store.hpp"
 #include "command_capability.hpp" // #3685: CommandCapability / ClassificationError for classify_fn_for_test
@@ -73,6 +74,7 @@
 #include "rbac_store.hpp"
 #include "response_store.hpp"
 #include "live_model.hpp" // resolve_rest_kind: the get_device_live kind pin
+#include "live_result_json.hpp" // kLiveMaxNotes / kLiveNoteMaxBytes: the schema bounds the tool pins
 #include "result_set_members.hpp" // kSourceNotSupportedMessage (Forensics-tier source refusal)
 #include "rest_api_v1.hpp"      // M.9 PR-2b: cross-transport cursor walk (REST + MCP)
 #include "software_collection_settings_routes.hpp" // SAM-35: REST parity for the settings tools
@@ -2703,6 +2705,9 @@ TEST_CASE("MCP 2g PR2: every tool advertises all four spec hints, coherent with 
         // Converges every agent behind the new generation to the current rule set,
         // replacing what that agent holds.
         {"raise_guardian_policy_generation", true},
+        // Refuses every removals consumer holding the old epoch; each call yields a further new
+        // epoch, so it is not idempotent.
+        {"bump_device_removals_epoch", true},
         {"open_access_review", false}, // additive
         {"record_attestation", true},      {"close_access_review", true}, // was false-safe
     };
@@ -2804,7 +2809,7 @@ TEST_CASE("MCP 4752: record_attestation keeps destructiveHint and states the app
     CHECK(hist["items"]["properties"]["justification_truncated"]["type"] == "boolean");
     CHECK(hist["items"]["properties"]["seq"]["type"] == "integer");
     CHECK(hist["items"]["properties"]["previous_decision"]["enum"] ==
-          nlohmann::json::array({"", "pending", "attested", "flagged_revoke"}));
+          nlohmann::json::array({"pending", "attested", "flagged_revoke"}));
     const auto required = items["required"];
     CHECK(std::find(required.begin(), required.end(), "decision_seq") != required.end());
     CHECK(std::find(required.begin(), required.end(), "history") != required.end());
@@ -7083,12 +7088,36 @@ static yuzu::test::PgTestTemplate mcp_guardian_read_twins_pg_tpl{
             throw std::runtime_error("guardianstate template: store failed to migrate");
     }};
 
+// A structured spec an agent can arm (a spark and an assertion, each typed): the default for a
+// seeded rule, so a full_sync push counts it. Pass spec_json explicitly for a header-only state.
+static constexpr const char* kMcpArmableSpecJson =
+    R"({"spark":{"type":"registry-change","params":{"hive":"HKLM"}},)"
+    R"("assertion":{"type":"registry-value-equals","params":{"value_name":"Start","expected":"4"}},)"
+    R"("remediation":{"type":"alert-only"}})";
+
 static void mcp_seed_rule(GuaranteedStateStore& store, const std::string& rule_id,
-                          const std::string& name) {
+                          const std::string& name, bool enabled = true,
+                          const std::string& spec_json = kMcpArmableSpecJson) {
     GuaranteedStateRuleRow r;
     r.rule_id = rule_id;
     r.name = name;
+    r.enabled = enabled;
+    r.spec_json = spec_json;
     REQUIRE(store.create_rule(r).has_value());
+}
+
+// Create and deploy a Baseline whose deployed snapshot is exactly `members` (#5718).
+static void mcp_seed_deployed_baseline(BaselineStore& store, const std::string& name,
+                                       const std::vector<std::string>& members) {
+    Baseline b;
+    b.name = name;
+    auto bid = store.create_baseline(b);
+    REQUIRE(bid.has_value());
+    REQUIRE(store.set_members(*bid, members).has_value());
+    Baseline deployed = *store.get_baseline(*bid);
+    deployed.deployed_snapshot = nlohmann::json(members).dump();
+    deployed.lifecycle = kBaselineDeployed;
+    REQUIRE(store.update_baseline(deployed).has_value());
 }
 
 static void mcp_seed_status(GuaranteedStateStore& store, const std::string& event_id,
@@ -7995,6 +8024,54 @@ TEST_CASE("MCP Guardian: delete_guardian_rule denies a service-scoped token",
     CHECK(ts.audit_log.back() == "mcp.delete_guardian_rule|denied");
 }
 
+// #5718 (G8-CO-B): what the real fan-out (server.cpp's guardian_push_fn_) does with the push-intent
+// hook, for the fakes below. It calls the hook ONCE with the resolved targets, before the first
+// send, and a false return means nothing was sent (kPushAuditRefused). A resolution failure (-1,
+// -2) is decided before the hook and never calls it, so it leaves no attempted row.
+namespace {
+int fake_push_fan_out(const yuzu::server::guardian::PushIntentFn& on_intent,
+                      const std::vector<std::string>& targets, int result) {
+    if (result >= 0 && on_intent && !on_intent(targets))
+        return yuzu::server::guardian::kPushAuditRefused;
+    return result;
+}
+
+// The value of ` key=` in an audit detail, up to the next space ("" when absent).
+std::string detail_token(const std::string& detail, const std::string& key) {
+    const std::string needle = " " + key + "=";
+    const auto at = detail.find(needle);
+    if (at == std::string::npos)
+        return {};
+    const auto from = at + needle.size();
+    return detail.substr(from, detail.find(' ', from) - from);
+}
+
+// A spec_json nested past the push depth cap (kMcpMaxJsonDepth = 32); the builder drops such a row.
+std::string mcp_deep_spec_json() {
+    return R"({"spark":{"type":"registry-change","params":{}},)"
+           R"("assertion":{"type":"registry-value-equals","params":{"hive":"HKLM","nested":)" +
+           std::string(40, '[') + std::string(40, ']') +
+           R"(}},"remediation":{"type":"alert-only"}})";
+}
+
+// The part of a push audit detail after the scope's closing unescaped quote. The scope is embedded
+// as scope="..." with quote and backslash escaped, so caller text stays inside the quotes; the
+// tokens the server appends are all after the closing quote.
+std::string detail_after_scope(const std::string& detail) {
+    const std::string open = "scope=\"";
+    const auto at = detail.find(open);
+    if (at == std::string::npos)
+        return {};
+    for (std::size_t i = at + open.size(); i < detail.size(); ++i) {
+        if (detail[i] == '\\')
+            ++i; // an escaped character
+        else if (detail[i] == '"')
+            return detail.substr(i + 1);
+    }
+    return {};
+}
+} // namespace
+
 TEST_CASE("MCP Guardian: push_guardian_rules fans out via the SAME GuardianPushFn "
           "closure REST uses, and is NOT idempotent — a second identical call "
           "dispatches again rather than no-op'ing",
@@ -8008,18 +8085,25 @@ TEST_CASE("MCP Guardian: push_guardian_rules fans out via the SAME GuardianPushF
     mcp_seed_rule(store, "r1", "rule-one");
     McpTestServer ts;
     ts.guaranteed_state_store_for_test = &store;
+    YUZU_REQUIRE_PG_DB_TPL(bl_db, mcp_guardian_baseline_pg_tpl);
+    yuzu::server::pg::PgPool bl_pool{{.conninfo = bl_db.dsn(), .size = 4}};
+    BaselineStore baseline_store(bl_pool);
+    ts.baseline_store_for_test = &baseline_store;
     int call_count = 0;
     std::vector<std::pair<std::string, bool>> calls; // (scope, full_sync) per call
-    ts.guardian_push_fn_for_test = [&](const std::string& scope, bool full_sync) -> int {
+    std::vector<bool> emit_verdicts_per_call;        // #5718: the third argument, per call
+    ts.guardian_push_fn_for_test = [&](const std::string& scope, bool full_sync,
+                                       bool emit_verdicts, const yuzu::server::guardian::PushIntentFn&) -> int {
         ++call_count;
         calls.emplace_back(scope, full_sync);
+        emit_verdicts_per_call.push_back(emit_verdicts);
         return 3; // 3 agents reached, deterministic per call
     };
     ts.start("");
 
     auto res1 = ts.call(
         R"({"jsonrpc":"2.0","method":"tools/call","id":211,"params":{"name":"push_guardian_rules",)"
-        R"("arguments":{"scope":"tag:role=printer","full_sync":true}}})");
+        R"("arguments":{"scope":"tag:role == \"printer\"","full_sync":true,"acknowledge_empty_rule_set":true}}})");
     REQUIRE(res1);
     CHECK(res1->status == 200);
     auto body1 = nlohmann::json::parse(res1->body);
@@ -8027,7 +8111,7 @@ TEST_CASE("MCP Guardian: push_guardian_rules fans out via the SAME GuardianPushF
     CHECK(data1["queued"] == true);
     CHECK(data1["rules"].get<int>() == 1); // the one seeded rule
     CHECK(data1["agents"].get<int>() == 3);
-    CHECK(data1["scope"] == "tag:role=printer");
+    CHECK(data1["scope"] == "tag:role == \"printer\"");
     CHECK(data1["full_sync"] == true);
     CHECK(ts.audit_log.back() == "guaranteed_state.push|success");
 
@@ -8037,13 +8121,1760 @@ TEST_CASE("MCP Guardian: push_guardian_rules fans out via the SAME GuardianPushF
     // optimisation), so the fan-out closure fires again.
     auto res2 = ts.call(
         R"({"jsonrpc":"2.0","method":"tools/call","id":212,"params":{"name":"push_guardian_rules",)"
-        R"("arguments":{"scope":"tag:role=printer","full_sync":true}}})");
+        R"("arguments":{"scope":"tag:role == \"printer\"","full_sync":true,"acknowledge_empty_rule_set":true}}})");
     REQUIRE(res2);
     CHECK(res2->status == 200);
 
     CHECK(call_count == 2);
     REQUIRE(calls.size() == 2);
     CHECK(calls[0] == calls[1]); // same args both times — replaying, not converging
+    // The closure takes emit_verdicts as a third argument. Neither call asked for it, so both
+    // read false; this holds before and after the MCP tool accepts the argument.
+    REQUIRE(emit_verdicts_per_call.size() == 2);
+    CHECK_FALSE(emit_verdicts_per_call[0]);
+    CHECK_FALSE(emit_verdicts_per_call[1]);
+}
+
+// #5718: the MCP twin of REST's emit_verdicts. Twin parity is asserted here at unit level
+// because check-api-parity.py compares routes and tools, not argument values.
+TEST_CASE("MCP #5718: push_guardian_rules passes emit_verdicts and full_sync to the push "
+          "function as separate arguments, defaulting emit_verdicts to false",
+          "[pg][mcp][integration][guardian][5718]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_guardian_read_twins_pg_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    mcp_seed_rule(store, "r1", "rule-one");
+    McpTestServer ts;
+    ts.guaranteed_state_store_for_test = &store;
+    YUZU_REQUIRE_PG_DB_TPL(bl_db, mcp_guardian_baseline_pg_tpl);
+    yuzu::server::pg::PgPool bl_pool{{.conninfo = bl_db.dsn(), .size = 4}};
+    BaselineStore baseline_store(bl_pool);
+    ts.baseline_store_for_test = &baseline_store;
+    struct Seen {
+        std::string scope;
+        bool full_sync;
+        bool emit_verdicts;
+    };
+    std::vector<Seen> seen;
+    ts.guardian_push_fn_for_test = [&](const std::string& scope, bool full_sync,
+                                       bool emit_verdicts, const yuzu::server::guardian::PushIntentFn&) -> int {
+        seen.push_back({scope, full_sync, emit_verdicts});
+        return 2;
+    };
+    ts.start("");
+    const auto push_call = [&ts](int rpc_id, const std::string& args_json) {
+        auto res = ts.call(R"({"jsonrpc":"2.0","method":"tools/call","id":)" +
+                           std::to_string(rpc_id) +
+                           R"(,"params":{"name":"push_guardian_rules","arguments":)" + args_json +
+                           "}}");
+        REQUIRE(res);
+        return nlohmann::json::parse(res->body);
+    };
+
+    int rpc = 0;
+    // Asymmetric pairs, both ways, so a swap of the two adjacent bool arguments is caught.
+    auto a = push_call(++rpc, R"({"scope":"s1","full_sync":false,"emit_verdicts":true})");
+    REQUIRE(a.contains("result"));
+    auto b = push_call(++rpc, R"({"scope":"s2","full_sync":true,"emit_verdicts":false,"acknowledge_empty_rule_set":true})");
+    REQUIRE(b.contains("result"));
+    // Absent means false, exactly as on REST.
+    auto c = push_call(++rpc, R"({"scope":"s3","full_sync":true,"acknowledge_empty_rule_set":true})");
+    REQUIRE(c.contains("result"));
+    auto d = push_call(++rpc, R"({"emit_verdicts":true,"acknowledge_fleet_wide":true})");
+    REQUIRE(d.contains("result"));
+
+    REQUIRE(seen.size() == 4);
+    CHECK(seen[0].scope == "s1");
+    CHECK_FALSE(seen[0].full_sync);
+    CHECK(seen[0].emit_verdicts);
+    CHECK(seen[1].scope == "s2");
+    CHECK(seen[1].full_sync);
+    CHECK_FALSE(seen[1].emit_verdicts);
+    CHECK(seen[2].scope == "s3");
+    CHECK(seen[2].full_sync);
+    CHECK_FALSE(seen[2].emit_verdicts);
+    CHECK(seen[3].scope.empty());
+    CHECK_FALSE(seen[3].full_sync);
+    CHECK(seen[3].emit_verdicts);
+}
+
+TEST_CASE("MCP #5718: push_guardian_rules refuses a present, non-boolean emit_verdicts as "
+          "-32602 before the push function runs",
+          "[pg][mcp][integration][guardian][5718]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_guardian_read_twins_pg_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    mcp_seed_rule(store, "r1", "rule-one");
+    McpTestServer ts;
+    ts.guaranteed_state_store_for_test = &store;
+    int push_calls = 0;
+    ts.guardian_push_fn_for_test = [&](const std::string&, bool, bool, const yuzu::server::guardian::PushIntentFn&) -> int {
+        ++push_calls;
+        return 1;
+    };
+    ts.start("");
+    const auto push_call = [&ts](int rpc_id, const std::string& args_json) {
+        auto res = ts.call(R"({"jsonrpc":"2.0","method":"tools/call","id":)" +
+                           std::to_string(rpc_id) +
+                           R"(,"params":{"name":"push_guardian_rules","arguments":)" + args_json +
+                           "}}");
+        REQUIRE(res);
+        return nlohmann::json::parse(res->body);
+    };
+
+    int rpc = 0;
+    for (const char* bad : {"\"true\"", "\"false\"", "1", "0", "null", "[true]", "{}", "1.5"}) {
+        INFO("emit_verdicts=" << bad);
+        auto r = push_call(++rpc, std::string(R"({"scope":"s","emit_verdicts":)") + bad + "}");
+        REQUIRE(r.contains("error"));
+        CHECK(r["error"]["code"] == yuzu::server::mcp::kInvalidParams);
+        CHECK(r["error"]["message"].get<std::string>().find("emit_verdicts") != std::string::npos);
+    }
+    CHECK(push_calls == 0);
+    // Control: a real boolean on the same fixture does reach the push function.
+    auto ok = push_call(++rpc, R"({"scope":"s","emit_verdicts":true})");
+    CHECK(ok.contains("result"));
+    CHECK(push_calls == 1);
+}
+
+// A present, wrong-typed `scope` used to read as "" through param_str, which the fan-out treats as
+// FLEET-WIDE. With emit_verdicts that is a fleet-wide verdict burst from a typo. REST answers a
+// clean 400 for the same input; MCP now answers -32602 and never reaches the push function.
+TEST_CASE("MCP #5718: push_guardian_rules refuses a present, non-string scope and a present, "
+          "non-boolean full_sync as -32602 before the push function runs",
+          "[pg][mcp][integration][guardian][5718]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_guardian_read_twins_pg_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    mcp_seed_rule(store, "r1", "rule-one");
+    McpTestServer ts;
+    ts.guaranteed_state_store_for_test = &store;
+    int push_calls = 0;
+    std::string last_scope = "<unset>";
+    ts.guardian_push_fn_for_test = [&](const std::string& scope, bool, bool, const yuzu::server::guardian::PushIntentFn&) -> int {
+        ++push_calls;
+        last_scope = scope;
+        return 1;
+    };
+    ts.start("");
+    const auto push_call = [&ts](int rpc_id, const std::string& args_json) {
+        auto res = ts.call(R"({"jsonrpc":"2.0","method":"tools/call","id":)" +
+                           std::to_string(rpc_id) +
+                           R"(,"params":{"name":"push_guardian_rules","arguments":)" + args_json +
+                           "}}");
+        REQUIRE(res);
+        return nlohmann::json::parse(res->body);
+    };
+
+    int rpc = 100;
+    for (const char* bad : {"7", "0", "null", "[\"tag:a\"]", "{}", "true", "false", "1.5"}) {
+        INFO("scope=" << bad);
+        ts.audit_log.clear();
+        auto r = push_call(++rpc, std::string(R"({"emit_verdicts":true,"scope":)") + bad + "}");
+        REQUIRE(r.contains("error"));
+        CHECK(r["error"]["code"] == yuzu::server::mcp::kInvalidParams);
+        CHECK(r["error"]["message"].get<std::string>() == "scope must be a JSON string");
+        // Terminal input error: no audit row of the guaranteed_state.push family is written.
+        for (const auto& row : ts.audit_log)
+            CHECK(row.rfind("guaranteed_state.push|", 0) != 0);
+    }
+    for (const char* bad : {"\"true\"", "1", "0", "null", "[true]", "{}"}) {
+        INFO("full_sync=" << bad);
+        ts.audit_log.clear();
+        auto r = push_call(++rpc, std::string(R"({"scope":"s","full_sync":)") + bad + "}");
+        REQUIRE(r.contains("error"));
+        CHECK(r["error"]["code"] == yuzu::server::mcp::kInvalidParams);
+        CHECK(r["error"]["message"].get<std::string>() == "full_sync must be a JSON boolean");
+        // Terminal input error, as in the scope loop: no row of the push family is written.
+        for (const auto& row : ts.audit_log)
+            CHECK(row.rfind("guaranteed_state.push|", 0) != 0);
+    }
+    // None of the refusals reached the fan-out, so none could have become a fleet-wide push.
+    CHECK(push_calls == 0);
+
+    // Control: a real string scope, an empty string scope and an ABSENT scope all reach the
+    // push function; absent and "" are the documented fleet-wide forms.
+    auto ok1 = push_call(++rpc, R"({"scope":"tag:role == \"printer\""})");
+    CHECK(ok1.contains("result"));
+    CHECK(push_calls == 1);
+    CHECK(last_scope == "tag:role == \"printer\"");
+    auto ok2 = push_call(++rpc, R"({"scope":""})");
+    CHECK(ok2.contains("result"));
+    CHECK(push_calls == 2);
+    CHECK(last_scope.empty());
+    last_scope = "<unset>";
+    auto ok3 = push_call(++rpc, R"({})");
+    CHECK(ok3.contains("result"));
+    CHECK(push_calls == 3);
+    CHECK(last_scope.empty());
+}
+
+// #5718: "no audit row, no mutation" for the fleet-wide push, the same posture as the sibling
+// raise_guardian_policy_generation tool and the REST twin: the attempted row is written before the
+// fan-out is asked, the outcome row follows it, and an attempted row that cannot persist refuses
+// the push.
+TEST_CASE("MCP #5718: push_guardian_rules writes the attempted audit row before the push function "
+          "and the outcome row after it",
+          "[pg][mcp][integration][guardian][5718]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_guardian_read_twins_pg_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    mcp_seed_rule(store, "r1", "rule-one");
+    McpTestServer ts;
+    ts.guaranteed_state_store_for_test = &store;
+    YUZU_REQUIRE_PG_DB_TPL(bl_db, mcp_guardian_baseline_pg_tpl);
+    yuzu::server::pg::PgPool bl_pool{{.conninfo = bl_db.dsn(), .size = 4}};
+    BaselineStore baseline_store(bl_pool);
+    ts.baseline_store_for_test = &baseline_store;
+    // The push-family audit rows and their details, as they stand when the push function runs.
+    std::vector<std::string> rows_at_push;
+    std::vector<std::string> details_at_push;
+    // The resolved target set, deliberately not in sorted order.
+    const std::vector<std::string> targets{"agent-b", "agent-c", "agent-a"};
+    ts.guardian_push_fn_for_test = [&](const std::string&, bool, bool,
+                                       const yuzu::server::guardian::PushIntentFn& on_intent) -> int {
+        const int result = fake_push_fan_out(on_intent, targets, 5);
+        // The hook has run: this is the moment the first send would happen.
+        for (std::size_t i = 0; i < ts.audit_log.size(); ++i)
+            if (ts.audit_log[i].rfind("guaranteed_state.push|", 0) == 0) {
+                rows_at_push.push_back(ts.audit_log[i]);
+                details_at_push.push_back(ts.audit_details[i]);
+            }
+        return result;
+    };
+    ts.start("");
+
+    for (const bool flag : {true, false}) {
+        INFO("emit_verdicts=" << flag);
+        rows_at_push.clear();
+        details_at_push.clear();
+        ts.audit_log.clear();
+        ts.audit_details.clear();
+        auto res = ts.call(
+            R"({"jsonrpc":"2.0","method":"tools/call","id":218,"params":{"name":"push_guardian_rules",)"
+            R"("arguments":{"scope":"tag:role == \"printer\"","full_sync":true,"acknowledge_empty_rule_set":true,"emit_verdicts":)" +
+            std::string(flag ? "true" : "false") + "}}}");
+        REQUIRE(res);
+        REQUIRE(nlohmann::json::parse(res->body).contains("result"));
+
+        const std::string tail = std::string("emit_verdicts=") + (flag ? "true" : "false");
+        // At the moment the fan-out ran, exactly the attempted row existed, not yet the outcome.
+        REQUIRE(rows_at_push.size() == 1);
+        CHECK(rows_at_push[0] == "guaranteed_state.push|attempted");
+        const std::string base = "rules=1 full_sync=true scope=\"tag:role == \\\"printer\\\"\" " + tail;
+        // The attempted row records the INTENT: the push id, the resolved target count and the
+        // digest of the sorted ids (`printf 'agent-a\nagent-b\nagent-c\n' | sha256sum`), never an id.
+        const std::string attempted_push_id = detail_token(details_at_push[0], "push_id");
+        CHECK(attempted_push_id.rfind("push-", 0) == 0);
+        CHECK(attempted_push_id.size() == 5 + 32);
+        // The empty-rule-set acknowledgement is what admitted this push (a rule is stored but no
+        // Baseline is deployed), so the attempted row records it between emit_verdicts and push_id.
+        CHECK(details_at_push[0] == base + " ack_empty_rule_set=true push_id=" + attempted_push_id +
+                                        " targets=3 targets_sha256="
+                                        "c87a51148622a8731975c2a8aec2e4c0df5991d3653430087ea2ed99d72aa4d2");
+        CHECK(details_at_push[0].find("agent-") == std::string::npos); // no agent is named
+
+        // In the finished log the attempted row precedes the outcome row.
+        std::vector<std::string> family;
+        std::vector<std::string> family_details;
+        for (std::size_t i = 0; i < ts.audit_log.size(); ++i)
+            if (ts.audit_log[i].rfind("guaranteed_state.push|", 0) == 0) {
+                family.push_back(ts.audit_log[i]);
+                family_details.push_back(ts.audit_details[i]);
+            }
+        REQUIRE(family.size() == 2);
+        CHECK(family[0] == "guaranteed_state.push|attempted");
+        CHECK(family[1] == "guaranteed_state.push|success");
+        // The outcome row repeats the id and adds reached= (the same number as agents=).
+        CHECK(family_details[1] == "rules=1 full_sync=true scope=\"tag:role == \\\"printer\\\"\" agents=5 " +
+                                       tail + " push_id=" + attempted_push_id + " reached=5");
+        // The payload carries the same id.
+        const auto payload = nlohmann::json::parse(
+            nlohmann::json::parse(res->body)["result"]["content"][0]["text"].get<std::string>());
+        CHECK(payload["push_id"] == attempted_push_id);
+    }
+}
+
+TEST_CASE("MCP #5718: push_guardian_rules mints a distinct push id per call, and the digest does "
+          "not depend on the order the fan-out resolved the targets in",
+          "[pg][mcp][integration][guardian][5718]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_guardian_read_twins_pg_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    mcp_seed_rule(store, "r1", "rule-one");
+    McpTestServer ts;
+    ts.guaranteed_state_store_for_test = &store;
+    std::vector<std::string> targets;
+    ts.guardian_push_fn_for_test = [&](const std::string&, bool, bool,
+                                       const yuzu::server::guardian::PushIntentFn& on_intent) -> int {
+        return fake_push_fan_out(on_intent, targets, static_cast<int>(targets.size()));
+    };
+    ts.start("");
+    struct Seen {
+        std::string push_id;
+        std::string digest;
+        std::string count;
+        std::string payload_id;
+    };
+    const auto push_once = [&](int rpc_id) {
+        ts.audit_log.clear();
+        ts.audit_details.clear();
+        auto res = ts.call(R"({"jsonrpc":"2.0","method":"tools/call","id":)" +
+                           std::to_string(rpc_id) +
+                           R"(,"params":{"name":"push_guardian_rules","arguments":{}}})");
+        REQUIRE(res);
+        const auto body = nlohmann::json::parse(res->body);
+        REQUIRE(body.contains("result"));
+        Seen out;
+        for (std::size_t i = 0; i < ts.audit_log.size(); ++i)
+            if (ts.audit_log[i] == "guaranteed_state.push|attempted") {
+                out.push_id = detail_token(ts.audit_details[i], "push_id");
+                out.digest = detail_token(ts.audit_details[i], "targets_sha256");
+                out.count = detail_token(ts.audit_details[i], "targets");
+            }
+        out.payload_id = nlohmann::json::parse(body["result"]["content"][0]["text"].get<std::string>())
+                             ["push_id"].get<std::string>();
+        return out;
+    };
+
+    targets = {"agent-c", "agent-a", "agent-b"};
+    const auto first = push_once(301);
+    targets = {"agent-b", "agent-c", "agent-a"}; // the same set, another order
+    const auto second = push_once(302);
+    CHECK(first.count == "3");
+    CHECK(first.digest == "c87a51148622a8731975c2a8aec2e4c0df5991d3653430087ea2ed99d72aa4d2");
+    CHECK(second.digest == first.digest);
+    CHECK(first.push_id.rfind("push-", 0) == 0);
+    CHECK(second.push_id.rfind("push-", 0) == 0);
+    CHECK(first.push_id != second.push_id); // one id per push call
+    CHECK(first.payload_id == first.push_id);
+    CHECK(second.payload_id == second.push_id);
+
+    // An empty resolved set: targets=0 and the digest of the empty string; the push still runs.
+    targets = {};
+    const auto empty = push_once(303);
+    CHECK(empty.count == "0");
+    CHECK(empty.digest == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    CHECK(empty.payload_id == empty.push_id);
+}
+
+TEST_CASE("MCP #5718: push_guardian_rules refuses, with no fan-out, when the attempted audit row "
+          "cannot persist",
+          "[pg][mcp][integration][guardian][5718]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_guardian_read_twins_pg_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    mcp_seed_rule(store, "r1", "rule-one");
+    McpTestServer ts;
+    ts.guaranteed_state_store_for_test = &store;
+    YUZU_REQUIRE_PG_DB_TPL(bl_db, mcp_guardian_baseline_pg_tpl);
+    yuzu::server::pg::PgPool bl_pool{{.conninfo = bl_db.dsn(), .size = 4}};
+    BaselineStore baseline_store(bl_pool);
+    ts.baseline_store_for_test = &baseline_store;
+    ts.audit_fail_action_result_ = "guaranteed_state.push|attempted";
+    int push_calls = 0; // sends: counted only after the hook let the fan-out proceed
+    ts.guardian_push_fn_for_test = [&](const std::string&, bool, bool,
+                                       const yuzu::server::guardian::PushIntentFn& on_intent) -> int {
+        const int result = fake_push_fan_out(on_intent, {"agent-a"}, 1);
+        if (result >= 0)
+            ++push_calls;
+        return result;
+    };
+    ts.start("");
+
+    auto res = ts.call(
+        R"({"jsonrpc":"2.0","method":"tools/call","id":219,"params":{"name":"push_guardian_rules",)"
+        R"("arguments":{"scope":"tag:role == \"printer\"","full_sync":true,"emit_verdicts":true,"acknowledge_empty_rule_set":true}}})");
+    REQUIRE(res);
+    const auto body = nlohmann::json::parse(res->body, nullptr, false);
+    REQUIRE_FALSE(body.is_discarded());
+    REQUIRE(body.contains("error"));
+    CHECK_FALSE(body.contains("result"));
+    CHECK(body["error"]["code"] == yuzu::server::mcp::kInternalError);
+    CHECK(body["error"]["message"] == "audit log unavailable; the change was not made");
+    // Retryable once the audit log is back: the hint is on the envelope, not prose alone.
+    REQUIRE(body["error"].contains("data"));
+    CHECK(body["error"]["data"]["retry_after_ms"] == yuzu::server::mcp::kMcpStoreFaultRetryMs);
+    CHECK(push_calls == 0); // nothing was dispatched
+    // Only the refused attempt: no outcome row of any kind.
+    std::vector<std::string> family;
+    for (const auto& row : ts.audit_log)
+        if (row.rfind("guaranteed_state.push|", 0) == 0)
+            family.push_back(row);
+    CHECK(family == std::vector<std::string>{"guaranteed_state.push|attempted"});
+}
+
+// #5718 (G8-CO-B): the two ways the push-intent record itself can fail, driven through the test
+// seam ScopedPushIntentFaultForTest (guardian_push_intent.hpp). Both refuse with a retryable
+// internal error, send nothing, and write one `denied` row and no `attempted` row.
+TEST_CASE("MCP #5718: push_guardian_rules refuses, with no fan-out and one denied row, when the "
+          "push id or the target digest cannot be produced",
+          "[pg][mcp][integration][guardian][5718]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_guardian_read_twins_pg_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    mcp_seed_rule(store, "r1", "rule-one");
+    McpTestServer ts;
+    ts.guaranteed_state_store_for_test = &store;
+    YUZU_REQUIRE_PG_DB_TPL(bl_db, mcp_guardian_baseline_pg_tpl);
+    yuzu::server::pg::PgPool bl_pool{{.conninfo = bl_db.dsn(), .size = 4}};
+    BaselineStore baseline_store(bl_pool);
+    ts.baseline_store_for_test = &baseline_store;
+    int push_calls = 0;
+    int fan_out_calls = 0;
+    ts.guardian_push_fn_for_test = [&](const std::string&, bool, bool,
+                                       const yuzu::server::guardian::PushIntentFn& on_intent) -> int {
+        ++fan_out_calls;
+        const int result = fake_push_fan_out(on_intent, {"agent-a", "agent-b"}, 2);
+        if (result >= 0)
+            ++push_calls;
+        return result;
+    };
+    ts.start("");
+
+    const auto push_family = [&] {
+        std::vector<std::string> family;
+        for (const auto& row : ts.audit_log)
+            if (row.rfind("guaranteed_state.push|", 0) == 0)
+                family.push_back(row);
+        return family;
+    };
+    const std::string call =
+        R"({"jsonrpc":"2.0","method":"tools/call","id":220,"params":{"name":"push_guardian_rules",)"
+        R"("arguments":{"scope":"tag:role == \"printer\"","full_sync":true,"emit_verdicts":true,"acknowledge_empty_rule_set":true}}})";
+
+    SECTION("the push id cannot be minted: the fan-out never runs") {
+        const yuzu::server::guardian::ScopedPushIntentFaultForTest fault(/*fail_mint=*/true,
+                                                                         /*fail_digest=*/false);
+        auto res = ts.call(call);
+        REQUIRE(res);
+        const auto body = nlohmann::json::parse(res->body, nullptr, false);
+        REQUIRE_FALSE(body.is_discarded());
+        REQUIRE(body.contains("error"));
+        CHECK_FALSE(body.contains("result"));
+        CHECK(body["error"]["code"] == yuzu::server::mcp::kInternalError);
+        CHECK(body["error"]["message"] == "push id unavailable; nothing was sent");
+        REQUIRE(body["error"].contains("data"));
+        CHECK(body["error"]["data"]["retry_after_ms"] == yuzu::server::mcp::kMcpStoreFaultRetryMs);
+        CHECK(fan_out_calls == 0);
+        CHECK(push_calls == 0);
+        CHECK(push_family() == std::vector<std::string>{"guaranteed_state.push|denied"});
+    }
+    SECTION("the target digest cannot be produced: refused before the first send") {
+        const yuzu::server::guardian::ScopedPushIntentFaultForTest fault(/*fail_mint=*/false,
+                                                                         /*fail_digest=*/true);
+        auto res = ts.call(call);
+        REQUIRE(res);
+        const auto body = nlohmann::json::parse(res->body, nullptr, false);
+        REQUIRE_FALSE(body.is_discarded());
+        REQUIRE(body.contains("error"));
+        CHECK_FALSE(body.contains("result"));
+        CHECK(body["error"]["code"] == yuzu::server::mcp::kInternalError);
+        CHECK(body["error"]["message"] == "target digest unavailable; nothing was sent");
+        REQUIRE(body["error"].contains("data"));
+        CHECK(body["error"]["data"]["retry_after_ms"] == yuzu::server::mcp::kMcpStoreFaultRetryMs);
+        CHECK(fan_out_calls == 1); // the fan-out ran as far as the hook, and no further
+        CHECK(push_calls == 0);    // nothing was sent
+        CHECK(push_family() == std::vector<std::string>{"guaranteed_state.push|denied"});
+    }
+    SECTION("with the faults gone the same call succeeds (the seam restores on destruction)") {
+        {
+            const yuzu::server::guardian::ScopedPushIntentFaultForTest fault(true, true);
+        }
+        auto res = ts.call(call);
+        REQUIRE(res);
+        const auto body = nlohmann::json::parse(res->body, nullptr, false);
+        REQUIRE_FALSE(body.is_discarded());
+        CHECK_FALSE(body.contains("error"));
+        CHECK(push_calls == 1);
+    }
+}
+
+// #5718 (UP-103, UP-10): the two pushes that reach furthest need an acknowledgement, decided before
+// the push id is minted: -32602, one denied row, no attempted row, no fan-out call.
+namespace {
+void mcp_exec_side_sql(const std::string& dsn, const std::string& sql) {
+    yuzu::server::pg::PgConn conn{PQconnectdb(dsn.c_str())};
+    REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+    yuzu::server::pg::PgResult res =
+        yuzu::server::pg::exec_params(conn.get(), sql.c_str(), std::vector<std::string>{});
+    INFO(PQresultErrorMessage(res.get()));
+    REQUIRE(res.status() == PGRES_COMMAND_OK);
+}
+
+std::string mcp_push_body(int rpc_id, const std::string& args_json) {
+    return R"({"jsonrpc":"2.0","method":"tools/call","id":)" + std::to_string(rpc_id) +
+           R"(,"params":{"name":"push_guardian_rules","arguments":)" + args_json + "}}";
+}
+} // namespace
+
+TEST_CASE("MCP #5718: push_guardian_rules refuses emit_verdicts with no scope unless acknowledged, "
+          "with one denied row and nothing sent",
+          "[pg][mcp][integration][guardian][5718]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_guardian_read_twins_pg_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    mcp_seed_rule(store, "r1", "rule-one");
+    McpTestServer ts;
+    ts.guaranteed_state_store_for_test = &store;
+    int fan_out_calls = 0;
+    ts.guardian_push_fn_for_test = [&](const std::string&, bool, bool,
+                                       const yuzu::server::guardian::PushIntentFn& on_intent) -> int {
+        ++fan_out_calls;
+        return fake_push_fan_out(on_intent, {"agent-a", "agent-b"}, 2);
+    };
+    ts.start("");
+    const auto push_rows = [&] {
+        std::vector<std::string> rows;
+        for (const auto& row : ts.audit_log)
+            if (row.rfind("guaranteed_state.push|", 0) == 0)
+                rows.push_back(row);
+        return rows;
+    };
+    int rpc = 300;
+    const auto refused = [&](const std::string& args) {
+        INFO(args);
+        ts.audit_log.clear();
+        ts.audit_details.clear();
+        fan_out_calls = 0;
+        auto res = ts.call(mcp_push_body(++rpc, args));
+        REQUIRE(res);
+        const auto body = nlohmann::json::parse(res->body, nullptr, false);
+        REQUIRE_FALSE(body.is_discarded());
+        REQUIRE(body.contains("error"));
+        CHECK_FALSE(body.contains("result"));
+        CHECK(body["error"]["code"] == yuzu::server::mcp::kInvalidParams);
+        CHECK(body["error"]["message"] == yuzu::server::guardian::kPushFleetWideVerdictsRefusal);
+        REQUIRE(body["error"].contains("data"));
+        REQUIRE(body["error"]["data"]["remediation"].is_string());
+        CHECK_FALSE(body["error"]["data"]["remediation"].get<std::string>().empty());
+        CHECK(fan_out_calls == 0);
+        CHECK(push_rows() == std::vector<std::string>{"guaranteed_state.push|denied"});
+        REQUIRE(ts.audit_details.size() == 1);
+        CHECK(ts.audit_details[0] == yuzu::server::guardian::kPushFleetWideVerdictsDeniedDetail);
+    };
+
+    SECTION("an omitted scope") { refused(R"({"emit_verdicts":true})"); }
+    SECTION("an empty scope") { refused(R"({"scope":"","emit_verdicts":true})"); }
+    SECTION("an explicit false acknowledgement") {
+        refused(R"({"emit_verdicts":true,"acknowledge_fleet_wide":false})");
+    }
+    SECTION("acknowledged: the push proceeds with its attempted and success rows") {
+        auto res = ts.call(
+            mcp_push_body(++rpc, R"({"emit_verdicts":true,"acknowledge_fleet_wide":true})"));
+        REQUIRE(res);
+        const auto body = nlohmann::json::parse(res->body, nullptr, false);
+        REQUIRE_FALSE(body.is_discarded());
+        CHECK_FALSE(body.contains("error"));
+        CHECK(fan_out_calls == 1);
+        CHECK(push_rows() == std::vector<std::string>{"guaranteed_state.push|attempted",
+                                                      "guaranteed_state.push|success"});
+    }
+    SECTION("a named scope, and an unflagged push with no scope, need no acknowledgement") {
+        for (const char* args :
+             {R"({"scope":"tag:role == \"printer\"","emit_verdicts":true})", R"({})",
+              R"({"emit_verdicts":false})"}) {
+            INFO(args);
+            auto res = ts.call(mcp_push_body(++rpc, args));
+            REQUIRE(res);
+            CHECK_FALSE(nlohmann::json::parse(res->body).contains("error"));
+        }
+        CHECK(fan_out_calls == 3);
+    }
+    SECTION("a wrong-typed acknowledgement is -32602 and writes no row") {
+        for (const char* bad : {R"("true")", "1", "null", "[true]"}) {
+            INFO(bad);
+            ts.audit_log.clear();
+            fan_out_calls = 0;
+            auto res = ts.call(mcp_push_body(
+                ++rpc, std::string(R"({"emit_verdicts":true,"acknowledge_fleet_wide":)") + bad +
+                           "}"));
+            REQUIRE(res);
+            const auto body = nlohmann::json::parse(res->body);
+            REQUIRE(body.contains("error"));
+            CHECK(body["error"]["code"] == yuzu::server::mcp::kInvalidParams);
+            CHECK(body["error"]["message"] == "acknowledge_fleet_wide must be a JSON boolean");
+            CHECK(fan_out_calls == 0);
+            CHECK(push_rows().empty());
+        }
+    }
+}
+
+TEST_CASE("MCP #5718: push_guardian_rules refuses a full_sync push that would send no enabled "
+          "deployed rule unless acknowledged, and an unreadable read is a retryable error",
+          "[pg][mcp][integration][guardian][5718]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_guardian_read_twins_pg_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    YUZU_REQUIRE_PG_DB_TPL(bl_db, mcp_guardian_baseline_pg_tpl);
+    yuzu::server::pg::PgPool bl_pool{{.conninfo = bl_db.dsn(), .size = 4}};
+    BaselineStore baseline_store(bl_pool);
+    McpTestServer ts;
+    ts.guaranteed_state_store_for_test = &store;
+    ts.baseline_store_for_test = &baseline_store;
+    int fan_out_calls = 0;
+    ts.guardian_push_fn_for_test = [&](const std::string&, bool, bool,
+                                       const yuzu::server::guardian::PushIntentFn& on_intent) -> int {
+        ++fan_out_calls;
+        return fake_push_fan_out(on_intent, {"agent-a", "agent-b"}, 2);
+    };
+    ts.start("");
+    const auto push_rows = [&] {
+        std::vector<std::string> rows;
+        for (const auto& row : ts.audit_log)
+            if (row.rfind("guaranteed_state.push|", 0) == 0)
+                rows.push_back(row);
+        return rows;
+    };
+    int rpc = 400;
+    const auto refused = [&](const std::string& args, std::size_t rules, std::size_t effective,
+                             std::size_t members) {
+        INFO(args);
+        ts.audit_log.clear();
+        ts.audit_details.clear();
+        fan_out_calls = 0;
+        auto res = ts.call(mcp_push_body(++rpc, args));
+        REQUIRE(res);
+        const auto body = nlohmann::json::parse(res->body, nullptr, false);
+        REQUIRE_FALSE(body.is_discarded());
+        REQUIRE(body.contains("error"));
+        CHECK_FALSE(body.contains("result"));
+        CHECK(body["error"]["code"] == yuzu::server::mcp::kInvalidParams);
+        CHECK(body["error"]["message"] == yuzu::server::guardian::kPushEmptyRuleSetRefusal);
+        REQUIRE(body["error"].contains("data"));
+        REQUIRE(body["error"]["data"]["remediation"].is_string());
+        CHECK_FALSE(body["error"]["data"]["remediation"].get<std::string>().empty());
+        CHECK(body["error"]["data"]["remediation"].get<std::string>().find("structured spec") !=
+              std::string::npos);
+        // The pairing is stated in the text itself (the schema catalog lists types only and
+        // records no pairing), and every pair in kKnownGuardPairs is named.
+        const auto remediation = body["error"]["data"]["remediation"].get<std::string>();
+        CHECK(remediation.find(
+                  "both types must be ones the server publishes, which get_guardian_schemas "
+                  "lists, and the assertion must belong to its spark: registry-change takes "
+                  "registry-value-equals, file-change takes file-exists or file-hash-equals, "
+                  "service-status-change takes service-running or service-stopped)") !=
+              std::string::npos);
+        for (const auto& pair : yuzu::server::guardian::kKnownGuardPairs) {
+            INFO(pair.spark_type << " + " << pair.assertion_type);
+            CHECK(remediation.find(pair.spark_type) != std::string::npos);
+            CHECK(remediation.find(pair.assertion_type) != std::string::npos);
+        }
+        CHECK(fan_out_calls == 0);
+        CHECK(push_rows() == std::vector<std::string>{"guaranteed_state.push|denied"});
+        REQUIRE(ts.audit_details.size() == 1);
+        CHECK(ts.audit_details[0] ==
+              "empty rule set not acknowledged; rules=" + std::to_string(rules) +
+                  "; effective_rules=" + std::to_string(effective) +
+                  "; members=" + std::to_string(members));
+    };
+    // What the guard reads is the set the fan-out would send: ENABLED rules that are members of a
+    // deployed Baseline, not the raw row counts. Each state below leaves rows in the store and
+    // still converges every agent to zero guards.
+    const auto acknowledged_proceeds = [&](std::size_t rules) {
+        ts.audit_log.clear();
+        ts.audit_details.clear();
+        fan_out_calls = 0;
+        auto res = ts.call(
+            mcp_push_body(++rpc, R"({"full_sync":true,"acknowledge_empty_rule_set":true})"));
+        REQUIRE(res);
+        CHECK_FALSE(nlohmann::json::parse(res->body).contains("error"));
+        CHECK(fan_out_calls == 1);
+        CHECK(push_rows() == std::vector<std::string>{"guaranteed_state.push|attempted",
+                                                      "guaranteed_state.push|success"});
+        REQUIRE(ts.audit_details.size() == 2);
+        // The acknowledgement was decisive, so the attempted row records it, after emit_verdicts
+        // and before the push id.
+        CHECK(ts.audit_details[0].rfind("rules=" + std::to_string(rules) +
+                                            " full_sync=true scope=\"\" emit_verdicts=false "
+                                            "ack_empty_rule_set=true push_id=push-",
+                                        0) == 0);
+        CHECK(ts.audit_details[1].find("ack_") == std::string::npos);
+    };
+
+    SECTION("nothing stored") { refused(R"({"full_sync":true})", 0, 0, 0); }
+    SECTION("a rule but no deployed Baseline") {
+        mcp_seed_rule(store, "r1", "rule-one");
+        refused(R"({"full_sync":true})", 1, 0, 0);
+        refused(R"({"full_sync":true,"acknowledge_empty_rule_set":false})", 1, 0, 0);
+        acknowledged_proceeds(1);
+    }
+    SECTION("a deployed Baseline whose snapshot is empty") {
+        mcp_seed_rule(store, "r1", "rule-one");
+        mcp_seed_deployed_baseline(baseline_store, "deployed", {});
+        refused(R"({"full_sync":true})", 1, 0, 0);
+        acknowledged_proceeds(1);
+    }
+    SECTION("a rule that is not a member of the deployed Baseline") {
+        mcp_seed_rule(store, "r1", "rule-one");
+        mcp_seed_deployed_baseline(baseline_store, "deployed", {"some-other-rule"});
+        refused(R"({"full_sync":true})", 1, 0, 0);
+        acknowledged_proceeds(1);
+    }
+    SECTION("every member rule of the deployed Baseline is disabled") {
+        mcp_seed_rule(store, "r1", "rule-one", /*enabled=*/false);
+        mcp_seed_deployed_baseline(baseline_store, "deployed", {"r1"});
+        refused(R"({"full_sync":true})", 1, 0, 0);
+        acknowledged_proceeds(1);
+    }
+    // The builder drops an enabled member whose rule_id fails the charset check or whose spec_json
+    // nests past the depth cap, so a push whose only enabled members are such rows sends nothing
+    // and needs the acknowledgement like any other empty set (guardian_push_builder.hpp).
+    SECTION("the only enabled member has a rule_id the builder drops") {
+        mcp_seed_rule(store, "legacy bad id", "legacy-one");
+        mcp_seed_deployed_baseline(baseline_store, "deployed", {"legacy bad id"});
+        refused(R"({"full_sync":true})", 1, 0, 0);
+        acknowledged_proceeds(1);
+    }
+    SECTION("the only enabled member has a spec_json nested past the depth cap") {
+        mcp_seed_rule(store, "deep", "deep-one", /*enabled=*/true, mcp_deep_spec_json());
+        mcp_seed_deployed_baseline(baseline_store, "deployed", {"deep"});
+        refused(R"({"full_sync":true})", 1, 0, 0);
+        acknowledged_proceeds(1);
+    }
+    // A member with no structured spec is sent header-only and the agent arms nothing, so the
+    // guard does not count it: the push needs the acknowledgement like an empty set.
+    SECTION("the only enabled member has an empty spec_json (header-only)") {
+        mcp_seed_rule(store, "meta", "metadata-only", /*enabled=*/true, "");
+        mcp_seed_deployed_baseline(baseline_store, "deployed", {"meta"});
+        refused(R"({"full_sync":true})", 1, 0, 1);
+        acknowledged_proceeds(1);
+    }
+    SECTION("the only enabled member has a non-object spec_json (header-only)") {
+        mcp_seed_rule(store, "arr", "array-spec", /*enabled=*/true, "[1,2,3]");
+        mcp_seed_deployed_baseline(baseline_store, "deployed", {"arr"});
+        refused(R"({"full_sync":true})", 1, 0, 1);
+        acknowledged_proceeds(1);
+    }
+    // A spark type the agent does not know arms nothing either (a typo, or a different case).
+    SECTION("the only enabled member has an unrecognised spark type") {
+        mcp_seed_rule(store, "bogus", "bogus-spark", /*enabled=*/true,
+                      R"({"spark":{"type":"bogus"},"assertion":{"type":"registry-value-equals"}})");
+        mcp_seed_deployed_baseline(baseline_store, "deployed", {"bogus"});
+        refused(R"({"full_sync":true})", 1, 0, 1);
+        acknowledged_proceeds(1);
+    }
+    // An assertion type the server does not publish arms nothing either: authoring rejects an
+    // unknown type only in the `service-` family, so the guard is where other typos are caught.
+    SECTION("the only enabled member has an unrecognised assertion type") {
+        mcp_seed_rule(store, "typo", "typo-assertion", /*enabled=*/true,
+                      R"({"spark":{"type":"registry-change"},"assertion":{"type":"registry-value-equal"}})");
+        mcp_seed_deployed_baseline(baseline_store, "deployed", {"typo"});
+        refused(R"({"full_sync":true})", 1, 0, 1);
+        acknowledged_proceeds(1);
+    }
+    // A recognised spark type and a recognised assertion type that do not fit arm nothing on the
+    // agent, so the guard does not count such a member.
+    SECTION("the only enabled member has a spark and assertion that do not fit") {
+        mcp_seed_rule(store, "cross", "cross-pair", /*enabled=*/true,
+                      R"({"spark":{"type":"file-change"},"assertion":{"type":"service-running"}})");
+        mcp_seed_deployed_baseline(baseline_store, "deployed", {"cross"});
+        refused(R"({"full_sync":true})", 1, 0, 1);
+        acknowledged_proceeds(1);
+    }
+    // members counts the deliverable members before the armable-spec test, so two header-only
+    // members and a disabled one read members=2, effective_rules=0.
+    SECTION("two header-only members and a disabled one: members counts the sendable two") {
+        mcp_seed_rule(store, "meta", "metadata-only", /*enabled=*/true, "");
+        mcp_seed_rule(store, "bogus", "bogus-spark", /*enabled=*/true,
+                      R"({"spark":{"type":"bogus"},"assertion":{"type":"registry-value-equals"}})");
+        mcp_seed_rule(store, "off", "disabled-one", /*enabled=*/false);
+        mcp_seed_deployed_baseline(baseline_store, "deployed", {"meta", "bogus", "off"});
+        refused(R"({"full_sync":true})", 3, 0, 2);
+        acknowledged_proceeds(3);
+    }
+    SECTION("an unrecognised spark type beside an armable member: no acknowledgement is needed") {
+        mcp_seed_rule(store, "bogus", "bogus-spark", /*enabled=*/true,
+                      R"({"spark":{"type":"bogus"},"assertion":{"type":"registry-value-equals"}})");
+        mcp_seed_rule(store, "r2", "rule-two");
+        mcp_seed_deployed_baseline(baseline_store, "deployed", {"bogus", "r2"});
+        auto res = ts.call(mcp_push_body(++rpc, R"({"full_sync":true})"));
+        REQUIRE(res);
+        CHECK_FALSE(nlohmann::json::parse(res->body).contains("error"));
+        CHECK(fan_out_calls == 1);
+    }
+    SECTION("an unrecognised assertion type beside an armable member: no acknowledgement is "
+            "needed") {
+        mcp_seed_rule(store, "typo", "typo-assertion", /*enabled=*/true,
+                      R"({"spark":{"type":"registry-change"},"assertion":{"type":"registry-value-equal"}})");
+        mcp_seed_rule(store, "r2", "rule-two");
+        mcp_seed_deployed_baseline(baseline_store, "deployed", {"typo", "r2"});
+        auto res = ts.call(mcp_push_body(++rpc, R"({"full_sync":true})"));
+        REQUIRE(res);
+        CHECK_FALSE(nlohmann::json::parse(res->body).contains("error"));
+        CHECK(fan_out_calls == 1);
+    }
+    SECTION("a spark and assertion that do not fit beside an armable member: no acknowledgement "
+            "is needed") {
+        mcp_seed_rule(store, "cross", "cross-pair", /*enabled=*/true,
+                      R"({"spark":{"type":"registry-change"},"assertion":{"type":"file-exists"}})");
+        mcp_seed_rule(store, "r2", "rule-two");
+        mcp_seed_deployed_baseline(baseline_store, "deployed", {"cross", "r2"});
+        auto res = ts.call(mcp_push_body(++rpc, R"({"full_sync":true})"));
+        REQUIRE(res);
+        CHECK_FALSE(nlohmann::json::parse(res->body).contains("error"));
+        CHECK(fan_out_calls == 1);
+    }
+    SECTION("a header-only member beside an armable one: no acknowledgement is needed") {
+        mcp_seed_rule(store, "meta", "metadata-only", /*enabled=*/true, "");
+        mcp_seed_rule(store, "r2", "rule-two");
+        mcp_seed_deployed_baseline(baseline_store, "deployed", {"meta", "r2"});
+        auto res = ts.call(mcp_push_body(++rpc, R"({"full_sync":true})"));
+        REQUIRE(res);
+        CHECK_FALSE(nlohmann::json::parse(res->body).contains("error"));
+        CHECK(fan_out_calls == 1);
+    }
+    SECTION("a valid enabled member beside a dropped one is enough: no acknowledgement is needed") {
+        mcp_seed_rule(store, "legacy bad id", "legacy-one");
+        mcp_seed_rule(store, "r2", "rule-two");
+        mcp_seed_deployed_baseline(baseline_store, "deployed", {"legacy bad id", "r2"});
+        auto res = ts.call(mcp_push_body(++rpc, R"({"full_sync":true})"));
+        REQUIRE(res);
+        CHECK_FALSE(nlohmann::json::parse(res->body).contains("error"));
+        CHECK(fan_out_calls == 1);
+        REQUIRE(ts.audit_details.size() >= 1);
+        CHECK(ts.audit_details[0].find("ack_") == std::string::npos);
+    }
+    SECTION("one enabled member among disabled ones is enough: no acknowledgement is needed") {
+        mcp_seed_rule(store, "r1", "rule-one", /*enabled=*/false);
+        mcp_seed_rule(store, "r2", "rule-two");
+        mcp_seed_deployed_baseline(baseline_store, "deployed", {"r1", "r2"});
+        auto res = ts.call(mcp_push_body(++rpc, R"({"full_sync":true})"));
+        REQUIRE(res);
+        CHECK_FALSE(nlohmann::json::parse(res->body).contains("error"));
+        CHECK(fan_out_calls == 1);
+    }
+    SECTION("an acknowledgement that was not needed leaves no token") {
+        mcp_seed_rule(store, "r1", "rule-one");
+        mcp_seed_deployed_baseline(baseline_store, "deployed", {"r1"});
+        auto res = ts.call(
+            mcp_push_body(++rpc, R"({"full_sync":true,"acknowledge_empty_rule_set":true})"));
+        REQUIRE(res);
+        CHECK_FALSE(nlohmann::json::parse(res->body).contains("error"));
+        REQUIRE(ts.audit_details.size() >= 1);
+        CHECK(ts.audit_details[0].find("ack_") == std::string::npos);
+    }
+    SECTION("the fleet-wide acknowledgement does not stand in for this one") {
+        refused(R"({"full_sync":true,"emit_verdicts":true,"acknowledge_fleet_wide":true})", 0, 0, 0);
+    }
+    SECTION("acknowledged: the push proceeds with its attempted and success rows") {
+        auto res = ts.call(
+            mcp_push_body(++rpc, R"({"full_sync":true,"acknowledge_empty_rule_set":true})"));
+        REQUIRE(res);
+        CHECK_FALSE(nlohmann::json::parse(res->body).contains("error"));
+        CHECK(fan_out_calls == 1);
+        CHECK(push_rows() == std::vector<std::string>{"guaranteed_state.push|attempted",
+                                                      "guaranteed_state.push|success"});
+    }
+    SECTION("a rule and a deployed Baseline: no acknowledgement is needed") {
+        mcp_seed_rule(store, "r1", "rule-one");
+        mcp_seed_deployed_baseline(baseline_store, "deployed", {"r1"});
+        auto res = ts.call(mcp_push_body(++rpc, R"({"full_sync":true})"));
+        REQUIRE(res);
+        CHECK_FALSE(nlohmann::json::parse(res->body).contains("error"));
+        CHECK(fan_out_calls == 1);
+    }
+    SECTION("a delta push is not affected") {
+        for (const char* args : {R"({})", R"({"full_sync":false})"}) {
+            INFO(args);
+            auto res = ts.call(mcp_push_body(++rpc, args));
+            REQUIRE(res);
+            CHECK_FALSE(nlohmann::json::parse(res->body).contains("error"));
+        }
+        CHECK(fan_out_calls == 2);
+    }
+    SECTION("a wrong-typed acknowledgement is -32602 and writes no row") {
+        for (const char* bad : {R"("true")", "1", "null"}) {
+            INFO(bad);
+            ts.audit_log.clear();
+            fan_out_calls = 0;
+            auto res = ts.call(mcp_push_body(
+                ++rpc, std::string(R"({"full_sync":true,"acknowledge_empty_rule_set":)") + bad +
+                           "}"));
+            REQUIRE(res);
+            const auto body = nlohmann::json::parse(res->body);
+            REQUIRE(body.contains("error"));
+            CHECK(body["error"]["code"] == yuzu::server::mcp::kInvalidParams);
+            CHECK(body["error"]["message"] == "acknowledge_empty_rule_set must be a JSON boolean");
+            CHECK(fan_out_calls == 0);
+            CHECK(push_rows().empty());
+        }
+    }
+    // A degraded read is never read as an empty set and never waved through, even with the
+    // acknowledgement.
+    const auto unreadable = [&] {
+        ts.audit_log.clear();
+        ts.audit_details.clear();
+        fan_out_calls = 0;
+        auto res = ts.call(
+            mcp_push_body(++rpc, R"({"full_sync":true,"acknowledge_empty_rule_set":true})"));
+        REQUIRE(res);
+        const auto body = nlohmann::json::parse(res->body, nullptr, false);
+        REQUIRE_FALSE(body.is_discarded());
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] == yuzu::server::mcp::kInternalError);
+        CHECK(body["error"]["message"] == "Guardian store degraded; nothing was sent");
+        REQUIRE(body["error"].contains("data"));
+        CHECK(body["error"]["data"]["retry_after_ms"] == yuzu::server::mcp::kMcpStoreFaultRetryMs);
+        CHECK(fan_out_calls == 0);
+        CHECK(push_rows() == std::vector<std::string>{"guaranteed_state.push|denied"});
+        REQUIRE(ts.audit_details.size() == 1);
+        CHECK(ts.audit_details[0] ==
+              yuzu::server::guardian::kPushEmptyRuleSetCountsUnreadableDetail);
+    };
+    SECTION("the rule rows cannot be read") {
+        mcp_exec_side_sql(db.dsn(), "ALTER TABLE guaranteed_state_store.guaranteed_state_rules "
+                                    "RENAME TO guaranteed_state_rules_gone");
+        unreadable();
+        mcp_exec_side_sql(db.dsn(), "ALTER TABLE guaranteed_state_store.guaranteed_state_rules_gone "
+                                    "RENAME TO guaranteed_state_rules");
+    }
+    SECTION("the deployed member ids cannot be read") {
+        mcp_exec_side_sql(bl_db.dsn(),
+                          "ALTER TABLE baseline_store.baselines RENAME TO baselines_gone");
+        unreadable();
+        mcp_exec_side_sql(bl_db.dsn(),
+                          "ALTER TABLE baseline_store.baselines_gone RENAME TO baselines");
+    }
+}
+
+// #5718: the two guards together, and what the attempted row records when an acknowledgement was
+// the thing that admitted the push.
+TEST_CASE("MCP #5718: push_guardian_rules with neither acknowledgement is refused by the "
+          "fleet-wide guard first, each acknowledgement unlocks only its own guard, and the "
+          "attempted row records both",
+          "[pg][mcp][integration][guardian][5718]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_guardian_read_twins_pg_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    YUZU_REQUIRE_PG_DB_TPL(bl_db, mcp_guardian_baseline_pg_tpl);
+    yuzu::server::pg::PgPool bl_pool{{.conninfo = bl_db.dsn(), .size = 4}};
+    BaselineStore baseline_store(bl_pool);
+    McpTestServer ts;
+    ts.guaranteed_state_store_for_test = &store;
+    ts.baseline_store_for_test = &baseline_store;
+    int fan_out_calls = 0;
+    ts.guardian_push_fn_for_test = [&](const std::string&, bool, bool,
+                                       const yuzu::server::guardian::PushIntentFn& on_intent) -> int {
+        ++fan_out_calls;
+        return fake_push_fan_out(on_intent, {"agent-a", "agent-b"}, 2);
+    };
+    ts.start("");
+    int rpc = 500;
+    const auto call = [&](const std::string& args) {
+        ts.audit_log.clear();
+        ts.audit_details.clear();
+        fan_out_calls = 0;
+        auto res = ts.call(mcp_push_body(++rpc, args));
+        REQUIRE(res);
+        return nlohmann::json::parse(res->body, nullptr, false);
+    };
+    SECTION("neither acknowledged: the fleet-wide guard refuses first") {
+        const auto body = call(R"({"full_sync":true,"emit_verdicts":true})");
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] == yuzu::server::mcp::kInvalidParams);
+        CHECK(body["error"]["message"] == yuzu::server::guardian::kPushFleetWideVerdictsRefusal);
+        REQUIRE(ts.audit_details.size() == 1);
+        CHECK(ts.audit_details[0] == yuzu::server::guardian::kPushFleetWideVerdictsDeniedDetail);
+        CHECK(fan_out_calls == 0);
+    }
+    SECTION("only the fleet-wide acknowledgement: the empty-set guard refuses next") {
+        const auto body =
+            call(R"({"full_sync":true,"emit_verdicts":true,"acknowledge_fleet_wide":true})");
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["message"] == yuzu::server::guardian::kPushEmptyRuleSetRefusal);
+        REQUIRE(ts.audit_details.size() == 1);
+        CHECK(ts.audit_details[0] == "empty rule set not acknowledged; rules=0; effective_rules=0; members=0");
+        CHECK(fan_out_calls == 0);
+    }
+    SECTION("both acknowledged: the push proceeds and the attempted row carries both tokens") {
+        const auto body = call(R"({"full_sync":true,"emit_verdicts":true,)"
+                               R"("acknowledge_fleet_wide":true,"acknowledge_empty_rule_set":true})");
+        CHECK_FALSE(body.contains("error"));
+        REQUIRE(ts.audit_details.size() == 2);
+        CHECK(ts.audit_details[0].rfind(
+                  "rules=0 full_sync=true scope=\"\" emit_verdicts=true ack_fleet_wide=true "
+                  "ack_empty_rule_set=true push_id=push-",
+                  0) == 0);
+    }
+    SECTION("a named scope needs no fleet-wide acknowledgement and records no token for it") {
+        const auto body = call(R"({"scope":"tag:role == \"printer\"","emit_verdicts":true,)"
+                               R"("acknowledge_fleet_wide":true})");
+        CHECK_FALSE(body.contains("error"));
+        REQUIRE(ts.audit_details.size() == 2);
+        CHECK(ts.audit_details[0].find("ack_fleet_wide") == std::string::npos);
+    }
+    SECTION("a tautology scope is not fleet-wide and is not caught (documented limit)") {
+        const auto body =
+            call(R"({"scope":"ostype != \"no-such-os\"","emit_verdicts":true})");
+        CHECK_FALSE(body.contains("error"));
+        CHECK(fan_out_calls == 1);
+    }
+}
+
+TEST_CASE("MCP #5718: push_guardian_rules with no Baseline store wired refuses a full_sync push "
+          "with an internal error that advertises no retry and one denied row, and a delta push "
+          "is unaffected",
+          "[pg][mcp][integration][guardian][5718]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_guardian_read_twins_pg_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    McpTestServer ts;
+    ts.guaranteed_state_store_for_test = &store; // baseline_store_for_test left null
+    int fan_out_calls = 0;
+    ts.guardian_push_fn_for_test = [&](const std::string&, bool, bool,
+                                       const yuzu::server::guardian::PushIntentFn& on_intent) -> int {
+        ++fan_out_calls;
+        return fake_push_fan_out(on_intent, {"agent-a"}, 1);
+    };
+    ts.start("");
+    int rpc = 600;
+    SECTION("full_sync, even acknowledged") {
+        auto res = ts.call(
+            mcp_push_body(++rpc, R"({"full_sync":true,"acknowledge_empty_rule_set":true})"));
+        REQUIRE(res);
+        const auto body = nlohmann::json::parse(res->body, nullptr, false);
+        REQUIRE_FALSE(body.is_discarded());
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] == yuzu::server::mcp::kInternalError);
+        CHECK(body["error"]["message"] == "Baseline store unavailable; nothing was sent");
+        REQUIRE(body["error"].contains("data"));
+        // An unwired store is a boot-time configuration fault: no retry is advertised.
+        CHECK(body["error"]["data"]["retry_after_ms"].is_null());
+        CHECK(fan_out_calls == 0);
+        REQUIRE(ts.audit_details.size() == 1);
+        CHECK(ts.audit_log.back() == "guaranteed_state.push|denied");
+        CHECK(ts.audit_details[0] ==
+              yuzu::server::guardian::kPushEmptyRuleSetCountsUnreadableDetail);
+    }
+    SECTION("a delta push never reads the Baseline store") {
+        auto res = ts.call(mcp_push_body(++rpc, R"({"full_sync":false})"));
+        REQUIRE(res);
+        CHECK_FALSE(nlohmann::json::parse(res->body).contains("error"));
+        CHECK(fan_out_calls == 1);
+    }
+}
+
+// A CLOSED Baseline store (its pool could not connect) is transient, unlike an unwired one: it
+// answers with the degraded text and the retry advice, the same as an unreadable read, and the
+// same cause and text the REST twin gives.
+TEST_CASE("MCP #5718: push_guardian_rules with a closed Baseline store refuses a full_sync push "
+          "with a retryable internal error and one denied row, and a delta push is unaffected",
+          "[pg][mcp][integration][guardian][5718]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_guardian_read_twins_pg_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    yuzu::server::pg::PgPool closed_pool{
+        {.conninfo = "host=192.0.2.1 port=1 connect_timeout=1", .size = 1}};
+    BaselineStore closed_store(closed_pool);
+    REQUIRE_FALSE(closed_store.is_open());
+    McpTestServer ts;
+    ts.guaranteed_state_store_for_test = &store;
+    ts.baseline_store_for_test = &closed_store;
+    int fan_out_calls = 0;
+    ts.guardian_push_fn_for_test = [&](const std::string&, bool, bool,
+                                       const yuzu::server::guardian::PushIntentFn& on_intent) -> int {
+        ++fan_out_calls;
+        return fake_push_fan_out(on_intent, {"agent-a"}, 1);
+    };
+    ts.start("");
+    int rpc = 650;
+    SECTION("full_sync, even acknowledged") {
+        auto res = ts.call(
+            mcp_push_body(++rpc, R"({"full_sync":true,"acknowledge_empty_rule_set":true})"));
+        REQUIRE(res);
+        const auto body = nlohmann::json::parse(res->body, nullptr, false);
+        REQUIRE_FALSE(body.is_discarded());
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] == yuzu::server::mcp::kInternalError);
+        CHECK(body["error"]["message"] == "Guardian store degraded; nothing was sent");
+        REQUIRE(body["error"].contains("data"));
+        CHECK(body["error"]["data"]["retry_after_ms"] == yuzu::server::mcp::kMcpStoreFaultRetryMs);
+        CHECK(fan_out_calls == 0);
+        REQUIRE(ts.audit_details.size() == 1);
+        CHECK(ts.audit_log.back() == "guaranteed_state.push|denied");
+        CHECK(ts.audit_details[0] ==
+              yuzu::server::guardian::kPushEmptyRuleSetCountsUnreadableDetail);
+    }
+    SECTION("a delta push never reads the Baseline store") {
+        auto res = ts.call(mcp_push_body(++rpc, R"({"full_sync":false})"));
+        REQUIRE(res);
+        CHECK_FALSE(nlohmann::json::parse(res->body).contains("error"));
+        CHECK(fan_out_calls == 1);
+    }
+}
+
+// The three Guard B denied rows report an unstored row honestly (audit_persisted:false in the error
+// data), the same as Guard A: the push is refused either way, and the refusal says the evidence row
+// is missing.
+TEST_CASE("MCP #5718: each Guard B refusal whose denied row cannot persist still refuses, and the "
+          "error says the row was not written",
+          "[pg][mcp][integration][guardian][5718]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_guardian_read_twins_pg_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    YUZU_REQUIRE_PG_DB_TPL(bl_db, mcp_guardian_baseline_pg_tpl);
+    yuzu::server::pg::PgPool bl_pool{{.conninfo = bl_db.dsn(), .size = 4}};
+    BaselineStore baseline_store(bl_pool);
+    McpTestServer ts;
+    ts.guaranteed_state_store_for_test = &store;
+    ts.audit_fail_action_result_ = "guaranteed_state.push|denied";
+    int fan_out_calls = 0;
+    ts.guardian_push_fn_for_test = [&](const std::string&, bool, bool,
+                                       const yuzu::server::guardian::PushIntentFn& on_intent) -> int {
+        ++fan_out_calls;
+        return fake_push_fan_out(on_intent, {"agent-a"}, 1);
+    };
+    int rpc = 800;
+    const auto expect_unstored = [&](int code, const std::string& message) {
+        auto res = ts.call(mcp_push_body(++rpc, R"({"full_sync":true})"));
+        REQUIRE(res);
+        const auto body = nlohmann::json::parse(res->body, nullptr, false);
+        REQUIRE_FALSE(body.is_discarded());
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] == code);
+        CHECK(body["error"]["message"] == message);
+        REQUIRE(body["error"].contains("data"));
+        CHECK(body["error"]["data"]["audit_persisted"] == false);
+        CHECK(fan_out_calls == 0);
+    };
+    SECTION("the Baseline store is unwired") {
+        ts.start("");
+        expect_unstored(yuzu::server::mcp::kInternalError,
+                        "Baseline store unavailable; nothing was sent");
+    }
+    SECTION("the Baseline store is closed") {
+        yuzu::server::pg::PgPool closed_pool{
+            {.conninfo = "host=192.0.2.1 port=1 connect_timeout=1", .size = 1}};
+        BaselineStore closed_store(closed_pool);
+        ts.baseline_store_for_test = &closed_store;
+        ts.start("");
+        expect_unstored(yuzu::server::mcp::kInternalError,
+                        "Guardian store degraded; nothing was sent");
+    }
+    SECTION("the rule or deployed read is unreadable") {
+        ts.baseline_store_for_test = &baseline_store;
+        ts.start("");
+        mcp_exec_side_sql(bl_db.dsn(),
+                          "ALTER TABLE baseline_store.baselines RENAME TO baselines_gone");
+        expect_unstored(yuzu::server::mcp::kInternalError,
+                        "Guardian store degraded; nothing was sent");
+        mcp_exec_side_sql(bl_db.dsn(),
+                          "ALTER TABLE baseline_store.baselines_gone RENAME TO baselines");
+    }
+    SECTION("the effective set is empty and unacknowledged") {
+        ts.baseline_store_for_test = &baseline_store;
+        ts.start("");
+        expect_unstored(yuzu::server::mcp::kInvalidParams,
+                        yuzu::server::guardian::kPushEmptyRuleSetRefusal);
+    }
+}
+
+// The denied rows written after the guards (push id, target digest, the fan-out's degraded-store
+// and invalid-scope answers) report an unstored row the same way: the push is refused either way.
+TEST_CASE("MCP #5718: a push id, digest, degraded-store or invalid-scope refusal whose denied row "
+          "cannot persist still refuses, and the error says the row was not written",
+          "[pg][mcp][integration][guardian][5718]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_guardian_read_twins_pg_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    McpTestServer ts;
+    ts.guaranteed_state_store_for_test = &store;
+    ts.audit_fail_action_result_ = "guaranteed_state.push|denied";
+    int fan_out_result = 1;
+    ts.guardian_push_fn_for_test = [&](const std::string&, bool, bool,
+                                       const yuzu::server::guardian::PushIntentFn& on_intent) -> int {
+        if (fan_out_result < 0)
+            return fan_out_result;
+        return fake_push_fan_out(on_intent, {"agent-a"}, 1);
+    };
+    ts.start("");
+    int rpc = 1000;
+    const auto expect_unstored = [&](int code, const std::string& message) {
+        auto res = ts.call(mcp_push_body(++rpc, R"({})"));
+        REQUIRE(res);
+        const auto body = nlohmann::json::parse(res->body, nullptr, false);
+        REQUIRE_FALSE(body.is_discarded());
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] == code);
+        CHECK(body["error"]["message"] == message);
+        REQUIRE(body["error"].contains("data"));
+        CHECK(body["error"]["data"]["audit_persisted"] == false);
+    };
+    SECTION("a push id that cannot be minted") {
+        const yuzu::server::guardian::ScopedPushIntentFaultForTest fault(/*fail_mint=*/true,
+                                                                         /*fail_digest=*/false);
+        expect_unstored(yuzu::server::mcp::kInternalError, "push id unavailable; nothing was sent");
+    }
+    SECTION("a target digest that cannot be produced") {
+        const yuzu::server::guardian::ScopedPushIntentFaultForTest fault(/*fail_mint=*/false,
+                                                                         /*fail_digest=*/true);
+        expect_unstored(yuzu::server::mcp::kInternalError,
+                        "target digest unavailable; nothing was sent");
+    }
+    SECTION("a degraded store behind the fan-out") {
+        fan_out_result = -2;
+        expect_unstored(yuzu::server::mcp::kInternalError,
+                        "guaranteed-state store degraded: a store the push depends on is degraded "
+                        "(guaranteed-state, Baseline, tag, custom-property or management-group)");
+    }
+    SECTION("an unparseable scope expression") {
+        fan_out_result = -1;
+        expect_unstored(yuzu::server::mcp::kInvalidParams, "invalid scope expression");
+    }
+    SECTION("control: with the denied row stored, audit_persisted is absent") {
+        ts.audit_fail_action_result_.clear();
+        fan_out_result = -1;
+        auto res = ts.call(mcp_push_body(++rpc, R"({})"));
+        REQUIRE(res);
+        const auto body = nlohmann::json::parse(res->body, nullptr, false);
+        REQUIRE_FALSE(body.is_discarded());
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["message"] == "invalid scope expression");
+        CHECK_FALSE(body["error"]["data"].contains("audit_persisted"));
+    }
+}
+
+// The scope is caller text embedded in the attempted row. A scope that contains the text of an
+// acknowledgement token stays inside scope="..." (quote and backslash escaped), so a consumer that
+// parses the tokens after the scope's closing unescaped quote reads only the server's own.
+TEST_CASE("MCP #5718: scope text that looks like an acknowledgement token stays inside the quoted "
+          "scope, and the real token is found after the closing quote",
+          "[pg][mcp][integration][guardian][5718]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_guardian_read_twins_pg_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    YUZU_REQUIRE_PG_DB_TPL(bl_db, mcp_guardian_baseline_pg_tpl);
+    yuzu::server::pg::PgPool bl_pool{{.conninfo = bl_db.dsn(), .size = 4}};
+    BaselineStore baseline_store(bl_pool);
+    McpTestServer ts;
+    ts.guaranteed_state_store_for_test = &store;
+    ts.baseline_store_for_test = &baseline_store;
+    ts.guardian_push_fn_for_test = [&](const std::string&, bool, bool,
+                                       const yuzu::server::guardian::PushIntentFn& on_intent) -> int {
+        return fake_push_fan_out(on_intent, {"agent-a"}, 1);
+    };
+    ts.start("");
+    const std::string scope_text =
+        R"(tag:role == \"x ack_empty_rule_set=true ack_fleet_wide=true\")";
+    const std::string args_head = R"({"full_sync":true,"scope":")" + scope_text + R"(")";
+    int rpc = 900;
+    SECTION("no acknowledgement was decisive: no token after the scope, the look-alike stays inside") {
+        mcp_seed_rule(store, "r1", "rule-one");
+        mcp_seed_deployed_baseline(baseline_store, "deployed", {"r1"});
+        auto res = ts.call(mcp_push_body(++rpc, args_head + "}"));
+        REQUIRE(res);
+        CHECK_FALSE(nlohmann::json::parse(res->body).contains("error"));
+        REQUIRE(ts.audit_details.size() == 2);
+        const auto& detail = ts.audit_details[0];
+        CHECK(detail.find(" ack_empty_rule_set=true") != std::string::npos); // inside the scope
+        CHECK(detail.find("scope=\"tag:role == \\\"x ack_empty_rule_set=true") !=
+              std::string::npos); // the quote around x is escaped
+        const auto tail = detail_after_scope(detail);
+        REQUIRE_FALSE(tail.empty());
+        CHECK(tail.find("ack_") == std::string::npos);
+    }
+    SECTION("the acknowledgement was decisive: the real token follows the closing quote") {
+        auto res = ts.call(mcp_push_body(++rpc, args_head + R"(,"acknowledge_empty_rule_set":true})"));
+        REQUIRE(res);
+        CHECK_FALSE(nlohmann::json::parse(res->body).contains("error"));
+        REQUIRE(ts.audit_details.size() == 2);
+        const auto tail = detail_after_scope(ts.audit_details[0]);
+        CHECK(tail.rfind(" emit_verdicts=false ack_empty_rule_set=true push_id=push-", 0) == 0);
+        CHECK(tail.find("ack_fleet_wide") == std::string::npos);
+    }
+}
+
+// A whitespace-only scope is not an empty one, so it is not caught by the fleet-wide guard and goes
+// to the fan-out as written; the real scope parser refuses it there (test_scope_engine.cpp), which
+// the fan-out reports as -1. This pins what the TOOL does with that answer for an emit_verdicts push.
+TEST_CASE("MCP #5718: a whitespace-only scope with emit_verdicts is not fleet-wide, reaches the "
+          "fan-out as written and is refused as an invalid scope",
+          "[pg][mcp][integration][guardian][5718]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_guardian_read_twins_pg_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    McpTestServer ts;
+    ts.guaranteed_state_store_for_test = &store;
+    std::string seen_scope = "unset";
+    int fan_out_calls = 0;
+    ts.guardian_push_fn_for_test = [&](const std::string& scope, bool, bool,
+                                       const yuzu::server::guardian::PushIntentFn&) -> int {
+        ++fan_out_calls;
+        seen_scope = scope;
+        return -1; // what the fan-out answers for a scope the parser refuses
+    };
+    ts.start("");
+    auto res = ts.call(mcp_push_body(950, R"({"scope":"   ","emit_verdicts":true})"));
+    REQUIRE(res);
+    const auto body = nlohmann::json::parse(res->body, nullptr, false);
+    REQUIRE_FALSE(body.is_discarded());
+    REQUIRE(body.contains("error"));
+    CHECK(body["error"]["code"] == yuzu::server::mcp::kInvalidParams);
+    CHECK(body["error"]["message"] == "invalid scope expression");
+    CHECK(fan_out_calls == 1); // it reached the fan-out: the fleet-wide guard did not intercept it
+    CHECK(seen_scope == "   ");
+    REQUIRE(ts.audit_details.size() == 1);
+    CHECK(ts.audit_log.back() == "guaranteed_state.push|denied");
+    CHECK(ts.audit_details[0].rfind("invalid scope=\"   \"", 0) == 0);
+    CHECK(ts.audit_details[0].find("ack_fleet_wide") == std::string::npos);
+}
+
+TEST_CASE("MCP #5718: a guard refusal whose denied row cannot persist still refuses, and the "
+          "error says the row was not written",
+          "[pg][mcp][integration][guardian][5718]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_guardian_read_twins_pg_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    McpTestServer ts;
+    ts.guaranteed_state_store_for_test = &store;
+    ts.audit_fail_action_result_ = "guaranteed_state.push|denied";
+    int fan_out_calls = 0;
+    ts.guardian_push_fn_for_test = [&](const std::string&, bool, bool,
+                                       const yuzu::server::guardian::PushIntentFn& on_intent) -> int {
+        ++fan_out_calls;
+        return fake_push_fan_out(on_intent, {"agent-a"}, 1);
+    };
+    ts.start("");
+    auto res = ts.call(mcp_push_body(701, R"({"emit_verdicts":true})"));
+    REQUIRE(res);
+    const auto body = nlohmann::json::parse(res->body, nullptr, false);
+    REQUIRE_FALSE(body.is_discarded());
+    REQUIRE(body.contains("error"));
+    CHECK(body["error"]["code"] == yuzu::server::mcp::kInvalidParams);
+    CHECK(body["error"]["message"] == yuzu::server::guardian::kPushFleetWideVerdictsRefusal);
+    REQUIRE(body["error"].contains("data"));
+    CHECK(body["error"]["data"]["audit_persisted"] == false);
+    CHECK(fan_out_calls == 0);
+}
+
+// Current behaviour, pinned as the code does it: the attempted row is stored, the fan-out runs, and
+// only then does the outcome row fail to persist. The push has already been dispatched, so the
+// result still reports it; the loss of the closing row is surfaced as audit_persisted:false (set
+// and proceed), and the attempted row stands as the evidence that the push started.
+TEST_CASE("MCP #5718: push_guardian_rules still reports the dispatch, with audit_persisted:false, "
+          "when only the outcome audit row cannot persist",
+          "[pg][mcp][integration][guardian][5718]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_guardian_read_twins_pg_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    mcp_seed_rule(store, "r1", "rule-one");
+    McpTestServer ts;
+    ts.guaranteed_state_store_for_test = &store;
+    YUZU_REQUIRE_PG_DB_TPL(bl_db, mcp_guardian_baseline_pg_tpl);
+    yuzu::server::pg::PgPool bl_pool{{.conninfo = bl_db.dsn(), .size = 4}};
+    BaselineStore baseline_store(bl_pool);
+    ts.baseline_store_for_test = &baseline_store;
+    ts.audit_fail_action_result_ = "guaranteed_state.push|success";
+    int push_calls = 0;
+    ts.guardian_push_fn_for_test = [&](const std::string&, bool, bool,
+                                       const yuzu::server::guardian::PushIntentFn& on_intent) -> int {
+        const int result = fake_push_fan_out(on_intent, {"agent-a", "agent-b", "agent-c"}, 3);
+        if (result >= 0)
+            ++push_calls;
+        return result;
+    };
+    ts.start("");
+
+    auto res = ts.call(
+        R"({"jsonrpc":"2.0","method":"tools/call","id":222,"params":{"name":"push_guardian_rules",)"
+        R"("arguments":{"scope":"tag:role == \"printer\"","full_sync":true,"emit_verdicts":true,"acknowledge_empty_rule_set":true}}})");
+    REQUIRE(res);
+    const auto body = nlohmann::json::parse(res->body, nullptr, false);
+    REQUIRE_FALSE(body.is_discarded());
+    REQUIRE(body.contains("result"));
+    CHECK_FALSE(body.contains("error"));
+    CHECK(push_calls == 1); // the fan-out ran exactly once
+    const auto payload = nlohmann::json::parse(
+        body["result"]["content"][0]["text"].get<std::string>(), nullptr, false);
+    REQUIRE_FALSE(payload.is_discarded());
+    CHECK(payload["queued"] == true);
+    CHECK(payload["agents"] == 3);
+    CHECK(payload["emit_verdicts"] == true);
+    CHECK(payload["audit_persisted"] == false); // only the closing row was lost
+    // The attempted row stands, followed by the (failed) outcome write.
+    std::vector<std::string> family;
+    for (const auto& row : ts.audit_log)
+        if (row.rfind("guaranteed_state.push|", 0) == 0)
+            family.push_back(row);
+    CHECK(family == std::vector<std::string>{"guaranteed_state.push|attempted",
+                                             "guaranteed_state.push|success"});
+}
+
+TEST_CASE("MCP #5718: push_guardian_rules answers an unresolvable scope or a degraded store with "
+          "only the denied row (carrying the push id), and refuses bad arguments before any row",
+          "[pg][mcp][integration][guardian][5718]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_guardian_read_twins_pg_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    mcp_seed_rule(store, "r1", "rule-one");
+    McpTestServer ts;
+    ts.guaranteed_state_store_for_test = &store;
+    int push_result = -1;
+    ts.guardian_push_fn_for_test = [&](const std::string&, bool, bool,
+                                       const yuzu::server::guardian::PushIntentFn& on_intent) -> int {
+        return fake_push_fan_out(on_intent, {"agent-a"}, push_result);
+    };
+    ts.start("");
+    const auto family = [&ts] {
+        std::vector<std::string> rows;
+        for (const auto& row : ts.audit_log)
+            if (row.rfind("guaranteed_state.push|", 0) == 0)
+                rows.push_back(row);
+        return rows;
+    };
+
+    // -1 from the fan-out: attempted, then the denied row with its unchanged detail.
+    auto res = ts.call(
+        R"({"jsonrpc":"2.0","method":"tools/call","id":220,"params":{"name":"push_guardian_rules",)"
+        R"("arguments":{"scope":"((bad"}}})");
+    REQUIRE(res);
+    auto body = nlohmann::json::parse(res->body);
+    REQUIRE(body.contains("error"));
+    CHECK(body["error"]["code"] == yuzu::server::mcp::kInvalidParams);
+    // The scope is refused while the targets are being resolved, before anything was about to be
+    // sent, so only the denied row is written (it carries the push id).
+    CHECK(family() == std::vector<std::string>{"guaranteed_state.push|denied"});
+    std::string denied_detail;
+    for (std::size_t i = 0; i < ts.audit_log.size(); ++i)
+        if (ts.audit_log[i] == "guaranteed_state.push|denied")
+            denied_detail = ts.audit_details[i];
+    const std::string denied_push_id = detail_token(denied_detail, "push_id");
+    CHECK(denied_push_id.rfind("push-", 0) == 0);
+    CHECK(denied_detail == "invalid scope=\"((bad\" push_id=" + denied_push_id);
+
+    // -2 (a degraded store the push reads) is decided at the same point and reads the same way.
+    push_result = -2;
+    ts.audit_log.clear();
+    ts.audit_details.clear();
+    auto degraded = ts.call(
+        R"({"jsonrpc":"2.0","method":"tools/call","id":2201,"params":{"name":"push_guardian_rules",)"
+        R"("arguments":{"scope":"tag:a == \"b\""}}})");
+    REQUIRE(degraded);
+    CHECK(family() == std::vector<std::string>{"guaranteed_state.push|denied"});
+    for (std::size_t i = 0; i < ts.audit_log.size(); ++i)
+        if (ts.audit_log[i] == "guaranteed_state.push|denied") {
+            const auto id = detail_token(ts.audit_details[i], "push_id");
+            CHECK(id.rfind("push-", 0) == 0);
+            CHECK(id != denied_push_id); // a new push, a new id
+            CHECK(ts.audit_details[i] ==
+                  "store degraded scope=\"tag:a == \\\"b\\\"\" push_id=" + id);
+        }
+
+    // -32602 on a bad argument is decided before any row is written (documented behaviour).
+    ts.audit_log.clear();
+    ts.audit_details.clear();
+    auto bad = ts.call(
+        R"({"jsonrpc":"2.0","method":"tools/call","id":221,"params":{"name":"push_guardian_rules",)"
+        R"("arguments":{"scope":7,"emit_verdicts":true}}})");
+    REQUIRE(bad);
+    const auto bad_body = nlohmann::json::parse(bad->body);
+    CHECK(bad_body["error"]["code"] == yuzu::server::mcp::kInvalidParams);
+    // The wrong-typed scope is what refused it, not one of the two guards (which would name a
+    // different message and write a denied row).
+    CHECK(bad_body["error"]["message"] == "scope must be a JSON string");
+    CHECK(family().empty());
+}
+
+TEST_CASE("MCP #5718: push_guardian_rules echoes emit_verdicts in the payload and keeps it before "
+          "the push id in the audit detail",
+          "[pg][mcp][integration][guardian][5718]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_guardian_read_twins_pg_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    mcp_seed_rule(store, "r1", "rule-one");
+    McpTestServer ts;
+    ts.guaranteed_state_store_for_test = &store;
+    YUZU_REQUIRE_PG_DB_TPL(bl_db, mcp_guardian_baseline_pg_tpl);
+    yuzu::server::pg::PgPool bl_pool{{.conninfo = bl_db.dsn(), .size = 4}};
+    BaselineStore baseline_store(bl_pool);
+    ts.baseline_store_for_test = &baseline_store;
+    ts.guardian_push_fn_for_test = [](const std::string&, bool, bool, const yuzu::server::guardian::PushIntentFn&) -> int { return 3; };
+    ts.start("");
+
+    for (const bool flag : {true, false}) {
+        INFO("emit_verdicts=" << flag);
+        ts.audit_log.clear();
+        ts.audit_details.clear();
+        auto res = ts.call(
+            R"({"jsonrpc":"2.0","method":"tools/call","id":215,"params":{"name":"push_guardian_rules",)"
+            R"("arguments":{"scope":"tag:role == \"printer\"","full_sync":true,"acknowledge_empty_rule_set":true,"emit_verdicts":)" +
+            std::string(flag ? "true" : "false") + "}}}");
+        REQUIRE(res);
+        auto body = nlohmann::json::parse(res->body);
+        REQUIRE(body.contains("result"));
+        auto data = nlohmann::json::parse(body["result"]["content"][0]["text"].get<std::string>());
+        REQUIRE(data.contains("emit_verdicts"));
+        CHECK(data["emit_verdicts"].get<bool>() == flag);
+        CHECK(data["full_sync"] == true);
+        CHECK(data["agents"].get<int>() == 3);
+
+        REQUIRE(ts.audit_log.size() == ts.audit_details.size());
+        REQUIRE_FALSE(ts.audit_log.empty());
+        // The mcp.<tool> row, if any, follows the push row; find the push row by name.
+        std::string detail;
+        for (std::size_t i = 0; i < ts.audit_log.size(); ++i)
+            if (ts.audit_log[i] == "guaranteed_state.push|success")
+                detail = ts.audit_details[i];
+        const std::string suffix = std::string(" emit_verdicts=") + (flag ? "true" : "false");
+        REQUIRE(detail.size() > suffix.size());
+        // At the END, after agents=<N>, so the existing prefix is unchanged for SIEM parsers.
+        CHECK(detail.find(" agents=3" + suffix + " push_id=push-") != std::string::npos);
+        // The new keys follow, in order: push_id=, then reached= (the same number as agents=).
+        CHECK(detail.ends_with(" reached=3"));
+        CHECK(detail.rfind("rules=1 full_sync=true scope=\"tag:role == \\\"printer\\\"\"", 0) == 0);
+    }
+}
+
+TEST_CASE("MCP #5718: push_guardian_rules carries the Spark-only note in the payload exactly "
+          "when emit_verdicts is true",
+          "[pg][mcp][integration][guardian][5718]") {
+    const std::string expected =
+        "agents counts dispatches, not honoured requests: an agent that does not run the Spark "
+        "detection path (every released agent today) ignores emit_verdicts. Verify per rule with "
+        "the rule-status route.";
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_guardian_read_twins_pg_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GuaranteedStateStore store(pool);
+    mcp_seed_rule(store, "r1", "rule-one");
+    McpTestServer ts;
+    ts.guaranteed_state_store_for_test = &store;
+    YUZU_REQUIRE_PG_DB_TPL(bl_db, mcp_guardian_baseline_pg_tpl);
+    yuzu::server::pg::PgPool bl_pool{{.conninfo = bl_db.dsn(), .size = 4}};
+    BaselineStore baseline_store(bl_pool);
+    ts.baseline_store_for_test = &baseline_store;
+    ts.guardian_push_fn_for_test = [](const std::string&, bool, bool, const yuzu::server::guardian::PushIntentFn&) -> int { return 3; };
+    ts.start("");
+
+    for (const bool flag : {true, false}) {
+        INFO("emit_verdicts=" << flag);
+        auto res = ts.call(
+            R"({"jsonrpc":"2.0","method":"tools/call","id":217,"params":{"name":"push_guardian_rules",)"
+            R"("arguments":{"full_sync":true,"acknowledge_empty_rule_set":true,"acknowledge_fleet_wide":true,"emit_verdicts":)" +
+            std::string(flag ? "true" : "false") + "}}}");
+        REQUIRE(res);
+        auto body = nlohmann::json::parse(res->body);
+        REQUIRE(body.contains("result"));
+        auto data = nlohmann::json::parse(body["result"]["content"][0]["text"].get<std::string>());
+        if (flag) {
+            REQUIRE(data.contains("note"));
+            REQUIRE(data["note"].is_string());
+            CHECK(data["note"].get<std::string>() == expected);
+        } else {
+            CHECK_FALSE(data.contains("note"));
+        }
+        CHECK(data["agents"].get<int>() == 3);
+    }
+}
+
+TEST_CASE("MCP #5718: push_guardian_rules advertises emit_verdicts in both schemas and states "
+          "the effect, the cost and the verification read",
+          "[mcp][integration][guardian][5718]") {
+    McpTestServer ts;
+    ts.start();
+    auto res = ts.call(R"({"jsonrpc":"2.0","method":"tools/list","id":7518})");
+    REQUIRE(res);
+    auto body = nlohmann::json::parse(res->body);
+    const nlohmann::json* tool = nullptr;
+    for (const auto& t : body["result"]["tools"])
+        if (t["name"] == "push_guardian_rules")
+            tool = &t;
+    REQUIRE(tool != nullptr);
+
+    const auto& in_props = (*tool)["inputSchema"]["properties"];
+    REQUIRE(in_props.contains("emit_verdicts"));
+    CHECK(in_props["emit_verdicts"]["type"] == "boolean");
+    CHECK(in_props["emit_verdicts"]["default"] == false);
+    // Optional on input: an omitted argument keeps the pre-#5718 behaviour.
+    CHECK_FALSE((*tool)["inputSchema"].contains("required"));
+    // #5718 (UP-103, UP-10): the two acknowledgements are named, typed booleans that default to false
+    // and are optional, and the description tells a caller what each unlocks and that a timeout is
+    // no reason to retry.
+    for (const char* ack : {"acknowledge_fleet_wide", "acknowledge_empty_rule_set"}) {
+        INFO(ack);
+        REQUIRE(in_props.contains(ack));
+        CHECK(in_props[ack]["type"] == "boolean");
+        CHECK(in_props[ack]["default"] == false);
+        CHECK(in_props[ack]["description"].is_string());
+    }
+    const auto tool_description = (*tool)["description"].get<std::string>();
+    CHECK(tool_description.find("acknowledge_fleet_wide") != std::string::npos);
+    CHECK(tool_description.find("acknowledge_empty_rule_set") != std::string::npos);
+    CHECK(tool_description.find("retry blindly, a timeout included") != std::string::npos);
+    // The empty-rule-set condition counts members with a structured spec only: the description and
+    // the acknowledgement's schema text say so, so a revert to "no enabled rule is a member" fails.
+    CHECK(tool_description.find("no enabled rule with a spec is a deployed Baseline member") !=
+          std::string::npos);
+    CHECK(in_props["acknowledge_empty_rule_set"]["description"].get<std::string>().find(
+              "structured spec") != std::string::npos);
+    // #5718: the property text names the causes, including the two that are SENT but arm nothing
+    // (no structured spec, an unrecognised spark or assertion type, a spark and assertion that do not fit),
+    // so an operator can tell them from "nothing deployed"; the tool description's byte budget is untouched.
+    {
+        const auto ack_text = in_props["acknowledge_empty_rule_set"]["description"].get<std::string>();
+        for (const char* cause : {"no rule row", "no deployed Baseline", "malformed snapshot",
+                                  "every member disabled", "nested too deeply",
+                                  "unrecognised spark or assertion type",
+                                  "a spark and assertion that do not fit", "arms nothing",
+                                  "members"}) {
+            INFO(cause);
+            CHECK(ack_text.find(cause) != std::string::npos);
+        }
+    }
+
+    const auto& out = (*tool)["outputSchema"];
+    REQUIRE(out["properties"].contains("emit_verdicts"));
+    CHECK(out["properties"]["emit_verdicts"]["type"] == "boolean");
+    const auto required = out["required"].dump();
+    // #5718 (G8-CO-B): the push id is always present, so it is typed and required.
+    REQUIRE(out["properties"].contains("push_id"));
+    CHECK(out["properties"]["push_id"]["type"] == "string");
+    CHECK(required.find("\"push_id\"") != std::string::npos);
+    CHECK(out["properties"]["push_id"]["description"].get<std::string>().find(
+              "attempted row with no closing row for the same id means the server stopped before "
+              "the outcome was written") != std::string::npos);
+    CHECK(required.find("\"emit_verdicts\"") != std::string::npos);
+    CHECK(required.find("\"full_sync\"") != std::string::npos);
+    // The additive `note` (flagged pushes only) is declared and OPTIONAL: a `required` entry
+    // would make the schema wrong for every unflagged push.
+    REQUIRE(out["properties"].contains("note"));
+    CHECK(out["properties"]["note"]["type"] == "string");
+    CHECK(required.find("\"note\"") == std::string::npos);
+    // The conditional degraded-success field the handler can add after dispatch
+    // (`payload.add("audit_persisted", false)`) is declared, boolean and OPTIONAL, with the
+    // same shape as create_management_group's.
+    REQUIRE(out["properties"].contains("audit_persisted"));
+    CHECK(out["properties"]["audit_persisted"]["type"] == "boolean");
+    CHECK(required.find("\"audit_persisted\"") == std::string::npos);
+    CHECK(out["properties"]["audit_persisted"]["description"].get<std::string>() ==
+          "Present (false) only when the push was dispatched but the closing audit row could not "
+          "be stored; the attempted row stands");
+    // The Spark-only caveat travels with the input property (A5: metadata, not docs alone).
+    CHECK(in_props["emit_verdicts"]["description"].get<std::string>().find(
+              "Effective only on agents that run the Spark detection path, which no released "
+              "agent does today; other agents ignore it.") != std::string::npos);
+
+    // Pacing is stated as the absence of a mechanism, not as a promise of one, at both levels.
+    const std::string pacing =
+        "The server does not pace the burst; send about 1,000 agents per push (an estimate; scope "
+        "by tag) and watch the ingest signals in the Guaranteed State manual, section Cost and "
+        "pacing.";
+    CHECK(in_props["emit_verdicts"]["description"].get<std::string>().find(pacing) !=
+          std::string::npos);
+    // `agents` counts dispatches: neither a delivery receipt nor a count of honoured requests.
+    CHECK(out["properties"]["agents"]["description"].get<std::string>() ==
+          "Agents the push was dispatched to, not a delivery receipt and not a count of agents "
+          "that honoured the request; 0 when nothing was dispatched.");
+
+    const auto desc = (*tool)["description"].get<std::string>();
+    CHECK(desc.find("emit_verdicts") != std::string::npos);
+    CHECK(desc.find(pacing) != std::string::npos);
+    // The Spark-only caveat is in the TOOL description too, verbatim, not only on the property.
+    CHECK(desc.find("Effective only on agents that run the Spark detection path, which no "
+                    "released agent does today; other agents ignore it.") != std::string::npos);
+    // The cost, in plain words (not the old "agents x Known rules events" shorthand).
+    CHECK(desc.find("about one event per healthy rule per in-scope agent") != std::string::npos);
+    CHECK(desc.find("Known rules") == std::string::npos);
+    CHECK(desc.find("agents x") == std::string::npos);
+    // An internal error that carries retry_after_ms is retryable, unlike a -32602 refusal (fix the
+    // argument first) and unlike the unwired Baseline store, which carries none.
+    CHECK(desc.find("An internal error that carries retry_after_ms (an unavailable audit log, "
+                    "Guardian store, push id or target digest: nothing was sent) may be retried "
+                    "after that delay; one "
+                    "without it (the Baseline store is not wired) is a configuration fault, so "
+                    "do not retry.") != std::string::npos);
+    // The blanket retry warning is qualified, so it does not contradict the retryable errors.
+    CHECK(desc.find("Apart from those errors, never retry blindly, a timeout included") !=
+          std::string::npos);
+    // A repeat sends a fresh burst, but overlapping repeats and still-waiting verdicts for the
+    // same rule and kind coalesce (a boolean owed mark per rule plus per-(domain, rule_id) send
+    // queue coalescing): on an agent that honours the flag, N calls can produce fewer than N
+    // bursts, never zero. The "never zero" half is only true for such an agent, so the text says
+    // so. The old "whole burst" wording claimed every repeat re-sends everything, which the
+    // engine does not do. Plain words: the agent's send queue, not the internal word "outbox".
+    CHECK(desc.find("repeats that overlap an in-flight pass, and verdicts still waiting in the "
+                    "agent's send queue for the same rule and verdict kind, coalesce, so on an "
+                    "agent that honours the flag N calls can produce fewer than N bursts but "
+                    "never zero") != std::string::npos);
+    CHECK(desc.find("outbox") == std::string::npos);
+    CHECK(desc.find("undrained") == std::string::npos);
+    // The retry warning appears once, where it is tied to its reason (a repeat sends a fresh
+    // burst), not twice.
+    {
+        std::size_t blind = 0;
+        for (auto at = desc.find("retry blindly"); at != std::string::npos;
+             at = desc.find("retry blindly", at + 1))
+            ++blind;
+        CHECK(blind == 1);
+    }
+    CHECK(desc.find("not safe to retry") == std::string::npos);
+    CHECK(desc.size() < 4096);
+    CHECK(desc.find("a repeat sends a fresh burst") != std::string::npos);
+    CHECK(desc.find("whole burst") == std::string::npos);
+    CHECK(desc.find("whole verdict burst") == std::string::npos);
+    CHECK(desc.find("get_guardian_rule_status") != std::string::npos); // the verification read
+    // The fleet status counts are always 0 for compliant and drifted agents, so the
+    // description must not point the caller at them as the verification.
+    CHECK(desc.find("not the fleet status counts") != std::string::npos);
+    CHECK((*tool)["annotations"]["destructiveHint"] == true);
+    CHECK((*tool)["annotations"]["idempotentHint"] == false);
+
+    // The decision-grade text a caller acts on (A5), none of it left to the docs alone.
+    // It must not claim a likeness to REST that the code does not have: REST applies an MFA
+    // step-up and MCP applies none, and a "Mirrors ... exactly" sentence says otherwise.
+    CHECK(desc.find("Mirrors POST") == std::string::npos);
+    CHECK(desc.find("exactly") == std::string::npos);
+    // A flagged push is not idempotent (each repeat sends a fresh burst); the sentence that
+    // said agents accept a re-delivery idempotently contradicted the rest of the text.
+    CHECK(desc.find("accept idempotently") == std::string::npos);
+    // The empty-result rule, the terminal-error rule and the chaining rule.
+    CHECK(desc.find("agents: 0 means nothing was dispatched") != std::string::npos);
+    // The audit correlation (#5718, G8-CO-B): INTENT recorded by the attempted row, not a
+    // delivery receipt, and the recovery rule for an attempted row with no closing row.
+    CHECK(desc.find("its attempted row records the intended target set (a count and a SHA-256 "
+                    "digest, not agent names)") != std::string::npos);
+    CHECK(desc.find("closing row records reached, the same number as agents") !=
+          std::string::npos);
+    CHECK(desc.find("treat every agent in the intended set as possibly reached") !=
+          std::string::npos);
+    CHECK(desc.find("send the push again (an agent that already holds the rule set is left in "
+                    "the same state, but emit_verdicts sends a fresh burst every time)") !=
+          std::string::npos);
+    // -32602 is a refusal the caller must act on, and for the empty-rule-set refusal that includes
+    // re-deploying the rules (the same call then succeeds), so it is not called terminal.
+    CHECK(desc.find("-32602 is a refusal: fix the argument (or re-deploy the rules) before "
+                    "calling again") != std::string::npos);
+    CHECK(desc.find("-32602 is terminal") == std::string::npos);
+    CHECK(desc.find("raise_guardian_policy_generation") != std::string::npos);
+    CHECK(desc.find("then send a full_sync push with emit_verdicts") != std::string::npos);
+    CHECK(desc.find("never a delta") != std::string::npos);
+    // The strict typing it now shares with REST is stated, not implied.
+    CHECK(desc.find("scope, full_sync and emit_verdicts") != std::string::npos);
+    // Bounded: the per-tool description cap other tool tests pin.
+    CHECK(desc.size() < 4096);
+}
+
+TEST_CASE("MCP #5718: push_guardian_rules with emit_verdicts is still denied to a "
+          "service-scoped token before the push function runs",
+          "[mcp][integration][guardian][security][5718]") {
+    McpTestServer ts;
+    ts.mock_token_scope_service = "printers";
+    bool push_called = false;
+    ts.guardian_push_fn_for_test = [&](const std::string&, bool, bool, const yuzu::server::guardian::PushIntentFn&) -> int {
+        push_called = true;
+        return 0;
+    };
+    ts.start("");
+
+    auto res = ts.call(
+        R"({"jsonrpc":"2.0","method":"tools/call","id":216,"params":{"name":"push_guardian_rules",)"
+        R"("arguments":{"emit_verdicts":true}}})");
+    REQUIRE(res);
+    auto body = nlohmann::json::parse(res->body);
+    REQUIRE(body.contains("error"));
+    CHECK(body["error"]["code"] == yuzu::server::mcp::kPermissionDenied);
+    CHECK(ts.audit_log.back() == "mcp.push_guardian_rules|denied");
+    CHECK_FALSE(push_called);
 }
 
 TEST_CASE("MCP Guardian: push_guardian_rules maps the degraded-store sentinel to a retryable "
@@ -8055,12 +9886,12 @@ TEST_CASE("MCP Guardian: push_guardian_rules maps the degraded-store sentinel to
     mcp_seed_rule(store, "r1", "rule-one");
     McpTestServer ts;
     ts.guaranteed_state_store_for_test = &store;
-    ts.guardian_push_fn_for_test = [](const std::string&, bool) -> int { return -2; };
+    ts.guardian_push_fn_for_test = [](const std::string&, bool, bool, const yuzu::server::guardian::PushIntentFn&) -> int { return -2; };
     ts.start("");
 
     auto res = ts.call(
         R"({"jsonrpc":"2.0","method":"tools/call","id":214,"params":{"name":"push_guardian_rules",)"
-        R"("arguments":{"scope":"tag:role=printer"}}})");
+        R"("arguments":{"scope":"tag:role == \"printer\""}}})");
     REQUIRE(res);
     const auto body = nlohmann::json::parse(res->body, nullptr, false);
     REQUIRE_FALSE(body.is_discarded());
@@ -8082,7 +9913,7 @@ TEST_CASE("MCP Guardian: push_guardian_rules denies a service-scoped token",
     McpTestServer ts;
     ts.mock_token_scope_service = "printers";
     bool push_called = false;
-    ts.guardian_push_fn_for_test = [&](const std::string&, bool) -> int {
+    ts.guardian_push_fn_for_test = [&](const std::string&, bool, bool, const yuzu::server::guardian::PushIntentFn&) -> int {
         push_called = true;
         return 0;
     };
@@ -11802,7 +13633,8 @@ struct LiveMcpFixture {
     }
 
     void put_row(const std::string& command_id, const std::string& agent, int status,
-                 const std::string& output, const std::string& error_detail = {}, int64_t ts_s = 0) {
+                 const std::string& output, const std::string& error_detail = {}, int64_t ts_s = 0,
+                 int plugin_result_status = 0) {
         yuzu::server::StoredResponse r;
         r.instruction_id = command_id;
         r.agent_id = agent;
@@ -11810,6 +13642,7 @@ struct LiveMcpFixture {
         r.output = output;
         r.error_detail = error_detail;
         r.timestamp = ts_s;
+        r.plugin_result_status = plugin_result_status; // agent.proto PluginResultStatus
         store.store(r);
     }
 
@@ -11919,6 +13752,355 @@ TEST_CASE("MCP get_device_live processes: dispatches processes/list_hashed, pars
     CHECK(live_domain_rows(f.ts)[0] == "device.live.processes|requested");
     CHECK(f.ts.audit_log.back() == "mcp.get_device_live|success");
     CHECK(mcp_live_count(f.metrics, "processes", "ok") == 1.0);
+}
+
+// The nine kinds added after uptime and processes: each dispatches its own (plugin, action) as the
+// caller, audits its own per-kind verb, and answers the generic or disk shape with notes.
+namespace {
+// The nine kinds C1 added to the MCP tool: the dispatched pair, one well-formed data row and a cell
+// of it, and an answer that is a status line only with the per-kind rule for it (a count 0 answer
+// carrying the line as a note, or a device_error). The same table is in test_rest_guaranteed_state.cpp.
+struct McpLiveKindCase {
+    const char* kind;
+    const char* plugin;
+    const char* action;
+    const char* normal;
+    const char* cell_pointer;
+    const char* cell_value;
+    const char* status_only;
+    bool empty_is_normal;
+};
+const McpLiveKindCase kMcpLiveKindCases[] = {
+    {"disk", "disk_space", "free", "disk|/|500107862016|123456789|75", "/filesystems/0/path", "/",
+     "warning|disk unreadable", false},
+    {"hw_disks", "hardware", "disks", "disk|0|Samsung SSD 980|931|nvme|nvme", "/rows/0/1",
+     "Samsung SSD 980", "disk|0|unknown|0|unknown|unknown", false},
+    {"hw_memory", "hardware", "memory", "dimm|DIMM0|16384|DDR4|3200|-|-|-", "/rows/0/0", "DIMM0",
+     "dimm|unknown|0|unknown|0|-|-|-", false},
+    {"hw_processors", "hardware", "processors", "cpu|0|Intel i7|8|16|3600|-|-", "/rows/0/1",
+     "Intel i7", "cpu|0|unknown|0|0|0|-|-", false},
+    {"hw_drivers", "hardware", "drivers", "driver|0|nvme|1.0|2024-01-01|MS|SCSIAdapter",
+     "/rows/0/1", "nvme", "driver|0|unknown", true},
+    {"battery", "power_health", "battery", "battery|1|charging|83|-1|312|91", "/rows/0/1",
+     "charging", "battery|0|unknown|-1|-1|-1|-1", true},
+    {"thermal", "power_health", "thermal", "thermal|ok|acpitz|41.0", "/rows/0/1", "acpitz",
+     "thermal|constrained|no_thermal_zones_exposed", true},
+    {"smart", "disk_actions", "smart", "smart|PhysicalDrive0|Samsung|nvme|ssd|ok|5|100|-",
+     "/rows/0/1", "Samsung",
+     "smart|-|-|unknown|unknown|unsupported|-|-|drive health is not implemented", true},
+    {"volumes", "disk_actions", "volumes", "volume|C:|C:/|PhysicalDrive0|NTFS|248158093312|-",
+     "/rows/0/0", "C:", "volume|-|-|-|-|-|not implemented", true},
+};
+} // namespace
+
+TEST_CASE("MCP get_device_live: each of the nine hardware and disk kinds dispatches its own pair, audits its own "
+          "verb and answers its own shape",
+          "[pg][mcp][integration][live][2146][kinds]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    for (const auto& c : kMcpLiveKindCases) {
+        DYNAMIC_SECTION(c.kind) {
+            LiveMcpFixture f{db.dsn()};
+            const std::string cid = std::string("live-cmd-kind-") + c.kind;
+            f.probe.result.command_id = cid;
+            f.put_row(cid, "WS-1", 1, c.normal);
+            f.start();
+            const auto res = f.call("WS-1", c.kind);
+            const auto p = live_payload(res);
+            CHECK(f.probe.plugin == c.plugin);
+            CHECK(f.probe.action == c.action);
+            CHECK(f.probe.agent_ids == std::vector<std::string>{"WS-1"});
+            CHECK(f.probe.params.empty());
+            CHECK(f.probe.caller.approval_provenance == yuzu::server::ApprovalProvenance::None);
+            CHECK(p["kind"] == c.kind);
+            CHECK(p["count"] == 1);
+            CHECK(p["truncated"] == false);
+            REQUIRE(p["notes"].is_array());
+            CHECK(p["notes"].empty()); // a data row is not a note
+            CHECK(p.at(nlohmann::json::json_pointer(c.cell_pointer)) == c.cell_value);
+            if (std::string_view(c.kind) == "disk") {
+                CHECK(p["filesystems"].size() == 1);
+                CHECK(p["filesystems"][0]["total_bytes"] == 500107862016LL);
+            } else {
+                CHECK(p["rows"].size() == 1);
+                CHECK(p["columns"].is_array());
+                CHECK(p["raw_rows"].empty());
+            }
+            // The per-kind audit verb, exactly as the dashboard path names it.
+            REQUIRE(live_domain_rows(f.ts).size() == 1);
+            CHECK(live_domain_rows(f.ts)[0] == std::string("device.live.") + c.kind + "|requested");
+            CHECK(f.ts.audit_log.back() == "mcp.get_device_live|success");
+            CHECK(mcp_live_count(f.metrics, c.kind, "ok") == 1.0);
+            // structuredContent mirrors the text.
+            CHECK(nlohmann::json::parse(res->body)["result"]["structuredContent"] == p);
+        }
+    }
+}
+
+TEST_CASE("MCP get_device_live: an answer of a status line only is count 0 with the line as a note where no data "
+          "row is normal, and a device_error elsewhere",
+          "[pg][mcp][integration][live][2146][kinds]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    for (const auto& c : kMcpLiveKindCases) {
+        DYNAMIC_SECTION(c.kind << (c.empty_is_normal ? " count 0" : " device_error")) {
+            LiveMcpFixture f{db.dsn()};
+            // The expected rule is the table's own flag, so a flipped flag fails here.
+            CHECK(yuzu::server::live::resolve_rest_kind(c.kind)->empty_is_normal == c.empty_is_normal);
+            const std::string cid = std::string("live-cmd-status-only-") + c.kind;
+            f.probe.result.command_id = cid;
+            f.put_row(cid, "WS-1", 1, std::string(c.status_only) + "\n");
+            f.start();
+            if (c.empty_is_normal) {
+                const auto p = live_payload(f.call("WS-1", c.kind));
+                CHECK(p["count"] == 0);
+                CHECK(p["rows"].empty());
+                CHECK(p["notes"] == nlohmann::json::array({c.status_only}));
+                CHECK(p["truncated"] == false);
+                CHECK(mcp_live_count(f.metrics, c.kind, "ok") == 1.0);
+            } else {
+                const auto err = live_error(f.call("WS-1", c.kind));
+                CHECK(err["message"].get<std::string>().find("no usable live data") != std::string::npos);
+                CHECK(err["data"]["reason"] == "device_error");
+                CHECK(mcp_live_count(f.metrics, c.kind, "device_error") == 1.0);
+                CHECK(mcp_live_count(f.metrics, c.kind, "ok") == 0.0);
+                CHECK(f.ts.audit_log.back() != "mcp.get_device_live|success");
+            }
+        }
+    }
+}
+
+TEST_CASE("MCP get_device_live: each kind's row cap is its table value; more rows are cut and flagged truncated",
+          "[pg][mcp][integration][live][2146][kinds]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    for (const auto& c : kMcpLiveKindCases) {
+        DYNAMIC_SECTION(c.kind) {
+            LiveMcpFixture f{db.dsn()};
+            const auto lk = yuzu::server::live::resolve_rest_kind(c.kind);
+            REQUIRE(lk);
+            const std::size_t cap = lk->mcp_max_rows;
+            // The schema's maxItems is the same number (pinned in the schema test); here the handler
+            // is shown to cut at it. cap + 1 well-formed data rows of the kind.
+            std::string out;
+            for (std::size_t i = 0; i < cap + 1; ++i)
+                out += std::string(c.normal) + "\n";
+            const std::string cid = std::string("live-cmd-cap-") + c.kind;
+            f.probe.result.command_id = cid;
+            f.put_row(cid, "WS-1", 1, out);
+            f.start();
+            const auto p = live_payload(f.call("WS-1", c.kind));
+            const char* array = std::string_view(c.kind) == "disk" ? "filesystems" : "rows";
+            CHECK(p[array].size() == cap);
+            CHECK(p["count"] == cap);
+            CHECK(p["truncated"] == true);
+            CHECK(f.ts.audit_details.back().find("truncated=true") != std::string::npos);
+        }
+    }
+}
+
+TEST_CASE("MCP get_device_live: a flood of non-data lines past the parser bound sets truncated and notes_omitted is the true total",
+          "[pg][mcp][integration][live][2146][kinds]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    constexpr std::size_t kExtra = 5;
+    const struct {
+        const char* kind;
+        const char* valid; // one valid data row
+    } cases[] = {{"processes", "proc|1|a|h|p\n"},
+                 {"uptime", "uptime_display|1d\n"},
+                 {"disk", "disk|/|10|5|50\n"},
+                 {"battery", "battery|1|ok|50|-1|-1|-1\n"}};
+    for (const auto& c : cases) {
+        DYNAMIC_SECTION(c.kind) {
+            LiveMcpFixture f{db.dsn()};
+            const std::string cid = std::string("live-cmd-notes-flood-") + c.kind;
+            f.probe.result.command_id = cid;
+            std::string out;
+            for (std::size_t i = 0; i < yuzu::server::live::kMaxLiveRows + kExtra; ++i)
+                out += "z\n";
+            out += c.valid;
+            f.put_row(cid, "WS-1", 1, out);
+            f.start();
+            const auto p = live_payload(f.call("WS-1", c.kind));
+            CHECK(p["truncated"] == true);
+            CHECK(p["notes"].size() == yuzu::server::live::kLiveMaxNotes);
+            CHECK(p["notes_omitted"] ==
+                  yuzu::server::live::kMaxLiveRows + kExtra - yuzu::server::live::kLiveMaxNotes);
+        }
+    }
+}
+
+TEST_CASE("MCP get_device_live: the driver list's own truncation marker is a note and does not set truncated",
+          "[pg][mcp][integration][live][2146][kinds]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    LiveMcpFixture f{db.dsn()};
+    f.probe.result.command_id = "live-cmd-marker";
+    f.put_row("live-cmd-marker", "WS-1", 1,
+              "driver|0|nvme|1.0|2024-01-01|MS|SCSIAdapter\ndriver|1|__truncated__||||\n");
+    f.start();
+    const auto p = live_payload(f.call("WS-1", "hw_drivers"));
+    CHECK(p["count"] == 1);
+    CHECK(p["rows"][0][1] == "nvme");
+    CHECK(p["notes"] == nlohmann::json::array({"driver|1|__truncated__"}));
+    // Owner decision: the marker is the plugin's own cap (Windows, 512 rows), reported as a note; the
+    // server's `truncated` flag is for the server's own cuts.
+    CHECK(p["truncated"] == false);
+}
+
+TEST_CASE("MCP get_device_live: a generic answer of CRLF lines and invalid bytes renders valid JSON with no "
+          "carriage return in any cell",
+          "[pg][mcp][integration][live][2146][kinds]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    LiveMcpFixture f{db.dsn()};
+    f.probe.result.command_id = "live-cmd-crlf";
+    f.put_row("live-cmd-crlf", "WS-1", 1,
+              "disk|0|Bad\xff\xfe Name|10|ssd|nvme\r\ndisk|1|Second|20|hdd|sata\r\n");
+    f.start();
+    const auto p = live_payload(f.call("WS-1", "hw_disks"));
+    CHECK(p["count"] == 2);
+    CHECK(p["rows"][1][1] == "Second");
+    CHECK(p["rows"][1][4] == "sata"); // the CRLF terminator is not part of the last cell
+    for (const auto& row : p["rows"])
+        for (const auto& cell : row)
+            CHECK(cell.get<std::string>().find('\r') == std::string::npos);
+}
+
+TEST_CASE("MCP get_device_live: a generic answer spread over several stored rows is read whole and in order",
+          "[pg][mcp][integration][live][2146][kinds]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    LiveMcpFixture f{db.dsn()};
+    f.probe.result.command_id = "live-cmd-chunks";
+    f.put_row("live-cmd-chunks", "WS-1", 0, "disk|0|First|10|ssd|nvme\n");
+    f.put_row("live-cmd-chunks", "WS-1", 0, "disk|1|Second|20|ssd|sata\n");
+    f.put_row("live-cmd-chunks", "WS-1", 0, "disk|2|Third|30|hdd|sata");
+    f.put_row("live-cmd-chunks", "WS-1", 1, "");
+    f.start();
+    const auto p = live_payload(f.call("WS-1", "hw_disks"));
+    CHECK(p["count"] == 3);
+    CHECK(p["rows"][0][1] == "First");
+    CHECK(p["rows"][1][1] == "Second");
+    CHECK(p["rows"][2][1] == "Third");
+    CHECK(p["notes"].empty());
+}
+
+TEST_CASE("MCP get_device_live: a status line is a note and a kind where no data row is normal answers count 0; "
+          "a kind where it is not answers device_error",
+          "[pg][mcp][integration][live][2146][kinds]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    {
+        LiveMcpFixture f{db.dsn()};
+        f.probe.result.command_id = "live-cmd-note-1";
+        f.put_row("live-cmd-note-1", "WS-1", 1, "thermal|unavailable|pdh_open_failed");
+        f.start();
+        const auto p = live_payload(f.call("WS-1", "thermal"));
+        CHECK(p["count"] == 0);
+        CHECK(p["rows"].empty());
+        CHECK(p["notes"] == nlohmann::json::array({"thermal|unavailable|pdh_open_failed"}));
+        CHECK(mcp_live_count(f.metrics, "thermal", "ok") == 1.0);
+    }
+    {
+        LiveMcpFixture f{db.dsn()};
+        f.probe.result.command_id = "live-cmd-note-2";
+        f.put_row("live-cmd-note-2", "WS-1", 1, "driver|0|unknown||||");
+        f.start();
+        const auto p = live_payload(f.call("WS-1", "hw_drivers"));
+        CHECK(p["count"] == 0);
+        CHECK(p["notes"].size() == 1);
+    }
+    {
+        // hw_processors: only the failed-read sentinel is "no usable data".
+        LiveMcpFixture f{db.dsn()};
+        f.probe.result.command_id = "live-cmd-note-3";
+        f.put_row("live-cmd-note-3", "WS-1", 1, "cpu|0|unknown|0|0|0|-|-");
+        f.start();
+        const auto err = live_error(f.call("WS-1", "hw_processors"));
+        CHECK(err["message"].get<std::string>().find("no usable live data") != std::string::npos);
+        CHECK(mcp_live_count(f.metrics, "hw_processors", "device_error") == 1.0);
+        // The success row is not written for a refused answer.
+        CHECK(f.ts.audit_log.back() != "mcp.get_device_live|success");
+    }
+}
+
+TEST_CASE("MCP get_device_live: every answer carries the plugin's typed result_status, the worst over the rows read",
+          "[pg][mcp][integration][live][2146][kinds][status]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    struct Case {
+        const char* kind;
+        const char* output;
+        int wire;
+        const char* expected;
+    };
+    // The wire values are agent.proto PluginResultStatus: 1 ok, 2 unavailable, 3 permission_denied,
+    // 4 constrained. A kind where no data row is normal still answers 200 count 0, and the status is
+    // what tells "the read failed" from "nothing there".
+    const Case cases[] = {
+        {"uptime", "uptime_seconds|5", 1, "ok"},
+        {"processes", "proc|1|init", 4, "constrained"},
+        {"disk", "disk|/|10|5|50", 0, "undeclared"},
+        {"battery", "battery|0|unknown|-1|-1|-1|-1", 2, "unavailable"},
+        {"thermal", "thermal|unavailable|pdh_open_failed", 3, "permission_denied"},
+        {"hw_drivers", "driver|0|unknown||||", 2, "unavailable"},
+        {"smart", "smart|-|-|unknown|unknown|unsupported|-|-|x", 4, "constrained"},
+        {"volumes", "volume|C:|C:/|PhysicalDrive0|NTFS|1|-", 1, "ok"},
+        {"hw_disks", "disk|0|Samsung SSD 980|931|nvme|nvme", 0, "undeclared"},
+    };
+    for (const auto& c : cases) {
+        DYNAMIC_SECTION(c.kind << " " << c.expected) {
+            LiveMcpFixture f{db.dsn()};
+            const std::string cid = std::string("live-cmd-status-") + c.kind;
+            f.probe.result.command_id = cid;
+            // An untyped chunk row, then the typed terminal row: the status is not hidden by the chunk.
+            f.put_row(cid, "WS-1", 0, c.output);
+            f.put_row(cid, "WS-1", 1, "", {}, 0, c.wire);
+            f.start();
+            const auto p = live_payload(f.call("WS-1", c.kind));
+            CHECK(p["result_status"] == c.expected);
+            CHECK(p["kind"] == c.kind);
+            CHECK(mcp_live_count(f.metrics, c.kind, "ok") == 1.0);
+        }
+    }
+    SECTION("the worst of several typed rows wins") {
+        LiveMcpFixture f{db.dsn()};
+        f.probe.result.command_id = "live-cmd-status-worst";
+        f.put_row("live-cmd-status-worst", "WS-1", 0, "battery|1|ok|50|-1|-1|-1", {}, 0, 4);
+        f.put_row("live-cmd-status-worst", "WS-1", 1, "", {}, 0, 3);
+        f.start();
+        CHECK(live_payload(f.call("WS-1", "battery"))["result_status"] == "permission_denied");
+    }
+}
+
+TEST_CASE("MCP get_device_live: a kind where no data row is normal still refuses an answer with no line at all",
+          "[pg][mcp][integration][live][2146][kinds][status]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    for (const char* kind : {"hw_drivers", "battery", "thermal", "smart", "volumes"}) {
+        DYNAMIC_SECTION(kind) {
+            LiveMcpFixture f{db.dsn()};
+            f.probe.result.command_id = std::string("live-cmd-noline-") + kind;
+            f.put_row(f.probe.result.command_id, "WS-1", 1, "", {}, 0, 1);
+            f.start();
+            const auto err = live_error(f.call("WS-1", kind));
+            CHECK(err["message"].get<std::string>().find("no usable live data") != std::string::npos);
+            CHECK(err["data"]["reason"] == "device_error");
+            CHECK(mcp_live_count(f.metrics, kind, "device_error") == 1.0);
+            CHECK(mcp_live_count(f.metrics, kind, "ok") == 0.0);
+            CHECK(f.ts.audit_log.back() != "mcp.get_device_live|success");
+        }
+    }
+}
+
+TEST_CASE("MCP get_device_live: the per-kind row cap cuts the rows and flags truncated, and the answer stays under the schema bound",
+          "[pg][mcp][integration][live][2146][kinds]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    LiveMcpFixture f{db.dsn()};
+    f.probe.result.command_id = "live-cmd-cap-1";
+    std::string out;
+    for (int i = 0; i < 70; ++i)
+        out += "battery|1|ok|" + std::to_string(i) + "|-1|-1|-1\n";
+    f.put_row("live-cmd-cap-1", "WS-1", 1, out);
+    f.start();
+    const auto p = live_payload(f.call("WS-1", "battery"));
+    CHECK(yuzu::server::live::resolve_rest_kind("battery")->mcp_max_rows == 64);
+    CHECK(p["rows"].size() == 64);
+    CHECK(p["count"] == 64);
+    CHECK(p["truncated"] == true);
+    CHECK(f.ts.audit_details.back().find("truncated=true") != std::string::npos);
 }
 
 TEST_CASE("MCP get_device_live: strict arguments (object, agent_id 1..256 and never __all__, kind a "
@@ -12038,15 +14220,92 @@ TEST_CASE("MCP get_device_live: the served description states the lease limits t
     CHECK(description.find("never returned, except that an answer already over the size cap is "
                            "cut and flagged truncated at once") != std::string::npos);
     CHECK(description.find("flagged truncated at once") != std::string::npos);
-    CHECK(description.find("count 0 with truncated true means the size cap cut everything") !=
+    // CA-3: "count 0 with truncated true means the size cap cut everything" was false when only the
+    // raw lines (or the parser's own bound) were cut, so the sentence says only what is always true:
+    // no data row survived the cut.
+    CHECK(description.find("count 0 with truncated true means the size cap cut everything") ==
+          std::string::npos);
+    CHECK(description.find("truncated true with count 0 means no data row survived the cut") !=
           std::string::npos);
     CHECK(description.find("a retry returns the same") != std::string::npos);
+    // The third grant, which is not a scoped gate: the pair's own global grant, decided by the dispatch
+    // chokepoint. All eleven served pairs are Inventory:Read (test_engine_aware_visibility.cpp runs the
+    // real chokepoint over them). The description no longer says the two scoped gates are the whole
+    // requirement.
+    CHECK(description.find("and a global Inventory:Read, decided by the dispatch chokepoint") !=
+          std::string::npos);
+    CHECK(description.find("Needs BOTH") == std::string::npos);
+    // The kinds the dashboard offers and this tool does not serve.
+    CHECK(description.find("the other " +
+                           std::to_string(yuzu::server::live::dashboard_kind_tokens().size() -
+                                          yuzu::server::live::rest_kind_tokens().size()) +
+                           " dashboard kinds are not served") != std::string::npos);
+    // The typed result status is described, with its closed vocabulary in severity order.
+    CHECK(description.find("'result_status' grades the plugin's answer (undeclared, ok, constrained, "
+                           "unavailable, permission_denied, least to most severe)") !=
+          std::string::npos);
+    // The "empty rows mean the read failed" sentence names EVERY status that says so, in the order of
+    // the closed vocabulary (undeclared and ok are the two that do not): permission_denied included.
+    {
+        namespace live = yuzu::server::live;
+        std::string failed;
+        std::vector<std::string> names;
+        for (const auto st : live::kAllLiveResultStatuses)
+            if (st != live::LiveResultStatus::kUndeclared && st != live::LiveResultStatus::kOk)
+                names.emplace_back(live::to_token(st));
+        REQUIRE(names.size() >= 2);
+        for (std::size_t i = 0; i < names.size(); ++i)
+            failed += (i == 0 ? "" : (i + 1 == names.size() ? " or " : ", ")) + names[i];
+        CHECK(description.find("with empty rows, " + failed +
+                               " means the read failed, not that nothing is there") !=
+              std::string::npos);
+    }
+    // truncated is set by the two cuts AND by the parser's own non-data-line bound (kMaxLiveRows).
+    CHECK(description.find("'truncated' set by either cut or by over " +
+                           std::to_string(yuzu::server::live::kMaxLiveRows) + " non-data lines") !=
+          std::string::npos);
+    CHECK(description.find("when either cut applies") == std::string::npos); // the old wording
     CHECK(description.find("are the start of what was read") != std::string::npos);
     CHECK(description.find("already the newest stored output") != std::string::npos);
     CHECK(description.find("may not be a prefix of the full answer") != std::string::npos);
     CHECK(description.find("they come from the newest stored output") == std::string::npos); // the old wording
     CHECK(description.find("they are the newest ones") == std::string::npos); // the ambiguous wording
+    // The permanent zero-reach refusal is in the never-retry list (the code answers -32602 with no
+    // retry_after_ms), so an agentic worker is never told to retry it.
+    CHECK(description.find("Never retry quarantined, plugin_not_found, kill_switched_os, no_targets, ") !=
+          std::string::npos);
     CHECK(description.size() < 4096);
+    // A2/CA-5: the sentence that names the kinds where no data row is a normal answer is exactly the
+    // table's `empty_is_normal` set, in table order, and the number of reads is the table's.
+    {
+        const std::string lead = "No data row is count 0 for ";
+        const std::string tail = " (device_error if no line at all)";
+        const auto start = description.find(lead);
+        const auto end = description.find(tail);
+        REQUIRE(start != std::string::npos);
+        REQUIRE(end != std::string::npos);
+        std::string list = description.substr(start + lead.size(), end - start - lead.size());
+        std::vector<std::string> named;
+        for (std::size_t pos = 0; pos < list.size();) {
+            const auto comma = list.find(", ", pos);
+            const auto and_ = list.find(" and ", pos);
+            const auto cut = std::min(comma, and_);
+            if (cut == std::string::npos) {
+                named.push_back(list.substr(pos));
+                break;
+            }
+            named.push_back(list.substr(pos, cut - pos));
+            pos = cut + (cut == comma ? 2 : 5);
+        }
+        std::vector<std::string> expected_named;
+        for (const auto& k : yuzu::server::live::rest_kind_tokens())
+            if (yuzu::server::live::resolve_rest_kind(k)->empty_is_normal)
+                expected_named.push_back(k);
+        CHECK(named == expected_named);
+        CHECK(description.find("kind picks one of " +
+                               std::to_string(yuzu::server::live::rest_kind_tokens().size()) +
+                               " reads") != std::string::npos);
+    }
     // F2: the reason and retry statements are the ones the handler makes. MCP stamps the denial
     // TOKEN, never `dispatch_denied`, and says which refusals carry no reason; a quick kind's
     // `incomplete` waits the poll deadline (25 s) rather than the timeout's 3 s (processes: 120 s).
@@ -12063,7 +14322,7 @@ TEST_CASE("MCP get_device_live: the served description states the lease limits t
     CHECK(description.find("threads have no executable link even for a privileged agent") != std::string::npos);
 }
 
-TEST_CASE("MCP get_device_live: a kind outside the REST pair (a dashboard-only kind, an unknown name, "
+TEST_CASE("MCP get_device_live: a kind that is not served (a dashboard-only kind, an unknown name, "
           "another case) is -32602, counted bad_kind, with no row and no dispatch",
           "[mcp][integration][live][2146]") {
     yuzu::MetricsRegistry metrics;
@@ -12073,7 +14332,7 @@ TEST_CASE("MCP get_device_live: a kind outside the REST pair (a dashboard-only k
     ts.scoped_perm_fn_for_test = [](const httplib::Request&, httplib::Response&, const std::string&,
                                     const std::string&, const std::string&) { return true; };
     ts.start_with_dispatch(probe.fn(), "operator");
-    for (const char* kind : {"services", "hw_memory", "process_tree", "bogus", "Uptime", "uptime ", ""}) {
+    for (const char* kind : {"services", "adapters", "process_tree", "bogus", "Uptime", "uptime ", ""}) {
         INFO(kind);
         auto res = ts.call(live_req(live_args("WS-1", kind)));
         const auto err = live_error(res);
@@ -12085,10 +14344,15 @@ TEST_CASE("MCP get_device_live: a kind outside the REST pair (a dashboard-only k
     }
     CHECK(probe.calls == 0);
     CHECK(ts.audit_log.empty());
-    CHECK(mcp_live_count(metrics, "unknown", "bad_kind") == 7.0);
+    // A text that is one of the 22 kind names but not served yet is counted under its own name
+    // (never under the raw text); any other text is `unknown`.
+    CHECK(mcp_live_count(metrics, "services", "bad_kind") == 1.0);
+    CHECK(mcp_live_count(metrics, "adapters", "bad_kind") == 1.0);
+    CHECK(mcp_live_count(metrics, "process_tree", "bad_kind") == 1.0);
+    CHECK(mcp_live_count(metrics, "unknown", "bad_kind") == 4.0);
 }
 
-TEST_CASE("MCP get_device_live: the served schemas pin the kind enum to the REST pair and bound the input",
+TEST_CASE("MCP get_device_live: the served schemas pin the kind enum to the REST subset and bound the input",
           "[mcp][integration][live][2146]") {
     McpTestServer ts;
     ts.start("operator");
@@ -12107,19 +14371,75 @@ TEST_CASE("MCP get_device_live: the served schemas pin the kind enum to the REST
     std::set<std::string> served;
     for (const auto& k : in["properties"]["kind"]["enum"])
         served.insert(k.get<std::string>());
-    CHECK(served == std::set<std::string>{"uptime", "processes"});
-    // The served enum is exactly what the REST route serves: each name resolves, and the
-    // dashboard-only neighbours do not.
+    // The served enum is exactly the rest_v1 subset of the one kind table, in both directions,
+    // and in table order.
+    std::vector<std::string> enum_in_order;
+    for (const auto& k : in["properties"]["kind"]["enum"])
+        enum_in_order.push_back(k.get<std::string>());
+    CHECK(enum_in_order == yuzu::server::live::rest_kind_tokens());
+    // The output schema's `kind` enum is the same table list (it was typed a second time).
+    std::vector<std::string> out_enum;
+    for (const auto& k : (*tool)["outputSchema"]["properties"]["kind"]["enum"])
+        out_enum.push_back(k.get<std::string>());
+    CHECK(out_enum == yuzu::server::live::rest_kind_tokens());
+    CHECK(served.size() == 11);
     for (const auto& k : served)
         CHECK(yuzu::server::live::resolve_rest_kind(k).has_value());
-    for (const char* k : {"services", "hw_memory", "process_tree", "disks"})
+    for (const char* k : {"services", "process_tree", "adapters", "wifi", "disks"})
         CHECK_FALSE(yuzu::server::live::resolve_rest_kind(k).has_value());
     CHECK(in["required"] == nlohmann::json::array({"agent_id", "kind"}));
     // Typed output, bounded.
     const auto& out = (*tool)["outputSchema"];
     CHECK(out["properties"]["processes"]["maxItems"] == 1000);
     CHECK(out["properties"]["truncated"]["type"] == "boolean");
-    CHECK(out["required"] == nlohmann::json::array({"agent_id", "kind", "count", "truncated"}));
+    // Every served kind's row cap in the schema is the kind table's `mcp_max_rows`: the typed
+    // arrays carry their own maxItems, and the generic kinds get `rows` / `raw_rows` maxItems from
+    // the default or from the allOf entry that names the kind.
+    CHECK(out["properties"]["processes"]["maxItems"] == yuzu::server::live::resolve_rest_kind("processes")->mcp_max_rows);
+    CHECK(out["properties"]["filesystems"]["maxItems"] == yuzu::server::live::resolve_rest_kind("disk")->mcp_max_rows);
+    CHECK(out["properties"]["notes"]["maxItems"] == yuzu::server::live::kLiveMaxNotes);
+    CHECK(out["properties"]["notes"]["items"]["maxLength"] == yuzu::server::live::kLiveNoteMaxBytes);
+    for (const auto& k : yuzu::server::live::rest_kind_tokens()) {
+        const auto lk = yuzu::server::live::resolve_rest_kind(k);
+        REQUIRE(lk);
+        if (lk->columns.empty())
+            continue;
+        CAPTURE(k);
+        std::size_t rows_cap = out["properties"]["rows"]["maxItems"].get<std::size_t>();
+        std::size_t raw_cap = out["properties"]["raw_rows"]["maxItems"].get<std::size_t>();
+        for (const auto& clause : out["allOf"]) {
+            const auto& kindschema = clause["if"]["properties"]["kind"];
+            bool named = false;
+            if (kindschema.contains("const"))
+                named = kindschema["const"] == k;
+            else
+                for (const auto& e : kindschema["enum"])
+                    named = named || e == k;
+            if (named) {
+                rows_cap = clause["then"]["properties"]["rows"]["maxItems"].get<std::size_t>();
+                raw_cap = clause["then"]["properties"]["raw_rows"]["maxItems"].get<std::size_t>();
+            }
+        }
+        CHECK(rows_cap == lk->mcp_max_rows);
+        CHECK(raw_cap == lk->mcp_max_rows);
+        CHECK(out["properties"]["columns"]["maxItems"].get<std::size_t>() >= lk->columns.size());
+    }
+    CHECK(out["required"] == nlohmann::json::array({"agent_id", "kind", "result_status", "count", "truncated"}));
+    // result_status: a bounded enum that is exactly the closed vocabulary, in severity order.
+    std::vector<std::string> status_enum;
+    for (const auto& v : out["properties"]["result_status"]["enum"])
+        status_enum.push_back(v.get<std::string>());
+    std::vector<std::string> status_tokens;
+    for (const auto v : yuzu::server::live::kAllLiveResultStatuses)
+        status_tokens.emplace_back(yuzu::server::live::to_token(v));
+    CHECK(status_enum == status_tokens);
+    CHECK(out["properties"]["result_status"]["type"] == "string");
+    // Its description names every status that says "the read failed" (all but undeclared and ok).
+    {
+        const auto d = out["properties"]["result_status"]["description"].get<std::string>();
+        CHECK(d.find("constrained, unavailable or permission_denied with empty rows means the read failed") !=
+              std::string::npos);
+    }
     // Annotations: honest labels. The call dispatches a command to the device and stores the
     // result, so it is neither read-only nor idempotent; it only adds rows (not destructive); the
     // target is a managed device (not open-world, like execute_instruction).
@@ -12170,7 +14490,7 @@ TEST_CASE("MCP get_device_live: a readonly token is refused by the Execute tier 
     // H2: counted under the kind the call asked for, as the REST route labels it at entry.
     CHECK(mcp_live_count(metrics, "processes", "tier_refused") == 1.0);
     CHECK(mcp_live_count(metrics, "unknown", "tier_refused") == 0.0);
-    // A kind this tool does not serve is never a label value: it collapses to `unknown`.
+    // A text that is none of the 22 kind names is never a label value: it collapses to `unknown`.
     auto bogus = ts.call(live_req(live_args("WS-1", "not-a-kind-and-not-a-label")));
     CHECK(live_error(bogus)["code"] == yuzu::server::mcp::kTierDenied);
     CHECK(mcp_live_count(metrics, "unknown", "tier_refused") == 1.0);
@@ -12194,6 +14514,42 @@ TEST_CASE("MCP get_device_live: refused under --mcp-read-only, with a denied row
     CHECK(probe.calls == 0);
     CHECK(ts.audit_log == std::vector<std::string>{"mcp.get_device_live|denied"});
     CHECK(mcp_live_count(metrics, "uptime", "read_only_refused") == 1.0);
+}
+
+TEST_CASE("MCP get_device_live: every served kind is refused for a supervised or readonly token and in "
+          "read-only mode, counted under its own kind, with nothing sent and no domain row",
+          "[mcp][integration][live][2146][kinds]") {
+    struct Mode {
+        const char* name;
+        const char* tier;
+        bool read_only_mode;
+        const char* outcome;
+    };
+    const Mode modes[] = {{"supervised", "supervised", false, "approval_refused"},
+                          {"readonly", "readonly", false, "tier_refused"},
+                          {"read-only server", "operator", true, "read_only_refused"}};
+    for (const auto& mode : modes) {
+        for (const auto& kind : yuzu::server::live::rest_kind_tokens()) {
+            DYNAMIC_SECTION(mode.name << " " << kind) {
+                yuzu::MetricsRegistry metrics;
+                LiveDispatchProbe probe;
+                McpTestServer ts;
+                ts.metrics_for_test = &metrics;
+                ts.read_only_mode_ = mode.read_only_mode;
+                ts.scoped_perm_fn_for_test = [](const httplib::Request&, httplib::Response&,
+                                                const std::string&, const std::string&,
+                                                const std::string&) { return true; };
+                ts.start_with_dispatch(probe.fn(), mode.tier);
+                const auto err = live_error(ts.call(live_req(live_args("WS-1", kind))));
+                CHECK(err["code"] == yuzu::server::mcp::kTierDenied);
+                CHECK(probe.calls == 0);
+                CHECK(live_domain_rows(ts).empty());
+                CHECK(ts.audit_log == std::vector<std::string>{"mcp.get_device_live|denied"});
+                CHECK(mcp_live_count(metrics, kind, mode.outcome) == 1.0);
+                CHECK(mcp_live_count(metrics, "unknown", mode.outcome) == 0.0);
+            }
+        }
+    }
 }
 
 TEST_CASE("MCP get_device_live: the scoped gates run before the supervised and read-only refusals, so "
@@ -12728,6 +15084,9 @@ TEST_CASE("MCP get_device_live: a dispatch that reaches no agent is classified, 
         {"kill switched os", [](auto& o) { o.kill_switched_os_count = 1; }, "kill_switched_os", kPerm,
          false},
         {"invalid scope", [](auto& o) { o.scope_parse_error = "bad"; }, "invalid_scope", kInv, false},
+        {"no targets", [](auto& o) { o.intended_count = 0; }, "no_targets", kInv, false},
+        {"target resolution failed", [](auto& o) { o.resolution_failed = true; },
+         "target_resolution_failed", kInt, true},
     };
     for (const auto& row : rows) {
         INFO(row.label);
@@ -12741,6 +15100,7 @@ TEST_CASE("MCP get_device_live: a dispatch that reaches no agent is classified, 
         const auto err = live_error(res);
         CHECK(err["code"] == row.code);
         CHECK(err["data"]["reason"] == row.reason);
+        CHECK(err["data"].contains("retry_after_ms")); // present, null when permanent (A5)
         if (row.retryable)
             CHECK(err["data"]["retry_after_ms"] == 5000);
         else
@@ -13025,6 +15385,14 @@ TEST_CASE("MCP get_device_live: the poll reads the device's rows only (multi-row
         CHECK(err["data"]["retry_after_ms"] == yuzu::server::mcp::kLiveReadProcessesTimeoutRetryMs);
         CHECK(err["data"]["retry_after_ms"] != yuzu::server::mcp::kMcpLiveReadDeviceTimeoutRetryMs);
         CHECK(mcp_live_count(f.metrics, "processes", "timeout") == 1.0);
+    }
+    SECTION("a hardware kind timeout is priced as a slow kind, disk stays quick (owner decision 2026-11-28)") {
+        const auto hw = live_error(f.call("WS-1", "hw_memory"));
+        CHECK(hw["data"]["reason"] == "timeout");
+        CHECK(hw["data"]["retry_after_ms"] == yuzu::server::mcp::kLiveReadProcessesTimeoutRetryMs);
+        const auto disk = live_error(f.call("WS-1", "disk"));
+        CHECK(disk["data"]["reason"] == "timeout");
+        CHECK(disk["data"]["retry_after_ms"] == yuzu::server::mcp::kMcpLiveReadDeviceTimeoutRetryMs);
     }
     SECTION("a foreign agent's row under the same command id is never read") {
         f.put_row("live-cmd-1", "WS-2", 1, "uptime_display|SECRET-OF-WS-2");
@@ -18797,6 +21165,22 @@ TEST_CASE("MCP list_workflow_executions: a store failure is a retryable error ne
     CHECK(body["error"]["data"]["retry_after_ms"].get<int>() == yuzu::server::mcp::kMcpStoreFaultRetryMs);
     CHECK(body["error"]["message"].get<std::string>().find("statement timeout") == std::string::npos);
     CHECK_FALSE(body.contains("result"));
+}
+
+TEST_CASE("MCP execute_instruction: the description says a late final result has no counts "
+          "(#3844)",
+          "[mcp][execution]") {
+    McpTestServer ts;
+    ts.start();
+    auto res = ts.call(R"({"jsonrpc":"2.0","method":"tools/list","id":3844})");
+    REQUIRE(res);
+    const auto listed = nlohmann::json::parse(res->body);
+    std::string description;
+    for (const auto& t : listed.at("result").at("tools"))
+        if (t.at("name") == "execute_instruction")
+            description = t.at("description").get<std::string>();
+    CHECK(description.find("A final result that follows a database write reported failed but "
+                           "committed also carries neither count") != std::string::npos);
 }
 
 TEST_CASE("MCP list_workflow_executions: advertised read-only with a bounded input schema",
@@ -32864,7 +35248,8 @@ TEST_CASE("MCP management-group write tools: the output schemas declare audit_pe
     std::size_t seen = 0;
     for (const auto& tool : body["result"]["tools"]) {
         const auto name = tool["name"].get<std::string>();
-        if (name != "create_management_group" && name != "add_management_group_member")
+        if (name != "create_management_group" && name != "add_management_group_member" &&
+            name != "assign_management_group_role")
             continue;
         ++seen;
         INFO("tool: " << name);
@@ -32878,7 +35263,7 @@ TEST_CASE("MCP management-group write tools: the output schemas declare audit_pe
         CHECK(desc.find("intent audit row") == std::string::npos);
         CHECK(desc.find("audit_persisted:false") != std::string::npos);
     }
-    CHECK(seen == 2);
+    CHECK(seen == 3);
 }
 
 TEST_CASE("MCP add_management_group_member: the session_revoked failure row names the principal "
@@ -33609,6 +35994,50 @@ TEST_CASE("MCP assign_management_group_role: role_name outside {Operator,Viewer}
     auto body = nlohmann::json::parse(res->body);
     REQUIRE(body.contains("error"));
     CHECK(body["error"]["message"] == "only Operator and Viewer roles can be delegated");
+    CHECK(store.get_group_roles(*created).empty());
+}
+
+TEST_CASE("MCP assign_management_group_role: an over-long principal_type is refused by the "
+          "closed-set check as invalid params, with no retry hint and nothing stored (#6969)",
+          "[mcp][pg][management_group][6969]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_mgmt_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    yuzu::server::ManagementGroupStore store{pool};
+    REQUIRE(store.is_open());
+    yuzu::server::ManagementGroup g;
+    g.name = "Cap Target";
+    g.membership_type = "static";
+    g.created_by = "admin";
+    auto created = store.create_group(g);
+    REQUIRE(created.has_value());
+    yuzu::server::pg::PgPool bad_pool{
+        {.conninfo = "host=127.0.0.1 port=1 dbname=nope user=nope connect_timeout=1", .size = 1}};
+    yuzu::server::RbacStore closed_rbac{bad_pool};
+
+    McpTestServer ts;
+    ts.mgmt_store_for_test = &store;
+    ts.rbac_store_for_test = &closed_rbac;
+    ts.start();
+    auto res = ts.call(
+        R"({"jsonrpc":"2.0","method":"tools/call","id":14,)"
+        R"("params":{"name":"assign_management_group_role",)"
+        R"("arguments":{"group_id":")" +
+        *created + R"(","principal_type":")" + std::string(1025, 'x') +
+        R"(","principal_id":"alice","role_name":"Operator"}}})");
+    REQUIRE(res->status == 200);
+    auto body = nlohmann::json::parse(res->body);
+    REQUIRE(body.contains("error"));
+    CHECK(body["error"]["code"] == yuzu::server::mcp::kInvalidParams);
+    // The closed-set check runs before the 1-1024 length rule, so a 1025-byte type is refused with
+    // the closed-set text (the 1-1024 rule is defence in depth behind it on this surface).
+    CHECK(body["error"]["message"] == "principal_type must be user, group or engine");
+    CHECK(body["error"]["message"].get<std::string>().find("xxxx") == std::string::npos); // no echo
+    // A client error is not retryable: the hint is present and null (no retry delay). `contains`
+    // first, because indexing a non-const json inserts a null for a missing key.
+    REQUIRE(body["error"].contains("data"));
+    REQUIRE(body["error"]["data"].contains("retry_after_ms"));
+    CHECK(body["error"]["data"]["retry_after_ms"].is_null());
     CHECK(store.get_group_roles(*created).empty());
 }
 
@@ -37698,6 +40127,9 @@ TEST_CASE("MCP 2405: every served schema compiles and the gated set is fully cov
         {"raise_guardian_policy_generation",
          nlohmann::json::parse(
              R"({"target_generation":5,"acknowledge_rule_set_replaced":true})")},
+        // Device removals epoch bump: Security:Write-driven gate, like the raise above.
+        {"bump_device_removals_epoch",
+         nlohmann::json::parse(R"({"acknowledge_consumers_rebaseline":true})")},
         // KEK rotation (#2395 track C): both take zero arguments.
         {"rotate_kek", nlohmann::json::parse(R"({})")},
         {"rewrap_secrets", nlohmann::json::parse(R"({})")},
@@ -51658,6 +54090,43 @@ TEST_CASE("MCP cancel_execution / record_execution_rerun: each publishes its leg
     }
 }
 
+TEST_CASE("MCP cancel_execution / record_execution_rerun: an unconfirmed or thrown write sends the "
+          "caller to check before another call (#3844)",
+          "[mcp][execution][2146]") {
+    using Tracker = yuzu::server::ExecutionTracker;
+    for (const std::string tool : {"cancel_execution", "record_execution_rerun"}) {
+        for (const bool threw : {false, true}) {
+            INFO(tool << " threw=" << threw);
+            McpExecFake fs;
+            fs.exec = mcp_exec("alice", 1);
+            if (threw) {
+                fs.effect_throws = 1;
+            } else {
+                fs.cancel_outcome = Tracker::MarkCancelledOutcome::kFailed;
+                fs.rerun_result = std::unexpected(Tracker::RerunError::kWriteFailed);
+            }
+            McpTestServer ts;
+            ts.execution_mutation_ports_for_test = fs.ports();
+            ts.start("operator");
+            auto res = exec_tool_call(ts, tool, R"({"execution_id":"exec-1"})");
+            REQUIRE(res);
+            const auto body = nlohmann::json::parse(res->body);
+            const auto advice = body.at("error").at("data").value("remediation", std::string{});
+            if (!threw) {
+                CHECK(body.at("error").value("message", std::string{}).find("could not be confirmed") !=
+                      std::string::npos);
+            }
+            // A rerun never changes the original, so only its children show a stored record.
+            const bool rerun = tool == "record_execution_rerun";
+            CHECK((advice.find("get_execution_children") != std::string::npos) == rerun);
+            if (!rerun) {
+                CHECK(advice.find(threw ? "read the execution" : "get_execution_status") !=
+                      std::string::npos);
+            }
+        }
+    }
+}
+
 TEST_CASE("MCP cancel_execution: at the SUPERVISED tier it needs no approval ticket (tracker-only, "
           "owner ruling 2026-10-30); record_execution_rerun still does",
           "[mcp][execution][mutation][approval][2146]") {
@@ -52061,13 +54530,17 @@ TEST_CASE("MCP cancel_execution / record_execution_rerun: a throwing effect is -
                                   !body["error"]["data"]["retry_after_ms"].is_null();
             CHECK_FALSE(has_hint);
             // The A4 data object is sent (not a bare error_response): `retry_after_ms` is present
-            // and null, and the remediation tells the agent to read the execution first.
+            // and null, and the remediation says what to check first: the execution for a
+            // cancel, the original's children for a rerun, which never changes it (#3844).
             REQUIRE(body["error"].contains("data"));
             REQUIRE(body["error"]["data"].contains("retry_after_ms"));
             CHECK(body["error"]["data"]["retry_after_ms"].is_null());
             REQUIRE(body["error"]["data"]["remediation"].is_string());
             const auto remediation = body["error"]["data"]["remediation"].get<std::string>();
-            CHECK(remediation.find("read the execution") != std::string::npos);
+            const std::string check_first = std::string(tool) == "cancel_execution"
+                                                ? "read the execution"
+                                                : "get_execution_children";
+            CHECK(remediation.find(check_first) != std::string::npos);
             CHECK(remediation.find("retry") == std::string::npos);
             // The wire key is `retry_after_ms`, so the prose is checked field by field.
             CHECK(body["error"]["message"].get<std::string>().find("retry") == std::string::npos);
@@ -57788,6 +60261,389 @@ TEST_CASE("MCP assign_management_group_role: a control byte in a field is refuse
     CHECK(store.get_group_roles(gid).size() == 1);
 }
 
+TEST_CASE("MCP assign_management_group_role: an unstorable attempted row refuses the assign and "
+          "nothing is assigned (#6969)",
+          "[mcp][pg][management_group][mgmt-audit-first][6969]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_mgmt_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    yuzu::server::ManagementGroupStore store{pool};
+    REQUIRE(store.is_open());
+    yuzu::server::ManagementGroup g;
+    g.name = "mcp-role-audit-down";
+    g.membership_type = "static";
+    const auto gid = store.create_group(g);
+    REQUIRE(gid.has_value());
+
+    // The tool needs an rbac store to be wired; the refusal under test happens before it is read.
+    yuzu::server::pg::PgPool bad_pool{
+        {.conninfo = "host=127.0.0.1 port=1 dbname=nope user=nope connect_timeout=1", .size = 1}};
+    yuzu::server::RbacStore closed_rbac{bad_pool};
+
+    McpTestServer ts;
+    ts.mgmt_store_for_test = &store;
+    ts.rbac_store_for_test = &closed_rbac;
+    ts.audit_fail_action_result_ = "management_group.assign_role|attempted";
+    ts.start();
+    const auto before = ts.audit_log.size();
+    auto res = ts.call(rs_tool_call_body("assign_management_group_role",
+                                         {{"group_id", *gid},
+                                          {"principal_id", "alice"},
+                                          {"role_name", "Operator"}}));
+    REQUIRE(res);
+    const auto body = nlohmann::json::parse(res->body);
+    REQUIRE(body.contains("error"));
+    CHECK(body["error"]["code"] == kInternalError);
+    CHECK(body["error"]["message"] == "audit log unavailable; the change was not made");
+    REQUIRE(body["error"]["data"].contains("retry_after_ms"));
+    CHECK(body["error"]["data"]["retry_after_ms"] == mcp::kMcpStoreFaultRetryMs);
+    CHECK_FALSE(body.contains("result"));
+    CHECK(store.get_group_roles(*gid).empty());
+    // No outcome row of either kind: only the refused attempt, then the generic tool row.
+    CHECK(wf_rows_since(ts, before, "management_group.assign_role|success").empty());
+    CHECK(wf_rows_since(ts, before, "management_group.assign_role|failure").empty());
+}
+
+// ---------------------------------------------------------------------------------------------
+// #6969: assign_management_group_role is audit-first, like add_management_group_member. Twin:
+// POST /api/v1/management-groups/{id}/roles. The key on every row is `<principal_id>:<role_name>`.
+// ---------------------------------------------------------------------------------------------
+
+namespace {
+
+/// A store with one group in it and the closed RbacStore the tool needs to be wired (the refusals
+/// under test never read it).
+struct MgRoleFixture {
+    yuzu::server::pg::PgPool pool;
+    yuzu::server::ManagementGroupStore store;
+    yuzu::server::pg::PgPool bad_pool;
+    yuzu::server::RbacStore closed_rbac;
+    std::string gid;
+    explicit MgRoleFixture(const std::string& dsn)
+        : pool({.conninfo = dsn, .size = 4}), store(pool),
+          bad_pool({.conninfo = "host=127.0.0.1 port=1 dbname=nope user=nope connect_timeout=1",
+                    .size = 1}),
+          closed_rbac(bad_pool) {
+        REQUIRE(pool.valid());
+        REQUIRE(store.is_open());
+        yuzu::server::ManagementGroup g;
+        g.name = "Assign Role Target";
+        g.membership_type = "static";
+        g.created_by = "admin";
+        auto created = store.create_group(g);
+        REQUIRE(created.has_value());
+        gid = *created;
+    }
+};
+
+std::string mg_role_body(const std::string& group_id, const std::string& principal_id,
+                         const std::string& role_name = "Operator",
+                         const std::string& principal_type = "user") {
+    return rs_tool_call_body("assign_management_group_role",
+                             {{"group_id", group_id},
+                              {"principal_type", principal_type},
+                              {"principal_id", principal_id},
+                              {"role_name", role_name}});
+}
+
+/// The "management_group.assign_role|<result>" rows the tool wrote, in order (the generic
+/// mcp.assign_management_group_role row is a different action and is not counted).
+std::vector<std::string> mg_role_rows(const McpTestServer& ts) {
+    std::vector<std::string> rows;
+    for (const auto& r : ts.audit_log)
+        if (r.starts_with("management_group.assign_role|"))
+            rows.push_back(r);
+    return rows;
+}
+
+/// The value of `column` on the n-th management_group.assign_role row.
+std::string mg_role_row_field(const McpTestServer& ts, const std::vector<std::string>& column,
+                              std::size_t n) {
+    std::size_t seen = 0;
+    for (std::size_t i = 0; i < ts.audit_log.size(); ++i)
+        if (ts.audit_log[i].starts_with("management_group.assign_role|") && seen++ == n)
+            return column.at(i);
+    return "<missing>";
+}
+
+const std::vector<std::string> kMgRoleAttemptedThenFailure{"management_group.assign_role|attempted",
+                                                           "management_group.assign_role|failure"};
+
+} // namespace
+
+TEST_CASE("MCP assign_management_group_role: a lost success row keeps the assignment and reports "
+          "audit_persisted:false (#6969)",
+          "[mcp][pg][management_group][mgmt-audit-first][6969]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_mgmt_tpl);
+    MgRoleFixture f(db.dsn());
+
+    McpTestServer ts;
+    ts.mgmt_store_for_test = &f.store;
+    ts.rbac_store_for_test = &f.closed_rbac;
+    ts.audit_fail_action_result_ = "management_group.assign_role|success";
+    ts.start();
+    auto res = ts.call(mg_role_body(f.gid, "alice"));
+    REQUIRE(res);
+    auto body = nlohmann::json::parse(res->body);
+    REQUIRE(body.contains("result"));
+    auto payload = nlohmann::json::parse(body["result"]["content"][0]["text"].get<std::string>());
+    CHECK(payload["assigned"] == true);
+    REQUIRE(payload.contains("audit_persisted"));
+    CHECK(payload["audit_persisted"] == false);
+    CHECK(f.store.get_group_roles(f.gid).size() == 1); // the role was assigned
+    CHECK(mg_role_rows(ts) == std::vector<std::string>{"management_group.assign_role|attempted",
+                                                       "management_group.assign_role|success"});
+    CHECK(mg_role_row_field(ts, ts.audit_details, 0) == "alice:Operator");
+    CHECK(mg_role_row_field(ts, ts.audit_details, 1) == "alice:Operator");
+}
+
+TEST_CASE("MCP assign_management_group_role: the session is checked again after the attempted row "
+          "and a lost session records session_revoked with nothing assigned (#6969)",
+          "[mcp][pg][management_group][mgmt-audit-first][6969]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_mgmt_tpl);
+    MgRoleFixture f(db.dsn());
+
+    McpTestServer ts;
+    ts.mgmt_store_for_test = &f.store;
+    ts.rbac_store_for_test = &f.closed_rbac;
+
+    SECTION("the credential is revoked while the attempted row is stored") {
+        ts.audit_succeeds_for_action_ = [&ts](const std::string& action) {
+            if (action == "management_group.assign_role")
+                ts.mock_auth_enabled = false; // the next auth_fn call answers 401
+            return true;
+        };
+        ts.start();
+        auto res = ts.call(mg_role_body(f.gid, "alice"));
+        REQUIRE(res);
+        CHECK(res->status == 401);
+    }
+    SECTION("another principal answers the second resolution") {
+        ts.audit_succeeds_for_action_ = [&ts](const std::string& action) {
+            if (action == "management_group.assign_role")
+                ts.mock_username = "someone-else";
+            return true;
+        };
+        ts.start();
+        auto res = ts.call(mg_role_body(f.gid, "alice"));
+        REQUIRE(res);
+        CHECK(res->status == 401);
+        auto body = nlohmann::json::parse(res->body);
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] == kPermissionDenied);
+        CHECK(body["error"]["message"] == "authentication required");
+    }
+
+    CHECK(f.store.get_group_roles(f.gid).empty());
+    CHECK(mg_role_rows(ts) == kMgRoleAttemptedThenFailure);
+    CHECK(mg_role_row_field(ts, ts.audit_details, 0) == "alice:Operator");
+    CHECK(mg_role_row_field(ts, ts.audit_details, 1) == "session_revoked alice:Operator");
+    CHECK(mg_role_row_field(ts, ts.audit_target_ids, 1) == f.gid);
+    CHECK(mg_role_row_field(ts, ts.audit_target_types, 1) == "ManagementGroup");
+}
+
+TEST_CASE("MCP assign_management_group_role: a permission withdrawn while the attempted row is "
+          "stored records permission_revoked with nothing assigned (#6969)",
+          "[mcp][pg][management_group][mgmt-audit-first][6969]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_mgmt_tpl);
+    MgRoleFixture f(db.dsn());
+
+    McpTestServer ts;
+    ts.mgmt_store_for_test = &f.store;
+    ts.rbac_store_for_test = &f.closed_rbac;
+    // The caller holds no ITServiceOwner row on the group, so the owner arm denies as well.
+    ts.perm_override_for_test = [&ts](const std::string& securable, const std::string& op) {
+        return !(securable == "ManagementGroup" && op == "Write" &&
+                 mg_attempted_stored(ts, "management_group.assign_role|attempted"));
+    };
+    ts.start();
+    auto res = ts.call(mg_role_body(f.gid, "alice"));
+    REQUIRE(res);
+    auto body = nlohmann::json::parse(res->body);
+    REQUIRE(body.contains("error"));
+    CHECK(body["error"]["code"] == kPermissionDenied);
+    CHECK(f.store.get_group_roles(f.gid).empty());
+    CHECK(mg_role_rows(ts) == kMgRoleAttemptedThenFailure);
+    CHECK(mg_role_row_field(ts, ts.audit_details, 0) == "alice:Operator");
+    CHECK(mg_role_row_field(ts, ts.audit_details, 1) == "permission_revoked alice:Operator");
+}
+
+TEST_CASE("MCP assign_management_group_role: a second credential of the same user with another "
+          "tier after the attempted row is session_revoked, nothing assigned (#6969)",
+          "[mcp][pg][management_group][mgmt-audit-first][6969]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_mgmt_tpl);
+    MgRoleFixture f(db.dsn());
+
+    std::string second_tier; // declared before `ts`: the callback below captures it
+    McpTestServer ts;
+    ts.mgmt_store_for_test = &f.store;
+    ts.rbac_store_for_test = &f.closed_rbac;
+    // The call starts at the empty tier (which admits every operation). The supervised tier would
+    // need an approval ticket first, so the first credential is the empty tier, and the second
+    // resolution answers a different tier: "supervised" admits the operation on its own, so only
+    // the tier comparison can refuse it; "readonly" is a weaker tier.
+    SECTION("a tier that would admit the operation on its own") {
+        second_tier = "supervised";
+    }
+    SECTION("a weaker tier") {
+        second_tier = "readonly";
+    }
+    ts.audit_succeeds_for_action_ = [&ts, &second_tier](const std::string& action) {
+        if (action == "management_group.assign_role")
+            ts.mock_tier = second_tier;
+        return true;
+    };
+    ts.start();
+    auto res = ts.call(mg_role_body(f.gid, "alice"));
+    REQUIRE(res);
+    CHECK(res->status == 401);
+    CHECK(f.store.get_group_roles(f.gid).empty());
+    CHECK(mg_role_rows(ts) == kMgRoleAttemptedThenFailure);
+    CHECK(mg_role_row_field(ts, ts.audit_details, 1) == "session_revoked alice:Operator");
+}
+
+TEST_CASE("MCP assign_management_group_role: a group deleted between the check and the insert "
+          "answers group not found and records a group_not_found failure row (#6969)",
+          "[mcp][pg][management_group][mgmt-audit-first][6969]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_mgmt_tpl);
+    MgRoleFixture f(db.dsn());
+
+    // Declared before `ts`: the callback captures them and `ts` is destroyed first. The callback
+    // runs on the HTTP worker, so it only RECORDS the delete result; the test asserts it on the
+    // main thread.
+    bool deleted = false;
+    bool delete_ok = false;
+    McpTestServer ts;
+    ts.mgmt_store_for_test = &f.store;
+    ts.rbac_store_for_test = &f.closed_rbac;
+    // Deterministic race: the group exists at the pre-read; it is deleted while the `attempted`
+    // row is being stored, so the role insert fails the foreign key.
+    ts.audit_succeeds_for_action_ = [&](const std::string& action) {
+        if (action == "management_group.assign_role" && !deleted) {
+            deleted = true;
+            delete_ok = f.store.delete_group(f.gid).has_value();
+        }
+        return true;
+    };
+    ts.start();
+    auto res = ts.call(mg_role_body(f.gid, "alice"));
+    REQUIRE(res);
+    REQUIRE(deleted);
+    CHECK(delete_ok);
+    auto body = nlohmann::json::parse(res->body);
+    REQUIRE(body.contains("error"));
+    CHECK(body["error"]["code"] == kInvalidParams);
+    CHECK(body["error"]["message"] == "group not found");
+    REQUIRE(body["error"].contains("data"));
+    REQUIRE(body["error"]["data"].contains("retry_after_ms")); // present, and null: not retryable
+    CHECK(body["error"]["data"]["retry_after_ms"].is_null());
+    CHECK(f.store.get_group_roles(f.gid).empty());
+    CHECK(mg_role_rows(ts) == kMgRoleAttemptedThenFailure);
+    CHECK(mg_role_row_field(ts, ts.audit_details, 1) == "group_not_found alice:Operator");
+    CHECK(mg_role_row_field(ts, ts.audit_target_ids, 1) == f.gid);
+    CHECK(mg_role_row_field(ts, ts.audit_target_types, 1) == "ManagementGroup");
+}
+
+TEST_CASE("MCP assign_management_group_role: an unreadable group on the pre-read is a retryable "
+          "internal error with no management_group row (#6969)",
+          "[mcp][pg][management_group][mgmt-audit-first][6969]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_mgmt_tpl);
+    MgRoleFixture f(db.dsn());
+    {
+        auto lease = f.pool.acquire();
+        REQUIRE(lease);
+        pg::PgResult drop = pg::exec_params(
+            lease.get(), "DROP TABLE management_group_store.management_groups CASCADE",
+            std::vector<std::string>{});
+        REQUIRE(drop.status() == PGRES_COMMAND_OK);
+    }
+
+    McpTestServer ts;
+    ts.mgmt_store_for_test = &f.store;
+    ts.rbac_store_for_test = &f.closed_rbac;
+    ts.start();
+    auto res = ts.call(mg_role_body(f.gid, "alice"));
+    REQUIRE(res);
+    auto body = nlohmann::json::parse(res->body);
+    REQUIRE(body.contains("error"));
+    CHECK(body["error"]["code"] == kInternalError);
+    CHECK(body["error"]["message"].get<std::string>().find("failed") == std::string::npos);
+    REQUIRE(body["error"].contains("data"));
+    REQUIRE(body["error"]["data"].contains("retry_after_ms"));
+    CHECK(body["error"]["data"]["retry_after_ms"].is_number());
+    // Refused before any management_group row: not even an `attempted` one.
+    CHECK(mg_role_rows(ts).empty());
+    const auto mcp_failure = wf_rows_since(ts, 0, "mcp.assign_management_group_role|failure");
+    REQUIRE(mcp_failure.size() == 1);
+    CHECK(mcp_failure.front() == "store_error");
+}
+
+TEST_CASE("MCP assign_management_group_role: an engine principal reaches the store, which refuses "
+          "it as invalid params with a validation_refused failure row (#6969)",
+          "[mcp][pg][management_group][mgmt-audit-first][6969]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_mgmt_tpl);
+    MgRoleFixture f(db.dsn());
+
+    McpTestServer ts;
+    ts.mgmt_store_for_test = &f.store;
+    ts.rbac_store_for_test = &f.closed_rbac;
+    ts.start();
+    auto res = ts.call(mg_role_body(f.gid, "engine:x", "Operator", "engine"));
+    REQUIRE(res);
+    auto body = nlohmann::json::parse(res->body);
+    REQUIRE(body.contains("error"));
+    CHECK(body["error"]["code"] == kInvalidParams);
+    REQUIRE(body["error"].contains("data"));
+    REQUIRE(body["error"]["data"].contains("retry_after_ms"));
+    CHECK(body["error"]["data"]["retry_after_ms"].is_null());
+    CHECK(f.store.get_group_roles(f.gid).empty());
+    CHECK(mg_role_rows(ts) == kMgRoleAttemptedThenFailure);
+    CHECK(mg_role_row_field(ts, ts.audit_details, 0) == "engine:x:Operator");
+    CHECK(mg_role_row_field(ts, ts.audit_details, 1) == "validation_refused engine:x:Operator");
+}
+
+TEST_CASE("MCP assign_management_group_role: values refused before any write burn no row of any "
+          "result (#6969)",
+          "[mcp][pg][management_group][mgmt-audit-first][6969]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, mcp_mgmt_tpl);
+    MgRoleFixture f(db.dsn());
+
+    McpTestServer ts;
+    ts.mgmt_store_for_test = &f.store;
+    ts.rbac_store_for_test = &f.closed_rbac;
+    ts.start();
+
+    struct Case {
+        const char* what;
+        std::string principal_type;
+        std::string principal_id;
+        std::string message;
+    };
+    const std::string type_text = "principal_type must be user, group or engine";
+    const std::string id_text = "group_id and principal_id must each be at most 256 bytes";
+    const std::vector<Case> cases = {
+        {"type: failed", "failed", "alice", type_text},
+        {"type: login failed", "login failed", "alice", type_text},
+        {"type: unknown word", "robot", "alice", type_text},
+        {"type: 1025 bytes", std::string(1025, 'x'), "alice", type_text},
+        // The tool's own input bound (256 bytes) answers before the 1-1024 rule.
+        {"principal_id: 257 bytes", "user", std::string(257, 'a'), id_text},
+        {"principal_id: 1025 bytes", "user", std::string(1025, 'a'), id_text},
+    };
+    for (const auto& c : cases) {
+        INFO(c.what);
+        auto res = ts.call(mg_role_body(f.gid, c.principal_id, "Operator", c.principal_type));
+        REQUIRE(res);
+        auto body = nlohmann::json::parse(res->body);
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] == kInvalidParams);
+        CHECK(body["error"]["message"] == c.message);
+        CHECK(f.store.get_group_roles(f.gid).empty());
+    }
+    // None of the six wrote an `attempted`, `denied`, `failure` or `success` row of this action.
+    CHECK(mg_role_rows(ts).empty());
+}
+
 TEST_CASE("MCP assign_management_group_role: a caller value that contains the word failed is "
           "invalid params, not a retryable store fault",
           "[mcp][pg][management_group][validation]") {
@@ -57812,8 +60668,9 @@ TEST_CASE("MCP assign_management_group_role: a caller value that contains the wo
     ts.rbac_store_for_test = &closed_rbac;
     ts.start();
 
-    // RbacStore::validate_assignment echoes the caller's principal_type in its message, so a
-    // value holding "failed" must not be read as a store fault.
+    // A principal_type outside {user, group, engine} is refused by the closed-set check before any
+    // row is written, with a fixed text that never echoes the value. A value holding "failed" must
+    // not be read as a store fault.
     for (const char* type : {"failed", "unfailed", "login failed"}) {
         INFO("principal_type " << type);
         const auto before = ts.audit_log.size();
@@ -57826,16 +60683,15 @@ TEST_CASE("MCP assign_management_group_role: a caller value that contains the wo
         const auto body = nlohmann::json::parse(res->body);
         REQUIRE(body.contains("error"));
         CHECK(body["error"]["code"] == kInvalidParams);
+        CHECK(body["error"]["message"] == "principal_type must be user, group or engine");
         REQUIRE(body["error"].contains("data"));
         REQUIRE(body["error"]["data"].contains("retry_after_ms"));
         CHECK(body["error"]["data"]["retry_after_ms"].is_null());
         CHECK(store.get_group_roles(gid).empty());
+        // No row of any result: a value that can never be stored burns no `attempted` row.
+        CHECK(wf_rows_since(ts, before, "management_group.assign_role|attempted").empty());
+        CHECK(wf_rows_since(ts, before, "management_group.assign_role|failure").empty());
         CHECK(wf_rows_since(ts, before, "management_group.assign_role|success").empty());
-        // The refusal is recorded as the store's validation message, never as a store fault.
-        const auto failures = wf_rows_since(ts, before, "management_group.assign_role|failure");
-        REQUIRE(failures.size() == 1);
-        CHECK(failures.front() != "store_error");
-        CHECK(failures.front().rfind("unrecognized principal_type", 0) == 0);
     }
 }
 
@@ -57950,7 +60806,8 @@ TEST_CASE("MCP management-group member and role tools: a store fault on an exist
         CHECK(wf_rows_since(ts, before, "management_group.assign_role|success").empty());
         const auto failure = wf_rows_since(ts, before, "management_group.assign_role|failure");
         REQUIRE(failure.size() == 1);
-        CHECK(failure.front() == "store_error");
+        CHECK(failure.front() == "store_error alice:Operator");
+        CHECK(wf_rows_since(ts, before, "management_group.assign_role|attempted").size() == 1);
         const auto mcp_failure = wf_rows_since(ts, before, "mcp.assign_management_group_role|failure");
         REQUIRE(mcp_failure.size() == 1);
         CHECK(mcp_failure.front() == "store_error");

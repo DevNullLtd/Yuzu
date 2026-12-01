@@ -175,6 +175,7 @@ inline constexpr auto kUnitOs = std::to_array<UnitOsRow>({
     {"component_inventory", "native", kWin | kLin | kMac},
     {"component_inventory", "python", kWin | kLin | kMac},
     {"component_inventory", "node", kWin | kLin | kMac},
+    {"component_inventory", "sweep", kWin | kLin | kMac},
     {"content_dist", "stage", kWin | kLin | kMac},
     {"content_dist", "execute_staged", kWin | kLin | kMac},
     {"content_dist", "list_staged", kWin | kLin | kMac},

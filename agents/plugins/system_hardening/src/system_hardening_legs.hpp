@@ -35,7 +35,7 @@ int collect_trace_sessions_win(yuzu::CommandContext& ctx);
 /// (EACCES/EPERM); else CONSTRAINED/PARTIAL, with the accumulated tokens as the
 /// reason. Each `unreadable` key adds one `<key>:<cause>` token; an absent optional
 /// key adds none and never downgrades the run on its own. The one token that is
-/// not a key's is the Linux backstop `proc_sys:not_visible` (all eleven keys ENOENT
+/// not a key's is the Linux backstop `proc_sys:not_visible` (every allowlisted key ENOENT
 /// on a confirmed procfs), which makes the run CONSTRAINED with every row `absent`.
 inline void emit_posture(yuzu::CommandContext& ctx, const std::vector<PostureRow>& rows,
                          const yuzu::shared::ConstraintAccumulator& acc) {

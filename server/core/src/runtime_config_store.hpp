@@ -353,9 +353,8 @@ public:
     /// SERVER-SIDE statement_timeout, which a frozen backend cannot enforce (server.cpp, the
     /// "CONCURRENCY BOUND on the containment read" note). The call is therefore NOT hard-bounded:
     /// a caller that holds a lock across it (DexScorePolicyProvider::write) holds it for any
-    /// stall. Even that server-side timeout is in force only when the pool injects it: the pool
-    /// skips its statement and lock timeouts when the DSN or PGOPTIONS carries its own
-    /// `options=` (pg_pool.cpp), leaving the server's defaults. A transaction-scoped bound on
+    /// stall. Even that server-side timeout is the pool's: a DSN or PGOPTIONS that names
+    /// `statement_timeout` or `lock_timeout` itself replaces it (pg_pool.cpp). A transaction-scoped bound on
     /// this statement (as `CaStore::publish_next_crl` sets) would need a transaction wrapper;
     /// the score policy route (PUT/DELETE /api/v1/dex/score-policy) documents this limit instead
     /// of bounding it: a stalled commit holds the provider's writer lock, and other writers

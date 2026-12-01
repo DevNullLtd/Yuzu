@@ -868,7 +868,9 @@ start_all() {
         # file capability on the binary (a file capability on a world-executable binary is a
         # local privilege escalation: the invoker picks the plugin dir the agent dlopens).
         # setpriv drops root to the target uid/gid and leaves only $UAT_AGENT_CAPS (default
-        # dac_read_search, the same single capability the packaged unit grants) ambient. If
+        # dac_read_search) ambient. The packaged unit also grants CAP_SYS_PTRACE together with a
+        # ptrace/process_vm_writev/pidfd_getfd block (ADR-3009) that this launch does not apply, so
+        # it is opt-in here: UAT_AGENT_CAPS=dac_read_search,sys_ptrace. If
         # setpriv is unavailable the agent runs with NO capabilities (degraded, never unsafe):
         # serial/UUID read "unknown" and a few Forensics plugins report constrained.
         local -a launch_prefix
