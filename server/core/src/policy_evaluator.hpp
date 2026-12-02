@@ -121,6 +121,9 @@ public:
         const ForensicsPluginSet* forensics_plugins{nullptr};
         CommandDispatchFn dispatch_fn;
         NowFn now_fn;                          // defaults to system clock if unset
+        /// Monotonic seconds for in-process windows that must not move with the wall clock
+        /// (the instruction_missing rewrite window, UP-g8-3). Defaults to steady_clock.
+        NowFn steady_now_fn;
         int64_t default_interval_seconds{3600}; // when a policy has no interval trigger
         int64_t grace_seconds{15};             // wait before scoring non-responders
         // ADR-0056: how long a 'fixing' status may sit before
@@ -354,7 +357,8 @@ private:
     // that reached every target, or kMissingWriteInProgress while one runs. Another kickoff in that
     // window (or while one runs) still answers instruction_missing but writes nothing. A write that
     // missed a target leaves no entry, so the next kickoff writes again. Cleared when the check
-    // dispatches again (the instruction exists once more).
+    // dispatches again (the instruction exists once more), and by each tick once past the window
+    // (cpp-g8-3). Stamps are monotonic seconds (`steady_now()`, UP-g8-3), never the wall clock.
     static constexpr int64_t kMissingRewriteSeconds = 60;
     static constexpr int64_t kMissingWriteInProgress = -1;
     std::unordered_map<std::string, int64_t> missing_written_at_;
@@ -512,7 +516,16 @@ private:
                                    const RemediateCaller* caller);
 
     int64_t now() const;
+    int64_t steady_now() const;
+    void sweep_missing_marks();
     static std::string gen_execution_id();
+
+public:
+    /// Test seam: how many policies hold an instruction_missing rewrite mark (cpp-g8-3).
+    std::size_t missing_marks_for_test() {
+        std::lock_guard<std::mutex> lk(mu_);
+        return missing_written_at_.size();
+    }
 };
 
 } // namespace yuzu::server

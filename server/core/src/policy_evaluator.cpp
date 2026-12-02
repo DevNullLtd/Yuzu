@@ -315,6 +315,13 @@ compute_delivered(const std::vector<std::string>& claimed,
 } // namespace
 
 PolicyEvaluator::PolicyEvaluator(Deps deps) : d_(std::move(deps)) {
+    if (!d_.steady_now_fn) {
+        d_.steady_now_fn = [] {
+            return std::chrono::duration_cast<std::chrono::seconds>(
+                       std::chrono::steady_clock::now().time_since_epoch())
+                .count();
+        };
+    }
     if (!d_.now_fn) {
         d_.now_fn = [] {
             return std::chrono::duration_cast<std::chrono::seconds>(
@@ -407,6 +414,7 @@ PolicyEvaluator::PolicyEvaluator(Deps deps) : d_(std::move(deps)) {
 }
 
 int64_t PolicyEvaluator::now() const { return d_.now_fn(); }
+int64_t PolicyEvaluator::steady_now() const { return d_.steady_now_fn(); }
 
 void PolicyEvaluator::publish_unwritten_locked() {
     if (!d_.metrics)
@@ -1111,7 +1119,7 @@ PolicyEvaluator::kickoff_check(const Policy& p, DispatchOrigin origin) {
             auto it = missing_written_at_.find(p.id);
             if (it == missing_written_at_.end() ||
                 (it->second != kMissingWriteInProgress &&
-                 now() - it->second >= kMissingRewriteSeconds)) {
+                 steady_now() - it->second >= kMissingRewriteSeconds)) {
                 missing_written_at_[p.id] = kMissingWriteInProgress;
                 write_now = true;
             }
@@ -1131,7 +1139,7 @@ PolicyEvaluator::kickoff_check(const Policy& p, DispatchOrigin origin) {
                     try {
                         std::lock_guard<std::mutex> lk(ev.mu_);
                         if (complete)
-                            ev.missing_written_at_[id] = ev.now();
+                            ev.missing_written_at_[id] = ev.steady_now();
                         else
                             ev.missing_written_at_.erase(id);
                     } catch (...) {
@@ -1937,6 +1945,18 @@ void PolicyEvaluator::tick(bool dispatch_due_allowed) {
     if (dispatch_due_allowed)
         dispatch_due();
     prune_and_publish_unwritten(); // an entry for a policy that never writes again ages out
+    sweep_missing_marks();
+}
+
+void PolicyEvaluator::sweep_missing_marks() {
+    // cpp-g8-3: a mark past its window suppresses nothing, and a deleted policy's mark is never
+    // cleared by a later dispatch, so the tick drops every mark past the window. A write in
+    // progress keeps its mark.
+    const auto t = steady_now();
+    std::lock_guard<std::mutex> lk(mu_);
+    std::erase_if(missing_written_at_, [t](const auto& kv) {
+        return kv.second != kMissingWriteInProgress && t - kv.second >= kMissingRewriteSeconds;
+    });
 }
 
 } // namespace yuzu::server

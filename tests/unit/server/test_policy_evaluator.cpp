@@ -128,6 +128,7 @@ struct Harness {
     ManagementGroupStore& mg = *mg_bundle;
 
     int64_t fake_now{1000};
+    int64_t fake_steady{5000}; // monotonic seconds (UP-g8-3)
     int dispatch_calls{0};
     std::vector<std::string> dispatched_plugins;
     // "<plugin>.<action>" of every dispatch_fn call, in order (G01 R1: two pairs on the
@@ -216,6 +217,7 @@ struct Harness {
         d.default_interval_seconds = 3600;
         d.fixing_stale_seconds = 1800;
         d.now_fn = [this] { return fake_now; };
+        d.steady_now_fn = [this] { return fake_steady; };
         d.dispatch_fn = [this](const std::string& plugin, const std::string& action,
                                const std::vector<std::string>& agents, const std::string&,
                                const std::unordered_map<std::string, std::string>&,
@@ -3843,10 +3845,63 @@ TEST_CASE("policy snapshot (UP-4): a deleted check instruction's fleet-wide erro
 
     // After the window it is written again (a row another writer changed is put right).
     h.fake_now += 61;
+    h.fake_steady += 61;
     auto third = ev.evaluate_now(pid);
     REQUIRE(third.has_value());
     CHECK(third->instruction_missing);
     CHECK(writes == 2);
+}
+
+TEST_CASE("policy snapshot (UP-g8-3): the instruction_missing rewrite window runs on the monotonic "
+          "clock, so a backward wall-clock step does not lengthen it",
+          "[pg][policy][evaluator][snapshot][d3][up4]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    h.capability_registry = &full_registry();
+    const auto check = define_real_pair(h, "echo", "status");
+    const auto pid = author_snapshot(h, check, snapshot_of({{check, "echo", "status"}}));
+    REQUIRE(h.is.delete_definition(check).has_value());
+    std::size_t writes = 0;
+    h.ps.set_chunk_fault_hook_for_test([&writes](std::size_t, std::size_t) {
+        ++writes;
+        return false;
+    });
+    PolicyEvaluator ev(h.deps());
+
+    REQUIRE(ev.evaluate_now(pid).has_value());
+    CHECK(writes == 1);
+    // The wall clock steps back an hour (an NTP step, a VM restore) and 61 s really pass.
+    h.fake_now -= 3600;
+    h.fake_steady += 61;
+    auto again = ev.evaluate_now(pid);
+    REQUIRE(again.has_value());
+    CHECK(again->instruction_missing);
+    CHECK(writes == 2); // the window is 60 s, not 60 s plus the size of the step
+}
+
+TEST_CASE("policy snapshot (cpp-g8-3): an instruction_missing mark past its window is swept by the "
+          "tick, so a deleted policy's mark does not stay for the life of the process",
+          "[pg][policy][evaluator][snapshot][d3][up4]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    h.capability_registry = &full_registry();
+    const auto check = define_real_pair(h, "echo", "status");
+    const auto pid = author_snapshot(h, check, snapshot_of({{check, "echo", "status"}}));
+    REQUIRE(h.is.delete_definition(check).has_value());
+    PolicyEvaluator ev(h.deps());
+
+    REQUIRE(ev.evaluate_now(pid).has_value());
+    CHECK(ev.missing_marks_for_test() == 1);
+    ev.tick(false);
+    CHECK(ev.missing_marks_for_test() == 1); // still inside its window: kept
+
+    REQUIRE(h.ps.delete_policy(pid));
+    h.fake_now += 61;
+    h.fake_steady += 61;
+    ev.tick(false);
+    CHECK(ev.missing_marks_for_test() == 0);
 }
 
 TEST_CASE("policy snapshot (D7): the unwritten-agents gauge exists at zero on a healthy server",
