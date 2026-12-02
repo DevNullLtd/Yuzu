@@ -305,6 +305,16 @@ This describes the build in a fresh deployment (see "Deployment contract (hard c
 - On each packaged Linux host, check the socket once the agent runs: `systemctl is-active yuzu-fw-snapshot.socket`. The socket starts with the agent (the agent unit pulls it in), so there is none until the agent has been started; the `.deb` enables the agent and does not start it, and the `.rpm`, installed with `rpm -i`, starts nothing and leaves enabling to the host's preset policy (on Rocky 9.9 the agent's unit read `disabled` after the install; enable and start the agent there with `systemctl enable --now yuzu-agent`). The troubleshooting list under "Firewall snapshot broker" in `security-hardening.md` covers a socket that is stopped, masked or failed.
 - Treat a Windows rule row with an `unknown` field, or a rule named `unknown` beside an `error|rule_property:` row, as a rule that was not fully read, not as a disabled, blocking or unnamed rule.
 
+## Behaviour change: `system_hardening.posture` reads two more Linux keys
+
+This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build, and this page is not a procedure for a rolling or mixed-version upgrade.
+
+**In short.** Linux agents now report 13 `system_hardening.posture` rows instead of 11: `kernel.perf_event_paranoid` and `kernel.bpf_stats_enabled` are added. The BPF JIT hardening key is deferred until the agent has a privileged read path (#8971).
+
+**Who is affected.** Every Linux host adds one `unmodelled` row from `kernel.bpf_stats_enabled`, which is an accounting switch and never a protection state, and one state row from `kernel.perf_event_paranoid`. Both files are world-readable on the measured kernels (7.0.12 and 6.18.58.1, 2026-11-28), so the action status does not change.
+
+**What to do.** Key on the `key` column. Expect state counts to gain one `unmodelled` per Linux host.
+
 ## Behaviour change: the agent's HTTP clients do not decode compressed responses
 
 This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build, and this page is not a procedure for a rolling or mixed-version upgrade.

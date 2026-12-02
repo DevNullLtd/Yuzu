@@ -687,7 +687,7 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                     "\" "
                     "onclick=\"toggleExecDetail(this)\" "
                     "onkeydown=\"if(event.key==='Enter'||event.key===' ')"
-                    "{event.preventDefault();this.click();}\" "
+                    "{event.preventDefault();if(!event.repeat)this.click();}\" "
                     "hx-get=\"/fragments/executions/" +
                     html_escape(e.id) +
                     "/detail\" "
@@ -1032,7 +1032,9 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                     ++pending;
 
                 // A given-up device may have answered later; its row shows no duration, so
-                // it feeds no duration figure either.
+                // it feeds no duration figure either. The REST and MCP KPI figures
+                // (`compute_execution_kpi`) DO include that late device's duration, so the
+                // drawer's p50/p95 can differ from theirs for the same run.
                 int64_t dispatched = a.dispatched_at;
                 int64_t completed = a.completed_at;
                 if (!drawer_server_outcome(a.status) && dispatched > 0 && completed > dispatched) {
@@ -1275,7 +1277,7 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                 html += "<td><span class=\"status-badge per-agent-status " + status_cls + "\">" +
                         html_escape(a.status) + "</span></td>";
                 // No exit code or duration for a server-decided outcome, even if an answer
-                // arrived later: with none, a "0" would read as a clean exit.
+                // arrived later. Where none did, a "0" would read as a clean exit.
                 if (drawer_server_outcome(a.status)) {
                     html += "<td class=\"per-agent-exit-code\">—</td><td>—</td>";
                 } else {

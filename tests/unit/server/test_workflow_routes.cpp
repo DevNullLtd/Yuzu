@@ -1395,21 +1395,27 @@ TEST_CASE("executions drawer: a given-up device sorts as failed, stays out of th
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     ExecHarness h(pool);
     h.make_def("def-D", "D def");
-    const auto eid = h.make_exec("def-D", "completed", 4, 1, 1, 1735689600, "carol");
+    const auto eid = h.make_exec("def-D", "completed", 5, 1, 1, 1735689600, "carol");
     h.agent_status(eid, "agent-ok", "success");                        // 60 s
     h.agent_status(eid, "agent-failed", "failure", 1, {}, 1735689610); // 10 s
     // Answered an hour after dispatch, after the server had given up on it.
     h.agent_status(eid, "agent-late", "success", 0, {}, 1735693200);
+    // The server's UNKNOWN outcome with a stored finish time (30 s): it is a given-up device too.
+    h.agent_status(eid, "agent-unknown", "success", 0, {}, 1735689630);
     REQUIRE(h.tracker->record_dispatch_targets(
         eid,
         {{"agent-ok", yuzu::server::TargetDisposition::Contacted},
          {"agent-failed", yuzu::server::TargetDisposition::Contacted},
          {"agent-late", yuzu::server::TargetDisposition::Contacted},
+         {"agent-unknown", yuzu::server::TargetDisposition::Contacted},
          {"agent-silent", yuzu::server::TargetDisposition::Contacted}},
         /*connected_only=*/false));
     exec_sql(db.dsn(), "UPDATE execution_tracker.execution_target SET outcome = 'timed_out' "
                        "WHERE agent_id IN ('agent-late', 'agent-silent')");
-    // Untagged rows are joined on the devices that reported a status, not on the given-up ones.
+    exec_sql(db.dsn(), "UPDATE execution_tracker.execution_target SET outcome = 'unknown' "
+                       "WHERE agent_id = 'agent-unknown'");
+    // Untagged rows are joined on the devices that reported a status: agent-silent never
+    // reported, so its stored response is left out.
     h.store_response("def-D", "agent-ok", "from-ok", "", 1735689610, "os_info");
     h.store_response("def-D", "agent-silent", "from-silent", "", 1735689610, "os_info");
 
@@ -1423,9 +1429,18 @@ TEST_CASE("executions drawer: a given-up device sorts as failed, stays out of th
     REQUIRE(row("agent-ok") != std::string::npos);
     CHECK(row("agent-late") < row("agent-ok"));
     CHECK(row("agent-silent") < row("agent-ok"));
+    CHECK(row("agent-unknown") < row("agent-ok"));
     // Among the failed, a shown duration sorts ahead of the given-up device's hour.
     CHECK(row("agent-failed") < row("agent-late"));
-    // Only the 10 s and 60 s rows count: with the hour included both figures would read 1m 0s.
+    CHECK(row("agent-failed") < row("agent-unknown"));
+    // Counted by the server's outcome, not the stored answer: the unknown device is failed, so
+    // the one success is agent-ok and the four failures are failed, late, unknown and silent.
+    CHECK(body.find("exec-kpi-value--ok\">1</div><div class=\"exec-kpi-label\">Succeeded") !=
+          std::string::npos);
+    CHECK(body.find("exec-kpi-value--err\">4</div><div class=\"exec-kpi-label\">Failed") !=
+          std::string::npos);
+    // Only the 10 s and 60 s rows count: with the hour included both figures would read 1m 0s,
+    // and with the unknown device's 30 s included both would read 30.0 s.
     CHECK(body.find("exec-kpi-value\">10.0 s</div><div class=\"exec-kpi-label\">p50 duration") !=
           std::string::npos);
     CHECK(body.find("exec-kpi-value\">10.0 s</div><div class=\"exec-kpi-label\">p95 duration") !=
@@ -1434,6 +1449,9 @@ TEST_CASE("executions drawer: a given-up device sorts as failed, stays out of th
     CHECK(body.find("duration-bar--succeeded\" style=\"width:100%\" role=\"img\" "
                     "aria-label=\"60000 ms\"") != std::string::npos);
     CHECK(body.find("title=\"agent-late · timed_out\"") != std::string::npos);
+    // No duration is shown for it, though its stored finish time would give 30000 ms.
+    CHECK(body.find("title=\"agent-unknown · unknown\"") != std::string::npos);
+    CHECK(body.find("30000 ms") == std::string::npos);
     CHECK(body.find("title=\"agent-ok · success · 60000 ms\"") != std::string::npos);
     CHECK(body.find("Show responses (1)") != std::string::npos);
     CHECK(body.find("from-silent") == std::string::npos);
@@ -1471,7 +1489,10 @@ TEST_CASE("executions list: Enter or Space clicks the row, so the drawer loads (
     auto res = h.sink.Get("/fragments/executions");
     REQUIRE(res);
     // The load is `hx-trigger="click once"`: calling the toggle alone would never fetch it.
-    CHECK(res->body.find("{event.preventDefault();this.click();}") != std::string::npos);
+    // A held key repeats keydown: only the first one may click, or the drawer flickers open and
+    // shut (tests/test_exec_drawer_behaviour.py runs this handler).
+    CHECK(res->body.find("{event.preventDefault();if(!event.repeat)this.click();}") !=
+          std::string::npos);
     CHECK(res->body.find("preventDefault();toggleExecDetail(this)") == std::string::npos);
 }
 

@@ -8423,7 +8423,8 @@ per-agent capability stays a single genuine REST+MCP twin (MCP twin: `get_execut
 `"include":["agents"]`). Adds a confined `agents` array (`agent_id`, `status`, `dispatched_at`,
 `first_response_at`, `completed_at`, `exit_code`, `error_detail`) and a `kpi` object (`total`,
 `succeeded`, `failed`, `p50_ms`, `p95_ms` — `null` percentiles when no agent has a usable duration
-yet). Unlike the bare request, this expansion **is** audited (`execution.detail.fetch`, REST
+yet). A device the server gave up on that answered late keeps its stored duration in these
+percentiles; the Instructions drawer leaves it out of its own p50 and p95. Unlike the bare request, this expansion **is** audited (`execution.detail.fetch`, REST
 fail-closed 503 on an audit-persist failure) because it discloses raw agent identities. Response
 bodies are a **separate** route (below), not part of this expansion.
 
