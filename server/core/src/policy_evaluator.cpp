@@ -486,12 +486,14 @@ void PolicyEvaluator::prune_and_publish_unwritten() {
     publish_unwritten_locked();
 }
 
-void PolicyEvaluator::write_error_verdicts(const std::string& policy_id,
+bool PolicyEvaluator::write_error_verdicts(const std::string& policy_id,
                                            const std::vector<std::string>& targets,
                                            const std::string& result_json,
                                            std::optional<int64_t> claim_gen) {
-    if (!d_.policy_store || targets.empty())
-        return;
+    if (!d_.policy_store)
+        return false;
+    if (targets.empty())
+        return true;
     // One batched write for every target, not one round trip each. `should_stop` ends the call's
     // retries once shutdown begins, but every chunk still gets its first attempt while the call's
     // budget lasts: the claim already stamped the interval, so a skipped tail would keep a stale
@@ -511,7 +513,7 @@ void PolicyEvaluator::write_error_verdicts(const std::string& policy_id,
                 ->counter("yuzu_server_policy_eval_errors_total", {{"phase", "error_verdict_write"}})
                 .increment();
         note_unwritten(policy_id, distinct_ids);
-        return;
+        return false;
     }
     if (d_.metrics) {
         if (r->retries > 0)
@@ -546,6 +548,7 @@ void PolicyEvaluator::write_error_verdicts(const std::string& policy_id,
             reached.push_back(id);
     clear_unwritten(policy_id, reached);
     note_unwritten(policy_id, r->failed_ids);
+    return r->failed_ids.empty();
 }
 
 std::string PolicyEvaluator::gen_execution_id() {
@@ -1030,8 +1033,38 @@ PolicyEvaluator::kickoff_check(const Policy& p, DispatchOrigin origin) {
         // WP06 F4 (D3): a deleted check instruction must not leave the last verdict standing as
         // current. Every target gets an explicit `error` with a named reason (unfenced: a check
         // holds no claim), and the caller is told it was not the benign "nothing to dispatch".
-        write_error_verdicts(p.id, targets, R"({"phase":"check","result":"instruction_missing"})",
-                             std::nullopt);
+        // UP-4: at most one such write per policy at a time, and none again within
+        // kMissingRewriteSeconds of one that reached every target.
+        bool write_now = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto it = missing_written_at_.find(p.id);
+            if (it == missing_written_at_.end() ||
+                (it->second != kMissingWriteInProgress &&
+                 now() - it->second >= kMissingRewriteSeconds)) {
+                missing_written_at_[p.id] = kMissingWriteInProgress;
+                write_now = true;
+            }
+        }
+        if (write_now) {
+            bool complete = false;
+            // Whatever happens in the write (an exception included), the in-progress mark goes:
+            // a completed write is timestamped, anything else lets the next kickoff write again.
+            struct MarkGuard {
+                PolicyEvaluator& ev;
+                const std::string& id;
+                const bool& complete;
+                ~MarkGuard() {
+                    std::lock_guard<std::mutex> lk(ev.mu_);
+                    if (complete)
+                        ev.missing_written_at_[id] = ev.now();
+                    else
+                        ev.missing_written_at_.erase(id);
+                }
+            } mark{*this, p.id, complete};
+            complete = write_error_verdicts(
+                p.id, targets, R"({"phase":"check","result":"instruction_missing"})", std::nullopt);
+        }
         return KickoffOutcome{.execution_id = {}, .denial = std::nullopt, .instruction_missing = true};
     }
     if (dispatch_result->denial) {
@@ -1048,6 +1081,7 @@ PolicyEvaluator::kickoff_check(const Policy& p, DispatchOrigin origin) {
 
     {
         std::lock_guard<std::mutex> lk(mu_);
+        missing_written_at_.erase(p.id); // the check instruction resolves again
         in_flight_.push_back(InFlight{.phase = Phase::Check,
                                       .policy_id = p.id,
                                       .execution_id = execid,

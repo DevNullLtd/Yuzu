@@ -343,8 +343,19 @@ private:
     };
 
     Deps d_;
-    std::mutex mu_; // guards in_flight_
+    std::mutex mu_; // guards in_flight_ and missing_written_at_
     std::vector<InFlight> in_flight_;
+
+    // UP-4: a deleted check instruction is recorded as an `error` verdict for every target of the
+    // policy, an unfenced fleet-sized write. Repeated /evaluate calls and ticks would repeat it each
+    // time, and concurrent ones would run it side by side. Per policy: the time of the last write
+    // that reached every target, or kMissingWriteInProgress while one runs. Another kickoff in that
+    // window (or while one runs) still answers instruction_missing but writes nothing. A write that
+    // missed a target leaves no entry, so the next kickoff writes again. Cleared when the check
+    // dispatches again (the instruction exists once more).
+    static constexpr int64_t kMissingRewriteSeconds = 60;
+    static constexpr int64_t kMissingWriteInProgress = -1;
+    std::unordered_map<std::string, int64_t> missing_written_at_;
 
     // The agents whose per-agent `error` or `blocked` verdict write was LOST and has not been
     // rewritten since, keyed per policy AND per agent (policy id -> agent id -> when), published as
@@ -370,7 +381,8 @@ private:
     /// FENCED on `claim_gen` when one is given (a fix or verify error while the claim is held).
     /// Counts and logs a retry, a failed write and a fenced-out id, and feeds the unwritten-agents
     /// gauge from the writer's own per-id result. Never throws on a store failure.
-    void write_error_verdicts(const std::string& policy_id, const std::vector<std::string>& targets,
+    /// Returns true when every target was reached (written, fenced out or superseded).
+    bool write_error_verdicts(const std::string& policy_id, const std::vector<std::string>& targets,
                               const std::string& result_json, std::optional<int64_t> claim_gen);
     // HA WS-3 3.4: the process-local `remediating_`/`ReservationGuard` guard
     // that used to live here (governance UP-3, 2026-08-24) is DELETED, not

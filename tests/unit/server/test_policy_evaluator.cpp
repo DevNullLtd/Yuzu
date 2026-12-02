@@ -3697,6 +3697,43 @@ TEST_CASE("policy remediate (UP-8): a claim that cannot be released is counted",
               .value() == 1);
 }
 
+TEST_CASE("policy snapshot (UP-4): a deleted check instruction's fleet-wide error write is not "
+          "repeated by every evaluate",
+          "[pg][policy][evaluator][snapshot][d3][up4]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    h.capability_registry = &full_registry();
+    const auto check = define_real_pair(h, "echo", "status");
+    const auto pid = author_snapshot(h, check, snapshot_of({{check, "echo", "status"}}));
+    REQUIRE(h.is.delete_definition(check).has_value());
+    std::size_t writes = 0; // one hook call per chunk attempt of the error writer
+    h.ps.set_chunk_fault_hook_for_test([&writes](std::size_t, std::size_t) {
+        ++writes;
+        return false;
+    });
+    PolicyEvaluator ev(h.deps());
+
+    auto first = ev.evaluate_now(pid);
+    REQUIRE(first.has_value());
+    CHECK(first->instruction_missing);
+    CHECK(writes == 1);
+    CHECK(h.status_of(pid, "agentA") == "error");
+
+    // Again at once: still told instruction_missing, nothing written again.
+    auto second = ev.evaluate_now(pid);
+    REQUIRE(second.has_value());
+    CHECK(second->instruction_missing);
+    CHECK(writes == 1);
+
+    // After the window it is written again (a row another writer changed is put right).
+    h.fake_now += 61;
+    auto third = ev.evaluate_now(pid);
+    REQUIRE(third.has_value());
+    CHECK(third->instruction_missing);
+    CHECK(writes == 2);
+}
+
 TEST_CASE("policy snapshot (red, D7): the unwritten-agents gauge exists at zero on a healthy server",
           "[pg][policy][evaluator][snapshot][d7]") {
     YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
