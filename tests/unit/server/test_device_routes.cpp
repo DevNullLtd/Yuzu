@@ -535,6 +535,13 @@ TEST_CASE("device live process_tree: dual-dispatch (list_tree + connections), jo
             "/fragments/device/live/result?command_id=os_info-test&agent_id=a-1&kind=uptime&n=1");
         REQUIRE(r);
         CHECK(r->body.find("SECRET-OTHER-PLUGIN") == std::string::npos);
+        // Control: the same row with the kind's recorded plugin DOES render, so the absence above is
+        // the plugin check and not the render format.
+        h.fake_rows.front().plugin = "os_info";
+        r = h.sink.Get(
+            "/fragments/device/live/result?command_id=os_info-test&agent_id=a-1&kind=uptime&n=1");
+        REQUIRE(r);
+        CHECK(r->body.find("SECRET-OTHER-PLUGIN") != std::string::npos);
     }
     SECTION("a secondary row whose recorded plugin is not network_diag is never joined (#9164)") {
         LiveHarness h;
@@ -547,6 +554,12 @@ TEST_CASE("device live process_tree: dual-dispatch (list_tree + connections), jo
         REQUIRE(r);
         CHECK(r->body.find("svchost.exe") != std::string::npos);
         CHECK(r->body.find("203.0.113.77") == std::string::npos);
+        // Control: with the recorded plugin the same connection IS joined.
+        h.rows_by_cmd["network_diag-test"].front().plugin = "network_diag";
+        r = h.sink.Get("/fragments/device/live/result?command_id=processes-test"
+                       "&command_id2=network_diag-test&agent_id=a-1&kind=process_tree&n=1");
+        REQUIRE(r);
+        CHECK(r->body.find("203.0.113.77") != std::string::npos);
     }
     SECTION("secondary not ready: tree renders best-effort WITHOUT connections, no re-poll") {
         LiveHarness h;

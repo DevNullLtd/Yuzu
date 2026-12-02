@@ -11160,7 +11160,7 @@ Dispatch a bundle. Returns the correlation id immediately; poll `GET /api/v1/bun
 
 | Status | Cause |
 |---|---|
-| `400` | Invalid JSON, missing/empty `agent_id`, missing/empty `steps`, more than 32 steps, an unsafe plugin/action identifier, a param key/value over the size cap (key ≤ 256 B, value ≤ 64 KiB, ≤ 32 params/step), or a request body nesting deeper than 32 levels (`kMcpMaxJsonDepth`). |
+| `400` | Invalid JSON, missing/empty `agent_id`, missing/empty `steps`, more than 32 steps, an unsafe plugin/action identifier, a param key/value over the size cap (key ≤ 256 B, value ≤ 64 KiB, ≤ 32 params/step), a request body nesting deeper than 32 levels (`kMcpMaxJsonDepth`), or a step the dispatch authorizer cannot classify (unknown or ambiguous `plugin.action`: the whole bundle is refused and one `bundle.dispatch` `denied` row is written). |
 | `403` | The scoped gate refused the device, or the dispatch authorizer refused a step (see Dispatch authorization above; nothing was sent). |
 | `500` | The authenticated session resolved to an empty principal (a bundle must be attributable to its dispatcher), or the dispatch authorizer is not configured. |
 | `503` | Command dispatch or response store unavailable. |

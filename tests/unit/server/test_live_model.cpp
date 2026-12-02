@@ -66,9 +66,6 @@ TEST_CASE("live kind table: one table, 22 dashboard kinds", "[live][model]") {
     CHECK(seen_pairs.size() == 22);
 }
 
-// CO-2: the 22 `device.live.<kind>` audit verbs, written out as literals. The works-council
-// access-audit posture counts each kind separately, so a renamed token must not rename its
-// verb silently: this list is compared to the table both as a set and per token.
 // #9164: the dashboard result poll admits a stored row when its server-recorded plugin equals the
 // kind's plugin and decides the service-token ceiling on the SUPPLIED kind. That is only sound while
 // the kinds that share a plugin share the securables they are held to: a plugin whose kinds fell
@@ -100,6 +97,9 @@ TEST_CASE("live kind table: kinds that share a plugin share the securables they 
     }
 }
 
+// CO-2: the 22 `device.live.<kind>` audit verbs, written out as literals. The works-council
+// access-audit posture counts each kind separately, so a renamed token must not rename its
+// verb silently: this list is compared to the table both as a set and per token.
 TEST_CASE("live kind table: the 22 audit verbs are pinned as literals", "[live][model][audit]") {
     const std::vector<std::pair<std::string, std::string>> expected = {
         {"uptime", "device.live.uptime"},
