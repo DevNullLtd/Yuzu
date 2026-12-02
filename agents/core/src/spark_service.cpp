@@ -41,6 +41,7 @@
  */
 
 #include "spark_mechanism.hpp"
+#include "spark_worker_pulse.hpp"
 
 #include <yuzu/agent/guard_systemd.hpp> // parse_active_state, systemd_error_name_is_absence,
                                         // systemd_state_is_transitional, normalize_unit_name,
@@ -243,6 +244,11 @@ public:
         bus_ = bus;
         wake_fd_ = efd;
         stop_.store(false, std::memory_order_release);
+        // No worker thread exists yet, so the liveness state is reset here, not by the worker
+        // (#8985; stop() resets it again after the join).
+        worker_dead_.store(false, std::memory_order_release);
+        backend_down_.store(false, std::memory_order_release);
+        pulse_.reset();
         thread_ = std::thread([this] { run(); });
         started_ = true;
     }
@@ -372,6 +378,10 @@ public:
         // is one-way for this instance's life, not a per-lifecycle latch.
         established_ = nullptr;
         inert_.store(false, std::memory_order_release);
+        // After the join (never before it: that would race the worker), like inert_ above.
+        worker_dead_.store(false, std::memory_order_release);
+        backend_down_.store(false, std::memory_order_release);
+        pulse_.reset();
         pending_.clear();
     }
 
@@ -384,7 +394,17 @@ public:
     /// File/Registry — so `.boot_inert` is the same atomic, not a separate flag.
     [[nodiscard]] SparkMechanismStats stats() const override {
         const bool boot = inert_.load(std::memory_order_acquire);
-        return {.inert = boot, .boot_inert = boot};
+        const bool dead = worker_dead_.load(std::memory_order_acquire);
+        const bool down = backend_down_.load(std::memory_order_acquire);
+        const bool stalled = pulse_.stalled(
+            std::chrono::nanoseconds{stall_deadline_ns_.load(std::memory_order_relaxed)});
+        // Shape only (#8985): nothing raises the three cause fields yet, and `inert` is not
+        // yet folded from them.
+        return {.inert = boot,
+                .boot_inert = boot,
+                .stalled = stalled,
+                .worker_dead = dead,
+                .backend_down = down};
     }
 
 private:
@@ -1047,6 +1067,19 @@ private:
     /// mechanism stays REGISTERED and the fleet reads a service capability that can
     /// never watch anything (governance Gate-3 cross-platform / Gate-6 sre).
     std::atomic<bool> inert_{false};
+    /// The poll thread terminated on an error and will not run again (#8985). Reset in start()
+    /// before the thread exists and in stop() after the join.
+    std::atomic<bool> worker_dead_{false};
+    /// The system bus was lost and has not been confirmed again (#8985). Same reset points.
+    std::atomic<bool> backend_down_{false};
+    /// "Inside a pass" for the poll thread (spark_worker_pulse.hpp).
+    SparkWorkerPulse pulse_;
+    /// Stall deadline in nanoseconds; a test control may lower it (zero leaves it unchanged).
+    std::atomic<std::int64_t> stall_deadline_ns_{
+        std::chrono::duration_cast<std::chrono::nanoseconds>(kSparkWorkerStallDeadline).count()};
+    /// How long an absent unit or a lost bus waits before the next retry, in milliseconds;
+    /// a test control may lower it (zero leaves it unchanged).
+    std::atomic<std::int64_t> absent_retry_ms_{static_cast<std::int64_t>(kAbsentRetryMs)};
     std::atomic<bool> stop_{false};
     std::thread thread_;
     void* bus_{nullptr};               ///< sd_bus* (void* keeps sd-bus.h out of the mechanism's shape)
@@ -1511,6 +1544,10 @@ public:
         scm_ok_ = true;
         started_inert_.store(false, std::memory_order_release);
         stop_.store(false, std::memory_order_release);
+        // No worker thread exists yet, so the liveness state is reset here, not by the worker
+        // (#8985; stop() resets it again after the join).
+        worker_dead_.store(false, std::memory_order_release);
+        pulse_.reset();
         thread_ = std::thread([this] { run(); });
         started_ = true;
     }
@@ -1597,6 +1634,9 @@ public:
         established_ = nullptr;
         scm_ok_ = false;
         started_inert_.store(false, std::memory_order_release);
+        // After the join (never before it: that would race the worker), like started_inert_.
+        worker_dead_.store(false, std::memory_order_release);
+        pulse_.reset();
         pending_.clear();
     }
 
@@ -1607,7 +1647,16 @@ public:
     /// same atomic, not a separate flag.
     [[nodiscard]] SparkMechanismStats stats() const override {
         const bool boot = started_inert_.load(std::memory_order_acquire);
-        return {.inert = boot, .boot_inert = boot};
+        const bool dead = worker_dead_.load(std::memory_order_acquire);
+        const bool stalled = pulse_.stalled(
+            std::chrono::nanoseconds{stall_deadline_ns_.load(std::memory_order_relaxed)});
+        // Shape only (#8985): nothing raises the cause fields yet, and `inert` is not yet
+        // folded from them. This mechanism has no bus concept: backend_down stays false.
+        return {.inert = boot,
+                .boot_inert = boot,
+                .stalled = stalled,
+                .worker_dead = dead,
+                .backend_down = false};
     }
 
 private:
@@ -2518,6 +2567,16 @@ private:
     /// and would otherwise be indistinguishable from a healthy idle one on the wire
     /// (governance Gate-3 cross-platform / Gate-6 sre).
     std::atomic<bool> started_inert_{false};
+    /// The mechanism thread terminated on an error and will not run again (#8985). Reset in
+    /// start() before the thread exists and in stop() after the join.
+    std::atomic<bool> worker_dead_{false};
+    /// "Inside a pass" for the mechanism thread (spark_worker_pulse.hpp).
+    SparkWorkerPulse pulse_;
+    /// Stall deadline in nanoseconds; a test control may lower it (zero leaves it unchanged).
+    std::atomic<std::int64_t> stall_deadline_ns_{
+        std::chrono::duration_cast<std::chrono::nanoseconds>(kSparkWorkerStallDeadline).count()};
+    /// One-shot test seam: the next wait the worker performs is treated as failed.
+    std::atomic<bool> fail_next_wait_{false};
     std::atomic<bool> stop_{false};
     std::thread thread_;
     /// Shared SCM connection lease — see ScmCore's own doc comment. Set once

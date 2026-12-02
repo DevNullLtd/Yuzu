@@ -158,7 +158,9 @@ using SparkEstablishedFn = std::function<void(const std::string& key, SparkIncar
 /// only new watch() calls, while teardown (unwatch / superseded-ancestor) is
 /// deliberately never gated, so in-flight teardowns can overshoot the cap
 /// (spark_file's watch() documents this) — it is NOT a `retiring <= retiring_cap`
-/// invariant. Treat each field as its own independent gauge.
+/// invariant. Treat each field as its own independent gauge. The three cause fields
+/// after `boot_inert` (`stalled`, `worker_dead`, `backend_down`, #8985) follow the same rule:
+/// each is read from its own atomic, so `inert` and a cause can disagree for one beat.
 struct SparkMechanismStats {
     /// Watches cancelled (unwatch() or a superseded ancestor) but not yet
     /// drained by the mechanism's own worker — the #1979 retiring_ gauge.
@@ -231,6 +233,20 @@ struct SparkMechanismStats {
     /// SAME two local atomic reads, so the implication holds within one returned
     /// snapshot without needing a lock or a cross-field assert.
     bool boot_inert{false};
+    /// The mechanism's worker is inside one pass (the stretch of its loop that is not a
+    /// deliberate wait) that has run longer than the stall deadline (#8985). A measured
+    /// interval, not proof of a deadlock; see spark_worker_pulse.hpp for exactly what it means.
+    /// Raised and cleared by the mechanism's own pulse: it clears when the pass ends. Folded
+    /// into `inert`, never into `boot_inert`. Today only the Service mechanisms report it.
+    bool stalled{false};
+    /// The mechanism's worker thread has terminated on an error and will not run again until
+    /// the agent restarts (#8985). Never cleared while the mechanism runs; reset by stop().
+    /// Folded into `inert`, never into `boot_inert`. Today only the Service mechanisms report it.
+    bool worker_dead{false};
+    /// The Linux Service mechanism has lost its system-bus connection and has not yet
+    /// confirmed a working one again (#8985). Folded into `inert`, never into `boot_inert`.
+    /// Always false for every other mechanism: Windows has no bus concept.
+    bool backend_down{false};
 };
 
 /// One watch mechanism for one event-driven SparkType. Lifecycle mirrors the
@@ -1242,6 +1258,17 @@ struct ServiceMechanismTestControls {
     std::size_t probe_lane_cap{0};
     std::chrono::milliseconds health_grace{0};
     std::chrono::milliseconds admission_backoff_seed{0};
+    /// Overrides the stall deadline (kSparkWorkerStallDeadline, 180 s) for the Service worker's
+    /// `stalled` stat (#8985). Zero leaves it unchanged.
+    std::chrono::milliseconds stall_deadline{0};
+    /// One-shot (Windows Service): the next wait the worker performs is treated as if it had
+    /// failed (WAIT_FAILED), so a test can reach that branch without breaking a real handle.
+    /// False leaves it unchanged. (#8985)
+    bool fail_next_wait{false};
+    /// Overrides how long the Linux Service mechanism waits before re-trying an absent unit or
+    /// a lost bus (kAbsentRetryMs, 30 s) (#8985). Zero leaves it unchanged. The Windows
+    /// mechanism has its own constant and ignores this.
+    std::chrono::milliseconds absent_retry{0};
 };
 
 /// Mechanism-internal counters the public SparkMechanismStats does not carry.
