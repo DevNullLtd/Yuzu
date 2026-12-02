@@ -1012,9 +1012,12 @@ agent_test_exe = executable(
                 file_search_plugin_lib,  # test_file_search_local_dispatcher.cpp loads the real plugin by path
                 ],
 )
-# ONE agent test is [tsan-heavy] as of #4153 (down from three): the #3848 concurrency soak
-# against a BLOCKING Spark backend/send callback ("...TSan checkpoint, #3848)"). It is
-# SQLite-free (FakeBackend + BlockingGate, no KvStore anywhere in it) but genuinely
+# TWO agent tests are [tsan-heavy]: the #3848 concurrency soak against a BLOCKING Spark
+# backend/send callback ("...TSan checkpoint, #3848)"; the only one as of #4153, down from
+# three), and the #5766 S1 race of stop() against the drain worker's orphan probe with traffic
+# on both lanes (test_guardian_outbox_drain_worker.cpp; a race test with no mutant, so a plain
+# build gains nothing from it for the same reason). The rest of this paragraph is about #3848.
+# It is SQLite-free (FakeBackend + BlockingGate, no KvStore anywhere in it) but genuinely
 # contention-dominated in the same way its two former siblings were - a real 60ms backend
 # deadline, 30s watchdogs, a releaser pulsing sleep_for(1ms) - ~4-15s under TSan, and the
 # reason it stays out of the plain/coverage suite: a PLAIN build has no instrumentation to
@@ -1040,7 +1043,7 @@ agent_test_exe = executable(
 # sanitizer ones.
 # #2373 (the split that first isolated [tsan-heavy] into its own budgeted entry, keeping a
 # stall here from timing out the fast suite) is superseded for those two tests by #4153's
-# redesign above; it remains the reason the sole survivor still gets its own entry. A
+# redesign above; it remains the reason the #3848 survivor still gets its own entry. A
 # wall-clock cap inside these tests was tried and backed out before either fix (a busy main
 # thread starving the workers it waited on) - #4153's fixed iteration counts are a different
 # shape, not a revival of that approach.
@@ -1185,8 +1188,9 @@ endif
 # reference spec carry the same `~[.]` explicitly. An exclusion-only spec drops
 # hidden `[.]` cases by Catch2's own rule (Linux-verified), but an inclusion term does NOT, so
 # without the suffix a carved tag pulls in cases the old single entry never ran.
-# Linux, 2026-10-01: the one `[tsan-heavy]` case (test_guardian_spark_runtime.cpp
-# ~2721, tagged [runtime][liveness], both carved here) would run twice, here and in
+# Linux, 2026-10-01: a `[tsan-heavy]` case (test_guardian_spark_runtime.cpp
+# ~2721, tagged [runtime][liveness], both carved here; the #5766 S1 case, tagged
+# [drain], is the second and takes the same path) would run twice, here and in
 # 'agent tsan-heavy checkpoints'. On Windows the
 # `[.][flaky-4086][guardian][guard]...` case (test_guard_file.cpp ~1110, under
 # #ifdef _WIN32) carries [guard], which shard A carves, so there the suffix is what
@@ -1286,7 +1290,7 @@ endif
 #
 # [tsan-heavy] is ALWAYS excluded from the shards (previously only in a plain build) - see
 # the #2373/#4153 split comment above and the dedicated 'agent tsan-heavy checkpoints' entry
-# below, which is the only place a sanitizer build runs the sole survivor now.
+# below, which is the only place a sanitizer build runs the two [tsan-heavy] cases now.
 #
 # [flaky-4086] is excluded the same way: a single quarantined case (test_guard_file.cpp,
 # "FileGuard rename: the compliant edge cache...") with a measured 9/10 standalone failure
@@ -1405,9 +1409,10 @@ test('agent shard partition invariant',
 )
 
 if get_option('b_sanitize') != 'none'
-  # #2373's split (below) still applies to the ONE remaining [tsan-heavy] case (#3848, a
-  # BLOCKING-backend soak, SQLite-free but genuinely contention-dominated: a real 60ms backend
-  # deadline, 30s watchdogs, a releaser pulsing sleep_for(1ms), ~4-15s under TSan uncontended).
+  # #2373's split (below) still applies to the [tsan-heavy] cases: #3848 (a BLOCKING-backend
+  # soak, SQLite-free but genuinely contention-dominated: a real 60ms backend deadline, 30s
+  # watchdogs, a releaser pulsing sleep_for(1ms), ~4-15s under TSan uncontended) and the later
+  # #5766 S1 (stop() against the orphan probe with traffic on both lanes; ~2s, no SQLite).
   # CORRECTION (#4153 round 3, governance-caught): #2345's ~8-minute Big Tam stall and #4018's
   # Wee Tam/Windows ASan recurrence were NEVER #3848 - #3848 wasn't added until 2026-09-04, six
   # weeks after #2345 merged, so it cannot have caused an incident that predates it. Both
@@ -1419,11 +1424,16 @@ if get_option('b_sanitize') != 'none'
   # (an in-memory FakeJournalStore) and off the unbounded stop-flag race that caused #2345/
   # #4018's stalls - they moved to [tsan] and now run in the fast shards above, in every build.
   # 600s here was ORIGINALLY sized off the measured ~480s (8-minute) stall when this entry held
-  # all three cases; #4153 removed the two tests that stall belonged to, so #3848 alone now
+  # all three cases; #4153 removed the two tests that stall belonged to, so #3848 alone then
   # runs against this budget with generous headroom (measured ~3s uncontended, within the ~4-15s
   # range above once real contention is added, both well under 600s) -
-  # left unchanged rather than tightened, since a single-test entry has no other case to protect
-  # from a stall's blast radius, and #3848's own 30s watchdogs already bound its own worst case.
+  # left unchanged rather than tightened. The entry is no longer a single-test entry: #5766 S1
+  # shares it, and S1's watchdog (yuzu::test::must_return_within, test_bounded_return.hpp) ENDS
+  # THE WHOLE PROCESS on a hang, so a hang in either case loses the other's result for that run
+  # (one blast radius, not two). S1's whole-iteration bound is 60s x kSpinScale (360s under a
+  # sanitizer), below this 600s, so a hang is reported by name rather than by this timeout.
+  # Measured under TSan, uncontended: both cases together 4.9s wall (#3848 2.7s, S1 2.1s), far
+  # inside half this budget. #3848's own 30s watchdogs still bound its own worst case.
   # Not the fast shards' budget above; nightly's own --timeout-multiplier 2
   # (Linux legs) / the windows-asan job's now-added multiplier scale 600s to 1200s under
   # sanitizer instrumentation plus contention. Do NOT replace this with a wall-clock cap inside

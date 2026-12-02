@@ -11,6 +11,7 @@
 #include <yuzu/agent/kv_store.hpp>
 #include <yuzu/agent/spark.hpp>
 
+#include "test_bounded_return.hpp" // must_return_within (#5766 S1: stop() under test must RETURN)
 #include "test_helpers.hpp"
 
 #include <catch2/catch_test_macros.hpp>
@@ -1739,9 +1740,14 @@ struct ParkedComplianceSink {
     std::condition_variable cv;
     bool release{false};
     std::atomic<int> compliance_invocations{0};
+    /// Lifecycle sends delivered (they return Sent at once). #5766 S1 reads it to prove its
+    /// traffic thread produced lifecycle traffic beyond what the fixture's own startup delivered.
+    std::atomic<int> lifecycle_invocations{0};
     SendResult operator()(const OutboxEntry& e) {
-        if (e.domain == OutboxDomain::Lifecycle)
+        if (e.domain == OutboxDomain::Lifecycle) {
+            lifecycle_invocations.fetch_add(1);
             return SendResult::Sent;
+        }
         compliance_invocations.fetch_add(1);
         std::unique_lock<std::mutex> lk{mu};
         cv.wait(lk, [&] { return release; });
@@ -4682,4 +4688,206 @@ TEST_CASE("jitter: concurrent notify() against a live jittered loop is race-free
     CHECK(rig.journal->pages() >= 1); // the loop stayed live under a continuous kick storm
     // A stopped worker leaves no pending deferral that a later observer could misread.
     CHECK(worker.force_page_not_before_ms_for_test() >= 0);
+}
+
+// ---------------------------------------------------------------------------
+// #5766 S1: stop() against the loop-tail orphan probe with live traffic on BOTH lanes.
+//
+// A race test, not a mutation-killing test. `#3972 stress` above races stop() against the
+// reclaim of one parked compliance orphan while the rest of the runtime is idle. Production
+// stop() runs while rules are still arming, disarming and emitting verdicts, so this case adds
+// the missing traffic: a thread that keeps attaching a fresh rule (lifecycle `armed`), flipping
+// the reader and evaluating it (a compliance verdict) and detaching it (lifecycle `disarmed`)
+// while the orphan probe, the releaser and stop() race. What it asserts is LIVENESS and
+// sanitizer-cleanliness: stop() returns, no send worker leaks, no TSan/ASan report. It does not
+// detect any specific defect and no mutant is claimed for it: a mutation of the probe or of
+// stop()'s join is already killed by `#3972 stress` and the #3980 cases.
+//
+// Why it is `[tsan-heavy]`: it runs only in a sanitizer build, in the `agent tsan-heavy
+// checkpoints` entry (tests/meson.build). In a plain build there is no instrumentation to find
+// a race with, and a hang here ends the whole test process (the watchdog below), which must not
+// be able to fail an ordinary contributor's run. Run it by its tag in a plain build for a
+// liveness check only.
+//
+// Design choices, each of which the case asserts or records rather than assumes:
+//  - "Entered and parked" is `compliance_invocations == 1 && running`, not wait_parked(): the
+//    latter also requires `offer_calls == 1`, a window that closes about 400 ms after launch
+//    on a slow box, and `send_stall_count() == 0` against the unscaled 600 ms threshold.
+//  - OrphanFixture's constructor delivers a lifecycle `armed` at startup, so a bare
+//    `lifecycle_invocations >= 1` proves nothing about the traffic thread. The case takes a
+//    baseline after the startup traffic has drained and requires the thread's own deliveries
+//    beyond it (and, on the compliance lane, an offer() beyond the parked send's first).
+//  - The traffic thread is the only toucher of the FakeReader once it starts, sets the reader
+//    compliant before every attach (so an attach emits no drift verdict of its own) and passes
+//    emit_compliant_edge=false; the compliance traffic is the explicit drift verdict.
+//  - It is rate-bounded (a 200 us sleep per cycle, 256 reused ids): each attach_rule on a File
+//    spec can spawn a detached io-executor worker and the outbox grows with every cycle.
+//  - Which reclaim path wins is NOT asserted. A parked orphan makes any new compliance head
+//    return mismatch_still_running, so the probe on an empty lane and offer() on a populated
+//    one both occur; the case records the split with WARN, as `#3972 stress` does.
+//  - Whether the traffic thread interleaves with stop() itself is recorded, not asserted; what
+//    is asserted is that it was alive on both sides of stop() (its op count rises after stop()
+//    returns).
+// ---------------------------------------------------------------------------
+namespace {
+
+/// Outcome of one S1 iteration. Filled by the iteration body, which uses Catch2 macros only for
+/// preconditions that make the rest meaningless; the race outcomes are returned as data.
+struct S1Outcome5766 {
+    bool stop_in_bound{false};
+    bool workers_drained{false};
+    bool alive_across_stop{false};
+    bool reclaimed{false};      ///< the orphan slot was free by the time stop() had returned
+    bool probe_only{false};     ///< ...with no offer() after the race began and no second compliance launch
+    long ops_during_stop{0};    ///< traffic-thread cycles between entering and leaving stop()
+};
+
+/// One iteration: park an orphan, start the traffic thread, race the releaser against stop().
+/// Everything is owned inside this function (fixture, threads), so the caller can wrap the whole
+/// call, destruction included, in must_return_within.
+S1Outcome5766 run_s1_iteration_5766(std::mt19937& rng) {
+    S1Outcome5766 out;
+    OrphanFixture f;
+    // Own "entered and parked" precondition (see the block comment above).
+    REQUIRE(spin_until(
+        [&] {
+            return f.sink.compliance_invocations.load() == 1 &&
+                   f.compliance().in_flight_snapshot().running;
+        },
+        10s));
+    f.rig.rt->detach_rule("cmp");
+    REQUIRE(f.rig.rt->outbox_size() == 0);
+    // The first offer() has given up on the parked send (cycles are counted at the loop tail):
+    // it is an orphan on an emptied lane.
+    REQUIRE(spin_until([&] { return f.worker.loop_cycles_for_test() >= 1; }, 5s));
+    // The startup traffic (the `armed` of "cmp" and the `disarmed` just enqueued) has drained:
+    // anything the lifecycle sink sees beyond this is the traffic thread's.
+    REQUIRE(spin_until([&] { return f.rig.rt->outbox_size() == 0; }, 5s));
+    const int lifecycle_baseline = f.sink.lifecycle_invocations.load();
+    const auto offers_baseline = f.compliance().offer_calls_for_test();
+
+    std::atomic<bool> quit{false};
+    std::atomic<bool> abort_barrier{false};
+    std::atomic<long> ops{0};
+    std::atomic<int> arrived{0};
+    // The traffic thread: raw runtime calls only, no Catch2 macro (it is not the test thread).
+    std::thread traffic([&] {
+        long n = 0;
+        while (!quit.load(std::memory_order_acquire)) {
+            const std::string id = "t" + std::to_string(n % 256);
+            f.rig.reader->file = read_known(FileSnapshot{.exists = true});
+            f.rig.rt->attach_rule(id, file_spec("/" + id), file_exists_rule(id),
+                                  /*emit_compliant_edge=*/false);
+            f.rig.reader->file = read_known(FileSnapshot{.exists = false});
+            f.rig.rt->evaluate_key(spark_key(file_spec("/" + id)), EvalReason::Convergence);
+            f.rig.reader->file = read_known(FileSnapshot{.exists = true});
+            f.rig.rt->detach_rule(id);
+            ops.fetch_add(1, std::memory_order_release);
+            ++n;
+            std::this_thread::sleep_for(200us);
+        }
+    });
+    // Declared after the thread and before anything that can throw: joins it on every exit path.
+    const yuzu::test::ScopeExit join_traffic{[&] {
+        quit.store(true);
+        abort_barrier.store(true);
+        if (traffic.joinable())
+            traffic.join();
+    }};
+
+    // Anti-vacuity: the traffic is real before the race starts. Lifecycle deliveries beyond the
+    // startup baseline can only come from the traffic thread; an offer() beyond the first means
+    // a traffic verdict reached the compliance lane behind the parked orphan.
+    REQUIRE(spin_until(
+        [&] {
+            return ops.load() >= 3 && f.sink.lifecycle_invocations.load() > lifecycle_baseline &&
+                   f.compliance().offer_calls_for_test() > offers_baseline;
+        },
+        10s));
+
+    const int yields_release = static_cast<int>(rng() % 400);
+    const int yields_stop = static_cast<int>(rng() % 400);
+    // A start barrier that the two racing actors leave on abort or timeout, so a thread that
+    // never arrives (a later constructor throwing) cannot strand the other.
+    const auto rendezvous = [&] {
+        arrived.fetch_add(1);
+        const auto deadline = std::chrono::steady_clock::now() + 10s * kSpinScale;
+        while (arrived.load() < 2 && !abort_barrier.load() &&
+               std::chrono::steady_clock::now() < deadline)
+            std::this_thread::yield();
+    };
+    std::thread releaser([&] {
+        rendezvous();
+        for (int i = 0; i < yields_release; ++i)
+            std::this_thread::yield();
+        f.sink.open();
+        f.worker.notify();
+    });
+    const yuzu::test::ScopeExit join_releaser{[&] {
+        abort_barrier.store(true);
+        if (releaser.joinable())
+            releaser.join();
+    }};
+    rendezvous();
+    for (int i = 0; i < yields_stop; ++i)
+        std::this_thread::yield();
+    const auto offers_before_race = f.compliance().offer_calls_for_test();
+    const long ops_entering_stop = ops.load();
+    const auto t_stop = std::chrono::steady_clock::now();
+    f.worker.stop();
+    const auto stop_took = std::chrono::steady_clock::now() - t_stop;
+    const long ops_leaving_stop = ops.load();
+    releaser.join();
+
+    out.stop_in_bound = stop_took < 5s * kSpinScale;
+    out.ops_during_stop = ops_leaving_stop - ops_entering_stop;
+    // The traffic thread was alive on the far side of stop(). This does NOT show that it
+    // interleaved with stop(); `ops_during_stop` records that.
+    out.alive_across_stop = spin_until([&] { return ops.load() > ops_leaving_stop; }, 5s);
+    out.workers_drained = spin_until([&] { return f.worker.active_send_workers() == 0; }, 5s);
+    out.reclaimed = !f.compliance().in_flight_snapshot().in_flight;
+    out.probe_only = out.reclaimed && f.compliance().offer_calls_for_test() == offers_before_race &&
+                     f.sink.compliance_invocations.load() == 1;
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("#5766 S1: stop() raced against the orphan probe with traffic on both lanes returns and "
+          "leaks no send worker",
+          "[spark][guardian][drain][5766][5766s1][tsan-heavy]") {
+    constexpr int kIterations = 10;
+    const auto seed = std::random_device{}();
+    INFO("seed " << seed);
+    std::mt19937 rng{seed};
+    int reclaimed = 0, probe_only = 0, not_reclaimed = 0, alive = 0;
+    long ops_during_stop = 0;
+    for (int it = 0; it < kIterations; ++it) {
+        INFO("iteration " << it);
+        S1Outcome5766 out;
+        // The WHOLE iteration (setup, race, joins, fixture destruction) runs under the watchdog.
+        // A stop() that never returns cannot be unwound, so on a hang the helper ends the whole
+        // test process with this name on stderr (test_bounded_return.hpp; flake-retry.py reports
+        // it as unclassifiable, which is right for a hang). The bound is not scaled by the
+        // helper: 60 s plain, 360 s under a sanitizer, below the 600 s entry timeout. An
+        // iteration is about 0.2 s, so the bound is two orders of magnitude of slack.
+        yuzu::test::must_return_within(std::chrono::seconds{60 * kSpinScale},
+                                       "#5766 S1 iteration", [&] { out = run_s1_iteration_5766(rng); });
+        // CHECK from here on: the iteration's threads are joined.
+        CHECK(out.stop_in_bound);
+        CHECK(out.workers_drained);
+        CHECK(out.alive_across_stop);
+        alive += out.alive_across_stop;
+        ops_during_stop += out.ops_during_stop;
+        if (out.reclaimed) {
+            ++reclaimed;
+            probe_only += out.probe_only;
+        } else {
+            ++not_reclaimed;
+        }
+    }
+    WARN("#5766 S1: " << reclaimed << " of " << kIterations << " iterations had the orphan reclaimed before "
+         << "stop() returned (" << probe_only << " by the probe alone, " << (reclaimed - probe_only)
+         << " with an offer() involved), " << not_reclaimed << " were not; traffic thread alive across stop() in "
+         << alive << "; its cycles inside stop(): " << ops_during_stop);
 }
