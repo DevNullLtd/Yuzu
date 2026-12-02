@@ -291,8 +291,7 @@ TEST_CASE("slots_used is never below the sessions returned", "[system_hardening]
 
 TEST_CASE("the committed Windows sample names only allowlisted sessions",
           "[system_hardening][trace_sessions]") {
-    // Never skips on a missing sample. The trace_sessions block is absent until the Windows
-    // capture is committed; once present it must hold exactly one summary row.
+    // Never skips on a missing sample: the committed capture must hold exactly one trace_sessions summary row.
     const fs::path p = fs::path(YUZU_PLUGIN_SRC_DIR) / "system_hardening" / "docs" / "samples" / "windows.txt";
     REQUIRE(fs::exists(p));
     std::ifstream in(p);
@@ -321,6 +320,5 @@ TEST_CASE("the committed Windows sample names only allowlisted sessions",
             ++summaries;
         }
     }
-    CHECK((sessions == 0 || summaries == 1));
-    CHECK(summaries <= 1);
+    CHECK(summaries == 1);
 }
