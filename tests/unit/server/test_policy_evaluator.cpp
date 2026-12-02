@@ -3701,10 +3701,82 @@ TEST_CASE("policy snapshot (red, D7/F4-gauge): a lost blocked write is counted b
     CHECK(h.dispatch_calls == 0);
     CHECK(h.status_of(pid, "agentA") == "<none>");
     CHECK(metrics.gauge(kUnwrittenGauge).value() == 2);
+    // arch-1: a lost blocked write is counted, never only logged.
+    CHECK(metrics.counter("yuzu_server_policy_eval_errors_total", {{"phase", "blocked_verdict_write"}})
+              .value() == 1);
 
     h.ps.set_chunk_fault_hook_for_test(nullptr);
     ev.evaluate_now(pid);
     CHECK(h.status_of(pid, "agentA") == "blocked");
+    CHECK(metrics.gauge(kUnwrittenGauge).value() == 0);
+}
+
+TEST_CASE("policy snapshot (arch-1): the unwritten-agents gauge is kept per agent, so a write that "
+          "reaches other agents of the same policy does not clear it",
+          "[pg][policy][evaluator][snapshot][d7][gauge]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    h.capability_registry = &full_registry();
+    yuzu::MetricsRegistry metrics;
+    // A gated fix, so a remediation of one agent writes `blocked` for that agent only.
+    const auto f = author_fix_flow(h, "content_dist", "execute_staged", "content_dist",
+                                   "execute_staged");
+    REQUIRE(h.is.delete_definition(f.check).has_value());
+    auto deps = h.deps();
+    deps.metrics = &metrics;
+    PolicyEvaluator ev(deps);
+
+    // Both agents' error verdicts (instruction_missing) are lost.
+    h.ps.set_chunk_fault_hook_for_test([](std::size_t, std::size_t) { return true; });
+    ev.evaluate_now(f.pid);
+    REQUIRE(metrics.gauge(kUnwrittenGauge).value() == 2);
+    h.ps.set_chunk_fault_hook_for_test(nullptr);
+
+    // A blocked write that reaches agentA alone clears agentA alone: agentB still holds a lost
+    // verdict, and the gauge (and the critical alert on it) says so.
+    REQUIRE(h.ps.update_agent_status(f.pid, "agentA", "non_compliant").has_value());
+    auto rr = ev.remediate(f.pid, {"agentA"});
+    CHECK_FALSE(rr.ok);
+    REQUIRE(rr.denial.has_value());
+    CHECK(h.status_of(f.pid, "agentA") == "blocked");
+    CHECK(metrics.gauge(kUnwrittenGauge).value() == 1);
+
+    // The same agent lost twice is one agent, not two.
+    h.ps.set_chunk_fault_hook_for_test([](std::size_t, std::size_t) { return true; });
+    ev.evaluate_now(f.pid);
+    CHECK(metrics.gauge(kUnwrittenGauge).value() == 2);
+    ev.evaluate_now(f.pid);
+    CHECK(metrics.gauge(kUnwrittenGauge).value() == 2);
+}
+
+TEST_CASE("policy snapshot (UP-6): a lost verdict of a policy that is disabled or deleted is dropped "
+          "at the next tick, not held for a day",
+          "[pg][policy][evaluator][snapshot][d7][gauge]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    h.capability_registry = &full_registry();
+    yuzu::MetricsRegistry metrics;
+    const auto check = define_real_pair(h, "echo", "status");
+    const auto pid = author_snapshot(h, check, snapshot_of({{check, "echo", "status"}}));
+    REQUIRE(h.is.delete_definition(check).has_value());
+    auto deps = h.deps();
+    deps.metrics = &metrics;
+    PolicyEvaluator ev(deps);
+
+    h.ps.set_chunk_fault_hook_for_test([](std::size_t, std::size_t) { return true; });
+    ev.evaluate_now(pid);
+    REQUIRE(metrics.gauge(kUnwrittenGauge).value() == 2);
+    h.ps.set_chunk_fault_hook_for_test(nullptr);
+
+    h.fake_now += 20;
+    ev.tick(false);
+    CHECK(metrics.gauge(kUnwrittenGauge).value() == 2); // still enabled: kept
+
+    REQUIRE(h.ps.disable_policy(pid).has_value());
+    h.fake_now += 20;
+    ev.tick(false);
     CHECK(metrics.gauge(kUnwrittenGauge).value() == 0);
 }
 

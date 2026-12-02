@@ -1455,8 +1455,11 @@ PolicyStore::set_agents_error_status(const std::string& policy_id,
                 out.fenced_out += chunk.size() - wrote; // the fence no longer owns them: not a failure
             done = true;
         }
-        if (!done)
+        if (!done) {
             out.failed += chunk.size();
+            for (const auto id : chunk)
+                out.failed_ids.emplace_back(id);
+        }
     }
     if (out.failed > 0 || out.retries > 0)
         spdlog::warn("PolicyStore: set_agents_error_status for policy {}: {} row(s) written, {} id(s) "
@@ -1584,8 +1587,15 @@ PolicyStore::mark_blocked(const std::string& policy_id, const std::vector<std::s
         // scope repeats every chunk on each call, and holding one connection across all of them
         // would let a handful of concurrent calls take the whole pool. Each chunk is its own
         // statement, so nothing depends on one connection spanning them.
+        // The targets this call did not reach when it stops at `off`: this chunk and the rest.
+        const auto record_unwritten = [&] {
+            if (progress)
+                progress->unwritten_ids.assign(ids.begin() + static_cast<std::ptrdiff_t>(off),
+                                               ids.end());
+        };
         auto lease = pool_.try_acquire_for(kAcquireTimeout);
         if (!lease || (chunk_fault_hook_for_test_ && chunk_fault_hook_for_test_(chunk_idx, 0))) {
+            record_unwritten();
             // Earlier chunks stay written; a retry is idempotent.
             if (total.changed > 0)
                 invalidate_fleet_compliance_cache();
@@ -1599,6 +1609,7 @@ PolicyStore::mark_blocked(const std::string& policy_id, const std::vector<std::s
         if (res.status() != PGRES_TUPLES_OK) {
             spdlog::error("PolicyStore: mark_blocked failed for policy {}: {}", policy_id,
                           PQerrorMessage(lease.get()));
+            record_unwritten();
             // Earlier chunks stay written; a retry is idempotent. The refusal itself is not
             // reversed (nothing was sent), so the caller still audits.
             if (total.changed > 0)

@@ -38,6 +38,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <set>
 #include <cstdio>
 #include <ctime>
 #include <stdexcept>
@@ -3181,6 +3182,12 @@ TEST_CASE("PolicyStore error writer (red, D7): a failed chunk is counted in ids,
     CHECK(status_of(store, pid, "agent-0") == "error");
     CHECK(status_of(store, pid, "agent-1500") == "<none>");
     CHECK(status_of(store, pid, "agent-2000") == "error"); // the tail is not abandoned
+    // arch-1: the failed ids by name (chunk 1: agent-1000..agent-1999), so the gauge is per agent.
+    REQUIRE(r->failed_ids.size() == 1000);
+    const std::set<std::string> failed(r->failed_ids.begin(), r->failed_ids.end());
+    CHECK(failed.contains("agent-1500"));
+    CHECK_FALSE(failed.contains("agent-0"));
+    CHECK_FALSE(failed.contains("agent-2000"));
 
     // A failure on the first attempt only is retried and then written.
     store.set_chunk_fault_hook_for_test(
@@ -3188,6 +3195,7 @@ TEST_CASE("PolicyStore error writer (red, D7): a failed chunk is counted in ids,
     auto healed = store.set_agents_error_status(pid, ids, R"({"phase":"check","result":"x"})");
     REQUIRE(healed.has_value());
     CHECK(healed->failed == 0);
+    CHECK(healed->failed_ids.empty());
     CHECK(healed->written == 2001);
     CHECK(healed->retries == 1);
 }
@@ -3250,6 +3258,11 @@ TEST_CASE("PolicyStore mark_blocked (red, D7/F4-gauge): a later chunk failing st
     REQUIRE_FALSE(r.has_value());
     CHECK(part.distinct == 1001);
     CHECK(part.written == 500);
+    // arch-1: the ids it did not reach, by name, so the gauge is kept per agent.
+    CHECK(ok.unwritten_ids.empty());
+    CHECK(part.unwritten_ids.size() == 501);
+    std::set<std::string> written_or_not(part.unwritten_ids.begin(), part.unwritten_ids.end());
+    CHECK(written_or_not.size() == 501);
 }
 
 // ============================================================================

@@ -347,19 +347,22 @@ private:
     std::vector<InFlight> in_flight_;
 
     // The agents whose per-agent `error` or `blocked` verdict write was LOST and has not been
-    // rewritten since (policy id -> {agents, when}), published as
+    // rewritten since, keyed per policy AND per agent (policy id -> agent id -> when), published as
     // `yuzu_server_policy_error_verdict_unwritten_agents`. A STATE, not an event: it stays up while
     // the stale (possibly compliant) verdict stands, so the alert on it does not clear one window
-    // after the last failure. Cleared for a policy by its next fully successful error or blocked
-    // write, or by a collected verdict write; an entry not rewritten within
-    // kUnwrittenMaxAgeSeconds (a deleted or disabled policy never writes again) ages out on the next
-    // tick. The count is an upper bound: the ids of the chunks that were not written. Own mutex:
-    // never held across a store call, and mu_ is never held with it.
+    // after the last failure. An agent's entry is cleared only by a later write that reached THAT
+    // agent for THAT policy (an error or blocked write, or a collected verdict); a success for other
+    // agents of the same policy leaves it standing. An entry not rewritten within
+    // kUnwrittenMaxAgeSeconds ages out on the next tick, and a policy that no longer exists or is
+    // disabled is dropped then too (it never writes again). The count is exact per agent: the ids of
+    // the chunks that were not written. Own mutex: never held across a store call, and mu_ is never
+    // held with it.
     static constexpr int64_t kUnwrittenMaxAgeSeconds = 24 * 3600;
     std::mutex unwritten_mu_;
-    std::unordered_map<std::string, std::pair<std::size_t, int64_t>> unwritten_;
-    void note_unwritten(const std::string& policy_id, std::size_t agents);
-    void clear_unwritten(const std::string& policy_id);
+    std::unordered_map<std::string, std::unordered_map<std::string, int64_t>> unwritten_;
+    std::size_t unwritten_total_{0}; // sum of the inner map sizes, under unwritten_mu_
+    void note_unwritten(const std::string& policy_id, const std::vector<std::string>& agent_ids);
+    void clear_unwritten(const std::string& policy_id, const std::vector<std::string>& agent_ids);
     void prune_and_publish_unwritten();
     void publish_unwritten_locked();
 

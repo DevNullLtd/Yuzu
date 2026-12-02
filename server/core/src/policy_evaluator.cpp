@@ -336,7 +336,7 @@ PolicyEvaluator::PolicyEvaluator(Deps deps) : d_(std::move(deps)) {
         for (const char* ph : {"collect_target", "collect_item"})
             d_.metrics->counter("yuzu_server_policy_eval_errors_total", {{"phase", ph}});
         // The error-verdict writer's two failure classes, seeded for the same reason.
-        for (const char* ph : {"error_verdict_write", "error_verdict_retry"})
+        for (const char* ph : {"error_verdict_write", "error_verdict_retry", "blocked_verdict_write"})
             d_.metrics->counter("yuzu_server_policy_eval_errors_total", {{"phase", ph}});
         // WP06 F4: the snapshot signals, one series per phase. `pair_mismatch` is a definition that
         // now resolves to another pair than the author was authorised for; `snapshot_missing` is a
@@ -363,9 +363,8 @@ PolicyEvaluator::PolicyEvaluator(Deps deps) : d_(std::move(deps)) {
                 d_.metrics->counter(name, {{"phase", ph}});
         // A state gauge with a true zero: seeded at 0 so a healthy server exports the family.
         d_.metrics->describe("yuzu_server_policy_error_verdict_unwritten_agents",
-                             "Agents whose per-agent error or blocked verdict write was lost and not "
-                             "yet rewritten (an upper bound: the ids of each failed chunk). Zero "
-                             "means none.",
+                             "Agents (per policy and agent) whose error or blocked verdict write was "
+                             "lost and not yet rewritten for that agent. Zero means none.",
                              "gauge");
         d_.metrics->gauge("yuzu_server_policy_error_verdict_unwritten_agents").set(0.0);
     }
@@ -409,31 +408,80 @@ int64_t PolicyEvaluator::now() const { return d_.now_fn(); }
 void PolicyEvaluator::publish_unwritten_locked() {
     if (!d_.metrics)
         return;
-    double total = 0;
-    for (const auto& [id, v] : unwritten_)
-        total += static_cast<double>(v.first);
-    d_.metrics->gauge("yuzu_server_policy_error_verdict_unwritten_agents").set(total);
+    d_.metrics->gauge("yuzu_server_policy_error_verdict_unwritten_agents")
+        .set(static_cast<double>(unwritten_total_));
 }
 
-void PolicyEvaluator::note_unwritten(const std::string& policy_id, std::size_t agents) {
+void PolicyEvaluator::note_unwritten(const std::string& policy_id,
+                                     const std::vector<std::string>& agent_ids) {
+    if (agent_ids.empty())
+        return;
+    const auto t = now();
     std::lock_guard<std::mutex> lk(unwritten_mu_);
-    unwritten_[policy_id] = {agents, now()};
+    auto& agents = unwritten_[policy_id];
+    for (const auto& id : agent_ids)
+        if (agents.insert_or_assign(id, t).second)
+            ++unwritten_total_;
     publish_unwritten_locked();
 }
 
-void PolicyEvaluator::clear_unwritten(const std::string& policy_id) {
+void PolicyEvaluator::clear_unwritten(const std::string& policy_id,
+                                      const std::vector<std::string>& agent_ids) {
     std::lock_guard<std::mutex> lk(unwritten_mu_);
-    if (unwritten_.erase(policy_id) > 0)
+    auto pol = unwritten_.find(policy_id);
+    if (pol == unwritten_.end())
+        return;
+    std::size_t erased = 0;
+    for (const auto& id : agent_ids)
+        erased += pol->second.erase(id);
+    if (pol->second.empty())
+        unwritten_.erase(pol);
+    if (erased > 0) {
+        unwritten_total_ -= erased;
         publish_unwritten_locked();
+    }
 }
 
 void PolicyEvaluator::prune_and_publish_unwritten() {
+    // Which policies hold entries, read under the lock; whether each still exists and is enabled,
+    // read from the store WITHOUT it (never a store call under unwritten_mu_).
+    std::vector<std::string> policies;
+    {
+        std::lock_guard<std::mutex> lk(unwritten_mu_);
+        if (unwritten_.empty())
+            return;
+        policies.reserve(unwritten_.size());
+        for (const auto& [id, agents] : unwritten_)
+            policies.push_back(id);
+    }
+    std::set<std::string> gone; // deleted or disabled: never writes again
+    if (d_.policy_store) {
+        for (const auto& id : policies) {
+            auto p = d_.policy_store->get_policy(id);
+            if (!p)
+                continue; // unreadable: keep the entry (a degraded read never clears an alert)
+            if (!p->has_value() || !(*p)->enabled)
+                gone.insert(id);
+        }
+    }
     std::lock_guard<std::mutex> lk(unwritten_mu_);
-    if (unwritten_.empty())
-        return;
     const auto cutoff = now() - kUnwrittenMaxAgeSeconds;
-    for (auto it = unwritten_.begin(); it != unwritten_.end();)
-        it = it->second.second < cutoff ? unwritten_.erase(it) : std::next(it);
+    for (auto pol = unwritten_.begin(); pol != unwritten_.end();) {
+        if (gone.contains(pol->first)) {
+            unwritten_total_ -= pol->second.size();
+            pol = unwritten_.erase(pol);
+            continue;
+        }
+        for (auto it = pol->second.begin(); it != pol->second.end();) {
+            if (it->second < cutoff) {
+                it = pol->second.erase(it);
+                --unwritten_total_;
+            } else {
+                ++it;
+            }
+        }
+        pol = pol->second.empty() ? unwritten_.erase(pol) : std::next(pol);
+    }
     publish_unwritten_locked();
 }
 
@@ -449,6 +497,7 @@ void PolicyEvaluator::write_error_verdicts(const std::string& policy_id,
     auto r = d_.policy_store->set_agents_error_status(policy_id, targets, result_json, claim_gen,
                                                       d_.should_stop);
     const std::set<std::string> distinct(targets.begin(), targets.end());
+    const std::vector<std::string> distinct_ids(distinct.begin(), distinct.end());
     if (!r) {
         // Nothing could be attempted (store closed, bad argument): every target is unwritten.
         spdlog::warn("policy_evaluator: error-verdict write not attempted for policy {} ({} "
@@ -458,7 +507,7 @@ void PolicyEvaluator::write_error_verdicts(const std::string& policy_id,
             d_.metrics
                 ->counter("yuzu_server_policy_eval_errors_total", {{"phase", "error_verdict_write"}})
                 .increment();
-        note_unwritten(policy_id, distinct.size());
+        note_unwritten(policy_id, distinct_ids);
         return;
     }
     if (d_.metrics) {
@@ -479,10 +528,17 @@ void PolicyEvaluator::write_error_verdicts(const std::string& policy_id,
             d_.metrics
                 ->counter("yuzu_server_policy_eval_errors_total", {{"phase", "error_verdict_write"}})
                 .increment();
-        note_unwritten(policy_id, r->failed);
-    } else {
-        clear_unwritten(policy_id);
     }
+    // Per agent: every target the write reached (or that a sibling now owns, fenced out) no longer
+    // holds a lost verdict of ours; the ids of a failed chunk do.
+    const std::set<std::string> failed(r->failed_ids.begin(), r->failed_ids.end());
+    std::vector<std::string> reached;
+    reached.reserve(distinct.size());
+    for (const auto& id : distinct)
+        if (!failed.contains(id))
+            reached.push_back(id);
+    clear_unwritten(policy_id, reached);
+    note_unwritten(policy_id, r->failed_ids);
 }
 
 std::string PolicyEvaluator::gen_execution_id() {
@@ -731,8 +787,8 @@ PolicyEvaluator::record_denial_status(const std::string& policy_id, std::string_
                                                     r.denied_action, token, expected_gen, &progress);
         if (marked) {
             // Every target now carries this refusal (a fenced-out one belongs to a sibling): an
-            // earlier lost write for this policy no longer stands.
-            clear_unwritten(policy_id);
+            // earlier lost write for these agents no longer stands. Other agents' entries stay.
+            clear_unwritten(policy_id, targets);
             changed = marked->changed;
             if (d_.metrics) {
                 // A target a sibling reclaimed is a real fence skip (the alert watches it); a
@@ -750,14 +806,29 @@ PolicyEvaluator::record_denial_status(const std::string& policy_id, std::string_
             write_error = true;
             spdlog::warn("policy_evaluator: blocked status write failed for policy {} phase {}",
                          policy_id, phase);
+            // A lost blocked write is counted like a lost error write (the critical alert's gauge
+            // and this counter), never only logged.
+            if (d_.metrics)
+                d_.metrics
+                    ->counter("yuzu_server_policy_eval_errors_total",
+                              {{"phase", "blocked_verdict_write"}})
+                    .increment();
             // F4-gauge: the targets the write did not reach hold their previous verdict, which can
-            // read compliant. Counted from the store's partial progress, not assumed to be all.
-            // `distinct` stays 0 only when the call failed before it counted (store closed).
-            const int64_t distinct =
-                progress.distinct > 0
-                    ? progress.distinct
-                    : static_cast<int64_t>(std::set<std::string>(targets.begin(), targets.end()).size());
-            note_unwritten(policy_id, static_cast<std::size_t>(distinct - progress.written));
+            // read compliant. Taken per agent from the store's partial progress: the ids it
+            // reached are cleared, the rest noted. When the call failed before it counted (store
+            // closed) none was reached.
+            std::vector<std::string> unwritten = progress.unwritten_ids;
+            if (progress.distinct == 0) {
+                const std::set<std::string> all(targets.begin(), targets.end());
+                unwritten.assign(all.begin(), all.end());
+            }
+            const std::set<std::string> missed(unwritten.begin(), unwritten.end());
+            std::vector<std::string> reached;
+            for (const auto& id : std::set<std::string>(targets.begin(), targets.end()))
+                if (!missed.contains(id))
+                    reached.push_back(id);
+            clear_unwritten(policy_id, reached);
+            note_unwritten(policy_id, unwritten);
         }
     }
 
@@ -1524,7 +1595,7 @@ void PolicyEvaluator::collect_ready() {
                         else {
                             // The policy is writing real verdicts again: an earlier lost
                             // error-verdict write no longer stands.
-                            clear_unwritten(f.policy_id);
+                            clear_unwritten(f.policy_id, {tgt});
                             if (!*r && d_.metrics)
                                 d_.metrics->counter("yuzu_server_policy_remediation_fence_skip_total")
                                     .increment();
