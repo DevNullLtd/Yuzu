@@ -299,8 +299,8 @@ change: a notification POST now answers `202` instead of `204`).
   management group, or absent (while it may hold a global `Execution:Execute`), receives
   **no** progress frames, and its final result carries the real `status` but neither
   `agents_success` nor `agents_failure`; poll `get_execution_status` for the counts it
-  may see. A final result that follows a database write reported failed but committed also
-  carries only `status`, whoever the caller is: read the counts with `get_execution_status`. If that scope cannot be resolved for the request, the bridge uses this
+  may see. A final result carries only `status` when the write that finished the run was
+  reported failed, whoever the caller is: read the counts with `get_execution_status`. If that scope cannot be resolved for the request, the bridge uses this
   restricted view, and a caller that lacks `Execution:Read` also writes one
   `auth.fleet_read_required` denial row per such call, streamed or not (the dispatch still
   succeeds); a

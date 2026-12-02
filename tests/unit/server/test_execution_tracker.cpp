@@ -3351,6 +3351,9 @@ TEST_CASE("ExecutionTracker: #3844 the late send publishes with no pool connecti
           "[pg][execution_tracker][outbox]") {
     yuzu::test::ExecutionTrackerPg tracker_bundle;
     ExecutionTracker& tracker = *tracker_bundle;
+    // Declared before the bus: the listener below holds a reference to it, so it must outlive
+    // the bus.
+    std::vector<std::size_t> in_use;
     ExecutionEventBus bus;
     tracker.set_event_bus(&bus);
 
@@ -3360,7 +3363,6 @@ TEST_CASE("ExecutionTracker: #3844 the late send publishes with no pool connecti
     CHECK(tracker.mark_cancelled_checked(*id, "admin") ==
           ExecutionTracker::MarkCancelledOutcome::kFailed);
 
-    std::vector<std::size_t> in_use;
     bus.subscribe(*id,
                   [&](const ExecutionEvent&) { in_use.push_back(tracker_bundle.pool().in_use()); });
     wait_until_settled(tracker_bundle.pool(), *id);
@@ -5967,7 +5969,8 @@ TEST_CASE("ExecutionTracker: a closed store counts store_not_open against the ri
     }
 }
 
-TEST_CASE("ExecutionTracker: pool exhaustion counts pool_acquire_timeout for every _checked reader",
+TEST_CASE("ExecutionTracker: pool exhaustion counts pool_acquire_timeout for every _checked "
+          "reader and the overlay read",
           "[pg][execution_tracker]") {
     yuzu::test::ExecutionTrackerPg bundle;
 
@@ -5994,7 +5997,8 @@ TEST_CASE("ExecutionTracker: pool exhaustion counts pool_acquire_timeout for eve
     }
 }
 
-TEST_CASE("ExecutionTracker: a failing statement counts query_error for every _checked reader",
+TEST_CASE("ExecutionTracker: a failing statement counts query_error for every _checked reader "
+          "and the overlay read",
           "[pg][execution_tracker]") {
     yuzu::test::ExecutionTrackerPg bundle;
     ExecutionTracker& tracker = *bundle;
