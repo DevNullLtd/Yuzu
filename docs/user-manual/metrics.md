@@ -2265,7 +2265,7 @@ watches yet (#6934).
 link, or answers access denied to it, moves that file aside at start when it can and opens an empty store (see
 [upgrading](upgrading.md)). It reports the per-process `yuzu.kv_store_reset` tag with value 1 only when that
 same open succeeded, and only while that agent process is running; the tag is absent otherwise and gone at the
-next agent restart. A move followed by a failed open sends no reset tag.
+next agent restart. A move followed by a failed open sends no reset tag. The tag is carried in the heartbeat; what the server does with it is tracked in #9026.
 
 **`yuzu.kv_store_unavailable`.** An agent on any OS whose `kv_store.db` failed to open at start, for any cause,
 reports the tag with value 1 for the life of that process (the open is not retried); it is absent while the
