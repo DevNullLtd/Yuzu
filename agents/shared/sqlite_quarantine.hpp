@@ -817,6 +817,9 @@ quarantine_corrupt_db(const std::filesystem::path& path, std::int64_t epoch_seco
         std::error_code back;
         auto stuck = moved.rbegin(); // from here to rend(): still under an aside name
         for (; stuck != moved.rend(); ++stuck) {
+            // Without `move` this is fs::rename, which REPLACES a file at the live name. No caller
+            // sets `claim` without `move` today; one that does must make sure no live name can
+            // have been created since the sidecar moved.
             if (ops.move)
                 ops.move(stuck->second, stuck->first, back);
             else
