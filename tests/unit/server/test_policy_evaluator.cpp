@@ -3321,6 +3321,11 @@ TEST_CASE("policy snapshot (red, F3): the approved pair is in the audit row, nev
     REQUIRE(rows.size() == 1);
     CHECK(rows[0].result == "denied");
     CHECK(rows[0].detail.find("reason=instruction_pair_mismatch") != std::string::npos);
+    // er-2: the fragment to re-approve is named.
+    auto pol = h.ps.get_policy(pid);
+    REQUIRE(pol.has_value());
+    REQUIRE(pol->has_value());
+    CHECK(rows[0].detail.find(" fragment=" + (*pol)->fragment_id) != std::string::npos);
     CHECK(rows[0].detail.find("plugin=echo action=status") != std::string::npos); // the current pair
     CHECK(rows[0].detail.find("approved_plugin=echo") != std::string::npos);
     CHECK(rows[0].detail.find("approved_action=other_read") != std::string::npos);

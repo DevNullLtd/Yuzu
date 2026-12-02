@@ -125,7 +125,10 @@ private:
 
     /// The 409 for a refused dispatch on /evaluate and /remediate, through the shared A4
     /// builder. The reason token is in the remediation text.
-    static void answer_dispatch_refused(httplib::Response& res, PolicyDispatchDenialReason reason);
+    static void answer_dispatch_refused(httplib::Response& res, PolicyDispatchDenialReason reason,
+                                        std::string_view fragment_id = {});
+    /// The policy's fragment id, or "" when it cannot be read (er-2: named in a snapshot 409).
+    [[nodiscard]] std::string fragment_of(const std::string& policy_id) const;
 
     AuthFn auth_fn_;
     PermFn perm_fn_;

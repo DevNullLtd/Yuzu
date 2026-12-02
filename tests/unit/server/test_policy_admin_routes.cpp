@@ -1633,6 +1633,9 @@ TEST_CASE("POST /api/policies/:id/remediate (red, D2): a fix whose definition no
     // Its own wording, not G01's "names an action that policy evaluation does not dispatch".
     CHECK(err.at("remediation").get<std::string>().find("authorised for when the fragment was stored") !=
           std::string::npos);
+    // C-2: the reason is machine-readable; er-2: the path names the real fragment, not "{id}".
+    CHECK(err.at("reason") == "instruction_pair_mismatch");
+    CHECK(err.at("remediation").get<std::string>().find("{id}") == std::string::npos);
     CHECK(status_row(r, pid, "agentA") == "blocked");
     const auto* audit = remediate_audit(r);
     REQUIRE(audit != nullptr);
@@ -1662,9 +1665,12 @@ TEST_CASE("POST /api/policies/:id/evaluate (red, D4): a fragment with no snapsho
     const auto err = nlohmann::json::parse(res->body).at("error");
     CHECK(err.at("remediation").get<std::string>().rfind("policy_dispatch_refused: snapshot_missing",
                                                          0) == 0);
-    CHECK(err.at("remediation").get<std::string>().find("stored before the actions its author was "
-                                                        "authorised for were recorded") !=
+    CHECK(err.at("remediation").get<std::string>().find("has no record of the actions its "
+                                                        "instructions were approved for") !=
           std::string::npos);
+    CHECK(err.at("reason") == "snapshot_missing");
+    CHECK(err.at("remediation").get<std::string>().find("POST /api/policy-fragments/" + fid +
+                                                        "/reapprove") != std::string::npos);
     const auto* found = [&]() -> const AuditCall* {
         for (const auto& c : r.audit_calls)
             if (c.action == "policy.evaluate")

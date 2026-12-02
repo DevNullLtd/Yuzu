@@ -14,6 +14,7 @@
 #include "result_envelope.hpp"
 #include "scope_engine.hpp"
 #include "tag_store.hpp"
+#include "web_utils.hpp" // audit_token (er-2: fragment id in the refusal detail)
 
 #include <yuzu/server/auth.hpp>
 
@@ -835,14 +836,27 @@ PolicyEvaluator::record_denial_status(const std::string& policy_id, std::string_
     if (d_.metrics)
         d_.metrics->counter("yuzu_server_policy_dispatch_denied_total", {{"reason", token}})
             .increment();
+    // er-2: a snapshot refusal is fixed on the FRAGMENT (re-approve), so name it. One policy read,
+    // only on these two reasons; an unreadable policy leaves it out rather than failing the record.
+    std::string fragment_id;
+    if (r.denial->reason == PolicyDispatchDenialReason::InstructionPairMismatch ||
+        r.denial->reason == PolicyDispatchDenialReason::SnapshotMissing) {
+        if (d_.policy_store) {
+            if (auto pol = d_.policy_store->get_policy(policy_id); pol && *pol)
+                fragment_id = (*pol)->fragment_id;
+        }
+    }
+    const std::string fragment_part =
+        fragment_id.empty() ? std::string{} : " fragment=" + audit_token(fragment_id);
     if (well_formed)
-        spdlog::warn("policy_evaluator: dispatch refused: policy={} phase={} reason={} plugin={} "
+        spdlog::warn("policy_evaluator: dispatch refused: policy={} phase={} reason={}{} plugin={} "
                      "action={}",
-                     policy_id, phase, token, r.denied_plugin, r.denied_action);
+                     policy_id, phase, token, fragment_part, r.denied_plugin, r.denied_action);
     else
-        spdlog::warn("policy_evaluator: dispatch refused: policy={} phase={} reason={} "
+        spdlog::warn("policy_evaluator: dispatch refused: policy={} phase={} reason={}{} "
                      "plugin_len={} action_len={}",
-                     policy_id, phase, token, r.denied_plugin.size(), r.denied_action.size());
+                     policy_id, phase, token, fragment_part, r.denied_plugin.size(),
+                     r.denied_action.size());
 
     int64_t changed = 0;
     bool write_error = false;
@@ -908,6 +922,7 @@ PolicyEvaluator::record_denial_status(const std::string& policy_id, std::string_
             detail += " plugin_len=" + std::to_string(r.denied_plugin.size()) +
                       " action_len=" + std::to_string(r.denied_action.size());
         detail += " reason=" + token;
+        detail += fragment_part;
         // F3: the pair the author was authorised for goes in the AUDIT row only, under the same
         // charset rule as the current pair. The `blocked` row keeps the current pair.
         if (!r.approved_plugin.empty() || !r.approved_action.empty()) {

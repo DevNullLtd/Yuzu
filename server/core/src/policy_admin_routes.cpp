@@ -80,8 +80,13 @@ namespace {
 /// reason token first (it is how a client tells these bodies from the string-error 400s on the
 /// same routes), then what to do. `unwired` is not the instruction's fault: the server could
 /// not check the pair at all, so changing the instruction would not help.
-std::string refusal_remediation(PolicyDispatchDenialReason reason, bool authoring) {
+std::string refusal_remediation(PolicyDispatchDenialReason reason, bool authoring,
+                                std::string_view fragment_id = {}) {
     std::string out = "policy_dispatch_refused: " + std::string(to_string(reason)) + ". ";
+    // er-2: the snapshot reasons are fixed on the fragment, so the route names it when it can.
+    const std::string reapprove_path =
+        "POST /api/policy-fragments/" +
+        (fragment_id.empty() ? std::string("{id}") : std::string(fragment_id)) + "/reapprove";
     if (reason == PolicyDispatchDenialReason::Unwired)
         return out + "Policy evaluation cannot check this action now, because the server's "
                      "capability registry is not available. Try again later, and tell the "
@@ -90,15 +95,14 @@ std::string refusal_remediation(PolicyDispatchDenialReason reason, bool authorin
     if (reason == PolicyDispatchDenialReason::InstructionPairMismatch)
         return out + "The action behind an instruction the policy's check or fix names is no "
                      "longer the one its author was authorised for when the fragment was stored. "
-                     "Restore the instruction's action, or re-approve the fragment "
-                     "(POST /api/policy-fragments/{id}/reapprove) under an account that is "
-                     "authorised for the instruction as it is now.";
+                     "Restore the instruction's action, or re-approve the fragment (" +
+               reapprove_path +
+               ") under an account that is authorised for the instruction as it is now.";
     if (reason == PolicyDispatchDenialReason::SnapshotMissing)
-        return out + "The fragment was stored before the actions its author was authorised for were "
-                     "recorded, so policy evaluation cannot confirm who approved the action it "
-                     "would dispatch. Re-approve the fragment "
-                     "(POST /api/policy-fragments/{id}/reapprove) under an account that is "
-                     "authorised for its instructions.";
+        return out + "The fragment has no record of the actions its instructions were approved "
+                     "for, so policy evaluation cannot confirm that anyone approved the action it "
+                     "would dispatch. Re-approve the fragment (" +
+               reapprove_path + ") under an account that is authorised for its instructions.";
     if (reason == PolicyDispatchDenialReason::ApprovalRequired) {
         if (authoring)
             return out + "The instruction has an approval mode that needs approval, and policy "
@@ -143,16 +147,27 @@ constexpr std::int64_t kInstructionLookupRetryMs = 5000;
 } // namespace
 
 void PolicyAdminRoutes::answer_dispatch_refused(httplib::Response& res,
-                                                PolicyDispatchDenialReason reason) {
+                                                PolicyDispatchDenialReason reason,
+                                                std::string_view fragment_id) {
     // A refusal is its own 409: the shared A4 builder gives it a correlation id and the
-    // retry field, and the remediation text names the reason token. The existing 409 on these
-    // routes ("nothing to dispatch", "already in flight") is a different body, so a client
-    // can tell them apart.
+    // retry field, `error.reason` carries the reason token (C-2) and the remediation text names
+    // it too. The existing 409 on these routes ("nothing to dispatch", "already in flight") is a
+    // different body, so a client can tell them apart.
     res.status = 409;
     detail::A4ErrorOpts opts;
-    const std::string remediation = refusal_remediation(reason, /*authoring=*/false);
+    const std::string remediation = refusal_remediation(reason, /*authoring=*/false, fragment_id);
     opts.remediation = remediation;
+    opts.reason = to_string(reason);
     res.set_content(detail::a4_error(res, "policy dispatch refused", opts), "application/json");
+}
+
+std::string PolicyAdminRoutes::fragment_of(const std::string& policy_id) const {
+    if (!policy_store_)
+        return {};
+    auto pol = policy_store_->get_policy(policy_id);
+    if (!pol || !*pol)
+        return {};
+    return (*pol)->fragment_id;
 }
 
 bool PolicyAdminRoutes::refuse_unusable_instructions(
@@ -829,7 +844,7 @@ void PolicyAdminRoutes::register_routes(HttpRouteSink& sink,
             if (exec_res->denial) {
                 audit_fn_(req, "policy.evaluate", "denied", "policy", id,
                           "reason=" + std::string(to_string(exec_res->denial->reason)));
-                answer_dispatch_refused(res, exec_res->denial->reason);
+                answer_dispatch_refused(res, exec_res->denial->reason, fragment_of(id));
                 return;
             }
             auto exec_id = exec_res->execution_id;
@@ -1017,7 +1032,7 @@ void PolicyAdminRoutes::register_routes(HttpRouteSink& sink,
                 // error text (which would have made it a 400).
                 audit_fn_(req, "policy.remediate", "denied", "policy", id,
                           "reason=" + std::string(to_string(result.denial->reason)));
-                answer_dispatch_refused(res, result.denial->reason);
+                answer_dispatch_refused(res, result.denial->reason, fragment_of(id));
                 return;
             }
             if (!result.ok) {
