@@ -1827,6 +1827,7 @@ struct DashRig {
     std::vector<std::string> dispatches; // "plugin/action"
     std::vector<std::string> audited;    // "action|result|target"
     std::string last_detail;             // the detail of the last dashboard audit row
+    int responses_read = 0;              // stored-response reads the result route made
 
     explicit DashRig(GatesRig& rig, bool wire_ceiling = true) : r(rig) {
         if (wire_ceiling)
@@ -1851,7 +1852,10 @@ struct DashRig {
                 dispatches.push_back(plugin + "/" + action);
                 return {.sent = 1, .command_id = plugin + "-test"};
             },
-            [](const std::string&, const std::string&) { return std::vector<DexAgentResponse>{}; },
+            [this](const std::string&, const std::string&) {
+                ++responses_read;
+                return std::vector<DexAgentResponse>{};
+            },
             [this](const httplib::Request&, const std::string& a, const std::string& res,
                    const std::string&, const std::string& tid, const std::string& detail) {
                 audited.push_back(a + "|" + res + "|" + tid);
@@ -1861,6 +1865,10 @@ struct DashRig {
     }
     std::unique_ptr<httplib::Response> run(const std::string& kind) {
         return sink.Get("/fragments/device/live/run?id=a-1&kind=" + kind);
+    }
+    std::unique_ptr<httplib::Response> result(const std::string& kind, const std::string& plugin) {
+        return sink.Get("/fragments/device/live/result?command_id=" + plugin +
+                        "-test&agent_id=a-1&kind=" + kind + "&n=1");
     }
 };
 auth::Session plain_minter() {
@@ -1903,6 +1911,47 @@ TEST_CASE("dashboard live run: a service-scoped session on a kind outside the ce
         REQUIRE(plain.dispatches.size() == 1);
         CHECK(plain.dispatches.front() == "users/logged_on");
         CHECK(plain.audited.size() == 1);
+    }
+}
+
+TEST_CASE("dashboard live result: a service-scoped session is held to the ceiling before any stored row is read (#9164 review)",
+          "[pg][auth_routes][authz_gates][service_scope][live][ceiling][device]") {
+    YUZU_REQUIRE_PG_DB_TPL(rbac_db_, rbac_gates_tpl);
+    GatesRig r{rbac_db_.dsn()};
+    DashRig d{r};
+    SECTION("a kind outside the ceiling: the card's own note, no read, one denied audit row") {
+        d.session = service_session();
+        const auto res = d.result("users", "users");
+        REQUIRE(res);
+        CHECK(d.responses_read == 0);
+        CHECK(res->body.find("gp-note") != std::string::npos);
+        CHECK(res->body.find("ITServiceOwner") != std::string::npos);
+        CHECK(res->body.find("\"error\"") == std::string::npos);
+        auto rows = r.audit_store.query({});
+        REQUIRE(rows.has_value());
+        REQUIRE(rows->size() == 1);
+        CHECK(rows->front().action == "auth.scoped_permission_required");
+        CHECK(rows->front().result == "denied");
+    }
+    SECTION("a kind the ceiling holds is read as before") {
+        d.session = service_session();
+        const auto res = d.result("uptime", "os_info");
+        REQUIRE(res);
+        CHECK(d.responses_read == 1);
+    }
+    SECTION("a session that is not service-scoped is read as before, whatever the kind") {
+        d.session = plain_minter();
+        const auto res = d.result("users", "users");
+        REQUIRE(res);
+        CHECK(d.responses_read == 1);
+    }
+    SECTION("an unwired ceiling function refuses a service-scoped session and reads nothing") {
+        DashRig unwired{r, /*wire_ceiling=*/false};
+        unwired.session = service_session();
+        const auto res = unwired.result("uptime", "os_info");
+        REQUIRE(res);
+        CHECK(unwired.responses_read == 0);
+        CHECK(res->body.find("gp-note") != std::string::npos);
     }
 }
 

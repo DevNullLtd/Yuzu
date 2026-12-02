@@ -2466,8 +2466,10 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
        for devices inside its service (audit rows carry the minter's
        username). On the dashboard cards the minter's grant is NOT consulted
        (they dispatch as the system with no caller): only the ceiling and the
-       two scoped route gates apply, and the cards decide the ceiling once
-       (no `requested` row, no re-decision). With the seeded roles the
+       two scoped route gates apply, and the cards decide the ceiling once per
+       request (no `requested` row, no re-decision within one): the run
+       route before it dispatches, and the result route before it reads a
+       stored row (#9164 review). With the seeded roles the
        ceiling refuses `users` for every service-scoped token on all three
        surfaces. A refusal
        of `process_tree`'s second pair serves the tree with `connections_omitted`

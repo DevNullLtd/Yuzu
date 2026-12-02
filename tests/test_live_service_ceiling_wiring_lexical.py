@@ -133,14 +133,24 @@ def device_problems(src: str) -> list[str]:
     calls = _calls(t)
     if len(calls) != 1:
         return [f"device_routes.cpp must call live::decide_live_service_ceiling( exactly once, found {len(calls)}"]
-    route = t.find('"/fragments/device/live/run"')
-    dispatch = re.search(r"dispatch_fn_\(\s*lk->plugin", t[route:] if route >= 0 else "")
-    dispatch = route + dispatch.start() if dispatch else -1
-    if route < 0 or dispatch < 0:
-        return ["the dashboard run route or its dispatch no longer matches in device_routes.cpp"]
-    if not (route < calls[0] < dispatch):
-        return ["dashboard: the ceiling must be decided inside the run route, before it dispatches"]
-    return []
+    lam = t.find("auto live_ceiling =")
+    run = t.find('"/fragments/device/live/run"')
+    result = t.find('"/fragments/device/live/result"')
+    if lam < 0 or run < 0 or result < 0 or not (lam < calls[0] < run < result):
+        return ["the shared live_ceiling lambda (the one decide_live_service_ceiling( call) must precede "
+                "both the dashboard run and result routes in device_routes.cpp"]
+    out: list[str] = []
+    use = re.compile(r"\blive_ceiling\(\s*req,\s*res,\s*kind,\s*ceiling\s*\)")
+    dispatch = re.search(r"dispatch_fn_\(\s*lk->plugin", t[run:result])
+    first = use.search(t, run, result)
+    if not dispatch or not first or not (first.start() < run + dispatch.start()):
+        out.append("dashboard: the run route must decide the ceiling (live_ceiling) before it dispatches")
+    read = t.find("responses_fn_(command_id", result)
+    second = use.search(t, result)
+    if read < 0 or not second or not (second.start() < read):
+        out.append("dashboard: the result route must decide the ceiling (live_ceiling) before it reads "
+                   "a stored row")
+    return out
 
 
 def self_test(server: str, rest: str, mcp: str, device: str) -> list[str]:
@@ -183,7 +193,7 @@ def self_test(server: str, rest: str, mcp: str, device: str) -> list[str]:
     for name, fn, text, dispatch_stmt, decisions in (
             ("REST", rest_problems, rest, "command_dispatch_fn(plugin, action, {}, \"\", {});", 2),
             ("MCP", mcp_problems, mcp, "dispatch_fn(plugin, action, {}, \"\", {});", 2),
-            ("dashboard", device_problems, device, "dispatch_fn_(lk->plugin, lk->action, {}, \"\", {});", 1)):
+            ):
         needle = "live::decide_live_service_ceiling("
         if needle not in text:
             errs.append(f"self-test: no {needle} in the {name} source")
@@ -194,6 +204,26 @@ def self_test(server: str, rest: str, mcp: str, device: str) -> list[str]:
             which = "first" if n == 0 else "second"
             expect_fail(f"a {name} dispatch inserted ahead of the {which} decision", fn,
                         replace_nth(text, needle, dispatch_stmt + " " + needle, n))
+    # The dashboard has ONE decision (inside the shared lambda) and two call sites.
+    needle = "live::decide_live_service_ceiling("
+    if needle not in device:
+        errs.append("self-test: no decide call in the dashboard source")
+        return errs
+    expect_fail("a removed dashboard decision", device_problems, device.replace(needle, "live::decide_other(", 1))
+    expect_fail("a commented dashboard decision", device_problems,
+                device.replace(needle, "// " + needle + "\n(void)(", 1))
+    call = "if (!live_ceiling(req, res, kind, ceiling)) return;"
+    if device.count(call) != 2:
+        errs.append(f"self-test: expected 2 live_ceiling call sites in the dashboard source, found {device.count(call)}")
+        return errs
+    expect_fail("a dashboard run route without the decision", device_problems,
+                replace_nth(device, call, "(void)0;", 0))
+    expect_fail("a dashboard result route without the decision", device_problems,
+                replace_nth(device, call, "(void)0;", 1))
+    expect_fail("a dashboard dispatch ahead of the run decision", device_problems,
+                replace_nth(device, call, "dispatch_fn_(lk->plugin, lk->action, {}, \"\", {}); " + call, 0))
+    expect_fail("a dashboard stored read ahead of the result decision", device_problems,
+                replace_nth(device, call, "responses_fn_(command_id, id); " + call, 1))
     return errs
 
 

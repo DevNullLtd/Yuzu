@@ -14,10 +14,14 @@
  * test_bundle_orchestrator.cpp; this file asserts the REST wiring.
  */
 
+#include "agent_registry.hpp"        // classify_and_authorize_dispatch: the REAL chokepoint decision
+#include "capability_fragments.hpp"  // the SHIPPED composed catalogue
+#include "engine_aware_visibility.hpp" // the production dispatch binder
 #include "pg/pg_pool.hpp"
 #include "response_store.hpp"
 #include "rest_api_v1.hpp"
 #include "test_forensics_tier_fixture.hpp" // #4990
+#include "test_rbac_store_pg_helper.hpp"
 #include "test_route_sink.hpp"
 
 #include "../test_helpers.hpp"
@@ -28,6 +32,8 @@
 
 #include <nlohmann/json.hpp>
 
+#include <expected>
+#include <functional>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -77,6 +83,11 @@ struct BundleHarness {
     /// The dry-run authorizer the route runs on every step before it sends any (#9164 review). A
     /// step whose `plugin.action` equals `deny_step` is refused Forbidden (a missing grant or the
     /// ceiling); `wire_authorizer=false` leaves it unwired (the route then fails CLOSED).
+    /// When set, the dry run asks THIS instead of the stub: the tests that need the real chokepoint
+    /// decision and the production binder over a real RbacStore (the ITServiceOwner ceiling).
+    std::function<std::expected<yuzu::server::CommandCapability, yuzu::server::detail::DispatchDenial>(
+        const yuzu::server::DispatchCaller&, std::string_view, std::string_view)>
+        real_authorizer;
     std::string deny_step;
     bool wire_authorizer = true; ///< set by the constructor (routes are registered there)
     std::vector<std::string> authorized; ///< every `plugin.action` the authorizer was asked about
@@ -190,6 +201,8 @@ struct BundleHarness {
                                       authorized.push_back(std::string(plugin) + "." +
                                                            std::string(action));
                                       last_pre_caller = caller;
+                                      if (real_authorizer)
+                                          return real_authorizer(caller, plugin, action);
                                       if (!deny_step.empty() && authorized.back() == deny_step)
                                           return std::unexpected(yuzu::server::detail::DispatchDenial{
                                               yuzu::server::detail::DispatchDenialReason::Forbidden,
@@ -410,6 +423,68 @@ TEST_CASE("POST /api/v1/bundles refuses the WHOLE bundle when the dry run refuse
         unwired.post("/api/v1/bundles", body, status);
         CHECK(status == 500);
         CHECK(unwired.calls.empty());
+    }
+}
+
+TEST_CASE("POST /api/v1/bundles holds a service-scoped token to the ITServiceOwner ceiling through the REAL chokepoint (#9162)",
+          "[pg][bundle][rest][9162][service_scope]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    yuzu::test::RbacStorePg rbac_bundle;
+    RbacStore& rbac = *rbac_bundle;
+    rbac.set_rbac_enabled(true);
+    // The minter holds every pair either step needs; only the token's ceiling differs. The ceiling
+    // (ITServiceOwner) holds Infrastructure:Read and not UserManagement:Read.
+    REQUIRE(rbac.create_role({"BundleMinter9162", "", false, 0}).has_value());
+    for (const auto& [sec, op] : std::vector<std::pair<const char*, const char*>>{
+             {"Execution", "Execute"}, {"Infrastructure", "Read"}, {"UserManagement", "Read"}})
+        REQUIRE(rbac.set_permission({"BundleMinter9162", sec, op, "allow"}).has_value());
+    REQUIRE(rbac.assign_role({"user", "alice", "BundleMinter9162"}).has_value());
+    const auto real = [&rbac](const yuzu::server::DispatchCaller& caller, std::string_view plugin,
+                              std::string_view action)
+        -> std::expected<yuzu::server::CommandCapability, yuzu::server::detail::DispatchDenial> {
+        static const yuzu::server::CommandCapabilityRegistry registry{YUZU_ALL_CAPABILITY_FRAGMENTS};
+        return yuzu::server::detail::classify_and_authorize_dispatch(
+            registry, caller, plugin, action,
+            [&rbac, &caller](std::string_view principal, std::string_view sec,
+                             yuzu::server::authz::Operation op) {
+                return yuzu::server::visibility::dispatch_permission_for_caller(
+                    &rbac, principal, sec, op, caller.service_scoped);
+            });
+    };
+    const std::string inside =
+        R"({"agent_id":"agent-1","steps":[{"plugin":"network_diag","action":"connections"}]})";
+    const std::string outside =
+        R"({"agent_id":"agent-1","steps":[{"plugin":"network_diag","action":"connections"},{"plugin":"users","action":"logged_on"}]})";
+    SECTION("a service-scoped token with a step outside the ceiling: 403, nothing sent") {
+        BundleHarness h(pool);
+        h.real_authorizer = real;
+        h.is_admin = false;
+        h.token_scope_service = "payments";
+        int status = 0;
+        const auto body = h.post("/api/v1/bundles", outside, status);
+        CHECK(status == 403);
+        CHECK(h.calls.empty());
+        CHECK(body.dump().find("UserManagement") == std::string::npos); // names no grant
+    }
+    SECTION("the same token with only steps inside the ceiling is accepted") {
+        BundleHarness h(pool);
+        h.real_authorizer = real;
+        h.is_admin = false;
+        h.token_scope_service = "payments";
+        int status = 0;
+        h.post("/api/v1/bundles", inside, status);
+        CHECK(status == 202);
+        CHECK(h.calls.size() == 1);
+    }
+    SECTION("the same minter without a service scope is accepted with the outside step too") {
+        BundleHarness h(pool);
+        h.real_authorizer = real;
+        h.is_admin = false;
+        int status = 0;
+        h.post("/api/v1/bundles", outside, status);
+        CHECK(status == 202);
+        CHECK(h.calls.size() == 2);
     }
 }
 
