@@ -214,6 +214,8 @@ raw route is tracked by `#5856` (revisit by 2026-11-14).
 
 **Known asymmetry on the management-group members pair.** `GET /fragments/groups/members` is `twinned` to `GET /api/v1/management-groups/{id}` / `get_management_group`, but the twins are not equivalent: the fragment narrows its rows to the caller's scope, while the REST read and the MCP tool return the whole member list under the global `ManagementGroup:Read` permission. No confined principal reaches the unfiltered twins today (a caller whose only grant is management-group-scoped, or a service-scoped token, is refused). The row stays `twinned`; narrowing the twins to match, or untwinning the row, is tracked by `#6722` (revisit by 2026-11-12).
 
+**Policy fragment re-approve with its twins pending (WP06 F4).** `POST /api/policy-fragments/{id}/reapprove` (replace the record of the `plugin.action` each of a fragment's instructions is approved for) is a legacy route with no v1 or MCP twin. `scripts/ci/api-parity/compliance-policy.json` carries an `exception:#4334 revisit:2027-03-31` row for it, pinned in `STRICT_EXCEPTION_PINS`; its twins follow the policy-family twin work in #4334. The row counts untwinned (the baseline rose from 195 to 196); the exception is the 2026-12-02 entry of the exception ledger in `docs/adr/1005-headless-platform-use-case-engines.md`.
+
 ## Summary
 
 <!-- BEGIN GENERATED: check-api-parity.py - do not hand-edit; regenerate with `python3 scripts/ci/check-api-parity.py --render-doc` and splice between these markers -->

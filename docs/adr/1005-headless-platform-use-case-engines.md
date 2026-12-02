@@ -2560,6 +2560,37 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
        2026-12-01).
        Defaults marked "owner may overrule" above remain the author's.
 
+   - **2026-12-02 - policy fragment re-approve (`POST
+     /api/policy-fragments/{id}/reapprove`) is a legacy route only; its v1 REST
+     and MCP twins are owed and recorded as an exception.** The route replaces
+     the record of the `plugin.action` each of a fragment's instructions is
+     approved for, which policy evaluation compares at every dispatch (WP06 F4,
+     #8695). It is the recovery from `instruction_pair_mismatch` and
+     `snapshot_missing`, so a headless worker needs it; the routed invariant
+     is "REST and MCP, or a recorded ledger exception", and this entry is the
+     exception.
+     - **A dated exception, tracked by #4334.** The twins follow the
+       policy-family twin work in **#4334** (the v1 and MCP twins of the policy
+       and fragment routes; fragment create has neither today), so the
+       re-approve twin is built with its family rather than ahead of it. The
+       row `post.api-policy-fragments-param-reapprove` in
+       `scripts/ci/api-parity/compliance-policy.json` reads
+       `exception:#4334 revisit:2027-03-31`, pinned in
+       `STRICT_EXCEPTION_PINS`; it counts untwinned, which is why
+       `BASELINE_UNTWINNED` rose by one (195 to 196). The row is retired, and
+       the baseline lowered, when the twins land. What the twins carry over is
+       recorded on #4334 (issue comment 7359699929).
+     - **The exception relaxes no control.** The route requires
+       `Policy:Write` and authority over every instruction the fragment names,
+       is compare-and-set, writes an `attempted` audit row before the change
+       and refuses (`503`, `audit_unavailable`) when that row cannot be stored.
+       Wire reference: `docs/user-manual/rest-api.md` ("POST
+       /api/policy-fragments/{id}/reapprove"); operator procedure:
+       `docs/user-manual/policy-engine.md`; audit row:
+       `docs/user-manual/audit-log.md`.
+     - Raised by fjarvis in review of #9285 (review 6159980953), who accepted
+       this form in that PR; recorded by the change author.
+
 ## Interim rules (until the named follow-ups ship)
 
 - **No engine principal class exists** until the auth-architecture follow-up lands. Until then, integrations authenticate as themselves via existing API tokens, and the server accepts **no** on-behalf-of assertion on any surface — any such header/field is rejected, not ignored.

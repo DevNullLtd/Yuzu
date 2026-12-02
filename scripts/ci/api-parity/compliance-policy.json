@@ -140,7 +140,7 @@
     "capability_id": "post.api-policy-fragments-param-reapprove",
     "rest_v1_twin": null,
     "mcp_twin": null,
-    "status": "planned:#4334"
+    "status": "exception:#4334 revisit:2027-03-31 legacy route only; the v1 and MCP twins follow the policy-family twin work in #4334 (ADR-1005 2026-12-02 entry)"
   },
   {
     "method": "GET",
