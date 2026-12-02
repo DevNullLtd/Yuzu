@@ -3691,6 +3691,12 @@ struct SendForwardRig {
         worker = engine->drain_worker_for_test();
         REQUIRE(worker != nullptr);
     }
+    /// The send executor that owns `d`'s lane. Both lanes carry their own executor, and the engine
+    /// forwards (and the threshold seam) must reach both, so the F cases run over both domains.
+    [[nodiscard]] const yuzu::agent::GuardianOutboxSendExecutor& exec(yuzu::agent::OutboxDomain d) const {
+        return d == yuzu::agent::OutboxDomain::Lifecycle ? worker->lifecycle_send_exec_for_test()
+                                                         : worker->compliance_send_exec_for_test();
+    }
     void release() {
         {
             std::lock_guard<std::mutex> lk{gate->mu};
@@ -3708,9 +3714,10 @@ struct SendForwardRig {
     SendForwardRig& operator=(const SendForwardRig&) = delete;
 };
 
-OutboxEntry send_forward_entry(const std::string& id) {
+OutboxEntry send_forward_entry(const std::string& id,
+                               yuzu::agent::OutboxDomain domain = yuzu::agent::OutboxDomain::Compliance) {
     OutboxEntry e;
-    e.domain = yuzu::agent::OutboxDomain::Compliance;
+    e.domain = domain;
     e.event_id = e.rule_id = id; // seq stays 0: unstamped, so the cross-lane blocker read is skipped
     return e;
 }
@@ -3719,18 +3726,21 @@ OutboxEntry send_forward_entry(const std::string& id) {
 
 TEST_CASE("#5766 F1: journal_stats() forwards the send orphan-exception count",
           "[spark][guardian][reconcile][journal][drain][5766][5766f1]") {
+    // Both lanes: each owns its own send executor, and a lifecycle-only miswiring (the executor's
+    // threshold, or a lane missing from the fleet sums) would pass a compliance-only case.
+    const auto domain = GENERATE(yuzu::agent::OutboxDomain::Compliance, yuzu::agent::OutboxDomain::Lifecycle);
     SendForwardRig rig{{}, /*throw_after_open=*/true};
     CHECK(rig.worker->send_orphan_exception_count() == 0);
     CHECK(rig.engine->journal_stats().send_orphan_exceptions == 0);
 
-    // c-5 parks in the compliance executor (past the 200 ms offer wait), then throws once released.
-    CHECK(rig.worker->wrapped_send_for_test(send_forward_entry("c-5")) == SendResult::Retain);
-    REQUIRE(rig.worker->compliance_send_exec_for_test().in_flight_snapshot().running);
+    // c-5 parks in the domain's own executor (past the 200 ms offer wait), then throws once released.
+    CHECK(rig.worker->wrapped_send_for_test(send_forward_entry("c-5", domain)) == SendResult::Retain);
+    REQUIRE(rig.exec(domain).in_flight_snapshot().running);
     rig.release();
     // Wait for "done, not running": a different entry offered while the send still runs takes the
     // mismatch_still_running path, which reclaims nothing and so discards no exception.
     REQUIRE(yuzu::test::spin_until([&] {
-        const auto s = rig.worker->compliance_send_exec_for_test().in_flight_snapshot();
+        const auto s = rig.exec(domain).in_flight_snapshot();
         return s.in_flight && !s.running;
     }));
 
@@ -3739,34 +3749,37 @@ TEST_CASE("#5766 F1: journal_stats() forwards the send orphan-exception count",
     // launching offer can come back Retain on a slow box.
     bool sent = false;
     for (int i = 0; i < 100 && !sent; ++i)
-        sent = rig.worker->wrapped_send_for_test(send_forward_entry("c-6")) == SendResult::Sent;
+        sent = rig.worker->wrapped_send_for_test(send_forward_entry("c-6", domain)) == SendResult::Sent;
     REQUIRE(sent);
 
     // The site first, so a forward that reads 1 cannot come from anywhere else, then the forward.
     REQUIRE(rig.worker->send_orphan_exception_count() == 1);
     CHECK(rig.engine->journal_stats().send_orphan_exceptions == 1); // the assignment under test
-    CHECK_FALSE(rig.worker->compliance_send_exec_for_test().in_flight_snapshot().in_flight);
+    CHECK_FALSE(rig.exec(domain).in_flight_snapshot().in_flight);
 }
 
 TEST_CASE("#5766 F2: journal_stats() forwards send stalls (a short threshold through the engine seam)",
           "[spark][guardian][reconcile][journal][drain][5766][5766f2]") {
+    // Both lanes: each owns its own send executor, and a lifecycle-only miswiring (the executor's
+    // threshold, or a lane missing from the fleet sums) would pass a compliance-only case.
+    const auto domain = GENERATE(yuzu::agent::OutboxDomain::Compliance, yuzu::agent::OutboxDomain::Lifecycle);
     using namespace std::chrono_literals;
     // Hook B: without it the threshold is the production 5 s and this case would wait that out.
     SendForwardRig rig{300ms};
     CHECK(rig.engine->journal_stats().send_stalls == 0);
-    CHECK(rig.worker->wrapped_send_for_test(send_forward_entry("c-5")) == SendResult::Retain);
+    CHECK(rig.worker->wrapped_send_for_test(send_forward_entry("c-5", domain)) == SendResult::Retain);
 
     // Hook-site assertion: remaining_to_stall reads 0 when nothing is in flight, so require the
     // send to be running first. With the production threshold it reads about 4.8 s, so this one-
     // sided bound proves the threshold reached the executor (and a slow box cannot fail it).
-    const auto snap = rig.worker->compliance_send_exec_for_test().in_flight_snapshot();
+    const auto snap = rig.exec(domain).in_flight_snapshot();
     REQUIRE(snap.running);
     CHECK(snap.remaining_to_stall <= 300ms);
 
     // Re-offer the parked entry: every offer checks the stall clock. No "not yet counted"
     // assertion: that would be an upper bound on scheduling.
     REQUIRE(yuzu::test::spin_until([&] {
-        (void)rig.worker->wrapped_send_for_test(send_forward_entry("c-5"));
+        (void)rig.worker->wrapped_send_for_test(send_forward_entry("c-5", domain));
         return rig.worker->send_stall_count() == 1;
     }));
     CHECK(rig.engine->journal_stats().send_stalls == 1); // the assignment under test
@@ -3774,13 +3787,16 @@ TEST_CASE("#5766 F2: journal_stats() forwards send stalls (a short threshold thr
 
 TEST_CASE("#5766 F2 control: the engine seam installs the threshold the executor reads",
           "[spark][guardian][reconcile][journal][drain][5766][5766f2][5766f2ctl]") {
+    // Both lanes: each owns its own send executor, and a lifecycle-only miswiring (the executor's
+    // threshold, or a lane missing from the fleet sums) would pass a compliance-only case.
+    const auto domain = GENERATE(yuzu::agent::OutboxDomain::Compliance, yuzu::agent::OutboxDomain::Lifecycle);
     using namespace std::chrono_literals;
     // A deliberately LONG threshold: it exceeds the 5 s production default, so
     // remaining_to_stall > the production constant cannot hold on a path that ignores the seam,
     // whatever the scheduler does. This is the scheduling-proof kill for a missing wiring `if`.
     SendForwardRig rig{60s};
-    CHECK(rig.worker->wrapped_send_for_test(send_forward_entry("c-5")) == SendResult::Retain);
-    const auto snap = rig.worker->compliance_send_exec_for_test().in_flight_snapshot();
+    CHECK(rig.worker->wrapped_send_for_test(send_forward_entry("c-5", domain)) == SendResult::Retain);
+    const auto snap = rig.exec(domain).in_flight_snapshot();
     REQUIRE(snap.running);
     CHECK(snap.remaining_to_stall > yuzu::agent::GuardianOutboxSendExecutor::kGuardianSendStallThreshold);
 }

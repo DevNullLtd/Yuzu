@@ -3170,6 +3170,40 @@ TEST_CASE("#5766 H3: a throwing first-denial epoch sample escapes nowhere and fa
         CHECK(f.worker->denials_for_test(OutboxDomain::Lifecycle) == 1);
         CHECK(f.worker->releases_for_test(OutboxDomain::Lifecycle) == 1);
     }
+    SECTION("armed: a lost sample KEEPS the previous episode's still-true value") {
+        // The production catch relies on this: epoch_at_hold keeps the previous sample, and the
+        // clock (held_since) set just before the read stays set. Here the previous sample is the
+        // real epoch (taken by a successful first denial below), so keeping it means the next
+        // offer is a RELEASE, not another denial. Clearing the clock, zeroing the sample or
+        // re-stamping the clock in the catch each turn that release into a third denial.
+        // Allowance 1 so l-7's release spends the whole unit and l-8 is a fresh denial.
+        HoldRig g(20, 0ms, 1);
+        const auto l8 = hand_entry(OutboxDomain::Lifecycle, 8, "l-8");
+        REQUIRE(g.arm("x"));
+        g.rt->drain([](const OutboxEntry&) { return SendResult::Sent; });
+        REQUIRE(g.rt->lifecycle_empty_epoch() >= 1);
+        g.sink.set_permits(kComplianceIdx, 0);
+        CHECK(g.worker->wrapped_send_for_test(c5) == SendResult::Retain);
+        REQUIRE(g.compliance().in_flight_snapshot().running);
+
+        // Episode 1, no fault: denied (samples the real epoch, nonzero), then released.
+        CHECK(g.worker->wrapped_send_for_test(l7) == SendResult::Retain);
+        CHECK(offer_until_consumed(*g.worker, l7).last == SendResult::Sent);
+        REQUIRE(g.worker->denials_for_test(OutboxDomain::Lifecycle) == 1);
+        REQUIRE(g.worker->releases_for_test(OutboxDomain::Lifecycle) == 1);
+        REQUIRE(g.compliance().in_flight_snapshot().running); // the blocker is still there
+
+        // Episode 2: the first denial's sample is lost; the previous (equal, nonzero) value stands.
+        g.worker->set_hold_read_fault_point_for_test(3);
+        REQUIRE(g.worker->hold_read_fault_pending_for_test() == 3);
+        CHECK(g.worker->wrapped_send_for_test(l8) == SendResult::Retain);
+        CHECK(g.worker->hold_read_fault_pending_for_test() == 0);
+        CHECK(g.worker->denials_for_test(OutboxDomain::Lifecycle) == 2);
+        // The clock and sample survived, so the very next offer releases.
+        CHECK(offer_until_consumed(*g.worker, l8).last == SendResult::Sent);
+        CHECK(g.worker->denials_for_test(OutboxDomain::Lifecycle) == 2);
+        CHECK(g.worker->releases_for_test(OutboxDomain::Lifecycle) == 2);
+    }
 }
 
 TEST_CASE("#5766 H4: the hold-read fault seam's own contract",
