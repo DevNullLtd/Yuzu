@@ -492,9 +492,11 @@ void PolicyEvaluator::write_error_verdicts(const std::string& policy_id,
                                            std::optional<int64_t> claim_gen) {
     if (!d_.policy_store || targets.empty())
         return;
-    // One batched write for every target (not one round trip each, serially, on policy_eval_thread_
-    // with no should_stop). A should_stop break is deliberately NOT added: the claim already stamped
-    // the interval, so a skipped tail would keep a stale verdict as current.
+    // One batched write for every target, not one round trip each. `should_stop` ends the call's
+    // retries once shutdown begins, but every chunk still gets its first attempt while the call's
+    // budget lasts: the claim already stamped the interval, so a skipped tail would keep a stale
+    // verdict as current. Runs on policy_eval_thread_ and, for an operator's /evaluate or
+    // /remediate, on an HTTP worker (see kErrorVerdictBudget in policy_store.cpp).
     auto r = d_.policy_store->set_agents_error_status(policy_id, targets, result_json, claim_gen,
                                                       d_.should_stop);
     const std::set<std::string> distinct(targets.begin(), targets.end());

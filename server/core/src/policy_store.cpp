@@ -33,9 +33,13 @@ namespace {
 
 constexpr const char* kStoreName = "policy_store";
 constexpr auto kAcquireTimeout = std::chrono::milliseconds(3000);
-// One WHOLE-CALL wall-clock budget for set_agents_error_status (every chunk and every retry): the
-// write runs on policy_eval_thread_, which also runs collect_ready and is joined (bare join) at
-// shutdown, so it must be bounded. Bounds shutdown at about twice this (one in-flight statement).
+// One wall-clock budget PER CALL of set_agents_error_status (every chunk and every retry of that
+// call; a tick can make several calls, one per policy and phase). No new attempt starts once it is
+// spent; an attempt already started runs on for at most the pool wait (kAcquireTimeout) plus the
+// statement timeout. The writer runs on policy_eval_thread_ (joined at shutdown) AND on HTTP worker
+// threads (an operator's /evaluate or /remediate), where one call can outlast the listener's 15 s
+// stop grace. `should_stop` (shutdown) ends a call's RETRIES early; each chunk's first attempt still
+// runs while the budget lasts, so shutdown alone does not leave a tail holding a stale verdict.
 constexpr auto kErrorVerdictBudget = std::chrono::seconds(30);
 constexpr auto kClaimTimeout = std::chrono::milliseconds(5000);
 constexpr int64_t kStalenessTtl = 24 * 3600; // fleet-compliance freshness window
@@ -1445,13 +1449,20 @@ PolicyStore::set_agents_error_status(const std::string& policy_id,
                     break;
                 }
             }
+            // UP-3: a pool that cannot lend a connection in time is BUSY, not broken: retrying on
+            // a fresh lease cannot drain a dead connection out of it, and every further wait
+            // competes with request handlers for the same pool. The chunk is failed (its ids are
+            // reported unwritten), the wait is counted as a lease timeout, never as a retry, and
+            // the next chunk still gets its attempt while the budget lasts.
+            auto lease = pool_.try_acquire_for(kAcquireTimeout);
+            if (!lease) {
+                ++out.lease_timeouts;
+                break;
+            }
             if (attempt > 0)
                 ++out.retries;
             if (chunk_fault_hook_for_test_ && chunk_fault_hook_for_test_(idx, attempt))
-                continue; // simulated connection-class failure
-            auto lease = pool_.try_acquire_for(kAcquireTimeout);
-            if (!lease)
-                continue;
+                continue; // simulated connection-class failure on this lease
             std::vector<std::string> params{policy_id, pg::to_text_array(chunk), cr};
             if (expected_gen)
                 params.push_back(std::to_string(*expected_gen));
@@ -1501,8 +1512,8 @@ PolicyStore::set_agents_error_status(const std::string& policy_id,
     }
     if (out.failed > 0 || out.retries > 0)
         spdlog::warn("PolicyStore: set_agents_error_status for policy {}: {} row(s) written, {} id(s) "
-                     "not written, {} retry attempt(s){}",
-                     policy_id, out.written, out.failed, out.retries,
+                     "not written, {} retry attempt(s), {} pool lease timeout(s){}",
+                     policy_id, out.written, out.failed, out.retries, out.lease_timeouts,
                      budget_exhausted ? ", call budget exhausted" : "");
     if (out.written > 0)
         invalidate_fleet_compliance_cache();

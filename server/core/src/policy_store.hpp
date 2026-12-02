@@ -299,7 +299,8 @@ public:
         std::size_t fenced_out{0}; ///< fenced mode: ids whose claim generation no longer owns the row
         std::size_t superseded{0}; ///< unfenced mode: ids whose row holds a verdict newer than the call (UP-5)
         std::size_t failed{0};     ///< ids in chunks that were never written (a store failure)
-        std::size_t retries{0};    ///< connection-class retry attempts
+        std::size_t retries{0};    ///< connection-class retry attempts (a fresh lease after a failure)
+        std::size_t lease_timeouts{0}; ///< chunks failed because no pool connection came in time (UP-3)
         std::vector<std::string> failed_ids; ///< the `failed` ids themselves
     };
 

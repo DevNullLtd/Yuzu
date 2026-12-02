@@ -3264,6 +3264,62 @@ TEST_CASE("PolicyStore error writer (UP-5): an unfenced check-phase write never 
     CHECK(status_of(store, pid, "new") == "error");
 }
 
+TEST_CASE("PolicyStore error writer (qa-2): a statement error is not retried, shutdown ends retries, "
+          "and a pool that lends nothing in time is a lease timeout, never a retry",
+          "[policy_store][pg][error_writer][qa2]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, policy_store_tpl);
+
+    SECTION("a statement error fails the chunk on its first attempt") {
+        PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+        PolicyStore store{pool};
+        const auto pid = error_writer_policy(store);
+        {
+            PgConn conn{PQconnectdb(db.dsn().c_str())};
+            REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+            PgResult r{PQexec(conn.get(),
+                              "ALTER TABLE policy_store.policy_status RENAME TO policy_status_gone")};
+            REQUIRE(r.ok());
+        }
+        auto r = store.set_agents_error_status(pid, {"a1", "a2"}, R"({"phase":"check"})");
+        REQUIRE(r.has_value());
+        CHECK(r->written == 0);
+        CHECK(r->failed == 2);
+        CHECK(r->retries == 0); // the same healthy backend would fail the same way
+        CHECK(r->lease_timeouts == 0);
+    }
+
+    SECTION("shutdown ends retries; the first attempt still ran") {
+        PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+        PolicyStore store{pool};
+        const auto pid = error_writer_policy(store);
+        std::size_t attempts = 0;
+        store.set_chunk_fault_hook_for_test([&attempts](std::size_t, std::size_t) {
+            ++attempts;
+            return true; // every attempt is a connection-class failure
+        });
+        auto r = store.set_agents_error_status(pid, {"a1"}, R"({"phase":"check"})", std::nullopt,
+                                               [] { return true; });
+        REQUIRE(r.has_value());
+        CHECK(attempts == 1);
+        CHECK(r->retries == 0);
+        CHECK(r->failed == 1);
+        CHECK(r->failed_ids == std::vector<std::string>{"a1"});
+    }
+
+    SECTION("UP-3: a pool lease timeout fails the chunk and is not counted as a retry") {
+        PgPool pool{{.conninfo = db.dsn(), .size = 1}};
+        PolicyStore store{pool};
+        const auto pid = error_writer_policy(store);
+        auto held = pool.acquire(); // the only connection is busy
+        REQUIRE(held);
+        auto r = store.set_agents_error_status(pid, {"a1"}, R"({"phase":"check"})");
+        REQUIRE(r.has_value());
+        CHECK(r->lease_timeouts == 1);
+        CHECK(r->retries == 0);
+        CHECK(r->failed == 1);
+    }
+}
+
 TEST_CASE("PolicyStore error writer (red, D7): the call's wall-clock budget stops later chunks and "
           "counts them failed",
           "[policy_store][pg][error_writer][d7]") {
