@@ -248,12 +248,13 @@ std::error_code win_error_code(DWORD rc) {
 // (errc::file_exists when `to` is taken). The file is never read, and nothing is left behind
 // when it fails: there is no second name at any point. A holder without delete sharing refuses the
 // DELETE open (32), and while this handle is open no such holder can arrive.
-// The file is opened for DELETE with CreateFileW. Only when that answers access denied (the account
-// has no entry on the file, and CreateFileW adds SYNCHRONIZE, which the directory cannot grant) is
-// it opened through one native call asking DELETE and nothing else
-// (open_file_for_delete_no_reparse). Measured on a Windows host before this was written: an
-// ordinary open or rename of such a file answers error 5, while that native open succeeds and the
-// rename through its handle works. The rename keeps the file's owner and access control list.
+// The file is opened ONCE, through open_file_for_delete_no_reparse: one native call asking DELETE
+// and nothing else, rooted at the drive with no reparse point followed below it, so a link planted
+// in an ancestor directory cannot redirect the rename to another file. It also opens a file the
+// account has no entry on (an ordinary open or rename of such a file answers error 5; measured on
+// a Windows host before this was written). The handle is not compared with the one the owner and
+// link tests used: no volume and file id is read on this platform (file_identity() is empty), so
+// the rooted open is the confinement. The rename keeps the file's owner and access control list.
 std::error_code rename_no_replace(const std::filesystem::path& from,
                                   const std::filesystem::path& to) {
     // Both names absolute: the native open takes a drive-letter path, FILE_RENAME_INFO a full one.
@@ -265,26 +266,22 @@ std::error_code rename_no_replace(const std::filesystem::path& from,
     if (aec)
         dst = to;
 
-    HANDLE raw = ::CreateFileW(src.c_str(), DELETE,
-                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
-                               nullptr);
-    const DWORD open_err = ::GetLastError(); // read at once, before anything can overwrite it
-    yuzu::win::NoReparseHandle file{raw};    // owned from this statement on
-    if (raw == INVALID_HANDLE_VALUE) {
-        if (open_err != ERROR_ACCESS_DENIED)
-            return win_error_code(open_err); // a sharing violation (32) or other: no second try
-        auto native = yuzu::win::open_file_for_delete_no_reparse(src.native());
-        if (native.status != yuzu::win::NoReparseOpen::ok) {
-            // The error returned is the first open's. This line says what the second one answered.
-            spdlog::warn("KvStore: the delete-only open of {} failed too (NTSTATUS 0x{:08X}; 0 "
-                         "means it was refused before that call)",
-                         yuzu::win::from_wide(src.c_str()),
-                         static_cast<std::uint32_t>(native.nt_status));
-            return win_error_code(ERROR_ACCESS_DENIED);
-        }
-        file = std::move(native.file);
+    constexpr std::int32_t kStatusSharingViolation = static_cast<std::int32_t>(0xC0000043L);
+    auto native = yuzu::win::open_file_for_delete_no_reparse(src.native());
+    if (native.status == yuzu::win::NoReparseOpen::absent)
+        return win_error_code(ERROR_FILE_NOT_FOUND);
+    if (native.status != yuzu::win::NoReparseOpen::ok) {
+        // A sharing violation is its own answer (a holder without delete sharing); the rest is a
+        // refusal. The line says what the open answered.
+        spdlog::warn("KvStore: the delete-only open of {} failed (NTSTATUS 0x{:08X}; 0 means it "
+                     "was refused before that call)",
+                     yuzu::win::from_wide(src.c_str()),
+                     static_cast<std::uint32_t>(native.nt_status));
+        return win_error_code(static_cast<std::int32_t>(native.nt_status) == kStatusSharingViolation
+                                  ? ERROR_SHARING_VIOLATION
+                                  : ERROR_ACCESS_DENIED);
     }
+    const yuzu::win::NoReparseHandle file = std::move(native.file);
 
     // FILE_RENAME_INFO with the name payload after the struct, as agents/core/src/updater.cpp
     // builds it, but FileRenameInfo (not Ex) and ReplaceIfExists FALSE: it must never replace.
