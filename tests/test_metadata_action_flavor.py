@@ -40,8 +40,9 @@ works only with GIT_DIR or GIT_WORK_TREE set, or with `-c` settings passed
 through the environment, fails instead. If git cannot list the files, takes
 longer than GIT_TIMEOUT, or lists a scanned file as skip-worktree (a sparse
 checkout, whose work tree lacks the tracked copy), the test fails. The
-timeout is best effort: a git stuck in uninterruptible I/O is killed but
-cannot be reaped, and the work-tree reads that follow have no bound.
+timeout is best effort: a git stuck in uninterruptible I/O is sent SIGKILL
+but may not exit, so the call can still block, and the work-tree reads that
+follow have no bound.
 
 What it pins in those files:
 
@@ -92,8 +93,8 @@ What it pins in those files:
   contract;
 - each of those jobs has exactly one step whose `run` calls
   `image-publish.sh tag`, its env `TAGS` is `${{ steps.<id>.outputs.tags }}`
-  and nothing else (spaces inside the braces optional, any letter case, as
-  GitHub resolves it; the `steps['<id>']` index form is refused) for the id of
+  and nothing else (spaces inside the braces optional, ASCII letters in any
+  case, as GitHub resolves them; the `steps['<id>']` index form is refused) for the id of
   one of the job's own metadata-action steps, and its `run` reads `$TAGS`. A
   tag list typed by hand into TAGS would skip the flavor pin.
   tests/test_image_vuln_gate.py separately requires exactly one
@@ -176,9 +177,10 @@ STRUCTURAL_VALUE_KEYS = ("repository", "image")
 GIT_TIMEOUT = 20
 # A publish job's Tag step: it runs `image-publish.sh tag`, its TAGS is the
 # job's own metadata-action output (GitHub reads the expression in any letter
-# case), and its script reads $TAGS.
+# case; re.ASCII keeps a look-alike such as U+017F from matching `s`), and its
+# script reads $TAGS.
 TAG_RUN_RE = re.compile(r"image-publish\.sh\s+tag(?![A-Za-z0-9_-])")
-TAGS_EXPR_RE = re.compile(r"\$\{\{\s*steps\.([A-Za-z_][A-Za-z0-9_-]*)\.outputs\.tags\s*\}\}", re.IGNORECASE)
+TAGS_EXPR_RE = re.compile(r"\$\{\{\s*steps\.([A-Za-z_][A-Za-z0-9_-]*)\.outputs\.tags\s*\}\}", re.IGNORECASE | re.ASCII)
 TAGS_USE_RE = re.compile(r"\$\{?TAGS(?![A-Za-z0-9_])")
 
 
@@ -676,6 +678,9 @@ class SelfTest(unittest.TestCase):
             "hand-typed tag after the TAGS expression": (
                 r.replace(TAGS_ENV, '          TAGS: "${{ steps.meta.outputs.tags }} ghcr.io/example/yuzu-x:latest"\n', 1),
                 "the Tag step's env TAGS is '${{ steps.meta.outputs.tags }} ghcr.io/example/yuzu-x:latest'"),
+            "TAGS with a non-ASCII look-alike letter": (
+                r.replace(TAGS_ENV, "          TAGS: ${{ steps.meta.outputs.tag" + chr(0x17F) + " }}\n", 1),
+                "job docker-publish: the Tag step's env TAGS is '${{ steps.meta.outputs.tag" + chr(0x17F) + " }}'"),
             "TAGS dropped": (r.replace(TAGS_ENV, "", 1), "job docker-publish: the Tag step's env TAGS is missing"),
             "lower-case tags key": (r.replace(TAGS_ENV, TAGS_ENV.replace("TAGS:", "tags:"), 1),
                                     "job docker-publish: the Tag step's env TAGS is missing"),
