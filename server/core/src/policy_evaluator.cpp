@@ -336,7 +336,8 @@ PolicyEvaluator::PolicyEvaluator(Deps deps) : d_(std::move(deps)) {
         for (const char* ph : {"collect_target", "collect_item"})
             d_.metrics->counter("yuzu_server_policy_eval_errors_total", {{"phase", ph}});
         // The error-verdict writer's two failure classes, seeded for the same reason.
-        for (const char* ph : {"error_verdict_write", "error_verdict_retry", "blocked_verdict_write"})
+        for (const char* ph : {"error_verdict_write", "error_verdict_retry", "blocked_verdict_write",
+                               "remediate_release"})
             d_.metrics->counter("yuzu_server_policy_eval_errors_total", {{"phase", ph}});
         // WP06 F4: the snapshot signals, one series per phase. `pair_mismatch` is a definition that
         // now resolves to another pair than the author was authorised for; `snapshot_missing` is a
@@ -596,6 +597,61 @@ std::vector<std::string> PolicyEvaluator::resolve_targets(const Policy& p,
 }
 
 namespace {
+
+/// safe-1: owns a durable remediation claim from the moment it is won until it is either released
+/// or handed over to the in-flight fix. Every way out of `remediate_impl` before the fix is sent
+/// (an early return, or an exception from the operator's authorise callback or anything else)
+/// releases the claimed ids unchanged, so a refused or failed remediation never leaves them
+/// looking "in flight" until `fixing_stale_seconds`. An arm that must order the release against
+/// another write calls `release()` itself; once the fix is sent the claim belongs to the FixWait
+/// entry and the guard is `disarm()`ed. A release that fails is logged and counted
+/// (`yuzu_server_policy_eval_errors_total{phase="remediate_release"}`, UP-8); the claim then ages
+/// out through the stale sweep. The destructor never throws.
+class RemediationClaimGuard {
+public:
+    RemediationClaimGuard(PolicyStore& store, yuzu::MetricsRegistry* metrics, std::string policy_id,
+                          std::vector<std::string> ids, int64_t generation)
+        : store_(store), metrics_(metrics), policy_id_(std::move(policy_id)), ids_(std::move(ids)),
+          generation_(generation) {}
+    RemediationClaimGuard(const RemediationClaimGuard&) = delete;
+    RemediationClaimGuard& operator=(const RemediationClaimGuard&) = delete;
+    ~RemediationClaimGuard() { release("before the fix was sent"); }
+
+    /// Release now (idempotent). `why` names the arm in the log line.
+    void release(std::string_view why) noexcept {
+        if (!armed_)
+            return;
+        armed_ = false;
+        try {
+            auto rel = store_.release_remediation_claim(policy_id_, ids_, generation_);
+            if (rel)
+                return;
+            spdlog::warn("policy_evaluator: remediate: failed to release claim for policy {} {}: {}",
+                         policy_id_, why, rel.error());
+        } catch (...) {
+            spdlog::warn("policy_evaluator: remediate: releasing the claim for policy {} {} threw",
+                         policy_id_, why);
+        }
+        try {
+            if (metrics_)
+                metrics_
+                    ->counter("yuzu_server_policy_eval_errors_total",
+                              {{"phase", "remediate_release"}})
+                    .increment();
+        } catch (...) {
+        }
+    }
+    /// The fix was sent: the claim is the in-flight entry's now.
+    void disarm() noexcept { armed_ = false; }
+
+private:
+    PolicyStore& store_;
+    yuzu::MetricsRegistry* metrics_;
+    std::string policy_id_;
+    std::vector<std::string> ids_;
+    int64_t generation_;
+    bool armed_{true};
+};
 
 /// How a definition's current pair compares with the fragment's authorised-pair snapshot.
 enum class SnapshotState { Match, Mismatch, Missing };
@@ -1322,6 +1378,9 @@ PolicyEvaluator::remediate_impl(const std::string& policy_id,
         return out;
     }
 
+    // safe-1: from here until the fix is sent, the guard releases the claim on every way out.
+    RemediationClaimGuard claim_guard(*d_.policy_store, d_.metrics, policy_id, claimed, claim_gen);
+
     auto fix_params = build_params(frag->fix_parameters, p->inputs);
     std::string verify_instr = !frag->post_check_instruction.empty() ? frag->post_check_instruction
                                                                      : frag->check_instruction;
@@ -1341,11 +1400,7 @@ PolicyEvaluator::remediate_impl(const std::string& policy_id,
     if (!dispatch_result) {
         // Dispatch never happened — release every claim so it does not sit
         // orphaned until the stale window expires.
-        auto rel = d_.policy_store->release_remediation_claim(policy_id, claimed, claim_gen);
-        if (!rel)
-            spdlog::warn("policy_evaluator: remediate: failed to release claim for policy {} "
-                        "after a dispatch error: {}",
-                        policy_id, rel.error());
+        claim_guard.release("after a dispatch error");
         out.degraded = true;
         // Gate 3 ARCH-1: dispatch_result.error() carries raw PQerrorMessage() text on a
         // genuine DB failure — genericized here at the source so both consumers
@@ -1359,11 +1414,7 @@ PolicyEvaluator::remediate_impl(const std::string& policy_id,
         // WP06 F1: the operator may not run the fix. NOTHING is written to any agent's row (their
         // status says nothing about this attempt), and the claims are released unchanged so an
         // authorised caller is not told the targets are in flight.
-        auto rel = d_.policy_store->release_remediation_claim(policy_id, claimed, claim_gen);
-        if (!rel)
-            spdlog::warn("policy_evaluator: remediate: failed to release claim for policy {} "
-                        "after a refused caller: {}",
-                        policy_id, rel.error());
+        claim_guard.release("after a refused caller");
         out.caller_refusal = std::move(dispatch_result->caller_refusal);
         out.error = "operator not authorized for the fix instruction";
         return out;
@@ -1371,14 +1422,11 @@ PolicyEvaluator::remediate_impl(const std::string& policy_id,
     if (dispatch_result->instruction_missing) {
         // WP06 F4 (D3): the fix instruction was deleted. Write the `error` FIRST, fenced on this
         // claim's generation while the claim is still held (the same order as a refusal), then
-        // release. The route's answer is unchanged: the text and the 400 it already gave.
+        // release. The route answers with its own 409 (reason instruction_missing), decided on
+        // `instruction_missing`, never on the text below.
         write_error_verdicts(policy_id, claimed,
                              R"({"phase":"fix","result":"instruction_missing"})", claim_gen);
-        auto rel = d_.policy_store->release_remediation_claim(policy_id, claimed, claim_gen);
-        if (!rel)
-            spdlog::warn("policy_evaluator: remediate: failed to release claim for policy {} "
-                        "after a missing fix instruction: {}",
-                        policy_id, rel.error());
+        claim_guard.release("after a missing fix instruction");
         out.instruction_missing = true;
         out.error = "fix dispatch failed (unknown instruction or no agents)";
         return out;
@@ -1392,11 +1440,7 @@ PolicyEvaluator::remediate_impl(const std::string& policy_id,
         // wait on the pool, and the claim must not be held across it.
         const auto pending = record_denial_status(policy_id, "fix", claimed, *dispatch_result,
                                                   DispatchOrigin::Operator, claim_gen);
-        auto rel = d_.policy_store->release_remediation_claim(policy_id, claimed, claim_gen);
-        if (!rel)
-            spdlog::warn("policy_evaluator: remediate: failed to release claim for policy {} "
-                        "after a refused dispatch: {}",
-                        policy_id, rel.error());
+        claim_guard.release("after a refused dispatch");
         emit_denial_audit(pending);
         // Not a store failure: `degraded` stays false. The message is neutral; the route
         // answers on `denial`.
@@ -1405,14 +1449,13 @@ PolicyEvaluator::remediate_impl(const std::string& policy_id,
         return out;
     }
     if (dispatch_result->execution_id.empty()) {
-        auto rel = d_.policy_store->release_remediation_claim(policy_id, claimed, claim_gen);
-        if (!rel)
-            spdlog::warn("policy_evaluator: remediate: failed to release claim for policy {} "
-                        "after an empty dispatch: {}",
-                        policy_id, rel.error());
+        claim_guard.release("after an empty dispatch");
         out.error = "fix dispatch failed (unknown instruction or no agents)";
         return out;
     }
+    // The fix was sent: the delivered ids' claims now belong to the FixWait entry below, and the
+    // undelivered ones are released by id. Nothing may release the whole claim after this point.
+    claim_guard.disarm();
     const auto& execid = dispatch_result->execution_id;
 
     // fold-in #3 (PR #3939 review, #3424/#3511): `.sent` is a COUNT, not a
@@ -1429,10 +1472,16 @@ PolicyEvaluator::remediate_impl(const std::string& policy_id,
         // Release WITHOUT touching fix_attempt_count (ADR-2002 §6 finding
         // 6a(ii)): a failed DELIVERY must never burn a capped retry attempt.
         auto rel = d_.policy_store->release_remediation_claim(policy_id, not_delivered, claim_gen);
-        if (!rel)
+        if (!rel) {
             spdlog::warn("policy_evaluator: remediate: failed to release claim for {} "
                         "not-delivered target(s) of policy {}: {}",
                         not_delivered.size(), policy_id, rel.error());
+            if (d_.metrics)
+                d_.metrics
+                    ->counter("yuzu_server_policy_eval_errors_total",
+                              {{"phase", "remediate_release"}})
+                    .increment();
+        }
     }
 
     // Now mark fixing (increments the attempt counter; >3 auto-transitions to

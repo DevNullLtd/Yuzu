@@ -3628,6 +3628,75 @@ TEST_CASE("policy snapshot (red, F1): the fix reaches only the devices the opera
     CHECK(claim->ids.size() == 1); // nothing held it
 }
 
+TEST_CASE("policy remediate (safe-1): an operator callback that throws releases the claim, so the "
+          "next remediation is not told the targets are in flight",
+          "[pg][policy][evaluator][snapshot][f1][claim]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    h.capability_registry = &full_registry();
+    can_non_compliant(h, "echo");
+    h.canned["agentA|tags"] = {1, "ok"};
+    const auto f = author_fix_flow(h, "tags", "set", "tags", "set");
+    PolicyEvaluator ev(h.deps());
+    make_non_compliant(h, ev, f.pid);
+
+    PolicyEvaluator::RemediateCaller thrower;
+    thrower.visible = std::nullopt;
+    thrower.authorize = [](const std::string&, const std::string&,
+                           const std::string&) -> std::optional<PolicyEvaluator::CallerRefusal> {
+        throw std::runtime_error("authoriser failed");
+    };
+    CHECK_THROWS_AS(ev.remediate(f.pid, {"agentA"}, thrower), std::runtime_error);
+    CHECK(h.dispatch_calls == 1); // only the check; no fix was sent
+    CHECK(h.status_of(f.pid, "agentA") == "non_compliant");
+
+    PolicyEvaluator::RemediateCaller allowed;
+    allowed.visible = std::nullopt;
+    allowed.authorize = [](const std::string&, const std::string&,
+                           const std::string&) -> std::optional<PolicyEvaluator::CallerRefusal> {
+        return std::nullopt;
+    };
+    auto rr = ev.remediate(f.pid, {"agentA"}, allowed);
+    CHECK(rr.ok); // not "already in flight": the thrown attempt's claim was released
+    CHECK(h.status_of(f.pid, "agentA") == "fixing");
+}
+
+TEST_CASE("policy remediate (UP-8): a claim that cannot be released is counted",
+          "[pg][policy][evaluator][snapshot][f1][claim]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    h.capability_registry = &full_registry();
+    yuzu::MetricsRegistry metrics;
+    can_non_compliant(h, "echo");
+    const auto f = author_fix_flow(h, "tags", "set", "tags", "set");
+    auto deps = h.deps();
+    deps.metrics = &metrics;
+    PolicyEvaluator ev(deps);
+    make_non_compliant(h, ev, f.pid);
+    CHECK(metrics.counter("yuzu_server_policy_eval_errors_total", {{"phase", "remediate_release"}})
+              .value() == 0); // seeded
+
+    PolicyEvaluator::RemediateCaller refuser;
+    refuser.visible = std::nullopt;
+    refuser.authorize = [dsn = db.dsn()](const std::string&, const std::string&, const std::string&)
+        -> std::optional<PolicyEvaluator::CallerRefusal> {
+        // The table the release writes goes away between the claim and the release.
+        PgConn conn{PQconnectdb(dsn.c_str())};
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        PgResult r{PQexec(conn.get(),
+                          "ALTER TABLE policy_store.policy_status RENAME TO policy_status_gone")};
+        REQUIRE(r.ok());
+        return PolicyEvaluator::CallerRefusal{403, "no"};
+    };
+    auto rr = ev.remediate(f.pid, {"agentA"}, refuser);
+    CHECK_FALSE(rr.ok);
+    REQUIRE(rr.caller_refusal.has_value());
+    CHECK(metrics.counter("yuzu_server_policy_eval_errors_total", {{"phase", "remediate_release"}})
+              .value() == 1);
+}
+
 TEST_CASE("policy snapshot (red, D7): the unwritten-agents gauge exists at zero on a healthy server",
           "[pg][policy][evaluator][snapshot][d7]") {
     YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
