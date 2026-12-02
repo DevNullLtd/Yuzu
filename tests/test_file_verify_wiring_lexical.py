@@ -4,7 +4,8 @@
 The File mechanism's periodic directory-identity verification (#5719 item 5) is ON by default,
 every 5 s, and an operator can set the interval, or turn it off with 0, at boot through
 --spark-file-path-verify-interval (env YUZU_AGENT_SPARK_FILE_PATH_VERIFY_INTERVAL). A default of
-0 would silently remove rename detection fleet-wide, and nothing unit-tests the two links that
+0 would silently switch off the periodic rename check fleet-wide (the parent watch still detects
+a rename where it is armed, but not where it cannot be), and nothing unit-tests the two links that
 carry the operator's value (or its absence) into the factory: main.cpp's option and agent.cpp's
 call (the Catch2 cases observe the factory default, the Config default and the clamp). Pinned here:
 
