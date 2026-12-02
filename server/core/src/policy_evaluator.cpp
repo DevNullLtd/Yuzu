@@ -659,29 +659,32 @@ PolicyEvaluator::dispatch_instruction(const std::string& instruction_id,
     // WP06 F4 (F1): the operator, after the gate and before the snapshot. A refused operator
     // causes no status write: the snapshot refusal below is only ever written for a caller who
     // was already authorised. The pair handed over is the one about to be dispatched.
+    // (These two results are NOT named `refused`: tests/test_policy_dispatch_wiring_lexical.py pins
+    // that the first `return refused;` in this file is the gate's, ahead of dispatch_fn.)
     if (caller_authorize) {
-        DispatchInstructionResult refused;
+        DispatchInstructionResult caller_result;
         if (!*caller_authorize) {
-            refused.caller_refusal =
+            caller_result.caller_refusal =
                 CallerRefusal{503, "operator authorization is not available"}; // unwired: fail closed
-            return refused;
+            return caller_result;
         }
         if (auto refusal = (*caller_authorize)(instruction_id, def.plugin, def.action)) {
-            refused.caller_refusal = std::move(*refusal);
-            return refused;
+            caller_result.caller_refusal = std::move(*refusal);
+            return caller_result;
         }
     }
 
     if (snapshot_state != SnapshotState::Match) {
-        DispatchInstructionResult refused;
-        refused.denial = PolicyDispatchDenial{snapshot_state == SnapshotState::Mismatch
-                                                  ? PolicyDispatchDenialReason::InstructionPairMismatch
-                                                  : PolicyDispatchDenialReason::SnapshotMissing};
-        refused.denied_plugin = def.plugin; // F3: the blocked row keeps the CURRENT pair
-        refused.denied_action = def.action;
-        refused.approved_plugin = approved_plugin;
-        refused.approved_action = approved_action;
-        return refused;
+        DispatchInstructionResult snapshot_result;
+        snapshot_result.denial =
+            PolicyDispatchDenial{snapshot_state == SnapshotState::Mismatch
+                                     ? PolicyDispatchDenialReason::InstructionPairMismatch
+                                     : PolicyDispatchDenialReason::SnapshotMissing};
+        snapshot_result.denied_plugin = def.plugin; // F3: the blocked row keeps the CURRENT pair
+        snapshot_result.denied_action = def.action;
+        snapshot_result.approved_plugin = approved_plugin;
+        snapshot_result.approved_action = approved_action;
+        return snapshot_result;
     }
 
     auto execid = gen_execution_id();
