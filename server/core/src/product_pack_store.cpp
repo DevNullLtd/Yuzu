@@ -688,15 +688,19 @@ std::expected<std::string, std::string> ProductPackStore::install(
             return 3;
         return 4;
     };
+    // Each document's kind is read once (a YAML scan), not on every comparison of the sort.
+    std::vector<std::string> kinds(documents.size());
     std::vector<int> install_order;
     for (int i = 0; i < static_cast<int>(documents.size()); ++i)
-        if (i != pack_doc_idx) // the ProductPack metadata document itself is not installed
+        if (i != pack_doc_idx) { // the ProductPack metadata document itself is not installed
+            kinds[i] = kind_of(i);
             install_order.push_back(i);
+        }
     std::stable_sort(install_order.begin(), install_order.end(),
-                     [&](int a, int b) { return kind_rank(kind_of(a)) < kind_rank(kind_of(b)); });
+                     [&](int a, int b) { return kind_rank(kinds[a]) < kind_rank(kinds[b]); });
 
     for (const int i : install_order) {
-        const auto kind = kind_of(i);
+        const auto& kind = kinds[i];
         if (kind.empty()) {
             errors.push_back("document " + std::to_string(i) + ": " + kind_missing_error());
             continue;
