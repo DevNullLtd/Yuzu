@@ -150,14 +150,17 @@ void PolicyAdminRoutes::answer_dispatch_refused(httplib::Response& res,
                                                 PolicyDispatchDenialReason reason,
                                                 std::string_view fragment_id) {
     // A refusal is its own 409: the shared A4 builder gives it a correlation id and the
-    // retry field, `error.reason` carries the reason token (C-2) and the remediation text names
-    // it too. The existing 409 on these routes ("nothing to dispatch", "already in flight") is a
-    // different body, so a client can tell them apart.
+    // retry field, and the remediation text names the reason token. The existing 409 on these
+    // routes ("nothing to dispatch", "already in flight") is a different body, so a client
+    // can tell them apart. WP06 F4: the two snapshot refusals also set `error.reason`, as
+    // instruction_missing does; a machine-readable reason for the G01 refusals is #5555's work.
     res.status = 409;
     detail::A4ErrorOpts opts;
     const std::string remediation = refusal_remediation(reason, /*authoring=*/false, fragment_id);
     opts.remediation = remediation;
-    opts.reason = to_string(reason);
+    if (reason == PolicyDispatchDenialReason::InstructionPairMismatch ||
+        reason == PolicyDispatchDenialReason::SnapshotMissing)
+        opts.reason = to_string(reason);
     res.set_content(detail::a4_error(res, "policy dispatch refused", opts), "application/json");
 }
 

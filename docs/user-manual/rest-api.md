@@ -6184,8 +6184,8 @@ built like every other A4 error (`error.code` 409, `message` "policy dispatch
 refused", a `correlation_id`, and a `remediation` text that starts
 `policy_dispatch_refused: ` followed by the reason: `gated`, `destructive`,
 `reserved`, `unclassified`, `ambiguous`, `unwired`, `approval_required`,
-`dispatch_identifier_invalid`, `instruction_pair_mismatch` or `snapshot_missing`; `error.reason`
-carries the same token; the text tells the caller to change the instruction, except for
+`dispatch_identifier_invalid`, `instruction_pair_mismatch` or `snapshot_missing`; for the last
+two, `error.reason` carries the same token; the text tells the caller to change the instruction, except for
 `unwired`, where it says to try again later, and the two snapshot reasons, where it gives
 `POST /api/policy-fragments/<fragment id>/reapprove` for the policy's fragment).
 `instruction_pair_mismatch` is an instruction that now resolves to another `plugin.action` than the

@@ -714,6 +714,8 @@ TEST_CASE("POST /api/policies/:id/evaluate: a refused dispatch is a 409 of its o
     CHECK(err.contains("retry_after_ms"));
     CHECK(err.at("retry_after_ms").is_null());
     CHECK(err.at("remediation").get<std::string>().rfind("policy_dispatch_refused: gated", 0) == 0);
+    // A G01 refusal carries no A4 `reason` here (that is #5555's work); only the snapshot refusals do.
+    CHECK_FALSE(err.contains("reason"));
     CHECK_FALSE(res->get_header_value("X-Correlation-Id").empty());
 
     // Audited as denied, with the token, not as a success and not as an error.
