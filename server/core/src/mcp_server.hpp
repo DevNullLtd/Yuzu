@@ -19,6 +19,7 @@
                          // rather than re-declared, so the two error-prefix constants stay one copy.
 #include "ca_store.hpp"
 #include "instruction_execute.hpp" // #2146: Ports for execute_instruction_definition
+#include "live_service_ceiling.hpp" // ServiceCeilingFn: the service-token ceiling over a live kind's pairs
 #include "command_capability.hpp" // #3685: CommandCapability / ClassificationError — ClassifyFn's return type
 #include "config_write.hpp" // config::Backing: get/set_runtime_config's backing pointers
 #include "dispatch_caller.hpp" // PLAN-006: DispatchCaller — the principal threaded to dispatch_fn
@@ -118,6 +119,7 @@ class AppUsageStore; // wave 7 PR7.2 app-usage projection (get_agent_app_usage)
 // engine-principal lifecycle tools (ADR-1005 item 2b). Forward-declared
 // (pointer-only here); the .cpp includes engine_principal_store.hpp.
 class EnginePrincipalStore;
+class AccessReviewGrantOwner; // #6969, borrowed (access-review grant population)
 // Periodic Access Reviews (SOC 2 CC6.2) — the campaign store plus the
 // optional read-model enrichment dep. Forward-declared (pointer-only in
 // build_handler/register_routes); the .cpp includes access_review_store.hpp /
@@ -485,6 +487,14 @@ public:
     /// wiring is a follow-up task (server.cpp is out of scope for this PR).
     void set_engine_principal_store(EnginePrincipalStore* store) {
         engine_principal_store_ = store;
+    }
+    /// #6969 - the cross-store grant owner `export_access_review` and `open_access_review` read
+    /// the grant population through (fleet-wide AND management-group role grants, one
+    /// statement). Borrowed; must outlive this object; set BEFORE the first request (same
+    /// contract as `set_engine_principal_store`). Unset (nullptr) = both tools answer
+    /// `kInternalError` with a retry hint, never a fleet-grants-only list.
+    void set_access_review_grant_owner(const AccessReviewGrantOwner* owner) {
+        access_review_grant_owner_ = owner;
     }
     /// The SAME `ApiTokenStore` instance server.cpp wires everywhere else —
     /// not an engine-only store. Used here for `create_token`(engine
@@ -975,6 +985,13 @@ public:
         const std::string& operation, const std::string& agent_id)>;
     void set_scoped_gate_fn(ScopedGateFn fn) { scoped_gate_fn_ = std::move(fn); }
 
+    /// The service-token ceiling over the pairs a live kind dispatches (`live::ServiceCeilingFn`,
+    /// the same `AuthRoutes::service_ceiling_pair` the REST route holds). `get_device_live` decides
+    /// it for a service-scoped session before the `requested` row and again at the #7110
+    /// re-decision. Unset (a harness that does not wire it) refuses every service-scoped session on
+    /// that tool (fail closed); a session that is not service-scoped is unaffected.
+    void set_service_ceiling_fn(live::ServiceCeilingFn fn) { service_ceiling_fn_ = std::move(fn); }
+
     /// The wait before the single retry of an indeterminate per-step credential check in an
     /// `execute_workflow` run. Unset (the production default) is `kReauthorizeRetryDelay`; set
     /// only by a test that drives the indeterminate path.
@@ -1458,6 +1475,7 @@ private:
     // BOTH to the same store. Follow-up: unify onto the member. Nullable;
     // every tool checks before use and answers a clean "unavailable" error.
     EnginePrincipalStore* engine_principal_store_{nullptr};
+    const AccessReviewGrantOwner* access_review_grant_owner_{nullptr}; // #6969, borrowed
     ApiTokenStore* engine_credential_store_{nullptr};
     OwnerExistsFn owner_exists_fn_;
     // #3685 — see ClassifyFn's doc comment above: unset means
@@ -1563,6 +1581,7 @@ private:
     WorkflowIdempotencyLookupFn workflow_idempotency_lookup_fn_; // see set_workflow_idempotency_lookup_fn
     std::function<bool()> draining_fn_;                      // see set_draining_fn
     ScopedGateFn scoped_gate_fn_;                            // see set_scoped_gate_fn
+    live::ServiceCeilingFn service_ceiling_fn_;              // see set_service_ceiling_fn
     std::function<std::optional<std::string>(std::string_view)> workflow_digest_fn_; // see set_workflow_digest_fn
     std::optional<std::chrono::milliseconds> workflow_reauthorize_retry_delay_; // see set_workflow_reauthorize_retry_delay
     StreamRevalidateFn workflow_revalidate_fn_;              // see set_workflow_revalidate_fn

@@ -88,6 +88,10 @@ fuzz_targets = {
       '../../agents/plugins/component_inventory/src',
     )],
   },
+  'fuzz_ntfs_usn': {
+    'sources': files('fuzz_ntfs_usn.cpp'),
+    'deps': [],
+  },
 }
 
 foreach name, spec : fuzz_targets

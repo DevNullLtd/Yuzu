@@ -3,8 +3,9 @@
  * and Berkeley DB hash container readers (agents/shared/rpmdb_parsers.hpp, SAM-45).
  *
  * The readers are pure over an injected ByteSource, so every case runs on every host with no
- * rpm, no process and no network. The sqlite container is read in the plugin shell
- * (test_installed_apps_pkgdb.cpp); here sqlite only SUPPLIES real header blobs to the parser.
+ * rpm, no process and no network. The sqlite container is read by the agent-core reader
+ * (yuzu/agent/pkgdb_read.hpp, tested by test_installed_apps_pkgdb.cpp and test_pkgdb_file_list.cpp);
+ * here sqlite only SUPPLIES real header blobs to the parser.
  *
  * Fixture provenance (tests/unit/fixtures/software-estate/pkgdb/provenance.txt has the commands):
  *   - "real capture": the databases under pkgdb/<capture>/ are real rpm databases from the S-7
@@ -28,6 +29,7 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <expected>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
@@ -1138,4 +1140,283 @@ TEST_CASE("budget: the cause vocabulary is closed and delimiter-free", "[rpmdb][
         CHECK(seen.insert(t).second);
     }
     CHECK(seen.size() == 13);
+}
+
+// ── file lists: DIRNAMES + BASENAMES + DIRINDEXES ───────────────────────────
+//
+// The capture cases compare rpm_file_list_from_header with files.tsv beside each capture (one
+// `name<TAB>path` line per file, in header order). The hostile cases build a small header from
+// scratch, because no real header can carry a count that lies about its data: the builder lays out
+// a valid index and data region, and a case then edits one index entry or one array.
+
+namespace {
+
+struct BuiltEntry {
+    std::uint32_t tag;
+    std::uint32_t type;
+    std::uint32_t count;
+    Bytes data;
+};
+
+BuiltEntry string_array_entry(std::uint32_t tag, const std::vector<std::string>& values) {
+    BuiltEntry e{tag, rpm_type::kStringArray, static_cast<std::uint32_t>(values.size()), {}};
+    for (const auto& v : values) {
+        e.data.insert(e.data.end(), v.begin(), v.end());
+        e.data.push_back(0);
+    }
+    return e;
+}
+
+BuiltEntry u32_array_entry(std::uint32_t tag, const std::vector<std::uint32_t>& values) {
+    BuiltEntry e{tag, rpm_type::kInt32, static_cast<std::uint32_t>(values.size()), {}};
+    for (const std::uint32_t v : values)
+        for (int shift = 24; shift >= 0; shift -= 8)
+            e.data.push_back(static_cast<std::uint8_t>(v >> shift));
+    return e;
+}
+
+// A header blob (no magic): il and dl, the 16-byte index entries, then the data.
+Bytes build_header(const std::vector<BuiltEntry>& entries) {
+    Bytes data;
+    Bytes index;
+    const auto be32 = [](Bytes& b, std::uint32_t v) {
+        for (int shift = 24; shift >= 0; shift -= 8)
+            b.push_back(static_cast<std::uint8_t>(v >> shift));
+    };
+    for (const auto& e : entries) {
+        be32(index, e.tag);
+        be32(index, e.type);
+        be32(index, static_cast<std::uint32_t>(data.size()));
+        be32(index, e.count);
+        data.insert(data.end(), e.data.begin(), e.data.end());
+    }
+    Bytes blob;
+    be32(blob, static_cast<std::uint32_t>(entries.size()));
+    be32(blob, static_cast<std::uint32_t>(data.size()));
+    blob.insert(blob.end(), index.begin(), index.end());
+    blob.insert(blob.end(), data.begin(), data.end());
+    return blob;
+}
+
+Bytes file_header(const std::vector<std::string>& dirs, const std::vector<std::string>& bases,
+                  const std::vector<std::uint32_t>& idx) {
+    return build_header({string_array_entry(rpm_tag::kBaseNames, bases),
+                         u32_array_entry(rpm_tag::kDirIndexes, idx),
+                         string_array_entry(rpm_tag::kDirNames, dirs)});
+}
+
+PkgDbBudget file_budget() {
+    PkgDbBudget b;
+    b.kept_left = 1ull << 30;
+    return b;
+}
+
+std::expected<std::vector<std::string>, PkgDbCause> files_of(const Bytes& blob, PkgDbBudget& b,
+                                                              std::size_t max_files = 100000) {
+    auto h = RpmHeader::parse(blob);
+    REQUIRE(h.has_value());
+    return rpm_file_list_from_header(*h, b, max_files);
+}
+
+// files.tsv of a capture: package name -> its paths in header order.
+std::map<std::string, std::vector<std::string>> oracle_files(std::string_view capture) {
+    const auto b = read_bytes(pkgdb_fixture(capture, "files.tsv"));
+    std::istringstream ss(std::string(b.begin(), b.end()));
+    std::map<std::string, std::vector<std::string>> out;
+    std::string line;
+    while (std::getline(ss, line)) {
+        const auto tab = line.find('\t');
+        REQUIRE(tab != std::string::npos);
+        out[line.substr(0, tab)].push_back(line.substr(tab + 1));
+    }
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("rpm file list: the array views return the values of a hand-built header", "[rpmdb][pkgdb]") {
+    const Bytes blob = file_header({"/usr/bin/", "/etc/"}, {"a", "b", "c"}, {0, 1, 0});
+    const auto h = RpmHeader::parse(blob);
+    REQUIRE(h.has_value());
+
+    const auto ints = h->int32_array(rpm_tag::kDirIndexes);
+    REQUIRE(ints.has_value());
+    REQUIRE(ints->has_value());
+    CHECK((*ints)->count() == 3);
+    CHECK((*ints)->at(0) == 0);
+    CHECK((*ints)->at(1) == 1);
+    CHECK((*ints)->at(2) == 0);
+
+    auto strs = h->string_array(rpm_tag::kDirNames);
+    REQUIRE(strs.has_value());
+    REQUIRE(strs->has_value());
+    CHECK((*strs)->count() == 2);
+    CHECK((*strs)->next().value() == "/usr/bin/");
+    CHECK((*strs)->next().value() == "/etc/");
+    CHECK_FALSE((*strs)->next().has_value()); // a third string was never stored
+
+    CHECK_FALSE(h->int32_array(rpm_tag::kName).value().has_value()); // absent tag
+    CHECK_FALSE(h->string_array(rpm_tag::kName).value().has_value());
+}
+
+TEST_CASE("rpm file list: an array whose count runs past the data region is corrupt", "[rpmdb][pkgdb]") {
+    Bytes ints = file_header({"/d/"}, {"a"}, {0});
+    // The DIRINDEXES entry is the second index entry: count at 8 + 16 + 12.
+    put_be32(ints, 8 + 16 + 12, 1u << 28);
+    const auto hi = RpmHeader::parse(ints);
+    REQUIRE(hi.has_value());
+    CHECK(hi->int32_array(rpm_tag::kDirIndexes).error() == PkgDbCause::corrupt);
+
+    Bytes strs = file_header({"/d/"}, {"a"}, {0});
+    put_be32(strs, 8 + 12, 1u << 28); // BASENAMES (first entry) count
+    const auto hs = RpmHeader::parse(strs);
+    REQUIRE(hs.has_value());
+    CHECK(hs->string_array(rpm_tag::kBaseNames).error() == PkgDbCause::corrupt);
+
+    Bytes zero = file_header({"/d/"}, {"a"}, {0});
+    put_be32(zero, 8 + 12, 0); // a string array of no strings is not a valid entry
+    const auto hz = RpmHeader::parse(zero);
+    REQUIRE(hz.has_value());
+    CHECK(hz->string_array(rpm_tag::kBaseNames).error() == PkgDbCause::corrupt);
+}
+
+TEST_CASE("rpm file list: a string array with an unterminated last string is corrupt", "[rpmdb][pkgdb]") {
+    // BASENAMES is the first entry, so its data starts the region; DIRNAMES is last, so dropping the
+    // header's final byte removes ITS last NUL (the blob's declared dl is shortened to match).
+    Bytes blob = file_header({"/d/"}, {"a", "b"}, {0, 0});
+    blob.pop_back();
+    put_be32(blob, 4, get_be32(blob, 4) - 1);
+    const auto h = RpmHeader::parse(blob);
+    REQUIRE(h.has_value());
+    auto strs = h->string_array(rpm_tag::kDirNames);
+    REQUIRE(strs.has_value());
+    REQUIRE(strs->has_value());
+    CHECK((*strs)->next().error() == PkgDbCause::corrupt);
+
+    auto budget = file_budget();
+    CHECK(rpm_file_list_from_header(*h, budget, 100).error() == PkgDbCause::corrupt);
+}
+
+TEST_CASE("rpm file list: every real capture's list equals rpm's own files.tsv", "[rpmdb][pkgdb]") {
+    for (const auto& c : kCaptures) {
+        INFO(c.name);
+        const auto oracle = oracle_files(c.name);
+        std::set<std::string> seen;
+        for (const auto& blob : blobs_of(c)) {
+            const auto h = RpmHeader::parse(blob);
+            REQUIRE(h.has_value());
+            const std::string name = package_of(blob).name;
+            auto budget = file_budget();
+            const auto got = rpm_file_list_from_header(*h, budget, 100000);
+            REQUIRE(got.has_value());
+            const auto it = oracle.find(name);
+            if (it == oracle.end()) {
+                CHECK(got->empty()); // a package that owns no file (gpg-pubkey) prints no line
+                continue;
+            }
+            seen.insert(name);
+            CHECK(*got == it->second);
+        }
+        CHECK(seen.size() == oracle.size()); // every oracle package was matched by a header
+    }
+}
+
+TEST_CASE("rpm file list: a header with no BASENAMES gives an empty list", "[rpmdb][pkgdb]") {
+    const Bytes blob = build_header({string_array_entry(rpm_tag::kName, {"x"})});
+    auto budget = file_budget();
+    const auto got = files_of(blob, budget);
+    REQUIRE(got.has_value());
+    CHECK(got->empty());
+}
+
+TEST_CASE("rpm file list: unequal BASENAMES and DIRINDEXES counts are corrupt", "[rpmdb][pkgdb]") {
+    auto budget = file_budget();
+    CHECK(files_of(file_header({"/d/"}, {"a", "b"}, {0}), budget).error() == PkgDbCause::corrupt);
+    // BASENAMES present but one of its two companions missing.
+    const Bytes no_dirs = build_header({string_array_entry(rpm_tag::kBaseNames, {"a"}),
+                                        u32_array_entry(rpm_tag::kDirIndexes, {0})});
+    CHECK(files_of(no_dirs, budget).error() == PkgDbCause::corrupt);
+    const Bytes no_idx = build_header({string_array_entry(rpm_tag::kBaseNames, {"a"}),
+                                       string_array_entry(rpm_tag::kDirNames, {"/d/"})});
+    CHECK(files_of(no_idx, budget).error() == PkgDbCause::corrupt);
+}
+
+TEST_CASE("rpm file list: a directory index past DIRNAMES is corrupt", "[rpmdb][pkgdb]") {
+    auto budget = file_budget();
+    CHECK(files_of(file_header({"/d/"}, {"a"}, {1}), budget).error() == PkgDbCause::corrupt);
+    CHECK(files_of(file_header({"/d/"}, {"a"}, {0xFFFFFFFFu}), budget).error() == PkgDbCause::corrupt);
+}
+
+TEST_CASE("rpm file list: max_files + 1 files is row_cap and max_files is accepted", "[rpmdb][pkgdb]") {
+    const Bytes blob = file_header({"/d/"}, {"a", "b", "c"}, {0, 0, 0});
+    auto budget = file_budget();
+    const auto ok = files_of(blob, budget, 3);
+    REQUIRE(ok.has_value());
+    CHECK(*ok == std::vector<std::string>{"/d/a", "/d/b", "/d/c"});
+    auto budget2 = file_budget();
+    CHECK(files_of(blob, budget2, 2).error() == PkgDbCause::row_cap);
+}
+
+TEST_CASE("rpm file list: a BASENAMES count over max_files is refused before any string is walked",
+          "[rpmdb][pkgdb]") {
+    // 1,048,576 BASENAMES over a 1 MiB region of empty strings (one NUL each) and as many indexes: the
+    // count is judged first, so with max_files 4 the answer is row_cap and nothing was charged.
+    // BASENAMES is the LAST entry, so its string region runs to the end of the data, and the final
+    // byte is not a NUL: the count still equals the bytes left (the view accepts it), but walking the
+    // strings would end in `corrupt`, so `row_cap` proves no string was walked.
+    constexpr std::uint32_t kN = 1u << 20;
+    Bytes names(kN, 0);
+    names.back() = 'x';
+    BuiltEntry bn{rpm_tag::kBaseNames, rpm_type::kStringArray, kN, names};
+    BuiltEntry di{rpm_tag::kDirIndexes, rpm_type::kInt32, kN, Bytes(4ull * kN, 0)};
+    const Bytes blob = build_header({di, string_array_entry(rpm_tag::kDirNames, {"/d/"}), bn});
+    auto budget = file_budget();
+    budget.kept_left = 100;
+    CHECK(files_of(blob, budget, 4).error() == PkgDbCause::row_cap);
+    CHECK(budget.kept_left == 100);
+}
+
+TEST_CASE("rpm file list: a DIRNAMES count above max_files is row_cap before its strings are walked",
+          "[rpmdb][pkgdb]") {
+    // DIRNAMES is the last entry: the header's final byte (the NUL of "/c/") is dropped and dl
+    // shortened to match, as in the unterminated-string case, so walking the three names ends in
+    // `corrupt` while the view still accepts the count.
+    Bytes blob = file_header({"/a/", "/b/", "/c/"}, {"x"}, {0});
+    blob.pop_back();
+    put_be32(blob, 4, get_be32(blob, 4) - 1);
+    auto walked = file_budget();
+    CHECK(files_of(blob, walked).error() == PkgDbCause::corrupt);
+    auto budget = file_budget();
+    CHECK(files_of(blob, budget, 2).error() == PkgDbCause::row_cap);
+}
+
+TEST_CASE("rpm file list: a refused kept-bytes charge is byte_cap and an expired clock is timeout",
+          "[rpmdb][pkgdb]") {
+    const Bytes blob = file_header({"/usr/bin/"}, {"abc"}, {0});
+    auto small = file_budget();
+    small.kept_left = sizeof(std::string) + 11; // "/usr/bin/abc" is 12 bytes, charged with its string object
+    CHECK(files_of(blob, small).error() == PkgDbCause::byte_cap);
+    auto exact = file_budget();
+    exact.kept_left = sizeof(std::string) + 12;
+    CHECK(files_of(blob, exact).has_value());
+
+    auto expired = file_budget();
+    expired.expired = [] { return true; };
+    CHECK(files_of(blob, expired).error() == PkgDbCause::timeout);
+}
+
+TEST_CASE("rpm file list: very short paths are each charged the string object, so the budget ends at the "
+          "expected count",
+          "[rpmdb][pkgdb]") {
+    // Without the per-string charge a header of many one-byte paths holds a vector of string objects far
+    // larger than the bytes the budget counted.
+    constexpr std::uint64_t kPer = sizeof(std::string) + 2; // "/a": two bytes and the string object
+    const Bytes blob = file_header({"/"}, {"a", "b", "c", "d"}, {0, 0, 0, 0});
+    auto three = file_budget();
+    three.kept_left = 3 * kPer;
+    CHECK(files_of(blob, three).error() == PkgDbCause::byte_cap); // the fourth is refused
+    CHECK(three.kept_left == 0);
+    auto four = file_budget();
+    four.kept_left = 4 * kPer;
+    CHECK(files_of(blob, four).value().size() == 4);
 }

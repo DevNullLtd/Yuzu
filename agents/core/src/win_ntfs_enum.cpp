@@ -1,0 +1,551 @@
+// win_ntfs_enum.cpp -- bounded NTFS metadata reads. See yuzu/agent/win_ntfs_enum.hpp for why this
+// lives in agent-core and what these calls may do.
+//
+// CONTRACT, pinned by tests/test_win_ntfs_enum_lexical.py over this file with line splices undone and
+// comments stripped:
+//   - exactly four control codes: FSCTL_GET_NTFS_VOLUME_DATA, FSCTL_QUERY_USN_JOURNAL,
+//     IOCTL_STORAGE_QUERY_PROPERTY and FSCTL_ENUM_USN_DATA. The first three and the fourth go to
+//     ONE volume device handle per call, opened with the one read right this file names and never
+//     read from; the names read sends FSCTL_GET_NTFS_VOLUME_DATA (it needs no access right) to its
+//     root-directory handle, for the volume's serial;
+//   - each control code is sent by one DeviceIoControl( call that names it (four call sites; no code
+//     held in a variable or spelled as a number), none of NtFsControlFile, NtDeviceIoControlFile or
+//     their Zw forms is spelled, no Ldr* loader function is spelled, ntdll supplies this file exactly
+//     NtQueryInformationFile and RtlNtStatusToDosError, each by a string literal, and no macro is
+//     defined or undefined beyond the two include guards, so none can rebind or assemble these names;
+//   - exactly two path opens: that volume device and the volume root directory (the by-id hint);
+//   - every by-id open asks for the attribute-read right and nothing else, and opens a reparse
+//     point as itself (never follows it); no write, delete or data-read call or right is spelled.
+// This file enables and adjusts no privilege (pinned). But the by-id opens carry backup semantics
+// on the process token, so while SeBackupPrivilege is enabled there (the service account, or
+// another agent thread inside a PrivilegeScope) a file's ACL does not refuse them: names are NOT
+// access-controlled by this call, and an id's win_error 5 is that token refused at that moment,
+// never a statement about who may see the name.
+// The volume device is not opened with the zero-access handle disk_actions uses for its storage
+// queries (disk_actions_win.cpp): a caller refused the read open cannot enumerate either, so a
+// second path would only add a way to answer half a question.
+// Each reader sets SEM_FAILCRITICALERRORS on its worker thread, so a not-ready or locked volume
+// answers an error instead of raising a dialog nobody dismisses. Background I/O mode is NOT used:
+// it lowers I/O priority, so under disk contention a healthy call would run past a deadline sized
+// at 4x the healthy normal-priority time (ADR-3008 D6); pacing between calls is the caller's.
+//
+// MEASURED ON NVMe ONLY, one Windows 11 build 26100 host. The two 5000 ms deadlines are over 4x
+// the worst time seen there (ADR-3008 D6): 1.32 ms for the volume facts and, warm, 115.8 ms for
+// 1,024 names. One enumeration page spanning 2,894,239 MFT record slots, few of them in use, ran
+// past 5000 ms twice under load, so kUsnEnumDeadline is 60000 ms: the header has the figures and
+// what stays unbounded. Not measured: HDD, SATA, USB, a gap above 2.9 million slots, ReFS, a cache
+// cold for the whole MFT, a journal that wraps between two pages.
+
+#include <yuzu/agent/win_ntfs_enum.hpp>
+
+#include "win_bounded_run.hpp"
+#include "win_ntfs_names_loop.hpp"
+
+#ifdef _WIN32
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+#include <winioctl.h>
+#include <winternl.h> // IO_STATUS_BLOCK, NTSTATUS (after windows.h)
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstring>
+#include <expected>
+#include <span>
+#include <unordered_map>
+
+#include <win_thread_error_mode.hpp> // agents/shared
+
+#include "guard_win_handle.hpp"
+
+#endif
+
+namespace yuzu::agent::win {
+
+namespace ntfs = ::yuzu::shared::ntfs;
+
+namespace {
+
+// Process-wide: one read in flight per function.
+SingleFlightSlot& g_volume_slot = detail::new_slot();
+SingleFlightSlot& g_usn_slot = detail::new_slot();
+SingleFlightSlot& g_names_slot = detail::new_slot();
+
+constexpr std::uint32_t kInvalidParameter = 87; // ERROR_INVALID_PARAMETER
+
+#ifdef _WIN32
+
+/// One FSCTL_ENUM_USN_DATA output buffer: far above the 16,384 smallest records it can hold.
+constexpr std::size_t kUsnEnumBufferBytes = 1024 * 1024;
+/// One FileHardLinkInformation answer: room for the 64 longest names the decoder keeps.
+constexpr std::size_t kNamesBufferBytes = 64 * 1024;
+/// The path bytes one names call returns before the rest are answered as unattempted.
+constexpr std::size_t kMaxNamesResultBytes = 8 * 1024 * 1024;
+
+using FileHandle = ::yuzu::agent::detail::ScopedWinHandle<&::yuzu::agent::detail::close_handle_>;
+
+static_assert(sizeof(wchar_t) == sizeof(char16_t)); // widen() and parent_path() convert per element
+
+// The codes spelled without a Windows type, proved against the SDK here.
+static_assert(kInvalidParameter == static_cast<std::uint32_t>(ERROR_INVALID_PARAMETER));
+static_assert(detail::kNamesSizeCapCode == static_cast<std::uint32_t>(ERROR_MORE_DATA));
+static_assert(detail::kNamesTimeBudgetCode == static_cast<std::uint32_t>(ERROR_TIMEOUT));
+
+// NtQueryInformationFile(FileHardLinkInformation) fills FILE_LINKS_INFORMATION, which the SDK
+// headers do not declare (the WDK does). This mirror pins the layout the decoder reads.
+struct LinksHeaderMirror {
+    ULONG BytesNeeded;
+    ULONG EntriesReturned;
+};
+struct LinkEntryMirror {
+    ULONG NextEntryOffset;
+    LONGLONG ParentFileId;
+    ULONG FileNameLength; // in UTF-16 units
+    WCHAR FileName[1];
+};
+static_assert(sizeof(LinksHeaderMirror) == ntfs::kLinksHeaderSize);
+static_assert(offsetof(LinkEntryMirror, NextEntryOffset) == ntfs::kLinkNextOffset);
+static_assert(offsetof(LinkEntryMirror, ParentFileId) == ntfs::kLinkParentOffset);
+static_assert(offsetof(LinkEntryMirror, FileNameLength) == ntfs::kLinkNameLengthOffset);
+static_assert(offsetof(LinkEntryMirror, FileName) == ntfs::kLinkNameOffset);
+
+// The USN record offsets the decoder reads, pinned against the SDK. USN_RECORD is the V2 layout;
+// mingw does not declare USN_RECORD_V3, so those offsets are proved by the MSVC compile.
+static_assert(offsetof(USN_RECORD, RecordLength) == ntfs::kUsnLengthOffset);
+static_assert(offsetof(USN_RECORD, MajorVersion) == ntfs::kUsnMajorOffset);
+static_assert(offsetof(USN_RECORD, FileReferenceNumber) == ntfs::kUsnV2FrnOffset);
+static_assert(offsetof(USN_RECORD, ParentFileReferenceNumber) == ntfs::kUsnV2ParentOffset);
+static_assert(offsetof(USN_RECORD, FileAttributes) == ntfs::kUsnV2AttributesOffset);
+static_assert(offsetof(USN_RECORD, FileNameLength) == ntfs::kUsnV2NameLengthOffset);
+static_assert(offsetof(USN_RECORD, FileNameOffset) == ntfs::kUsnV2NameOffsetOffset);
+static_assert(offsetof(USN_RECORD, FileName) == ntfs::kUsnV2HeaderSize);
+static_assert(sizeof(FILE_ID_128) == 2 * ntfs::kUsnIdHalf);
+#ifdef _MSC_VER
+static_assert(offsetof(USN_RECORD_V3, RecordLength) == ntfs::kUsnLengthOffset);
+static_assert(offsetof(USN_RECORD_V3, MajorVersion) == ntfs::kUsnMajorOffset);
+static_assert(offsetof(USN_RECORD_V3, FileReferenceNumber) == ntfs::kUsnV3FrnOffset);
+static_assert(offsetof(USN_RECORD_V3, ParentFileReferenceNumber) == ntfs::kUsnV3ParentOffset);
+static_assert(offsetof(USN_RECORD_V3, FileAttributes) == ntfs::kUsnV3AttributesOffset);
+static_assert(offsetof(USN_RECORD_V3, FileNameLength) == ntfs::kUsnV3NameLengthOffset);
+static_assert(offsetof(USN_RECORD_V3, FileNameOffset) == ntfs::kUsnV3NameOffsetOffset);
+static_assert(offsetof(USN_RECORD_V3, FileName) == ntfs::kUsnV3HeaderSize);
+#endif
+
+// MFT_ENUM_DATA_V1, which only newer SDK headers declare.
+struct MftEnumDataV1 {
+    ULONGLONG StartFileReferenceNumber;
+    LONGLONG LowUsn;
+    LONGLONG HighUsn;
+    USHORT MinMajorVersion;
+    USHORT MaxMajorVersion;
+};
+static_assert(sizeof(MftEnumDataV1) == 32);
+
+constexpr ULONG kFileHardLinkInformation = 46; // FILE_INFORMATION_CLASS
+// A warning that comes with partial data: the link list did not fit the buffer.
+constexpr NTSTATUS kStatusBufferOverflow = static_cast<NTSTATUS>(0x80000005);
+constexpr DWORD kMaxPathUnits = 32768;         // the longest path any call here returns
+
+std::wstring widen(const std::string& ascii) { // the name has passed valid_volume_name
+    return std::wstring(ascii.begin(), ascii.end());
+}
+
+/// The volume device (`\\.\C:`), for the four control codes. Full sharing; never read from.
+/// `err` is the failing GetLastError(), captured here before anything can overwrite it.
+FileHandle open_volume_device(const std::string& volume, DWORD& err) {
+    const std::wstring path = L"\\\\.\\" + widen(volume);
+    FileHandle h{::CreateFileW(path.c_str(), GENERIC_READ,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                               OPEN_EXISTING, 0, nullptr)};
+    err = h ? 0 : ::GetLastError();
+    return h;
+}
+
+/// The volume root directory (`\\?\C:\`): the hint every by-id open needs. Attributes only.
+FileHandle open_volume_root(const std::string& volume, DWORD& err) {
+    const std::wstring path = L"\\\\?\\" + widen(volume) + L"\\";
+    FileHandle h{::CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                               OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr)};
+    err = h ? 0 : ::GetLastError();
+    return h;
+}
+
+/// The one by-id open: the 64-bit file id, attributes only, a reparse point opened as itself,
+/// directories allowed. No privilege is enabled or adjusted here, but FILE_FLAG_BACKUP_SEMANTICS
+/// is honoured on the process token, so while SeBackupPrivilege is enabled on it a file's ACL does
+/// not refuse this open (see the banner).
+FileHandle open_by_id(HANDLE hint, std::uint64_t frn, DWORD& err) {
+    FILE_ID_DESCRIPTOR d{};
+    d.dwSize = sizeof d;
+    d.Type = FileIdType;
+    d.FileId.QuadPart = static_cast<LONGLONG>(frn);
+    FileHandle h{::OpenFileById(hint, &d, FILE_READ_ATTRIBUTES,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)};
+    err = h ? 0 : ::GetLastError();
+    return h;
+}
+
+/// What FSCTL_GET_NTFS_VOLUME_DATA says of the volume `h` is open on.
+struct VolumeData {
+    std::uint64_t serial = 0;
+    std::uint64_t mft_valid_bytes = 0;
+    std::uint32_t bytes_per_file_record = 0;
+};
+
+/// FSCTL_GET_NTFS_VOLUME_DATA on `h` (a volume device, or any handle on the volume: the code needs
+/// no access right). The one place the control call is made, so a page and a names batch read
+/// their volume serial exactly as read_ntfs_volume does. A failure is the raw code; what it means
+/// (a volume that is not NTFS answers ERROR_INVALID_FUNCTION) is the caller's to decide.
+std::expected<VolumeData, DWORD> query_volume_data(HANDLE h) {
+    alignas(NTFS_VOLUME_DATA_BUFFER) std::array<BYTE, 256> data{};
+    DWORD got = 0;
+    if (!::DeviceIoControl(h, FSCTL_GET_NTFS_VOLUME_DATA, nullptr, 0, data.data(),
+                           static_cast<DWORD>(data.size()), &got, nullptr))
+        return std::unexpected(::GetLastError());
+    if (got < sizeof(NTFS_VOLUME_DATA_BUFFER))
+        return std::unexpected(DWORD{ERROR_INVALID_DATA});
+    const auto* v = reinterpret_cast<const NTFS_VOLUME_DATA_BUFFER*>(data.data());
+    return VolumeData{static_cast<std::uint64_t>(v->VolumeSerialNumber.QuadPart),
+                      static_cast<std::uint64_t>(v->MftValidDataLength.QuadPart),
+                      v->BytesPerFileRecordSegment};
+}
+
+using NtQueryFileFn = NTSTATUS(NTAPI*)(HANDLE, PIO_STATUS_BLOCK, PVOID, ULONG, ULONG);
+using NtStatusToDosFn = ULONG(NTAPI*)(NTSTATUS);
+struct NtApi {
+    NtQueryFileFn query = nullptr;
+    NtStatusToDosFn to_dos = nullptr;
+};
+
+/// ntdll's two functions, resolved once (thread-safe init) the way win_no_reparse_open.hpp
+/// resolves NtCreateFile. null = the module or a symbol is missing.
+const NtApi* nt_api() {
+    static const NtApi resolved = [] {
+        NtApi api;
+        if (const HMODULE ntdll = ::GetModuleHandleW(L"ntdll.dll")) {
+            api.query = reinterpret_cast<NtQueryFileFn>(
+                reinterpret_cast<void*>(::GetProcAddress(ntdll, "NtQueryInformationFile")));
+            api.to_dos = reinterpret_cast<NtStatusToDosFn>(
+                reinterpret_cast<void*>(::GetProcAddress(ntdll, "RtlNtStatusToDosError")));
+        }
+        return api;
+    }();
+    return resolved.query != nullptr && resolved.to_dos != nullptr ? &resolved : nullptr;
+}
+
+NtfsVolume read_volume_raw(const std::string& volume) {
+    const yuzu::win::ThreadErrorModeGuard errors(SEM_FAILCRITICALERRORS);
+    NtfsVolume out;
+    DWORD err = 0;
+    const FileHandle dev = open_volume_device(volume, err);
+    if (!dev) {
+        out.win_error = err;
+        return out;
+    }
+    DWORD got = 0;
+
+    const auto facts = query_volume_data(dev.get());
+    if (!facts) {
+        // A volume that is not NTFS is an answer (ntfs false), not an error.
+        out.win_error = facts.error() == ERROR_INVALID_FUNCTION ? 0 : facts.error();
+        return out;
+    }
+    out.ntfs = true;
+    out.volume_serial = facts->serial;
+    out.mft_valid_bytes = facts->mft_valid_bytes;
+    out.bytes_per_file_record = facts->bytes_per_file_record;
+
+    // UsnJournalID is the first member of every version of USN_JOURNAL_DATA.
+    alignas(8) std::array<BYTE, 128> journal{};
+    if (::DeviceIoControl(dev.get(), FSCTL_QUERY_USN_JOURNAL, nullptr, 0, journal.data(),
+                          static_cast<DWORD>(journal.size()), &got, nullptr)) {
+        if (got >= sizeof out.journal_id) {
+            out.journal_active = true;
+            std::memcpy(&out.journal_id, journal.data(), sizeof out.journal_id);
+        } else if (out.win_error == 0) {
+            out.win_error = ERROR_INVALID_DATA;
+        }
+    } else {
+        const DWORD e = ::GetLastError();
+        if (e != ERROR_JOURNAL_NOT_ACTIVE && e != ERROR_JOURNAL_DELETE_IN_PROGRESS &&
+            out.win_error == 0)
+            out.win_error = e;
+    }
+
+    // Storage facts: a device that will not answer leaves its field unknown, never guessed.
+    const auto query = [&](STORAGE_PROPERTY_ID id, void* reply, DWORD size) {
+        STORAGE_PROPERTY_QUERY q{};
+        q.PropertyId = id;
+        q.QueryType = PropertyStandardQuery;
+        return ::DeviceIoControl(dev.get(), IOCTL_STORAGE_QUERY_PROPERTY, &q, sizeof q, reply,
+                                 size, &got, nullptr) != 0;
+    };
+    DEVICE_SEEK_PENALTY_DESCRIPTOR seek{};
+    if (query(StorageDeviceSeekPenaltyProperty, &seek, sizeof seek) && got >= sizeof seek)
+        out.seek_penalty = seek.IncursSeekPenalty ? SeekPenalty::incurs : SeekPenalty::none;
+    alignas(STORAGE_DEVICE_DESCRIPTOR) std::array<BYTE, 1024> device{};
+    if (query(StorageDeviceProperty, device.data(), static_cast<DWORD>(device.size())) &&
+        got >= sizeof(STORAGE_DEVICE_DESCRIPTOR))
+        out.bus_type = static_cast<std::uint32_t>(
+            reinterpret_cast<const STORAGE_DEVICE_DESCRIPTOR*>(device.data())->BusType);
+    return out;
+}
+
+UsnEnumPage read_usn_enum_raw(const std::string& volume, std::uint64_t start_frn) {
+    const yuzu::win::ThreadErrorModeGuard errors(SEM_FAILCRITICALERRORS);
+    UsnEnumPage out;
+    DWORD err = 0;
+    const FileHandle dev = open_volume_device(volume, err);
+    if (!dev) {
+        out.win_error = err;
+        return out;
+    }
+    // The serial first, from the handle the page is read through: it names the volume this page
+    // belongs to, and a volume that is not NTFS is refused here with its own code.
+    const auto facts = query_volume_data(dev.get());
+    if (!facts) {
+        out.win_error = facts.error();
+        return out;
+    }
+    out.volume_serial = facts->serial;
+    std::vector<BYTE> buf(kUsnEnumBufferBytes);
+    MftEnumDataV1 in{start_frn, 0, INT64_MAX, 2, 3}; // USN range everything, V2 to V3
+    DWORD got = 0;
+    if (!::DeviceIoControl(dev.get(), FSCTL_ENUM_USN_DATA, &in, sizeof in, buf.data(),
+                           static_cast<DWORD>(buf.size()), &got, nullptr)) {
+        const DWORD e = ::GetLastError();
+        if (e == ERROR_HANDLE_EOF)
+            out.end = true;
+        else
+            out.win_error = e;
+        return out;
+    }
+    auto page = ntfs::parse_usn_enum_output(
+        std::as_bytes(std::span{buf.data(), std::min<std::size_t>(got, buf.size())}));
+    if (!page) {
+        out.parse_error = page.error();
+        // A caller that reads only win_error and end must not resume from next_frn 0.
+        out.win_error = ERROR_INVALID_DATA;
+        return out;
+    }
+    out.next_frn = page->next_frn;
+    out.records = std::move(page->records);
+    return out;
+}
+
+/// The volume-relative path of directory `frn` ("\dir\sub", "\" for the root); empty when the
+/// open was refused, GetFinalPathNameByHandleW failed, the path is over kMaxPathUnits or it did
+/// not fit the second try (never a real answer: a real one starts with a separator).
+std::u16string parent_path(HANDLE hint, std::uint64_t frn) {
+    DWORD err = 0;
+    const FileHandle dir = open_by_id(hint, frn, err);
+    if (!dir)
+        return {};
+    std::wstring buf(512, L'\0');
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        const DWORD n = ::GetFinalPathNameByHandleW(dir.get(), buf.data(),
+                                                    static_cast<DWORD>(buf.size()),
+                                                    FILE_NAME_NORMALIZED | VOLUME_NAME_NONE);
+        if (n == 0 || n > kMaxPathUnits)
+            return {};
+        if (n < buf.size()) // it fit: n units, no terminator counted
+            return std::u16string(buf.begin(), buf.begin() + n); // per element: no aliasing cast
+        buf.assign(std::size_t{n} + 1, L'\0'); // too small: n is the size needed
+    }
+    return {};
+}
+
+using ParentCache = std::unordered_map<std::uint64_t, std::u16string>;
+
+/// Every name of one file. A link whose parent directory's open was refused, or whose path could
+/// not be read, is dropped and marks the entry truncated: a path is never guessed. `stop_now` is
+/// the call's time budget, asked between links (never before the first).
+template <typename StopFn>
+FileNameEntry resolve_one(const NtApi& nt, HANDLE hint, const NtfsFileId& id,
+                          std::vector<BYTE>& buf, ParentCache& parents, StopFn stop_now) {
+    FileNameEntry out;
+    if (id.hi != 0) { // NTFS ids have a zero high half; the 128-bit open is not built
+        out.win_error = kInvalidParameter;
+        return out;
+    }
+    DWORD err = 0;
+    const FileHandle file = open_by_id(hint, id.lo, err);
+    if (!file) {
+        out.win_error = err;
+        return out;
+    }
+    IO_STATUS_BLOCK io{};
+    const NTSTATUS st = nt.query(file.get(), &io, buf.data(), static_cast<ULONG>(buf.size()),
+                                 kFileHardLinkInformation);
+    // An overflow answers the links that fit, so the entry gets those names and `truncated`.
+    if (st != 0 && st != kStatusBufferOverflow) {
+        out.win_error = nt.to_dos(st);
+        return out;
+    }
+    const std::size_t got = std::min<std::size_t>(io.Information, buf.size());
+    const auto links = ntfs::parse_file_links_information(std::as_bytes(std::span{buf.data(), got}));
+    if (!links) {
+        out.win_error = ERROR_INVALID_DATA;
+        return out;
+    }
+    out.truncated = links->truncated || st == kStatusBufferOverflow;
+    detail::append_link_paths(
+        links->links, id.lo, stop_now,
+        [&](std::uint64_t parent_id) -> const std::u16string& {
+            auto dir = parents.find(parent_id);
+            if (dir == parents.end())
+                dir = parents.emplace(parent_id, parent_path(hint, parent_id)).first;
+            return dir->second;
+        },
+        out);
+    return out;
+}
+
+FileNames read_names_raw(const std::string& volume, const std::vector<NtfsFileId>& ids,
+                         std::chrono::steady_clock::time_point started,
+                         std::chrono::milliseconds deadline) {
+    const yuzu::win::ThreadErrorModeGuard errors(SEM_FAILCRITICALERRORS);
+    const NtApi* nt = nt_api();
+    if (nt == nullptr)
+        return detail::whole_call_failed(ids.size(), ERROR_CALL_NOT_IMPLEMENTED);
+    DWORD err = 0;
+    const FileHandle hint = open_volume_root(volume, err);
+    if (!hint)
+        return detail::whole_call_failed(ids.size(), err);
+    // The serial, from the handle every by-id open below is made relative to.
+    const auto facts = query_volume_data(hint.get());
+    if (!facts)
+        return detail::whole_call_failed(ids.size(), facts.error());
+    std::vector<BYTE> buf(kNamesBufferBytes);
+    ParentCache parents;
+    const auto stop_now = [started, deadline] {
+        return detail::names_budget_spent(started, deadline, std::chrono::steady_clock::now());
+    };
+    FileNames out = detail::resolve_names(
+        ids, stop_now,
+        [&](const NtfsFileId& id) {
+            return resolve_one(*nt, hint.get(), id, buf, parents, stop_now);
+        },
+        kMaxNamesResultBytes);
+    out.volume_serial = facts->serial;
+    return out;
+}
+
+#else
+
+constexpr std::uint32_t kNotImplemented = 120; // ERROR_CALL_NOT_IMPLEMENTED
+
+NtfsVolume read_volume_raw(const std::string&) {
+    NtfsVolume out;
+    out.win_error = kNotImplemented; // no NTFS volume reads on this OS
+    return out;
+}
+
+UsnEnumPage read_usn_enum_raw(const std::string&, std::uint64_t) {
+    UsnEnumPage out;
+    out.win_error = kNotImplemented;
+    return out;
+}
+
+FileNames read_names_raw(const std::string&, const std::vector<NtfsFileId>& ids,
+                         std::chrono::steady_clock::time_point, std::chrono::milliseconds) {
+    return detail::whole_call_failed(ids.size(), kNotImplemented);
+}
+
+#endif
+
+/// The answer for a refused argument: Completed, win_error 87, no call (87 is not reserved to it).
+template <typename Result> Result refused() {
+    Result out;
+    out.status = BoundedStatus::Completed;
+    out.win_error = kInvalidParameter;
+    return out;
+}
+
+/// The answer for a names call whose volume name or id count is refused, else nullopt. It is one
+/// entry per id, so Completed keeps meaning "one entry per id" (the rule a caller indexes by). The
+/// cost is about twice the caller's own id vector, which the in-process caller already holds, and
+/// cannot be amplified from outside.
+std::optional<FileNames> names_refusal(std::string_view volume,
+                                       const std::vector<NtfsFileId>& ids) {
+    if (ntfs::valid_volume_name(volume) && ids.size() <= kMaxFileNameIds)
+        return std::nullopt;
+    return detail::whole_call_failed(ids.size(), kInvalidParameter);
+}
+
+} // namespace
+
+// The driver is instantiated here so every byte the detached thread runs is agent-core text.
+
+NtfsVolume read_ntfs_volume(std::string_view volume, std::chrono::milliseconds deadline) {
+    if (!ntfs::valid_volume_name(volume))
+        return refused<NtfsVolume>();
+    return detail::run_bounded_read<NtfsVolume>(
+        g_volume_slot, deadline, "ntfs_volume",
+        [vol = std::string(volume)] { return read_volume_raw(vol); });
+}
+
+UsnEnumPage read_usn_enum_page(std::string_view volume, std::uint64_t start_frn,
+                               std::chrono::milliseconds deadline) {
+    if (!ntfs::valid_volume_name(volume))
+        return refused<UsnEnumPage>();
+    return detail::run_bounded_read<UsnEnumPage>(
+        g_usn_slot, deadline, "ntfs_usn_enum",
+        [vol = std::string(volume), start_frn] { return read_usn_enum_raw(vol, start_frn); });
+}
+
+FileNames read_file_names_by_id(std::string_view volume, const std::vector<NtfsFileId>& ids,
+                                std::chrono::milliseconds deadline) {
+    if (auto refusal = names_refusal(volume, ids))
+        return std::move(*refusal);
+    // Read here, before the driver and its slot wait, so the names budget counts that wait
+    // (ADR-3008 D2). The lexical gate pins this statement's place and its hand-off to the worker.
+    const auto started = std::chrono::steady_clock::now();
+    return detail::run_bounded_read<FileNames>(
+        g_names_slot, deadline, "ntfs_file_names",
+        [vol = std::string(volume), copy = ids, started, deadline] {
+            return read_names_raw(vol, copy, started, deadline);
+        });
+}
+
+NtfsVolume read_ntfs_volume_for_test(std::string_view volume, std::chrono::milliseconds deadline,
+                                     const std::function<NtfsVolume(const std::string&)>& reader) {
+    if (!ntfs::valid_volume_name(volume))
+        return refused<NtfsVolume>();
+    // An init-capture, so the copy the worker owns is not const (the lambda stays nothrow movable).
+    return detail::run_bounded_read<NtfsVolume>(
+        g_volume_slot, deadline, "ntfs_volume",
+        [owned = reader, vol = std::string(volume)] { return owned(vol); });
+}
+
+UsnEnumPage read_usn_enum_page_for_test(
+    std::string_view volume, std::uint64_t start_frn, std::chrono::milliseconds deadline,
+    const std::function<UsnEnumPage(const std::string&, std::uint64_t)>& reader) {
+    if (!ntfs::valid_volume_name(volume))
+        return refused<UsnEnumPage>();
+    return detail::run_bounded_read<UsnEnumPage>(
+        g_usn_slot, deadline, "ntfs_usn_enum",
+        [owned = reader, vol = std::string(volume), start_frn] { return owned(vol, start_frn); });
+}
+
+FileNames read_file_names_by_id_for_test(
+    std::string_view volume, const std::vector<NtfsFileId>& ids, std::chrono::milliseconds deadline,
+    const std::function<FileNames(const std::string&, const std::vector<NtfsFileId>&)>& reader) {
+    if (auto refusal = names_refusal(volume, ids))
+        return std::move(*refusal);
+    return detail::run_bounded_read<FileNames>(
+        g_names_slot, deadline, "ntfs_file_names",
+        [owned = reader, vol = std::string(volume), copy = ids] { return owned(vol, copy); });
+}
+
+} // namespace yuzu::agent::win

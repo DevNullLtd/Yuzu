@@ -41,6 +41,7 @@
 #include "result_set_store.hpp"
 #include "schedule_engine.hpp"
 #include "scoped_gate_outcome.hpp" // ScopedGateFn's return type: the per-device gate's refusal class
+#include "live_service_ceiling.hpp" // ServiceCeilingFn: the service-token ceiling over a live kind's pairs
 #include "scope_eval_error.hpp" // #4981 PR-2: ScopeEvalError — ScopeEvaluateFn's typed failure surface
 #include "scope_engine.hpp"     // #4981 PR-2: yuzu::scope::Expression — ScopeEvaluateFn's parsed-expr param
 #include "software_deployment_store.hpp"
@@ -85,6 +86,7 @@ class SoftwareInventoryStore;
 // use the MEMBER threaded via set_engine_principal_store. Forward-declared;
 // the .cpp includes engine_principal_store.hpp.
 class EnginePrincipalStore;
+class AccessReviewGrantOwner; // #6969, borrowed (access-review grant population)
 // Periodic Access Reviews (SOC 2 CC6.2). AccessReviewStore is the campaign
 // persistence (open/attest/close); DirectorySync is optional read-model
 // enrichment (user email best-effort). Both forward-declared (pointer-only in
@@ -119,6 +121,9 @@ namespace detail {
 // `kLiveReadSurfaceCap`), so a test exercises it by passing a budget of its own.
 std::atomic<int>& live_poll_max_polls();   // default 40
 std::atomic<int>& live_poll_interval_ms(); // default 500
+// How long after an ok first command a two-command kind (process_tree) keeps reading its second
+// command (live_read_poll.hpp `LivePairLimits::secondary_grace`), in ms. Default 3000.
+std::atomic<int>& live_pair_grace_ms();
 // DELETE /api/v1/quarantine/{agent_id}: how many times (one per live_poll_interval_ms) the handler
 // reads the device's reply to its firewall.release before answering 202. Same seam, same reason.
 std::atomic<int>& release_confirm_max_polls(); // default 10
@@ -751,6 +756,15 @@ public:
     /// engine-principal routes answer 503.
     void set_engine_principal_store(EnginePrincipalStore* store) { engine_principal_store_ = store; }
 
+    /// #6969 - the cross-store grant owner the access-review export and campaign open read the
+    /// grant population through (fleet-wide AND management-group role grants, one statement).
+    /// Borrowed; MUST outlive this object and be set BEFORE `register_routes()`, same timing
+    /// contract as `set_engine_principal_store`. Unset (nullptr) = the export and the open
+    /// answer 503, never a fleet-grants-only list.
+    void set_access_review_grant_owner(const AccessReviewGrantOwner* owner) {
+        access_review_grant_owner_ = owner;
+    }
+
     /// PR 4.3 — see `UserExistsFn`'s doc comment above. MUST be called
     /// BEFORE `register_routes()`, same timing contract as
     /// `set_engine_principal_store`.
@@ -796,6 +810,15 @@ public:
     /// a call after that point leaves the route on its 500 for good. Unset (`{}`, the default)
     /// leaves POST /api/v1/echo/retention-paused/purge on its fail-closed 500.
     void set_scoped_gate_fn(ScopedGateFn fn) { scoped_gate_fn_ = std::move(fn); }
+
+    /// The service-token ceiling over the (securable, operation) pairs a live kind dispatches
+    /// (`live::ServiceCeilingFn`, bound to `AuthRoutes::service_ceiling_pair`). POST
+    /// /api/v1/dex/devices/{id}/live decides it for a service-scoped session before the
+    /// `requested` audit row and again at the #7110 re-decision. MUST be called BEFORE
+    /// `register_routes()`: the live route copies the function by value when routes register.
+    /// Unset (`{}`, the default) refuses every service-scoped session on that route (fail closed);
+    /// a session that is not service-scoped is unaffected.
+    void set_service_ceiling_fn(live::ServiceCeilingFn fn) { service_ceiling_fn_ = std::move(fn); }
 
     /// TEST SEAM for POST /api/v1/executions/{id}/cancel and .../rerun. Production leaves this
     /// unset and the routes bind `make_tracker_mutation_ports(execution_tracker)`; a test that
@@ -925,6 +948,7 @@ private:
     AuditAsSessionFn audit_as_session_fn_;
     std::function<bool()> draining_fn_; // see set_draining_fn
     EnginePrincipalStore* engine_principal_store_{nullptr};
+    const AccessReviewGrantOwner* access_review_grant_owner_{nullptr}; // #6969, borrowed
     UserExistsFn user_exists_fn_;
     const ForensicsPluginSet* forensics_plugins_{nullptr}; // #4990 - see set_forensics_plugin_set
     ForensicsVisibilityFn forensics_visibility_fn_;         // #4990 - see set_forensics_visibility_fn
@@ -934,6 +958,7 @@ private:
     AllAgentIdsFn all_agent_ids_fn_;
     HostnamesFn hostnames_fn_; // see set_hostnames_fn
     ScopedGateFn scoped_gate_fn_; // see set_scoped_gate_fn
+    live::ServiceCeilingFn service_ceiling_fn_; // see set_service_ceiling_fn
     ExecutionMutationPorts execution_mutation_ports_; // see set_execution_mutation_ports_for_test
     EmitEventFn emit_event_fn_;                       // see set_emit_event_fn
 };

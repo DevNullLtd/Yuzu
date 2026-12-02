@@ -84,6 +84,19 @@ std::string row_text(PgPool& pool, const std::string& agent) {
     return PQntuples(res.get()) == 0 ? "" : PQgetvalue(res.get(), 0, 0);
 }
 
+// Removal-feed tombstones one agent has (-1 on any failure).
+long long tombstones(PgPool& pool, const std::string& agent) {
+    auto lease = pool.acquire();
+    if (!lease)
+        return -1;
+    auto res = yuzu::server::pg::exec_params(
+        lease.get(), "SELECT count(*) FROM device_inventory_store.device_removal WHERE agent_id = $1",
+        std::vector<std::string>{agent});
+    if (res.status() != PGRES_TUPLES_OK || PQntuples(res.get()) != 1)
+        return -1;
+    return std::atoll(PQgetvalue(res.get(), 0, 0));
+}
+
 // Pin last_seen to 1 so a later touch (which stamps the server clock) is unmistakable.
 void pin_last_seen(PgPool& pool, const std::string& agent) {
     auto lease = pool.acquire();
@@ -173,6 +186,9 @@ TEST_CASE("device_ci write pause: only Mismatch refuses, and refusal leaves the 
     SECTION("delete_agent returns false and the row remains") {
         CHECK_FALSE(store.delete_agent("a"));
         CHECK(row_text(pool, "a") == before);
+        // A refused delete writes NO tombstone either: the removal feed never announces a device
+        // whose rows were not removed.
+        CHECK(tombstones(pool, "a") == 0);
     }
     SECTION("the counter counts each refusal under its own op") {
         CHECK(deferred(metrics, "ingest") == 0.0);
@@ -197,6 +213,7 @@ TEST_CASE("device_ci write pause: only Mismatch refuses, and refusal leaves the 
         CHECK(deferred(metrics, "ingest") == 0.0);
         CHECK(store.delete_agent("a"));
         CHECK(row_text(pool, "a").empty());
+        CHECK(tombstones(pool, "a") == 1);
     }
 }
 

@@ -82,6 +82,7 @@ tus=(
     agents/core/src/dism_bounded_call.cpp
     agents/core/src/battery_read.cpp # the Windows battery read power_health and the load check share
     agents/core/src/device_load_read.cpp # the Windows branch of the device load reading
+    agents/core/src/win_etw_sessions.cpp # the bounded ETW session read (QueryAllTracesW, the token check, the logger-limit query)
     agents/plugins/windows_optional_features/src/windows_optional_features_plugin.cpp
     agents/core/src/msi_database_read.cpp
     agents/plugins/msi_packages/src/msi_packages_plugin.cpp

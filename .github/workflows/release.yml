@@ -1625,6 +1625,7 @@ jobs:
           # latest=false: the raw line above is the one source of :latest. The
           # action's default (latest=auto) adds a second :latest on a stable tag,
           # which image-publish.sh's distinct-tags check refuses (v0.16.0 run 46326352497).
+          # Pinned for every metadata-action step by tests/test_metadata_action_flavor.py (#9074).
           flavor: |
             latest=false
           labels: |
@@ -2083,6 +2084,7 @@ jobs:
           # latest=false: the raw line above is the one source of :latest. The
           # action's default (latest=auto) adds a second :latest on a stable tag,
           # which image-publish.sh's distinct-tags check refuses (v0.16.0 run 46326352497).
+          # Pinned for every metadata-action step by tests/test_metadata_action_flavor.py (#9074).
           flavor: |
             latest=false
           labels: |
@@ -2496,6 +2498,7 @@ jobs:
           # latest=false: the raw line above is the one source of :latest. The
           # action's default (latest=auto) adds a second :latest on a stable tag,
           # which image-publish.sh's distinct-tags check refuses (v0.16.0 run 46326352497).
+          # Pinned for every metadata-action step by tests/test_metadata_action_flavor.py (#9074).
           flavor: |
             latest=false
           labels: |

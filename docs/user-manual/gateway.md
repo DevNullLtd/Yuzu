@@ -439,7 +439,7 @@ from those two settings, not an observed figure. Plan for these requirements:
   containment). Use addresses that stay the same (a virtual IP or fixed node addresses) for
   gateway-fronted fleets; if the addresses behind the name change, a quarantined agent
   cannot reach any node and cannot be released remotely.
-- **Management address.** The server reaches a gateway cluster's management plane (`:50063`) through one address, `--gateway-command-addr`. With several gateway nodes and that address naming one node, killing that node left the whole fleet undispatchable in two HA WS-13 spike runs although every agent had re-attached (a control run is still owed, #7051). Use the shape the spike exercised: one address in front of all the gateway nodes that passes TCP through without terminating TLS and is reachable only from the server hosts. Every node's management certificate must carry that name, because the server checks it against the address it dials, and every node must admit the server (the same management peer settings on each). The nodes must be clustered. Spike finding 10: some commands to re-attached agents were accepted and never delivered behind that address. A multi-address DNS name was not tried. The server's management channel now sends an HTTP/2 keepalive ping every 30 s, idle or not, and treats the node as down if it is not answered within 10 s (about 40 s to detect a node that stops answering without closing the connection); before this, such a node held every forward to its 300 s deadline. This is expected from the code, with a unit test that the keepalive arguments reach the channel-creation call (the last call into gRPC is checked by inspection), and has not been measured against a real silent-drop fault; a forward that fails this way is retried up to 3 times with the same command id, which the agent's dedup store makes effectively-once. It adds no second address and no failover: surviving a dead node still depends on the one address resolving to a live node. Decision (HA WS-13 slice 13.7, #7062): the supported shape is one name in front of all the gateway nodes, and a list of addresses in `--gateway-command-addr` is deferred until a spike measures it.
+- **Management address.** The server reaches a gateway cluster's management plane (`:50063`) through one address, `--gateway-command-addr`. With several gateway nodes and that address naming one node, killing that node left the whole fleet undispatchable in two HA WS-13 spike runs although every agent had re-attached (a control run is still owed, #7051). Use the shape the spike exercised: one address in front of all the gateway nodes that passes TCP through without terminating TLS and is reachable only from the server hosts. Every node's management certificate must carry that name, because the server checks it against the address it dials, and every node must admit the server (the same management peer settings on each). The nodes must be clustered. Spike finding 10: some commands to re-attached agents were accepted and never delivered behind that address. A multi-address DNS name was not tried. The server's management channel now sends an HTTP/2 keepalive ping every 30 s, idle or not, and treats the node as down if it is not answered within 10 s (about 40 s to detect a node that stops answering without closing the connection); before this, such a node held every forward to its 300 s deadline. This is expected from the code, with a unit test that the keepalive arguments reach the channel-creation call (the last call into gRPC is checked by inspection), and has not been measured against a real silent-drop fault; a forward that fails this way is retried up to 3 times with the same command id, which the agent's dedup store makes effectively-once. It adds no second address and no failover: surviving a dead node still depends on the one address resolving to a live node. The alert `YuzuGatewayForwardUnavailable` fires when `yuzu_server_gateway_forward_total{status="unavailable"}` rises (10 minutes, held 2 minutes): a command was not confirmed delivered, and a missed scheduled occurrence is not retried, so check the management address and the nodes behind it. A stored quarantine is re-driven by the quarantine reconciler (by code reading, not tested against a dead node), which runs only on the current leader server and only once that server's address reaches a live node; it also re-drives a pending release after a status read, and if the device still shows contained once the address is healthy you re-issue the release by hand. A gateway restart that coincides with a dispatch can fire the alert, and it clears about 10 minutes after the last failure. A quiet alert is not evidence of delivery: it does not cover a command that was accepted and then never delivered (spike finding 10), and an occurrence in about the first 10 minutes after the server starts may be missed. Decision (HA WS-13 slice 13.7, #7062): the supported shape is one name in front of all the gateway nodes, and a list of addresses in `--gateway-command-addr` is deferred until a spike measures it.
 - **A node that is up but has lost its server.** Failover does not cover this case. From
   the sources, the gateway acknowledges proxied heartbeats from its own node-local state
   whatever the state of its upstream (an unknown session gets `NOT_FOUND`), and the agent
@@ -1358,8 +1358,8 @@ peer that wants to hold connections, and this is what it does on each listener:
   Recv-Q of `ss -ltn '( sport = :50063 )'` (connections the kernel accepted that the
   listener has not); on the server, `yuzu_server_gateway_forward_total{status="unavailable"}`
   rising, which counts commands to gateway-connected agents dropped after three
-  attempts, whatever the cause, so it says the forward path is failing, not why. An alert on `increase(yuzu_server_gateway_forward_total{status="unavailable"}[5m]) > 0`
-  is recommended; none ships. *Recovery*: find the source address in the `ss` output and
+  attempts, whatever the cause, so it says the forward path is failing, not why. The shipped alert `YuzuGatewayForwardUnavailable` fires on
+  `increase(yuzu_server_gateway_forward_total{status="unavailable"}[10m]) > 0`. *Recovery*: find the source address in the `ss` output and
   block it at the firewall. A process restart does not clear it (the peer reconnects), and
   the server's established connection is unaffected throughout.
 
@@ -3920,9 +3920,14 @@ still succeed, the server refuses each replay `ProxyRegister` with
 upstream calls fail fast until writes recover (INFERRED from the code, not run).
 Fix the Postgres write path; the replay resumes when the breaker closes.
 
-**Replaying a session the server already knows is not free.** The server's adopt
-decision calls `register_agent` for every replayed session, including one it
-already holds in memory. That installs a fresh `AgentSession`, so the agent loses
+**Replaying a session the server already knows.** A replay of a session the server
+already holds as live (its directory row was just renewed, or, with no directory,
+its own memory holds it) is answered without touching the session: placement is
+kept, and the device-token revoke sweep, root-group add, agent-online event and
+client-leaf signer are skipped, so a device token minted since is kept (#9199).
+A replay that does not meet that condition (a reclaimed row, a re-enrolment with a
+single-use token, or a replica that does not hold the session) still goes through
+`register_agent`. That installs a fresh `AgentSession`, so the agent loses
 its dispatch placement until its re-sent CONNECTED notification lands (the
 `BatchHeartbeatResponse` comment in `gateway.proto` says the same), and it
 revokes the agent's device tokens when a prior session exists and a device-token
@@ -3943,9 +3948,9 @@ wired. Two cases replay a session the server already knows:
   (a prior session now exists) once their guard window has passed (the walk of a
   full replay skips a session replayed within the window).
 
-Neither case was observed on the rig. An idempotent adopt (a re-adopt of a
-session the server already holds would no longer wipe placement) is tracked in
-#5244.
+Neither case was observed on the rig. For a session the server holds as live,
+both are now no-ops (#5244, #5649); the harm above applies to the replays that
+take the full install.
 
 **A full replay and the verdict drip.** A full replay started while a
 verdict-seeded (targeted) drip runs is not dropped: it walks the registry after
@@ -5236,8 +5241,8 @@ env keys with defaults, which a reverted build ignores.
   logged. (Rig pass 6 observed the previous transport ending such a stream with
   status 2 and an error report; that no longer applies.) From `agents/core/src/agent.cpp` (read, not run) the
   agent re-registers on any non-OK status either way.
-- Related tracked items: #5244 (an idempotent adopt: a re-adopt of a session the
-  server already holds wipes placement), #4632 (stream-status notifications held
+- Related tracked items: #5244 (an idempotent adopt: the #5649 change makes a replay of a session the
+  server already holds as live no longer wipes placement), #4632 (stream-status notifications held
   instead of dropped, the change described under "Stream Status Notification";
   its residuals are listed under the cold-start item above), #5278 (verdict
   follow-ups: the desync log seam and a concurrent-handler test) and #5313
