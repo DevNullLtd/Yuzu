@@ -679,7 +679,7 @@ alert-rule halves** (#4 RE-SCOPED, not closed — see its bullet):**
   untrappable process/node kill or a dropped notification only shrinks that count); the only reorder is
   item #5, which IS closed. **Retired by 4.4 (`#4246` #6), narrowly, not reopened:** a replay-ADOPTED
   `ProxyRegister` (the server's `register_agent` unconditionally installs a brand-new `AgentSession`,
-  wiping `gateway_node`/`wire_capabilities`/`stream_home_id` even on an adopt — see 4.4's status
+  wiping `gateway_node`/`wire_capabilities`/`stream_home_id` even on an adopt (as built in 4.4; #5649 later made a replay of a held live session a no-op) — see 4.4's status
   paragraph below) is followed by the gateway's OWN still-live `yuzu_gw_agent` process re-sending its
   OWN, ALREADY-STAMPED `CONNECTED(S, home)` — the SAME `home` that session's process minted at its own
   `init/1`, never a new one, and only when that process still holds session `S` (a superseded/dead
@@ -1145,7 +1145,7 @@ tombstone — either way no higher than anything `register_fresh`'s `nextval` mi
 concurrent or later `register_fresh` always still wins regardless of commit order); REFUSE
 (`FAILED_PRECONDITION`, nothing installed, no `register_agent` call)
 when the row is LIVE under a DIFFERENT session — a genuine stale/zombie replay. `register_agent` still
-runs after an ADOPT and still wipes the placement trio (fixing that in place was rejected too — see
+ran after every ADOPT and wiped the placement trio (until #5649: a replay of a held live session no longer reaches it, §7g Update 2026-12-02) (fixing that in place was rejected too — see
 below) — convergence instead comes from the gateway: on a successful ADOPT, `yuzu_gw_upstream.erl`'s
 replay handler tells the still-verified-live `yuzu_gw_agent` process (`reannounce/2`) to re-send its OWN
 already-known CONNECTED (same session, same `stream_home_id`, same node/cluster/capabilities) through
@@ -2591,7 +2591,7 @@ and the boot warning for a channel with more than one connection (`docs/user-man
    channel lists. One dead server out of two must not stop the gateway using the other.
 3. **The reconcile decision (#5649).** Either the verdict/replay/re-announce reconcile (7c) is made sticky
    to one upstream endpoint on the gateway side, or it is made safe on any replica on the server side
-   (adoption that does not wipe placement; see #5244). Until that is decided and run on two replicas, 7c's
+   (adoption that does not wipe placement; see #5244). Decided 2026-12-02 (see the Update below); until it is run on two replicas, 7c's
    convergence claim holds for one replica only.
 4. **Herd sizing (#5650).** The breaker's open interval is deterministic (10 s doubling to 30 s by default since #5695; 300 s before) and the
    reconnect jitter is narrow; with hundreds of gateways, probes and reconnects must be spread.

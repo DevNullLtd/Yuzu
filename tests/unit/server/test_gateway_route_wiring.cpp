@@ -5012,4 +5012,7 @@ TEST_CASE("#5649: a replay is a no-op (no leaf signed), but a replay that re-enr
     CHECK(resp.issued_certificate() == "LEAF-" + agent);
     CHECK(signed_count == 2);
     CHECK(superseded == 1);
+    // The early return was not taken: the no-op count stays at the one plain replay.
+    CHECK(h.metrics.counter("yuzu_server_gateway_route_desync_total",
+                            {{"op", "proxy_register"}, {"outcome", "replay_noop"}}).value() == 1.0);
 }

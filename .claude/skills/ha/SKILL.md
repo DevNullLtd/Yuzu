@@ -179,7 +179,7 @@ floor) implemented, Fable-adjudicated, empirically verified against a real OTP
 `#4246` #6 replay-session writeback, closed after a Fable pre-implementation
 review rejected the originally-proposed design and surfaced that
 `ProxyRegister` was unconditionally wiping placement on every replay-adopted
-registration (a live, single-replica bug, not just a multi-replica gap) — see
+registration (until #5649 made a held live session's replay a no-op) (a live, single-replica bug, not just a multi-replica gap) — see
 the blockquote below and ADR-2002 §7c for the full mechanism.
 **WS-4 rest of 4.3 DONE** (2026-09-21, ADR-2002 §7d): cross-cluster gateway
 fan-out — `AgentSession`/`GatewayPendingCmd` now carry `cluster_id` end-to-end
