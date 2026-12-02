@@ -1740,8 +1740,8 @@ public:
     /// distinguishable from a healthy idle one. `started_inert_` is ENTIRELY boot-time
     /// (#4685: the SCM or the wake event could not be acquired), and that alone is
     /// `.boot_inert`. `.inert` is the union of that and the runtime causes (#8985): the
-    /// SCM thread died of an exception (`worker_dead_`), or the stall pulse (`pulse_`)
-    /// reads a pass longer than the stall deadline. A runtime cause NEVER sets
+    /// SCM thread died (`worker_dead_`: an exception, or a failed wait), or the stall pulse
+    /// (`pulse_`) reads a pass longer than the stall deadline. A runtime cause NEVER sets
     /// `.boot_inert`: Guardian arms against `!boot_inert`, and a runtime cause must not read
     /// as a bind failure. This mechanism has no bus concept: `backend_down` stays false.
     [[nodiscard]] SparkMechanismStats stats() const override {
@@ -2249,10 +2249,14 @@ private:
                 }
             }
             pulse_.end();
-            const DWORD r = WaitForSingleObjectEx(wake_.get(), timeout, /*alertable=*/TRUE);
+            DWORD r = WaitForSingleObjectEx(wake_.get(), timeout, /*alertable=*/TRUE);
             // The last error first, before any clock call can clobber it.
             const DWORD wait_err = GetLastError();
             pulse_.begin();
+            // One-shot test seam (#8985): consumed right after the real wait returns, so a test
+            // reaches the WAIT_FAILED branch below without breaking the real wake handle.
+            if (fail_next_wait_.exchange(false, std::memory_order_acq_rel))
+                r = WAIT_FAILED;
             if (stop_.load(std::memory_order_acquire))
                 break;
 
@@ -2261,6 +2265,15 @@ private:
                 // to exit and every currently-armed key will silently stop
                 // updating forever; report it (governance Gate-6 sre
                 // finding — this path previously had no log line at all).
+                // The death is published FIRST (#8985), as in the catch blocks below:
+                // worker_dead_ folds into stats().inert (never boot_inert), and scm_ok_
+                // closes watch() admission ("SCM unavailable"), so a later arm() cannot queue
+                // into a thread that will never drain it again. Both are atomics, stored
+                // before mu_ is taken for the pending_ drain below. started_ is NOT cleared:
+                // stop() returns on !started_ before the join, and a joinable std::thread
+                // destroyed unjoined calls std::terminate.
+                worker_dead_.store(true, std::memory_order_release);
+                scm_ok_.store(false, std::memory_order_release);
                 spdlog::error("spark_service: WaitForSingleObjectEx failed (err={}) — mechanism "
                              "thread exiting, every armed key is now silently dead",
                              wait_err);
@@ -2808,6 +2821,9 @@ public:
             stall_deadline_ns_.store(
                 std::chrono::duration_cast<std::chrono::nanoseconds>(c.stall_deadline).count(),
                 std::memory_order_relaxed);
+        // One-shot: only a true value arms it; the worker consumes it after its next wait.
+        if (c.fail_next_wait)
+            fail_next_wait_.store(true, std::memory_order_release);
         wake_signal(); // nudge run() in case a lowered cap/grace should apply promptly
     }
 

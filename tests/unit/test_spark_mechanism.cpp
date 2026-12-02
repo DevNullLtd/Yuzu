@@ -13782,6 +13782,83 @@ TEST_CASE("Service mechanism (Windows, direct): an SCM thread that died never re
     CHECK(bad_samples == 0);
 }
 
+// ── #8985: a failed Windows Service wait stops accepting watches and reads inert ───────────
+//
+// The route to the WAIT_FAILED branch is the one-shot ServiceMechanismTestControls::fail_next_wait
+// seam: the worker treats the result of its next wait as failed, with the real wake handle
+// untouched. The control path ends with a wake, so the wait returns promptly.
+
+TEST_CASE("Service mechanism (Windows, direct): a failed SCM wait reads inert, never boot_inert, "
+          "faults the armed key, and refuses a fresh watch (#8985)",
+          "[spark][mechanism][windows][8985]") {
+    auto mech = make_service_mechanism();
+    REQUIRE(mech);
+    ServiceEmitCollector got;
+    REQUIRE(mech->set_established_sink(got.established_fn()));
+    mech->start(got.emit_fn(), got.fault_fn());
+    REQUIRE_FALSE(mech->stats().boot_inert);
+
+    const auto spec = service_spec("Winmgmt");
+    const std::string key = spark_key(spec);
+    REQUIRE(mech->watch_incarnation(key, spec.params, 1).has_value());
+    // Armed and established: the worker is parked in its wait.
+    REQUIRE(eventually([&] { return got.notification_count_for(key) >= 1; }));
+    CHECK_FALSE(mech->stats().worker_dead);
+
+    ServiceMechanismTestControls c;
+    c.fail_next_wait = true;
+    REQUIRE(set_service_test_controls_for_test(*mech, std::move(c)));
+
+    REQUIRE(eventually([&] { return mech->stats().worker_dead; }));
+    const auto s = mech->stats();
+    CHECK(s.worker_dead);
+    CHECK(s.inert);
+    CHECK_FALSE(s.boot_inert);
+    CHECK_FALSE(s.backend_down);
+    CHECK_FALSE(s.stalled);
+
+    // The armed key is told its watcher is gone (the fault is dispatched a moment after the
+    // death is published).
+    CHECK(eventually([&] {
+        std::lock_guard lk(got.mu);
+        return std::any_of(got.faults.begin(), got.faults.end(), [&](const auto& f) {
+            return std::get<0>(f) == key && std::get<1>(f) &&
+                   std::get<2>(f) == "mechanism thread terminating";
+        });
+    }));
+
+    // watch() is refused: scm_ok_ was cleared with the death (a fresh watch must not queue into
+    // a thread that will never drain it).
+    std::string refusal;
+    CHECK(eventually([&] {
+        auto r = mech->watch(key + "-again", spec.params);
+        if (r.has_value())
+            return false;
+        refusal = r.error();
+        return true;
+    }));
+    CHECK(refusal.find("SCM unavailable") != std::string::npos);
+
+    mech->stop(); // must join: started_ was never cleared
+    expect_all_stats_false_8985w(mech->stats());
+}
+
+TEST_CASE("Service mechanism (Windows, direct): a mechanism whose wait failed is joined by the "
+          "destructor when stop() was never called (#8985)",
+          "[spark][mechanism][windows][8985]") {
+    {
+        auto mech = make_service_mechanism();
+        REQUIRE(mech);
+        start_service_mechanism_8985w(*mech);
+        REQUIRE_FALSE(mech->stats().boot_inert);
+        ServiceMechanismTestControls c;
+        c.fail_next_wait = true;
+        REQUIRE(set_service_test_controls_for_test(*mech, std::move(c)));
+        REQUIRE(eventually([&] { return mech->stats().worker_dead; }));
+    } // ~WindowsServiceMechanism() -> stop() -> join: reaching the next line is the assertion
+    SUCCEED("destroyed a mechanism whose wait failed without terminating");
+}
+
 // Live transition, direct-mechanism variant — env-gated (YUZU_SPARK_LIVE_SERVICE),
 // mirrors the engine-level live test above but installs a test-local sink
 // directly via set_established_sink() before start(), so it can observe every
