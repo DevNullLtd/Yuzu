@@ -3036,3 +3036,28 @@ TEST_CASE("PolicyStore snapshot (red, D8): an entry must be two fields, never a 
         R"("snap.verify":{"plugin":"p","action":"c"}})";
     CHECK_FALSE(store.create_fragment(kSnapshotFragment, no_action).has_value());
 }
+
+TEST_CASE("PolicyStore snapshot (red, D8): an entry with an empty plugin or action is refused",
+          "[policy_store][pg][snapshot][d8][empty_pair]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, policy_store_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    PolicyStore store{pool};
+
+    // Fail closed even when a caller skips the route: both fields present and strings, but one
+    // of them says nothing, so the snapshot does not record a pair the dispatch could compare.
+    const auto with = [](const char* plugin, const char* action) {
+        return std::string(R"({"snap.check":{"plugin":"p","action":"a"},)") +
+               R"("snap.fix":{"plugin":")" + plugin + R"(","action":")" + action + R"("},)" +
+               R"("snap.verify":{"plugin":"p","action":"c"}})";
+    };
+
+    for (const auto& [plugin, action] : {std::pair{"", "b"}, std::pair{"p", ""}, std::pair{"", ""}}) {
+        INFO("plugin='" << plugin << "' action='" << action << "'");
+        auto r = store.create_fragment(kSnapshotFragment, with(plugin, action));
+        REQUIRE_FALSE(r.has_value());
+        CHECK_THAT(r.error(), ContainsSubstring("snap.fix"));
+    }
+    // The control, last (a stored fragment would turn a later refusal into a name conflict): the
+    // same shape with real values is accepted.
+    CHECK(store.create_fragment(kSnapshotFragment, with("p", "b")).has_value());
+}

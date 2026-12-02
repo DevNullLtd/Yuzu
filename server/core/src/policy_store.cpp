@@ -482,9 +482,11 @@ PolicyStore::create_fragment(const std::string& yaml_source, const std::string& 
             "docs/user-manual/policy-engine.md"));
 
     // WP06 F4 (D8): the snapshot must cover EVERY instruction the YAML names, as an object with
-    // a `plugin` and an `action` string each. The named ids are derived HERE from the YAML, never
-    // taken from the caller, so no storing path can persist an instruction nobody was authorised
-    // for, and a joined "plugin.action" string (ambiguous: both parts may contain '.') is refused.
+    // a NON-EMPTY `plugin` and `action` string each (an empty one records no pair a dispatch could
+    // compare, so it fails closed even if a caller skipped the route's own check). The named ids
+    // are derived HERE from the YAML, never taken from the caller, so no storing path can persist
+    // an instruction nobody was authorised for, and a joined "plugin.action" string (ambiguous:
+    // both parts may contain '.') is refused.
     // A fragment that names no instruction needs no snapshot.
     {
         const auto named = peek_fragment_instructions(yaml_source);
@@ -497,7 +499,9 @@ PolicyStore::create_fragment(const std::string& yaml_source, const std::string& 
                 const auto it = pairs.find(n.id);
                 const bool two_fields = it != pairs.end() && it->is_object() &&
                                         it->contains("plugin") && it->at("plugin").is_string() &&
-                                        it->contains("action") && it->at("action").is_string();
+                                        it->contains("action") && it->at("action").is_string() &&
+                                        !it->at("plugin").get_ref<const std::string&>().empty() &&
+                                        !it->at("action").get_ref<const std::string&>().empty();
                 if (!two_fields)
                     return std::unexpected("fragment " + n.role + " instruction '" + n.id +
                                            "' was not authorized");
