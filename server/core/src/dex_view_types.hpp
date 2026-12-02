@@ -36,8 +36,10 @@ struct DexAgentResponse {
     int status{0}; ///< CommandResponse::Status enum value (0=RUNNING, 1=SUCCESS, 2=FAILURE, …)
     std::string output;
     std::string error_detail;
-    /// The plugin that wrote the row (`StoredResponse::plugin`). Filled only by a producer whose
-    /// consumer audits Forensics-tier reads (#4990: the hardware result poll); empty elsewhere.
+    /// The plugin that wrote the row (`StoredResponse::plugin`, the server-recorded label). Filled
+    /// by a producer whose consumer audits Forensics-tier reads (#4990: the hardware result poll)
+    /// and by the device live result poll, which requires it to equal the kind's plugin (#9164);
+    /// empty elsewhere.
     std::string plugin{};
 };
 

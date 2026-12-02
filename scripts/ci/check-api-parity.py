@@ -522,9 +522,11 @@ VERBS = ("Get", "Post", "Put", "Delete", "Patch", "Options")
 # 197 -> 198 (DEX Apps tab usage view): GET /fragments/dex/apps/usage is a `twinned-rest-only` row.
 # 198 -> 196 (fleet application usage over MCP): get_dex_apps_usage is that row's mcp_twin (the row is
 # now `twinned`), and the v1-keyed exception row and its pin are removed.
-# 196 -> 197 (policy fragment re-approve, WP06 F4): POST /api/policy-fragments/{param}/reapprove is a
+# 196 -> 195 (per-device live read serves all 22 kinds, ADR-1005 2026-11-30 entry): get.fragments-device-live-run
+# is twinned (POST /api/v1/dex/devices/{param}/live and get_device_live).
+# 195 -> 196 (policy fragment re-approve, WP06 F4): POST /api/policy-fragments/{param}/reapprove is a
 # `planned:#8695` row. It matches fragment create, which has no v1 or MCP twin either.
-BASELINE_UNTWINNED = 197
+BASELINE_UNTWINNED = 196
 
 # The generic "planned:#2146" placeholder means "tracked by nobody in particular". It may only
 # SHRINK (a row flipped to a specific issue, a twin, or an exception); a new row names a specific
@@ -539,7 +541,8 @@ GENERIC_PLANNED_ISSUE = 2146
 # 80 -> 79 (instruction-definition execute twins): post.api-instructions-param-execute became twinned.
 # 79 -> 78 (workflow execute twins, #2146 batch B): post.api-workflows-param-execute became twinned.
 # 78 -> 69 (instruction authoring twins, #2146 batch C): nine rows became twinned.
-BASELINE_GENERIC_PLANNED = 69
+# 69 -> 68 (per-device live read serves all 22 kinds, ADR-1005 2026-11-30 entry): get.fragments-device-live-run became twinned.
+BASELINE_GENERIC_PLANNED = 68
 
 # A revisit date outside this window is a typo (9999-12-31), a shape error. A date at or before
 # today + REVISIT_WARN_DAYS only produces ONE aggregated warning, never a failure.
