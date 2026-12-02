@@ -5236,8 +5236,8 @@ env keys with defaults, which a reverted build ignores.
   logged. (Rig pass 6 observed the previous transport ending such a stream with
   status 2 and an error report; that no longer applies.) From `agents/core/src/agent.cpp` (read, not run) the
   agent re-registers on any non-OK status either way.
-- Related tracked items: #5244 (an idempotent adopt: a re-adopt of a session the
-  server already holds wipes placement), #4632 (stream-status notifications held
+- Related tracked items: #5244 (an idempotent adopt: the #5649 change makes a replay of a session the
+  server already holds as live no longer wipes placement), #4632 (stream-status notifications held
   instead of dropped, the change described under "Stream Status Notification";
   its residuals are listed under the cold-start item above), #5278 (verdict
   follow-ups: the desync log seam and a concurrent-handler test) and #5313

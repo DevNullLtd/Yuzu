@@ -219,6 +219,9 @@ void record_directory_desync(yuzu::MetricsRegistry* metrics, std::string_view op
                      "this replica does not hold (outcome={}); no write was attempted. Likely a "
                      "buggy gateway or an agent sending a malformed session_id",
                      count, outcome);
+    } else if (op == "batch_heartbeat" && outcome == "replay_no_delivery_path") {
+        // #5649: an expected, self-healing event, not a guard rejection; counter only, so a
+        // fleet re-announce does not become one warning per session.
     } else if (op == "proxy_register" || op == "session_lookup" ||
                (op == "notify_stream_status" && outcome == "connected_unverified") ||
                (op == "announce_connected" && outcome == "session_held_by_other_agent")) {
@@ -389,7 +392,13 @@ GatewayUpstreamServiceImpl::GatewayUpstreamServiceImpl(AgentRegistry& registry, 
             "(no write is attempted and the id is never echoed in unknown_session_ids); the "
             "expected rate is zero, so a sustained rate means a buggy gateway, or an agent "
             "sending a malformed session_id (the gateway forwards agent heartbeats "
-            "verbatim).",
+            "verbatim). #5649: op=\"proxy_register\" outcome \"replay_noop\" counts a replay of a "
+            "session this replica already held, answered without touching its placement, and "
+            "op=\"batch_heartbeat\" outcome \"replay_no_delivery_path\" counts a session a "
+            "BatchHeartbeat listed for replay because this replica holds it with no delivery "
+            "path; neither is a rejection, both are expected while a second server replica "
+            "converges, and a rise in the second with no rise in outcome \"unknown_session\" "
+            "is the case the renew_leases/unknown_session gate metric cannot see.",
             "counter");
         // PR #4299 review (SHOULD 1, observability-conventions.md:12): seed
         // only the (op,outcome) pairs this file ACTUALLY emits (see the
@@ -464,6 +473,15 @@ GatewayUpstreamServiceImpl::GatewayUpstreamServiceImpl(AgentRegistry& registry, 
         // as malformed_home_id / malformed_cluster_id above.
         metrics_->counter("yuzu_server_gateway_route_desync_total",
                           {{"op", "batch_heartbeat"}, {"outcome", "malformed_session_id"}});
+        // #5649: not a rejection. replay_noop counts a ProxyRegister replay of a session this
+        // replica already held (answered without touching placement); replay_no_delivery_path
+        // counts a session a BatchHeartbeat listed for replay because this replica holds it with
+        // no delivery path. A rise in the second with no rise in unknown_session is exactly the
+        // case the unknown_session gate metric cannot see.
+        metrics_->counter("yuzu_server_gateway_route_desync_total",
+                          {{"op", "proxy_register"}, {"outcome", "replay_noop"}});
+        metrics_->counter("yuzu_server_gateway_route_desync_total",
+                          {{"op", "batch_heartbeat"}, {"outcome", "replay_no_delivery_path"}});
         // HA WS-5: session-keyed RPCs now resolve against the DIRECTORY.
         // `unknown_session` under op=session_lookup/proxy_inventory means
         // unknown to the directory; `ambiguous_session` is a session_id that
@@ -1411,6 +1429,7 @@ gw_enrolled:
         response->set_session_id(session_id);
         response->set_accepted(true);
         response->set_enrollment_status("enrolled");
+        record_directory_desync(metrics_, "proxy_register", "replay_noop");
         spdlog::debug("[gateway] ProxyRegister: replay of held session {} for agent {} is a "
                       "no-op (placement kept)",
                       ::yuzu::log_key_token(session_id), safe_agent_id);
@@ -1709,9 +1728,14 @@ grpc::Status GatewayUpstreamServiceImpl::BatchHeartbeat(grpc::ServerContext* con
                      hb.session_id().size() <= kMaxGatewaySessionIdLen &&
                      registry_.session_is(agent_id, hb.session_id()) &&
                      registry_.lacks_local_delivery_path(agent_id)) {
-                std::lock_guard lock(sessions_mu_);
-                if (!lost_race_sessions_.contains(hb.session_id()))
-                    replay_ids.insert(hb.session_id());
+                bool listed = false;
+                {
+                    std::lock_guard lock(sessions_mu_);
+                    if (!lost_race_sessions_.contains(hb.session_id()))
+                        listed = replay_ids.insert(hb.session_id()).second;
+                }
+                if (listed)
+                    record_directory_desync(metrics_, "batch_heartbeat", "replay_no_delivery_path");
             }
         } else {
             const auto& sid = hb.session_id();

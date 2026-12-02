@@ -4796,6 +4796,8 @@ TEST_CASE("#5244: replaying ProxyRegister for a session this replica already hol
     // The gateway's circuit-recovery replay presents the same session.
     auto resp = h.register_agent(agent, session);
     CHECK(resp.session_id() == session); // adopted, not minted
+    CHECK(h.metrics.counter("yuzu_server_gateway_route_desync_total",
+                            {{"op", "proxy_register"}, {"outcome", "replay_noop"}}).value() == 1.0);
 
     auto sess = h.registry.get_session(agent);
     REQUIRE(sess != nullptr);
@@ -4916,6 +4918,9 @@ TEST_CASE("#5649: the self-heal listing is suppressed while the directory read i
     REQUIRE(b.registry.lacks_local_delivery_path(agent));
     // Healthy read: listed (the control that makes the degraded assertion meaningful).
     REQUIRE(listed_unknown(heartbeat_on(b.svc, {session})) == std::vector<std::string>{session});
+    CHECK(b.metrics.counter("yuzu_server_gateway_route_desync_total",
+                            {{"op", "batch_heartbeat"}, {"outcome", "replay_no_delivery_path"}})
+              .value() == 1.0);
 
     {
         ScopedReadBreak broken(db.dsn());
@@ -4924,4 +4929,87 @@ TEST_CASE("#5649: the self-heal listing is suppressed while the directory read i
         CHECK(listed_unknown(heartbeat_on(b.svc, {session})).empty());
     }
     CHECK(listed_unknown(heartbeat_on(b.svc, {session})) == std::vector<std::string>{session});
+}
+
+TEST_CASE("#5649: a replay is a no-op (no leaf signed), but a replay that re-enrols with a "
+          "single-use token takes the full install",
+          "[pg][gateway_route_wiring][grpc][ha5649]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, gwroutewiring_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GatewayRouteStore store{pool};
+    REQUIRE(store.is_open());
+    LiveGatewayWiringHarness h(store);
+
+    int signed_count = 0;
+    int superseded = 0;
+    h.svc.set_agent_cert_signer([&](const std::string&, const std::string& id,
+                                    yuzu::server::CertIssuanceSource)
+                                    -> std::optional<std::pair<std::string, std::string>> {
+        ++signed_count;
+        return std::make_pair("LEAF-" + id, "CHAIN");
+    });
+
+    const std::string agent = "agent-5649-reenrol";
+    const auto replay = [&](const std::string& session, const std::string& token) {
+        auto req = make_gw_register(h.auth_mgr, agent);
+        req.set_csr_pem("CSR");
+        if (!token.empty())
+            req.set_enrollment_token(token);
+        req.set_gateway_attests_peer_cert(true); // the listener saw no client certificate
+        grpc::ClientContext ctx;
+        ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(5));
+        ctx.AddMetadata(std::string(AgentServiceImpl::kSessionMetadataKey), session);
+        apb::RegisterResponse resp;
+        auto status = h.stub_->ProxyRegister(&ctx, req, &resp);
+        return std::pair{status, resp};
+    };
+
+    // First registration (fresh, signs once), then place the session.
+    {
+        auto req = make_gw_register(h.auth_mgr, agent);
+        req.set_csr_pem("CSR");
+        grpc::ClientContext ctx;
+        ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(5));
+        apb::RegisterResponse resp;
+        REQUIRE(h.stub_->ProxyRegister(&ctx, req, &resp).ok());
+        REQUIRE(resp.accepted());
+        connect_on(h.svc, agent, resp.session_id(), "node-a");
+    }
+    const std::string session = h.registry.get_session(agent)->session_id;
+    REQUIRE(signed_count == 1);
+
+    // A plain replay of the held session changes nothing and signs nothing.
+    {
+        auto [st, resp] = replay(session, "");
+        REQUIRE(st.ok());
+        CHECK(resp.accepted());
+        CHECK(resp.session_id() == session);
+        CHECK(signed_count == 1);
+        CHECK(h.registry.get_session(agent)->gateway_node == "node-a");
+    }
+
+    // The same replay carrying a single-use token for an id with a live leaf is a re-enrolment:
+    // the early return must NOT be taken, so a new leaf is issued and the older leaves superseded.
+    auto hooks = std::make_shared<yuzu::server::AgentIdentityHooks>();
+    hooks->leaf_state = [](const std::string&)
+        -> std::expected<yuzu::server::AgentLeafState, std::string> {
+        return yuzu::server::AgentLeafState{.has_live = true, .has_revoked_unexpired = false};
+    };
+    hooks->attested_leaf_proves = [](const std::string&, const std::string&) { return false; };
+    hooks->supersede_older_leaves = [&](const std::string&, const std::string&) {
+        ++superseded;
+        return true;
+    };
+    h.svc.set_agent_identity_hooks(hooks);
+    h.svc.set_reregistration_proof_mode(yuzu::server::ReregistrationProofMode::Enforce);
+
+    const auto token = h.auth_mgr.create_enrollment_token("recover", 1, std::chrono::hours(1),
+                                                          "test-admin");
+    REQUIRE(token.has_value());
+    auto [st, resp] = replay(session, token->raw_token);
+    REQUIRE(st.ok());
+    CHECK(resp.accepted());
+    CHECK(resp.issued_certificate() == "LEAF-" + agent);
+    CHECK(signed_count == 2);
+    CHECK(superseded == 1);
 }
