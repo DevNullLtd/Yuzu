@@ -458,14 +458,15 @@ TEST_CASE("file_search windows shell: a match beneath an offline folder answers 
     write_file(fx.root / "open" / "plain.bin", "plain");
     const Unit u = unit_for(fx.root);
     const fs::path cloud = fx.root / "cloud";
-    // Clears the bit whatever happens below, so the fixture can be removed. Declared after the fixture: it
-    // runs first.
-    struct ClearOffline {
-        std::wstring path;
-        ~ClearOffline() { SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL); }
-    } clear{cloud.wstring()};
     const DWORD before = GetFileAttributesW(cloud.c_str());
     REQUIRE(before != INVALID_FILE_ATTRIBUTES);
+    // Puts back the attributes the folder had, whatever happens below, so the fixture can be removed. Declared
+    // after the fixture: it runs first.
+    struct RestoreAttributes {
+        std::wstring path;
+        DWORD attributes;
+        ~RestoreAttributes() { SetFileAttributesW(path.c_str(), attributes); }
+    } restore{cloud.wstring(), before};
     // An untagged folder with the offline bit: open_dir_at admits it, and the leg's own recheck of the opened
     // handle's attributes refuses it, so no sync provider is needed.
     if (SetFileAttributesW(cloud.c_str(), before | FILE_ATTRIBUTE_OFFLINE) == 0 ||
