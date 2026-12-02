@@ -172,8 +172,9 @@ ODD_CHARS = {chr(c): f"U+{c:04X}" for c in (0x85, 0x2028, 0x2029, 0xFEFF)}
 ACCEPTED_FLAVORS = ("latest=false", "latest=false\n")
 STRUCTURAL_VALUE_KEYS = ("repository", "image")
 # Bound on each git call. Docs Lint sets no step timeout (only the job's 5 minutes), and 20 s
-# stays under meson's 30 s test timeout, so a single hung call is still reported by name
-# there. Best effort: see the module docstring.
+# stays under meson's 30 s test timeout, so a one-off hung call is still reported by name
+# there; a hang that repeats on every call outlasts meson, which reports only a timeout
+# (unittest prints errors at the end). Best effort: see the module docstring.
 GIT_TIMEOUT = 20
 # A publish job's Tag step: it runs `image-publish.sh tag`, its TAGS is the
 # job's own metadata-action output (GitHub reads the expression in any letter
@@ -791,6 +792,8 @@ class SelfTest(unittest.TestCase):
                 r.replace(TAGS_ENV, "          TAGS: ${{ Steps.meta.Outputs.TAGS }}\n"), {}),
             "TAGS as a block scalar": (
                 r.replace(TAGS_ENV, "          TAGS: |\n            ${{ steps.meta.outputs.tags }}\n"), {}),
+            # `tagged` is not a real subcommand: the case only proves TAG_RUN_RE's lookahead.
+            # In release.yml, tests/test_image_vuln_gate.py's substring count would refuse it.
             "another image-publish.sh subcommand starting with tag": (
                 r.replace(TAG_STEP, TAG_STEP + '      - run: exec scripts/ci/image-publish.sh tagged "$RUNNER_TEMP/g" x\n'),
                 {}),
