@@ -52,10 +52,14 @@ TEST_CASE("respond_unauthenticated: HtmxRedirect401 is a 401 with HX-Redirect an
 
 TEST_CASE("respond_unauthenticated: SignInRedirect redirects to the sign-in page for the path",
           "[unauthenticated_response]") {
-    const auto res = render(UnauthenticatedAnswer::SignInRedirect, "/fleet");
+    // Literal locations, so a fault inside home_ui::sign_in_location is seen here too.
+    const auto res = render(UnauthenticatedAnswer::SignInRedirect, "/devices");
     CHECK(res.status == 302);
-    CHECK(res.get_header_value("Location") == home_ui::sign_in_location("/fleet"));
+    CHECK(res.get_header_value("Location") == "/home?next=devices");
     CHECK_FALSE(res.has_header("HX-Redirect"));
+    const auto other = render(UnauthenticatedAnswer::SignInRedirect, "/not-a-screen");
+    CHECK(other.status == 302);
+    CHECK(other.get_header_value("Location") == "/home");
 }
 
 TEST_CASE("respond_unauthenticated: the decision and the rendering agree end to end",

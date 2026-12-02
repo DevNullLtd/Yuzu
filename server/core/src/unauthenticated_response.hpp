@@ -8,9 +8,11 @@
 /// and returns Handled.
 ///
 /// The `switch` has an enumerator for every value and NO `default`, so a new enumerator is a
-/// compile error here (server core builds with `-Werror=switch`, MSVC `/we4062`) instead of
-/// falling into the sign-in redirect. Include it only from targets built with those flags; the
-/// tripwire's lexical check on this file does not depend on them. The switch lives in this
+/// compile error in server core (built with `-Werror=switch`, MSVC `/we4062`) instead of
+/// falling into the sign-in redirect. The server unit-test target is built without those flags
+/// and gets only the default `-Wswitch` warning, so there the cases in
+/// `tests/unit/server/test_unauthenticated_response.cpp` and the tripwire's lexical check on this
+/// file (neither depends on the flags) are what hold the mapping. The switch lives in this
 /// header rather than in the pre-routing lambda because `tests/test_same_site_wiring_lexical.py`
 /// bans a `switch` between `resolve_session` and the same-site gate; that ban is unchanged.
 ///
