@@ -269,6 +269,7 @@
 #include "software_curation_routes.hpp"
 #include "home_routes.hpp" // Dashboard summary fragment (readout, attention, estate) over injected seams
 #include "home_ui.hpp"     // sign_in_location: where a signed-out page request goes
+#include "unauthenticated_response.hpp" // respond_unauthenticated: renders the signed-out answer
 #include "home_panels_routes.hpp" // HM-2: Dashboard policies + events fragments
 #include "inventory_ci_join.hpp"
 #include "network_routes.hpp"
@@ -18208,23 +18209,8 @@ private:
                 // JSON, an htmx panel gets 401 + HX-Redirect, pages get the sign-in redirect.
                 const auto answer =
                     unauthenticated_answer(req.path, !req.get_header_value("HX-Request").empty());
-                if (answer == UnauthenticatedAnswer::Json401) {
-                    res.status = 401;
-                    res.set_content(
-                        R"({"error":{"code":401,"message":"unauthorized"},"meta":{"api_version":"v1"}})",
-                        "application/json");
-                } else if (answer == UnauthenticatedAnswer::HtmxRedirect401) {
-                    // An htmx panel request: a 302 would be followed silently and the
-                    // whole sign-in page swapped (script tags included) into the panel.
-                    // 401 plus HX-Redirect makes htmx leave the page instead.
-                    res.status = 401;
-                    res.set_header("HX-Redirect", "/home");
-                    res.set_content("", "text/plain");
-                } else {
-                    // The landing page, carrying the requested screen as a
-                    // validated key so it can say "Sign in to open <area>."
-                    res.set_redirect(home_ui::sign_in_location(req.path));
-                }
+                // unauthenticated_response.hpp renders it: an exhaustive switch, no default.
+                respond_unauthenticated(answer, req, res);
                 return httplib::Server::HandlerResponse::Handled;
             }
 
