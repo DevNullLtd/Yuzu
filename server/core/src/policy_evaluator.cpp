@@ -356,7 +356,7 @@ PolicyEvaluator::PolicyEvaluator(Deps deps) : d_(std::move(deps)) {
                              "increment per dispatch call.",
                              "counter");
         d_.metrics->describe("yuzu_server_policy_instruction_missing_total",
-                             "Policy dispatches whose instruction no longer exists (deleted since the "
+                             "Policy dispatches whose instruction does not exist (deleted after the "
                              "fragment was stored). One increment per dispatch call.",
                              "counter");
         for (const char* name : {"yuzu_server_policy_instruction_pair_mismatch_total",

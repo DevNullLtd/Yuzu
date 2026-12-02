@@ -3202,7 +3202,7 @@ groups:
         labels:
           severity: warning
         annotations:
-          summary: "A policy {{ $labels.phase }} step was refused: its instruction no longer matches the approved pair"
+          summary: "A policy {{ $labels.phase }} step was refused: its instruction resolves to a pair other than the approved one"
           description: >-
             yuzu_server_policy_instruction_pair_mismatch_total{phase="{{ $labels.phase }}"}
             increased in the last 25 hours: the policy evaluator did not dispatch a policy
@@ -3212,7 +3212,9 @@ groups:
             policy, the fragment (`fragment=`), the current pair and the approved pair. Restore the
             instruction, or re-approve that fragment
             (POST /api/policy-fragments/{fragment}/reapprove) under an account that is authorised
-            for the instruction as it is now. The alert clears 25 hours after the last refusal.
+            for the instruction as it is defined. The alert clears 25 hours after the last refusal, so a policy evaluated less often than
+            every 25 hours can clear while its devices still show `blocked`: read the policy's device
+            status for the current state.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/policy-engine.md"
 
       # WP06 F4: a fragment with no authorised-pair snapshot. Its policies are refused (`blocked`,
@@ -3234,11 +3236,13 @@ groups:
             does no checking. The policy.dispatch audit row (and the policy_evaluator warning in
             the server log) names the fragment (`fragment=`). Re-approve it
             (POST /api/policy-fragments/{fragment}/reapprove) under an account that is authorised
-            for its instructions. The alert clears 25 hours after the last refusal.
+            for its instructions. The alert clears 25 hours after the last refusal, so a policy evaluated less often than
+            every 25 hours can clear while its devices still show `blocked`: read the policy's device
+            status for the current state.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/policy-engine.md"
 
-      # WP06 F4: the check, fix or post-fix check instruction of a policy no longer resolves to a
-      # definition (it was deleted). Any increase is a signal. Same 25-hour window as the two alerts
+      # WP06 F4: the check, fix or post-fix check instruction of a policy resolves to no definition
+      # (it was deleted). Any increase is a signal. Same 25-hour window as the two alerts
       # above, for the same reason. The affected devices carry an explicit `error` verdict (result
       # instruction_missing) instead of the last verdict standing as current.
       - alert: YuzuPolicyInstructionMissing
@@ -3248,16 +3252,16 @@ groups:
         labels:
           severity: warning
         annotations:
-          summary: "A policy {{ $labels.phase }} step was skipped: its instruction no longer exists"
+          summary: "A policy {{ $labels.phase }} step was skipped: its instruction does not exist"
           description: >-
             yuzu_server_policy_instruction_missing_total{phase="{{ $labels.phase }}"} increased in
             the last 25 hours: the policy evaluator did not dispatch a policy instruction because
-            its instruction id no longer resolves to a definition. The affected devices carry an
+            its instruction id resolves to no definition. The affected devices carry an
             `error` verdict (result instruction_missing, phase check, fix or verify). Restore the
             instruction, or delete the policy and create one whose fragment names an instruction
-            that exists (a fragment is never edited). The alert clears 25 hours after the last
-            skipped step, so a policy evaluated less often than daily can clear while its devices
-            still show `error`: read the policy's device status for the current state.
+            that exists (a fragment is never edited). The alert clears 25 hours after the last skipped step, so a policy evaluated less often than
+            every 25 hours can clear while its devices still show `error`: read the policy's device
+            status for the current state.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/policy-engine.md"
 
       # WP06 F4: the evaluator could not write a per-device `error` or `blocked` verdict. Those

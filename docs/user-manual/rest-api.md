@@ -6175,8 +6175,8 @@ verdicts appear a few seconds later.
 
 **Response (404):** policy not found. **Response (409):** the policy's fragment
 has no `check` instruction, the policy matches no agents, or a check for this
-policy is already in flight; or the check instruction no longer exists (it was deleted
-since the fragment was stored): that is its own 409, `error.reason` `instruction_missing`,
+policy is already in flight; or the check instruction does not exist (it was deleted
+after the fragment was stored): that is its own 409, `error.reason` `instruction_missing`,
 `message` "policy instruction no longer exists", nothing is sent and the policy's devices are
 recorded as `error`; or the check names an action that policy evaluation
 does not run, or an instruction whose approval mode is not `auto` (a refused dispatch). The refused dispatch has its own error body,
@@ -6254,6 +6254,8 @@ absent) releases its claim without consuming a retry attempt and is excluded
 from the count, so `agents` may be smaller than the number of `agent_ids`
 requested.
 
+**Response (401):** the authoriser found no signed-in principal for the request (`error.reason`
+`fix_instruction_unauthenticated`); nothing is claimed or sent.
 **Response (403):** the caller is not authorised to run the fix instruction's
 `plugin.action` (the same per-action check an interactive dispatch makes; the fix itself is
 sent by the server, so it is checked here). The authoriser's own message is the body, no
@@ -6268,7 +6270,7 @@ was approved (`instruction_pair_mismatch`, or `snapshot_missing` for a fragment 
 record; the same `409` body with its own reason, and the targets become `blocked`),
 or the fix instruction changed while the request was being authorised (`error.reason`
 `fix_instruction_changed`, `retry_after_ms` 5000; retry), or the fix instruction
-no longer exists (`error.reason` `instruction_missing`, as on `/evaluate`; the claimed devices
+does not exist (`error.reason` `instruction_missing`, as on `/evaluate`; the claimed devices
 are recorded as `error`), the fragment defines no
 `fix` instruction, there are no non-compliant agents to remediate, or a target
 could not be claimed — either it is already claimed for remediation (a durable

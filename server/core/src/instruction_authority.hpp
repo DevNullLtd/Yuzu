@@ -125,7 +125,7 @@ struct ExecVisibleReads {
     if (!r.enforcement_in_effect)
         return true; // legacy-open: decided without a read
     if (!r.store_open)
-        return false;
+        return false; // a missing or closed store refuses everyone, an elevated human included
     if (!r.engine && r.elevated)
         return true; // a human admitted by JIT elevation is unfiltered without a read
     if (!r.global_grant)
@@ -142,6 +142,9 @@ struct ExecVisibleReads {
 /// after the dry run has refused, so both answers refuse: true selects 503, false 403. A closed or
 /// missing store is unavailable; a denial that names no securable was not decided by a grant
 /// read; otherwise the checked read of the named grant decides (`grant_read_ok` false = failed).
+/// Residual: a denial caused by a stale enforcement view over an open store (an engine principal's
+/// `engine_grant_checked` refuses an unconfirmed view) reads as a definite 403 when the grant read
+/// itself succeeds. Both answers refuse.
 [[nodiscard]] inline bool decide_rbac_read_unavailable(bool store_open, bool securable_named,
                                                        const std::function<bool()>& grant_read_ok) {
     if (!store_open)
