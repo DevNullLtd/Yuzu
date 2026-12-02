@@ -314,12 +314,12 @@ TEST_CASE("capability catalogue: every Destructive row is Irreversible unless ex
     }
 }
 
-/// Exact-row pin for `system_hardening.posture` (Wave 8), the only row of its fragment.
+/// Exact-row pin for `system_hardening.posture` (Wave 8), the first of its fragment's two rows.
 /// `Security`, the antivirus/bitlocker/firewall/autoruns class: a security-control posture read, not an inventory one.
 TEST_CASE("capability catalogue: system_hardening.posture pins its exact classification",
           "[server][dispatch][capability]") {
     const auto rows = capdecls::plugin_action_catalogue_system_hardening();
-    REQUIRE(rows.size() == 1);
+    REQUIRE(rows.size() == 2);
     const auto& row = rows[0];
     CHECK(row.plugin == "system_hardening");
     CHECK(row.action == "posture");
@@ -628,6 +628,32 @@ TEST_CASE("capability catalogue: virtualization.wsl pins its exact classificatio
     REQUIRE(classified.has_value());
     CHECK(classified->securable == "Inventory");
     CHECK(classified->execute_gate == ExecuteGate::AdminOrApproval);
+}
+
+/// Exact-row pin for `system_hardening.trace_sessions`: a Windows-only read of the host's ETW
+/// session state (allowlisted names, counts for the rest) under `Security`:Read with no execute
+/// gate (owner decision 2026-11-28), checked on the fragment AND as the composed registry
+/// classifies it so neither a fragment edit nor a composition change can move it silently.
+TEST_CASE("capability catalogue: system_hardening.trace_sessions pins its exact classification",
+          "[server][dispatch][capability]") {
+    const auto rows = capdecls::plugin_action_catalogue_system_hardening();
+    REQUIRE(rows.size() == 2);
+    const auto& row = rows[1];
+    CHECK(row.plugin == "system_hardening");
+    CHECK(row.action == "trace_sessions");
+    CHECK(row.dispatch_class == DispatchClass::ReadOnly);
+    CHECK(row.mutability == Mutability::None);
+    CHECK(row.securable == "Security");
+    CHECK(row.operation == authz::Operation::Read);
+    CHECK(row.risk_tier == authz::RiskTier::Low);
+    CHECK(row.system_reserved == false);
+    CHECK(row.execute_gate == ExecuteGate::None);
+
+    const auto registry = build_registry(all_labeled_sources());
+    const auto classified = registry.classify("system_hardening", "trace_sessions");
+    REQUIRE(classified.has_value());
+    CHECK(classified->securable == "Security");
+    CHECK(classified->execute_gate == ExecuteGate::None);
 }
 
 /// Exact-row pin for `virtualization.runtime_posture`. Linux-only container-runtime posture read

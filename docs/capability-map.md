@@ -1806,7 +1806,7 @@ ADR-0070 D5/R1: operators register third-party CRL sources through `/api/v1/cryp
 
 ### 42.2 Exploit-Mitigation and Kernel-Hardening Posture :white_check_mark: `T2` *(new row, v4.1)*
 
-`system_hardening` plugin `posture`: a fixed key allowlist (never an unbounded `/proc/sys` or sysctl walk, never a shell-out), each key reporting a value, `absent` or `unreadable`, on all three OSes (`Security:Read`). *(Evidence: `agents/plugins/system_hardening/README.md`.)*
+`system_hardening` plugin `posture`: a fixed key allowlist (never an unbounded `/proc/sys` or sysctl walk, never a shell-out), each key reporting a value, `absent` or `unreadable`, on all three OSes (`Security:Read`). `trace_sessions` (Windows only): the host's ETW trace sessions through one bounded `QueryAllTracesW` read, a session named only when it is on a closed allowlist and every other session a count, complete only when the agent runs as LocalSystem or an elevated administrator (any other account reads `CONSTRAINED` `trace_sessions:restricted_view`). *(Evidence: `agents/plugins/system_hardening/README.md`.)*
 
 ### 42.3 Management-Plane Posture :white_check_mark: `T2` *(new row, v4.1)*
 

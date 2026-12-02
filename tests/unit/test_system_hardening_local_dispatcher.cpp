@@ -36,6 +36,7 @@
 
 #include "system_hardening_legs.hpp"
 #include "system_hardening_parsers.hpp"
+#include "system_hardening_trace_parsers.hpp"
 
 #include <array>
 #include <cerrno>
@@ -386,4 +387,58 @@ TEST_CASE("system_hardening plugin: an unknown action is refused, not silently i
     const auto escaped = dispatcher.run(plugin->descriptor, "no|such\naction");
     CHECK(captured_rows(escaped.captured) ==
           std::vector<std::string>{"unknown action: no\\|such action"});
+}
+
+TEST_CASE("system_hardening plugin: trace_sessions answers the nine-field grammar on Windows and "
+          "unsupported elsewhere",
+          "[system_hardening][actions]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    yuzu::agent::LocalDispatcher dispatcher;
+    const auto result = dispatcher.run(plugin->descriptor, "trace_sessions");
+    CHECK(result.rc == 0); // every data-level outcome is a status, never a failed command
+    const auto rows = captured_rows(result.captured);
+    REQUIRE_FALSE(rows.empty());
+#if defined(_WIN32)
+    namespace trace = yuzu::system_hardening::trace;
+    std::size_t summaries = 0;
+    std::size_t sessions = 0;
+    for (const auto& r : rows) {
+        INFO("row: " << r);
+        const auto f = split_fields(r);
+        REQUIRE(f.size() == 9);
+        REQUIRE((f[0] == "session" || f[0] == "summary"));
+        if (f[0] == "session") {
+            ++sessions;
+            CHECK(trace::listed_name(f[1]) == f[1]);
+        } else {
+            ++summaries;
+        }
+    }
+    CHECK(summaries == 1);
+    CHECK(split_fields(rows.back())[0] == "summary");
+    // OK only on a clean read by LocalSystem or an elevated administrator; a runner account that is
+    // neither legitimately answers CONSTRAINED trace_sessions:restricted_view.
+    const bool ok = result.result_status == YUZU_RESULT_STATUS_OK;
+    REQUIRE((ok || result.result_status == YUZU_RESULT_STATUS_CONSTRAINED ||
+             result.result_status == YUZU_RESULT_STATUS_PERMISSION_DENIED));
+    CHECK(ok == result.result_provenance.empty());
+    const auto summary = split_fields(rows.back());
+    const bool restricted =
+        result.result_provenance.find("trace_sessions:restricted_view") != std::string::npos;
+    const bool no_data = summary[6] == "-"; // the read gave no answer: a dashed summary row
+    CHECK((summary[7] == "-") == (restricted || no_data));
+    if (ok) {
+        CHECK(std::stoul(summary[6]) + sessions == std::stoul(summary[7]));
+        CHECK_FALSE(summary[8].empty());
+    }
+#else
+    CHECK(rows == std::vector<std::string>{"unsupported|-|-|-|-|-|-|-|-"});
+    CHECK(result.result_status == YUZU_RESULT_STATUS_UNAVAILABLE);
+    CHECK(result.result_completeness == YUZU_RESULT_COMPLETENESS_UNKNOWN);
+    CHECK(result.result_provenance == "trace_sessions:windows_only");
+#endif
 }

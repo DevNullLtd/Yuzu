@@ -3920,9 +3920,14 @@ still succeed, the server refuses each replay `ProxyRegister` with
 upstream calls fail fast until writes recover (INFERRED from the code, not run).
 Fix the Postgres write path; the replay resumes when the breaker closes.
 
-**Replaying a session the server already knows is not free.** The server's adopt
-decision calls `register_agent` for every replayed session, including one it
-already holds in memory. That installs a fresh `AgentSession`, so the agent loses
+**Replaying a session the server already knows.** A replay of a session the server
+already holds as live (its directory row was just renewed, or, with no directory,
+its own memory holds it) is answered without touching the session: placement is
+kept, and the device-token revoke sweep, root-group add, agent-online event and
+client-leaf signer are skipped, so a device token minted since is kept (#9199).
+A replay that does not meet that condition (a reclaimed row, a re-enrolment with a
+single-use token, or a replica that does not hold the session) still goes through
+`register_agent`. That installs a fresh `AgentSession`, so the agent loses
 its dispatch placement until its re-sent CONNECTED notification lands (the
 `BatchHeartbeatResponse` comment in `gateway.proto` says the same), and it
 revokes the agent's device tokens when a prior session exists and a device-token
@@ -3943,9 +3948,9 @@ wired. Two cases replay a session the server already knows:
   (a prior session now exists) once their guard window has passed (the walk of a
   full replay skips a session replayed within the window).
 
-Neither case was observed on the rig. An idempotent adopt (a re-adopt of a
-session the server already holds would no longer wipe placement) is tracked in
-#5244.
+Neither case was observed on the rig. For a session the server holds as live,
+both are now no-ops (#5244, #5649); the harm above applies to the replays that
+take the full install.
 
 **A full replay and the verdict drip.** A full replay started while a
 verdict-seeded (targeted) drip runs is not dropped: it walks the registry after
@@ -5236,8 +5241,8 @@ env keys with defaults, which a reverted build ignores.
   logged. (Rig pass 6 observed the previous transport ending such a stream with
   status 2 and an error report; that no longer applies.) From `agents/core/src/agent.cpp` (read, not run) the
   agent re-registers on any non-OK status either way.
-- Related tracked items: #5244 (an idempotent adopt: a re-adopt of a session the
-  server already holds wipes placement), #4632 (stream-status notifications held
+- Related tracked items: #5244 (an idempotent adopt: the #5649 change makes a replay of a session the
+  server already holds as live no longer wipes placement), #4632 (stream-status notifications held
   instead of dropped, the change described under "Stream Status Notification";
   its residuals are listed under the cold-start item above), #5278 (verdict
   follow-ups: the desync log seam and a concurrent-handler test) and #5313

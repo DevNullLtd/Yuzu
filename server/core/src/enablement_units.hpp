@@ -361,6 +361,7 @@ inline constexpr auto kUnitOs = std::to_array<UnitOsRow>({
     {"storage", "list", kWin | kLin | kMac},
     {"storage", "clear", kWin | kLin | kMac},
     {"system_hardening", "posture", kWin | kLin | kMac},
+    {"system_hardening", "trace_sessions", kWin},
     {"tags", "set", kWin | kLin | kMac},
     {"tags", "get", kWin | kLin | kMac},
     {"tags", "get_all", kWin | kLin | kMac},
