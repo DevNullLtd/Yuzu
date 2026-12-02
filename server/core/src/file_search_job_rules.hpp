@@ -27,7 +27,6 @@ inline constexpr std::size_t kCanaryDevices = 5;
 /// The JOB-CREATION threshold only: a job of more distinct devices needs an explicit confirm. The
 /// guard for direct dispatch is the follow-up to #8471.
 inline constexpr std::size_t kConfirmAbove = 100;
-inline constexpr std::size_t kMaxRowsPerDevice = 50;
 /// Reasoned, not measured; #8472 owns the number.
 inline constexpr std::size_t kMaxInFlightSlices = 100;
 inline constexpr int kMaxDeviceStalls = 3;

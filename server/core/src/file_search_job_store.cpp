@@ -1,5 +1,6 @@
 #include "file_search_job_store.hpp"
 
+#include "file_search_job_rules.hpp"
 #include "leader_elector.hpp"
 #include "pg/pg_array.hpp"
 #include "pg/pg_exec.hpp"
@@ -202,7 +203,7 @@ FileSearchJobStore::create_job(const JobRow& job, const std::vector<std::string>
                              [&](const std::string& id) { return targets.contains(id); }))
         return CreateJobResult::error;
     // Creation backstop: no caller can create an unconfirmed job above the threshold.
-    if (agent_ids.size() > kConfirmAboveDevices && !job.confirmed)
+    if (agent_ids.size() > file_search_job::kConfirmAbove && !job.confirmed)
         return CreateJobResult::confirmation_required;
 
     const std::vector<std::string_view> ids(agent_ids.begin(), agent_ids.end());

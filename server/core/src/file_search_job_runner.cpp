@@ -13,11 +13,6 @@ namespace yuzu::server {
 
 namespace fsj = file_search_job;
 
-static_assert(FileSearchJobStore::kMaxMatchRows == static_cast<int>(fsj::kMaxRowsPerDevice),
-              "the store's per-device match cap must be the rules' cap");
-static_assert(FileSearchJobStore::kConfirmAboveDevices == fsj::kConfirmAbove,
-              "the store's creation backstop must be the rules' threshold");
-
 namespace {
 
 // The pair every slice dispatches, taken from the catalogue row that classifies

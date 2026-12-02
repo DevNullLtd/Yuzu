@@ -42,8 +42,6 @@ class FileSearchJobStore {
 public:
     /// Matches kept per device. The `job_match.seq` CHECK spells the same number.
     static constexpr int kMaxMatchRows = 50;
-    /// `create_job` refuses an unconfirmed job with more devices than this.
-    static constexpr std::size_t kConfirmAboveDevices = 100;
 
     struct JobRow {
         std::string job_id;
@@ -117,7 +115,7 @@ public:
 
     /// Job + one `pending` device per id, in ONE transaction. `agent_ids` are
     /// non-empty and distinct, `canary_ids` a subset. More than
-    /// `kConfirmAboveDevices` ids without `job.confirmed` writes nothing.
+    /// `file_search_job::kConfirmAbove` ids without `job.confirmed` writes nothing.
     [[nodiscard]] CreateJobResult create_job(const JobRow& job,
                                              const std::vector<std::string>& agent_ids,
                                              const std::vector<std::string>& canary_ids);
