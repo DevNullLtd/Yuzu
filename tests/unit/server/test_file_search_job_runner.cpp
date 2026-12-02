@@ -566,6 +566,34 @@ TEST_CASE("FileSearchJobRunner: a dispatch refusal reverts the claim and ends no
     CHECK(fx.job(first).status == "running");
 }
 
+TEST_CASE("FileSearchJobRunner: a dispatch that throws frees its claim and lets the error out",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    const auto ids = agents(3);
+    const auto job = fx.create(runner, ids);
+
+    fx.on_dispatch = [](const Sent&) -> ConfinedDispatchOutcome {
+        throw std::runtime_error("dispatch failed");
+    };
+    CHECK_THROWS_AS(runner.tick(), std::runtime_error);
+    CHECK(fx.sent.size() == 1); // the error ended the tick at the first slice
+    CHECK(fx.count_state(job, "pending") == 3); // its claim is freed, not left in flight
+    CHECK(fx.in_flight() == 0);
+
+    // The devices are tried again, the first under a new execution id.
+    fx.on_dispatch = nullptr;
+    fx.sent.clear();
+    fx.now += 1000;
+    runner.tick();
+    REQUIRE(fx.sent.size() == 3);
+    CHECK(fx.in_flight() == 3);
+    const auto again = std::ranges::find_if(
+        fx.sent, [&](const Sent& slice) { return slice.agent_ids.front() == ids[0]; });
+    REQUIRE(again != fx.sent.end());
+    CHECK(again->execution_id == fsj::slice_execution_id(job, ids[0], 2));
+}
+
 TEST_CASE("FileSearchJobRunner: should_stop starts no new dispatch", "[pg][file_search_job]") {
     RunnerPg fx;
     auto runner = fx.make_runner();

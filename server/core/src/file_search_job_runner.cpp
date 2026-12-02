@@ -284,10 +284,20 @@ void FileSearchJobRunner::admit(const std::vector<Admissible>& jobs) {
                 {"kinds", job.kinds},
                 {"cursor", claim->cursor}};
             // One slice, one named device, as the creator.
-            const ConfinedDispatchOutcome outcome = d_.dispatch(
-                std::string(kSliceCapability.plugin), std::string(kSliceCapability.action),
-                {claim->agent_id}, parameters, claim->execution_id,
-                d_.caller_for(job.created_by));
+            ConfinedDispatchOutcome outcome;
+            try {
+                outcome = d_.dispatch(std::string(kSliceCapability.plugin),
+                                      std::string(kSliceCapability.action), {claim->agent_id},
+                                      parameters, claim->execution_id,
+                                      d_.caller_for(job.created_by));
+            } catch (...) {
+                // Free the claim before the error leaves, so the device is tried again next tick
+                // and does not wait out its answer timeout. If the slice was in fact sent, its
+                // late answer is dropped: the read and the record are keyed on the execution id,
+                // and the next claim mints a new one.
+                d_.store->revert_claim(job.job_id, claim->agent_id, claim->execution_id);
+                throw;
+            }
             if (!outcome.denied && outcome.sent > 0 &&
                 std::ranges::find(outcome.not_sent, claim->agent_id) == outcome.not_sent.end()) {
                 ++in_flight;
