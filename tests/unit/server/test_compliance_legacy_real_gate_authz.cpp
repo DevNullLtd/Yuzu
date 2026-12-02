@@ -505,9 +505,9 @@ TEST_CASE("compliance siblings: PIN - a group-only caller is refused on the flee
 }
 
 // Added by the rulings (section 3.1): the route regex accepts `[^/]+`, so a policy id reaches the
-// new audit row. The id must not carry a control byte into it. Either outcome is acceptable --
-// a refusal (4xx) before the row, or a served read whose raw audit call is clean -- but not a
-// served read with no audit row (red today) and never a raw control byte at the seam.
+// new audit row. The fix answers a 400 at the audit-trail floor (`auth::agent_id_is_audit_safe`)
+// before any store read or audit write, so a refused id leaves no row at all and no request data
+// in the refusal. Pinned strictly: a served read, or any control byte at the audit seam, fails.
 TEST_CASE("legacy /api/compliance/{id}: a control byte in the policy id never reaches the audit seam",
           "[compliance][rest][authz][audit][pg]") {
     YUZU_REQUIRE_PG_DB_TPL(db, s3_compliance_tpl);
@@ -524,13 +524,10 @@ TEST_CASE("legacy /api/compliance/{id}: a control byte in the policy id never re
         CHECK_FALSE(has_control(c.target_id));
         CHECK_FALSE(has_control(c.detail));
     }
-    if (res.status >= 400) {
-        CHECK(res.status < 500);
-        CHECK(r.view_calls() == 0);
-    } else {
-        // Served: the read is evidence-bearing, so the audit seam must have been called once.
-        CHECK(r.view_calls() == 1);
-    }
+    CHECK(res.status == 400);
+    CHECK(r.view_calls() == 0);
+    CHECK(res.body.find("evil") == std::string::npos); // never echoes the id back
+    CHECK(res.body.find('\x01') == std::string::npos);
 }
 
 // PIN (holds today, no database): a status the model has no bucket for is counted in `total` and

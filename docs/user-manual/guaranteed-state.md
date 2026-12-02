@@ -470,6 +470,8 @@ The **+ New Guard** button (top of `/guardian`) opens a structured create form f
 
 ### 8. Edit or delete a Guard from the dashboard
 
+A caller whose `GuaranteedState:Read` grant arrives only through a management group can open the Guard page for a known Guard id and gets a **reduced page**: the Guard id as the title, and only the devices in the caller's scope (the census, the not-implemented rows, the percentage and the device counts are all over those devices alone). It has no name, severity, mode, definition, delivering Baselines, seven-day activity tile, or Edit, Delete and enable controls, and says so in a one-line note. The Guards list and the other panels stay global-only, so the page is reached by a known id. A caller with a global grant, or with RBAC off, sees the full page, unchanged.
+
 The Guard page (`/guardian/guard/<id>`) shows **Edit** and **Delete** buttons to a user who holds `GuaranteedState:Write` and `GuaranteedState:Delete` respectively (checked once when the page loads; the mutators re-check).
 
 - **Edit** changes name, severity and enabled state. **Mode is shown as read-only text** — it is fixed at creation, and a request carrying a different mode is a `400`. Saving bumps the Guard's version; the last write wins, there is no check for a concurrent edit. Audited under `guaranteed_state.rule.update`. A Guard's trigger and assertion are not editable here; use `PUT /api/v1/guaranteed-state/rules/<id>` or the MCP `update_guardian_rule` for a re-authored spec.

@@ -642,14 +642,38 @@ void ComplianceRoutes::register_routes(HttpRouteSink& sink,
 
     // GET /api/compliance/:policy_id -- per-policy compliance detail
     //
-    // PRE-EXISTING GAP (senior-tracked follow-up, NOT introduced or widened
-    // here): this legacy route serves check_result fleet-wide on perm_fn_
-    // ALONE — no confinement, no audit, unlike its v1 twin below. Kept
-    // BYTE-IDENTICAL through the ADR-0031 WS-A4 rewire; only its data source
-    // moved from policy_store_ to the ComplianceApi seam.
+    // S3 (#4041/#4333): this legacy route used to serve `check_result` fleet-wide on the bare
+    // global `perm_fn_` with no confinement and no audit. It now takes the same contract as its
+    // v1 twin below, keeping only the LEGACY BODY SHAPE (`policy_id`, `summary{..,blocked,total}`,
+    // `agents[]`, no `{data,meta}` envelope):
+    //   * `deny_service_scoped_` stays in front: a service-scoped token is refused exactly as
+    //     before (`require_fleet_read` would otherwise admit one with a tag-derived scope, a
+    //     separate decision S3 does not make);
+    //   * `fleet_read_fn_` is the SOLE read gate, never stacked with `perm_fn_` -- a group-only
+    //     caller is admitted to its own devices (an admission widening; the bare gate over-denied
+    //     it, it never disclosed to it);
+    //   * the tally and the rows come from `confined_policy_compliance`, never from the store's
+    //     own unfiltered aggregate, through the shared JSON builders;
+    //   * a `compliance.agent_statuses.view` row (detail `agents=N surface=rest-legacy`) is
+    //     written FAIL-CLOSED: a persist failure answers 503 + `retry_after_ms` 5000 (the v1
+    //     posture, rest_audit.hpp), because `check_result` is the raw output of an
+    //     operator-authored instruction;
+    //   * the id reaches that row and the route regex accepts `[^/]+`, so it must clear the
+    //     audit-trail floor (no control byte, bounded length) before anything is read or written.
     sink.Get(R"(/api/compliance/([^/]+))",
         [this](const httplib::Request& req, httplib::Response& res) {
-            if (!perm_fn_(req, res, "Policy", "Read"))
+            if (deny_service_scoped_(req, res))
+                return;
+            if (!fleet_read_fn_) {
+                spdlog::error("GET /api/compliance/{{id}}: fleet_read_fn_ unwired -- "
+                              "misconfigured call site; failing closed");
+                res.status = 503;
+                res.set_content(R"({"error":{"code":503,"message":"service unavailable"},"meta":{"api_version":"v1"}})", "application/json");
+                return;
+            }
+            // SOLE gate (never stacked with perm_fn_): renders 401/403/503 itself on denial.
+            auto gate = fleet_read_fn_(req, res, "Policy", "Read");
+            if (!gate.admitted)
                 return;
             if (!api_) {
                 res.status = 503;
@@ -658,32 +682,43 @@ void ComplianceRoutes::register_routes(HttpRouteSink& sink,
             }
 
             auto policy_id = req.matches[1].str();
-            auto summary = api_->compliance_summary(policy_id);
+            // Before any store read or audit write; a static message, never request data.
+            if (!auth::agent_id_is_audit_safe(policy_id)) {
+                res.status = 400;
+                res.set_content(detail::a4_error(res, "Invalid policy id."), "application/json");
+                return;
+            }
             auto statuses = api_->policy_agent_statuses(policy_id);
-            if (!summary || !statuses) {
+            if (!statuses) {
                 res.status = 503;
                 res.set_content(R"({"error":{"code":503,"message":"policy store degraded"},"meta":{"api_version":"v1"}})", "application/json");
                 return;
             }
 
+            auto confined = confined_policy_compliance(*statuses, gate.scope, policy_id);
             nlohmann::json agents_arr = nlohmann::json::array();
-            for (const auto& s : *statuses) {
-                agents_arr.push_back({{"agent_id", s.agent_id},
-                                      {"status", s.status},
-                                      {"last_check_at", s.last_check_at},
-                                      {"last_fix_at", s.last_fix_at},
-                                      {"check_result", s.check_result}});
+            for (const auto& s : confined.visible)
+                agents_arr.push_back(policy_agent_status_json(s));
+
+            if (!detail::emit_behavioral_audit(
+                    audit_fn_, req, res, "compliance.agent_statuses.view", "success", "Policy",
+                    policy_id,
+                    "agents=" + std::to_string(agents_arr.size()) + " surface=rest-legacy")) {
+                res.status = 503;
+                res.set_content(
+                    detail::a4_error(res,
+                                     "audit subsystem unavailable; refusing to serve per-agent "
+                                     "compliance status without durable evidence",
+                                     detail::A4ErrorOpts{.retry_after_ms = 5000}),
+                    "application/json");
+                spdlog::warn("compliance.agent_statuses.view audit fail-closed (503) "
+                             "surface=rest-legacy");
+                return;
             }
 
             res.set_content(
                 nlohmann::json({{"policy_id", policy_id},
-                                {"summary", {{"compliant", summary->compliant},
-                                              {"non_compliant", summary->non_compliant},
-                                              {"unknown", summary->unknown},
-                                              {"fixing", summary->fixing},
-                                              {"error", summary->error},
-                                              {"blocked", summary->blocked},
-                                              {"total", summary->total}}},
+                                {"summary", compliance_summary_json(confined.summary)},
                                 {"agents", agents_arr}})
                     .dump(),
                 "application/json");
