@@ -4557,9 +4557,17 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                                                    what + " could not be authorized: " + reason);
                         if (a.status == 400) // unknown instruction: validation, not authorization
                             return std::unexpected(what + ": " + reason);
+                        // fjarvis-3: word the refusal by its dispatch reason. Only `forbidden`
+                        // (or no reason) is about the installer's grants; a gate refusal is not.
+                        const char* why = " is not authorized for the installing principal: ";
+                        if (a.denial_reason == "approval_required")
+                            why = " needs an approval this install does not carry: ";
+                        else if (a.denial_reason == "kill_switched")
+                            why = " is switched off by its kill switch: ";
+                        else if (a.denial_reason == "unclassified" || a.denial_reason == "ambiguous")
+                            why = " is not an action policy evaluation can dispatch: ";
                         return std::unexpected(std::string(kProductPackAuthzDeniedPrefix) + what +
-                                               " is not authorized for the installing principal: " +
-                                               reason);
+                                               why + reason);
                     }
                     if (a.plugin.empty() || a.action.empty()) {
                         audit_refused("error", "reason=authorize_no_pair role=" + n.role);

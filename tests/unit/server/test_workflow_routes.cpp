@@ -8991,6 +8991,42 @@ TEST_CASE("POST /api/product-packs (D5): a principal the authoriser refuses gets
     CHECK_FALSE(frag->has_value());
 }
 
+TEST_CASE("POST /api/product-packs (fjarvis-3): a refusal by the dispatch gate is worded by its "
+          "reason, never as the installer lacking authority",
+          "[pg][workflow][product_pack][authoring][d5]") {
+    const auto post_refused = [](std::string reason) {
+        WP06_PACK_FRAGMENT_HARNESS(h, policies);
+        h.authorize_instruction_fn = [reason](const httplib::Request&, const std::string&) {
+            auto a = pack_authority_refused(403, "instruction pre.existing (os_info.os_name): gate");
+            a.denial_reason = reason;
+            return a;
+        };
+        auto res = h.sink.Post("/api/product-packs", kPackFragmentNamingPreExisting, "text/x-yaml");
+        REQUIRE(res);
+        CHECK(res->status == 403);
+        return res->body;
+    };
+    constexpr std::string_view kGrantWording = "is not authorized for the installing principal";
+    SECTION("approval_required") {
+        const auto body = post_refused("approval_required");
+        CHECK(body.find(kGrantWording) == std::string::npos);
+        CHECK(body.find("needs an approval") != std::string::npos);
+    }
+    SECTION("kill_switched") {
+        const auto body = post_refused("kill_switched");
+        CHECK(body.find(kGrantWording) == std::string::npos);
+        CHECK(body.find("switched off") != std::string::npos);
+    }
+    SECTION("unclassified") {
+        const auto body = post_refused("unclassified");
+        CHECK(body.find(kGrantWording) == std::string::npos);
+        CHECK(body.find("not an action policy evaluation can dispatch") != std::string::npos);
+    }
+    SECTION("forbidden keeps the authority wording") {
+        CHECK(post_refused("forbidden").find(kGrantWording) != std::string::npos);
+    }
+}
+
 TEST_CASE("POST /api/product-packs (D5): an authoriser that cannot answer is a 503",
           "[pg][workflow][product_pack][authoring][d5]") {
     WP06_PACK_FRAGMENT_HARNESS(h, policies);
