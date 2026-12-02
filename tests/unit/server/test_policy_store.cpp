@@ -3061,3 +3061,193 @@ TEST_CASE("PolicyStore snapshot (red, D8): an entry with an empty plugin or acti
     // same shape with real values is accepted.
     CHECK(store.create_fragment(kSnapshotFragment, with("p", "b")).has_value());
 }
+
+// ============================================================================
+// WP06 F4 on G01 (D7): the batched error writer, fenced or not, and partial progress of
+// mark_blocked. All RED until the writer lands: they use only API that exists as a declaration.
+// ============================================================================
+
+namespace {
+
+std::string error_writer_policy(PolicyStore& store) {
+    auto frag = yuzu::test::create_fragment_for_test(store, kFullFragment);
+    REQUIRE(frag.has_value());
+    auto pol = store.create_policy(make_policy_yaml(frag.value()));
+    REQUIRE(pol.has_value());
+    return pol.value();
+}
+
+} // namespace
+
+TEST_CASE("PolicyStore error writer (red, D7): unfenced it upserts, reports the counts and keeps "
+          "the retry count of an existing row",
+          "[policy_store][pg][error_writer][d7]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, policy_store_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    PolicyStore store{pool};
+    const auto pid = error_writer_policy(store);
+    // One existing row that has already fixed once, two with no row.
+    REQUIRE(store.update_agent_status(pid, "a1", "non_compliant").has_value());
+    auto claim = store.claim_remediation(pid, {"a1"}, 1800);
+    REQUIRE(claim.has_value());
+    REQUIRE(store.update_agent_status(pid, "a1", "fixing", "", claim->generation).has_value());
+    REQUIRE(store.release_remediation_claim(pid, {"a1"}, claim->generation).has_value());
+
+    auto before = store.get_agent_status(pid, "a1");
+    REQUIRE(before.has_value());
+    REQUIRE(before->has_value());
+    REQUIRE((*before)->last_fix_at > 0); // it has fixed once
+
+    auto r = store.set_agents_error_status(pid, {"a1", "a2", "a3", "a2", ""},
+                                           R"({"phase":"check","result":"instruction_missing"})");
+    REQUIRE(r.has_value());
+    CHECK(r->requested == 3); // distinct, non-empty
+    CHECK(r->written == 3);
+    CHECK(r->fenced_out == 0);
+    CHECK(r->failed == 0);
+    for (const char* id : {"a1", "a2", "a3"}) {
+        INFO("agent " << id);
+        CHECK(status_of(store, pid, id) == "error");
+        CHECK(check_result_of(store, pid, id)["result"] == "instruction_missing");
+    }
+    auto a1 = store.get_agent_status(pid, "a1");
+    REQUIRE(a1.has_value());
+    REQUIRE(a1->has_value());
+    CHECK((*a1)->last_fix_at == (*before)->last_fix_at); // kept, as update_agent_status keeps it
+}
+
+TEST_CASE("PolicyStore error writer (red, D7): fenced it never inserts and writes only the rows its "
+          "claim generation still owns",
+          "[policy_store][pg][error_writer][d7]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, policy_store_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    PolicyStore store{pool};
+    const auto pid = error_writer_policy(store);
+    auto claim = store.claim_remediation(pid, {"owned"}, 1800);
+    REQUIRE(claim.has_value());
+    REQUIRE(store.update_agent_status(pid, "owned", "fixing", "", claim->generation).has_value());
+    REQUIRE(store.update_agent_status(pid, "other", "compliant").has_value()); // no claim at all
+
+    const std::string payload = R"({"phase":"verify","result":"instruction_missing"})";
+    auto r = store.set_agents_error_status(pid, {"owned", "other", "vanished"}, payload,
+                                           claim->generation);
+    REQUIRE(r.has_value());
+    CHECK(r->requested == 3);
+    CHECK(r->written == 1);
+    CHECK(r->fenced_out == 2); // not a failure
+    CHECK(r->failed == 0);
+    CHECK(status_of(store, pid, "owned") == "error");
+    CHECK(status_of(store, pid, "other") == "compliant");   // not stomped
+    CHECK(status_of(store, pid, "vanished") == "<none>");   // never created by a fenced write
+
+    // A generation that no longer owns the row (a sibling reclaimed it) writes nothing.
+    REQUIRE(store.release_remediation_claim(pid, {"owned"}, claim->generation).has_value());
+    auto again = store.claim_remediation(pid, {"owned"}, 1800);
+    REQUIRE(again.has_value());
+    REQUIRE(again->generation != claim->generation);
+    REQUIRE(store.update_agent_status(pid, "owned", "fixing", "", again->generation).has_value());
+    auto stale = store.set_agents_error_status(pid, {"owned"}, payload, claim->generation);
+    REQUIRE(stale.has_value());
+    CHECK(stale->written == 0);
+    CHECK(stale->fenced_out == 1);
+    CHECK(status_of(store, pid, "owned") == "fixing"); // the reclaimer's status stands
+
+    // Generation 0 would match every unclaimed row: refused, not written.
+    auto zero = store.set_agents_error_status(pid, {"other"}, payload, int64_t{0});
+    CHECK_FALSE(zero.has_value());
+    CHECK(status_of(store, pid, "other") == "compliant");
+}
+
+TEST_CASE("PolicyStore error writer (red, D7): a failed chunk is counted in ids, the next chunk is "
+          "still written, and a connection-class failure is retried",
+          "[policy_store][pg][error_writer][d7]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, policy_store_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    PolicyStore store{pool};
+    const auto pid = error_writer_policy(store);
+    std::vector<std::string> ids;
+    for (int i = 0; i < 2001; ++i) // chunks of 1000: 1000, 1000, 1
+        ids.push_back("agent-" + std::to_string(i));
+
+    // Chunk 1 fails on every attempt; chunks 0 and 2 write.
+    store.set_chunk_fault_hook_for_test(
+        [](std::size_t chunk, std::size_t) { return chunk == 1; });
+    auto r = store.set_agents_error_status(pid, ids, R"({"phase":"check","result":"x"})");
+    REQUIRE(r.has_value());
+    CHECK(r->requested == 2001);
+    CHECK(r->written == 1001);
+    CHECK(r->failed == 1000);
+    CHECK(r->retries > 0);
+    CHECK(status_of(store, pid, "agent-0") == "error");
+    CHECK(status_of(store, pid, "agent-1500") == "<none>");
+    CHECK(status_of(store, pid, "agent-2000") == "error"); // the tail is not abandoned
+
+    // A failure on the first attempt only is retried and then written.
+    store.set_chunk_fault_hook_for_test(
+        [](std::size_t chunk, std::size_t attempt) { return chunk == 1 && attempt == 0; });
+    auto healed = store.set_agents_error_status(pid, ids, R"({"phase":"check","result":"x"})");
+    REQUIRE(healed.has_value());
+    CHECK(healed->failed == 0);
+    CHECK(healed->written == 2001);
+    CHECK(healed->retries == 1);
+}
+
+TEST_CASE("PolicyStore error writer (red, D7): the call's wall-clock budget stops later chunks and "
+          "counts them failed",
+          "[policy_store][pg][error_writer][d7]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, policy_store_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    PolicyStore store{pool};
+    const auto pid = error_writer_policy(store);
+    std::vector<std::string> ids;
+    for (int i = 0; i < 2500; ++i)
+        ids.push_back("agent-" + std::to_string(i));
+    store.set_error_verdict_budget_for_test(std::chrono::milliseconds(0));
+    auto r = store.set_agents_error_status(pid, ids, R"({"phase":"check","result":"x"})");
+    REQUIRE(r.has_value());
+    // The first attempt of a call always runs; nothing starts after the budget.
+    CHECK(r->written == 1000);
+    CHECK(r->failed == 1500);
+}
+
+TEST_CASE("PolicyStore error writer (red, D7): nothing to attempt is an error, an empty list is not",
+          "[policy_store][pg][error_writer][d7]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, policy_store_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    PolicyStore store{pool};
+    const auto pid = error_writer_policy(store);
+    CHECK_FALSE(store.set_agents_error_status("", {"a"}, "{}").has_value());
+    auto none = store.set_agents_error_status(pid, {}, "{}");
+    REQUIRE(none.has_value());
+    CHECK(none->requested == 0);
+    CHECK(none->failed == 0);
+}
+
+TEST_CASE("PolicyStore mark_blocked (red, D7/F4-gauge): a later chunk failing still reports how many "
+          "targets were written",
+          "[policy_store][pg][blocked][d7]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, policy_store_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    PolicyStore store{pool};
+    const auto pid = error_writer_policy(store);
+    std::vector<std::string> ids;
+    for (int i = 0; i < 1001; ++i) // chunks of 500: 500, 500, 1
+        ids.push_back("agent-" + std::to_string(i));
+
+    PolicyStore::MarkBlockedProgress ok;
+    auto first = store.mark_blocked(pid, ids, "check", "echo", "status", "gated", std::nullopt, &ok);
+    REQUIRE(first.has_value());
+    CHECK(ok.distinct == 1001);
+    CHECK(ok.written == 1001);
+
+    // Chunk 1 fails: the call stops there (as it always has; a retry is idempotent), chunk 0 stays
+    // written, and progress says how far it got.
+    store.set_chunk_fault_hook_for_test(
+        [](std::size_t chunk, std::size_t) { return chunk == 1; });
+    PolicyStore::MarkBlockedProgress part;
+    auto r = store.mark_blocked(pid, ids, "check", "echo", "status", "destructive", std::nullopt,
+                                &part);
+    REQUIRE_FALSE(r.has_value());
+    CHECK(part.distinct == 1001);
+    CHECK(part.written == 500);
+}

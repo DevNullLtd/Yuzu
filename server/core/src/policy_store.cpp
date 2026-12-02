@@ -33,6 +33,10 @@ namespace {
 
 constexpr const char* kStoreName = "policy_store";
 constexpr auto kAcquireTimeout = std::chrono::milliseconds(3000);
+// One WHOLE-CALL wall-clock budget for set_agents_error_status (every chunk and every retry): the
+// write runs on policy_eval_thread_, which also runs collect_ready and is joined (bare join) at
+// shutdown, so it must be bounded. Bounds shutdown at about twice this (one in-flight statement).
+constexpr auto kErrorVerdictBudget = std::chrono::seconds(30);
 constexpr auto kClaimTimeout = std::chrono::milliseconds(5000);
 constexpr int64_t kStalenessTtl = 24 * 3600; // fleet-compliance freshness window
 constexpr int kMaxFixAttempts = 3;
@@ -1247,10 +1251,158 @@ PolicyStore::update_agent_status(const std::string& policy_id, const std::string
     return true;
 }
 
+std::expected<PolicyStore::ErrorVerdictResult, std::string>
+PolicyStore::set_agents_error_status(const std::string& policy_id,
+                                     const std::vector<std::string>& agent_ids,
+                                     const std::string& check_result,
+                                     std::optional<int64_t> expected_gen,
+                                     const std::function<bool()>& should_stop) {
+    if (!open_)
+        return std::unexpected(std::string(kPolicyDbErrorPrefix) + "database not open");
+    if (policy_id.empty())
+        return std::unexpected("policy_id is required");
+    // A fenced write needs a real claim generation: 0 would match every unclaimed row.
+    if (expected_gen && *expected_gen == 0)
+        return std::unexpected("expected_gen must be a real claim generation");
+
+    ErrorVerdictResult out;
+    // An id repeated across chunks would be counted once per chunk; write each id once.
+    std::vector<std::string_view> unique_ids;
+    unique_ids.reserve(agent_ids.size());
+    {
+        std::unordered_set<std::string_view> seen;
+        for (const auto& id : agent_ids)
+            if (!id.empty() && seen.insert(id).second)
+                unique_ids.emplace_back(id);
+    }
+    out.requested = unique_ids.size();
+    if (unique_ids.empty())
+        return out;
+
+    constexpr std::size_t kChunk = 1000;
+    const std::string cr = sanitize_pg_text(check_result);
+    // The pool validates a connection only when it is RETURNED, so after a Postgres restart every
+    // warm connection can be dead: a CONNECTION-class failure is retried with a FRESH POOL LEASE, up
+    // to one attempt per pooled connection plus one, so the dead ones are drained and a live one is
+    // reached. A STATEMENT error (a timeout, a lock wait, a constraint) reuses the same healthy backend
+    // and would fail the same way, so it is NOT retried. The whole call (all chunks, all retries) shares
+    // one wall-clock budget, kErrorVerdictBudget: no new attempt starts after it, but an attempt already
+    // started can run on (pool acquire plus statement_timeout), so a call can take about a minute.
+    // A failed chunk does not stop the next one while the budget lasts (stopping at the first failure
+    // would leave the tail holding its previous, possibly compliant, verdict for the whole interval);
+    // chunks not reached once the budget is spent get no attempt and are counted as failed.
+    const std::size_t max_attempts = pool_.size() + 1;
+    const auto budget = budget_for_test_.value_or(
+        std::chrono::duration_cast<std::chrono::milliseconds>(kErrorVerdictBudget));
+    const auto deadline = std::chrono::steady_clock::now() + budget;
+
+    // Fenced (a fix or verify error while the claim is held): a guarded UPDATE, never an INSERT, so a
+    // sibling's reclaim is not overwritten and a vanished row is not created (the UPSERT's INSERT
+    // branch is unconditional and would create a generation-0 row that bypasses the fence). The ids
+    // are locked in one order (ORDER BY) so overlapping calls cannot deadlock (40P01).
+    const std::string fenced_sql =
+        "WITH matched AS ("
+        "  SELECT agent_id FROM policy_store.policy_status "
+        "  WHERE policy_id = $1 AND agent_id = ANY($2::text[]) "
+        "    AND remediation_claim_gen = $4::bigint "
+        "  ORDER BY agent_id FOR UPDATE) "
+        "UPDATE policy_store.policy_status ps SET "
+        "  status = 'error', last_check_at = EXTRACT(EPOCH FROM NOW())::bigint, "
+        "  check_result = $3::text "
+        "FROM matched m WHERE ps.policy_id = $1 AND ps.agent_id = m.agent_id "
+        "RETURNING ps.agent_id";
+    // Unfenced (a check error): the UPSERT, as update_agent_status(..., "error", ...) is, since the
+    // first verdict for an agent may be its first row. `ORDER BY a` takes the row locks in one order.
+    // The retry count and last_fix_at of an existing row are kept.
+    const std::string unfenced_sql =
+        "INSERT INTO policy_store.policy_status "
+        "(policy_id, agent_id, status, last_check_at, last_fix_at, check_result, "
+        " fix_attempt_count) "
+        "SELECT DISTINCT $1::text, a, 'error', EXTRACT(EPOCH FROM NOW())::bigint, 0::bigint, "
+        "                $3::text, 0 "
+        "FROM unnest($2::text[]) AS a ORDER BY a "
+        "ON CONFLICT (policy_id, agent_id) DO UPDATE SET "
+        "  status = 'error', last_check_at = EXCLUDED.last_check_at, "
+        "  check_result = EXCLUDED.check_result "
+        "RETURNING agent_id";
+
+    bool logged_first_error = false;
+    bool budget_exhausted = false;
+    for (std::size_t i = 0, idx = 0; i < unique_ids.size(); i += kChunk, ++idx) {
+        const auto e = std::min(unique_ids.size(), i + kChunk);
+        const std::vector<std::string_view> chunk(unique_ids.begin() + static_cast<std::ptrdiff_t>(i),
+                                                  unique_ids.begin() + static_cast<std::ptrdiff_t>(e));
+        bool done = false;
+        for (std::size_t attempt = 0; attempt < max_attempts && !done; ++attempt) {
+            if (attempt > 0 && should_stop && should_stop())
+                break;
+            if (i > 0 || attempt > 0) { // the very first attempt of the call always runs
+                if (std::chrono::steady_clock::now() >= deadline) {
+                    budget_exhausted = true;
+                    break;
+                }
+            }
+            if (attempt > 0)
+                ++out.retries;
+            if (chunk_fault_hook_for_test_ && chunk_fault_hook_for_test_(idx, attempt))
+                continue; // simulated connection-class failure
+            auto lease = pool_.try_acquire_for(kAcquireTimeout);
+            if (!lease)
+                continue;
+            std::vector<std::string> params{policy_id, pg::to_text_array(chunk), cr};
+            if (expected_gen)
+                params.push_back(std::to_string(*expected_gen));
+            pg::PgResult res = pg::exec_params(
+                lease.get(), expected_gen ? fenced_sql.c_str() : unfenced_sql.c_str(), params);
+            if (res.status() != PGRES_TUPLES_OK) {
+                const char* sqlstate = PQresultErrorField(res.get(), PG_DIAG_SQLSTATE);
+                const std::string state = sqlstate ? sqlstate : "";
+                const bool connection_class =
+                    PQstatus(lease.get()) != CONNECTION_OK || state.starts_with("08") ||
+                    state == "57P01" || state == "57P02" || state == "57P03";
+                const std::string msg = PQerrorMessage(lease.get());
+                if (!logged_first_error) {
+                    logged_first_error = true;
+                    spdlog::error("PolicyStore: write failed in set_agents_error_status "
+                                  "(chunk {}, attempt {}, sqlstate '{}'{}): {}",
+                                  idx, attempt, state,
+                                  connection_class ? ", connection-class"
+                                                   : ", statement error, not retried",
+                                  msg);
+                } else {
+                    spdlog::warn("PolicyStore: set_agents_error_status chunk {} attempt {} failed: {}",
+                                 idx, attempt, msg);
+                }
+                if (!connection_class)
+                    break; // a statement error repeats on the same healthy backend: do not retry
+                continue;
+            }
+            const auto wrote = static_cast<std::size_t>(PQntuples(res.get()));
+            out.written += wrote;
+            if (expected_gen)
+                out.fenced_out += chunk.size() - wrote; // the fence no longer owns them: not a failure
+            done = true;
+        }
+        if (!done)
+            out.failed += chunk.size();
+    }
+    if (out.failed > 0 || out.retries > 0)
+        spdlog::warn("PolicyStore: set_agents_error_status for policy {}: {} row(s) written, {} id(s) "
+                     "not written, {} retry attempt(s){}",
+                     policy_id, out.written, out.failed, out.retries,
+                     budget_exhausted ? ", call budget exhausted" : "");
+    if (out.written > 0)
+        invalidate_fleet_compliance_cache();
+    return out;
+}
+
 std::expected<PolicyStore::MarkBlockedResult, std::string>
 PolicyStore::mark_blocked(const std::string& policy_id, const std::vector<std::string>& agent_ids,
                           std::string_view phase, std::string_view plugin, std::string_view action,
-                          std::string_view reason, std::optional<int64_t> expected_gen) {
+                          std::string_view reason, std::optional<int64_t> expected_gen,
+                          MarkBlockedProgress* progress) {
+    if (progress)
+        *progress = MarkBlockedProgress{};
     if (!open_)
         return std::unexpected(std::string(kPolicyDbErrorPrefix) + "database not open");
     if (policy_id.empty())
@@ -1287,6 +1439,8 @@ PolicyStore::mark_blocked(const std::string& policy_id, const std::vector<std::s
     std::vector<std::string> ids = agent_ids;
     std::sort(ids.begin(), ids.end());
     ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+    if (progress)
+        progress->distinct = static_cast<int64_t>(ids.size());
 
     // A large run is worth a line: it is one write per 500 targets on every refusal.
     constexpr std::size_t kLargeRun = 5000;
@@ -1346,7 +1500,7 @@ PolicyStore::mark_blocked(const std::string& policy_id, const std::vector<std::s
 
     constexpr std::size_t kChunk = 500;
     MarkBlockedResult total;
-    for (std::size_t off = 0; off < ids.size(); off += kChunk) {
+    for (std::size_t off = 0, chunk_idx = 0; off < ids.size(); off += kChunk, ++chunk_idx) {
         const std::size_t n = std::min(kChunk, ids.size() - off);
         const std::vector<std::string> chunk(ids.begin() + static_cast<std::ptrdiff_t>(off),
                                              ids.begin() + static_cast<std::ptrdiff_t>(off + n));
@@ -1359,7 +1513,7 @@ PolicyStore::mark_blocked(const std::string& policy_id, const std::vector<std::s
         // would let a handful of concurrent calls take the whole pool. Each chunk is its own
         // statement, so nothing depends on one connection spanning them.
         auto lease = pool_.try_acquire_for(kAcquireTimeout);
-        if (!lease) {
+        if (!lease || (chunk_fault_hook_for_test_ && chunk_fault_hook_for_test_(chunk_idx, 0))) {
             // Earlier chunks stay written; a retry is idempotent.
             if (total.changed > 0)
                 invalidate_fleet_compliance_cache();
@@ -1384,8 +1538,12 @@ PolicyStore::mark_blocked(const std::string& policy_id, const std::vector<std::s
             const auto matched = to_i64(PQgetvalue(res.get(), 0, 0));
             total.changed += to_i64(PQgetvalue(res.get(), 0, 1));
             total.fenced_out += static_cast<int64_t>(n) - matched;
+            if (progress)
+                progress->written += matched;
         } else {
             total.changed += to_i64(PQgetvalue(res.get(), 0, 0));
+            if (progress)
+                progress->written += static_cast<int64_t>(n);
         }
     }
     // Only a changed row moves the cached fleet figure at once. A refresh that changed nothing

@@ -35,6 +35,7 @@
 #include "pg/pg_pool.hpp"
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <functional>
@@ -240,10 +241,53 @@ public:
     /// Ids are written in chunks of at most 500 and the counts summed. A later chunk failing
     /// returns an error; earlier chunks stay written, and a retry is idempotent. Invalidates
     /// the fleet compliance cache when a row changed (a refresh alone does not).
+    ///
+    /// PARTIAL PROGRESS (WP06 F4): when `progress` is given it is filled even when a later chunk
+    /// fails, so the caller can tell how many of the distinct targets were NOT written (the
+    /// unwritten-agents gauge counts them). `progress->written` is the number of distinct
+    /// targets whose row this call wrote or matched before it stopped; on success it is the
+    /// number of distinct targets less `fenced_out`. The return value is unchanged.
+    struct MarkBlockedProgress {
+        int64_t distinct{0}; ///< distinct targets after de-duplication
+        int64_t written{0};  ///< distinct targets written before the call returned
+    };
     [[nodiscard]] std::expected<MarkBlockedResult, std::string>
     mark_blocked(const std::string& policy_id, const std::vector<std::string>& agent_ids,
                  std::string_view phase, std::string_view plugin, std::string_view action,
-                 std::string_view reason, std::optional<int64_t> expected_gen = std::nullopt);
+                 std::string_view reason, std::optional<int64_t> expected_gen = std::nullopt,
+                 MarkBlockedProgress* progress = nullptr);
+
+    /// What `set_agents_error_status` did, in distinct agent ids.
+    struct ErrorVerdictResult {
+        std::size_t requested{0};  ///< distinct, non-empty ids
+        std::size_t written{0};    ///< rows written
+        std::size_t fenced_out{0}; ///< fenced mode: ids whose claim generation no longer owns the row
+        std::size_t failed{0};     ///< ids in chunks that were never written (a store failure)
+        std::size_t retries{0};    ///< connection-class retry attempts
+    };
+
+    /// Sets the status of every id to `error` with `check_result`, in chunked batches. FENCED when
+    /// `expected_gen` is set (a fix or verify error while the claim is held): a guarded UPDATE,
+    /// never an INSERT, so a sibling's reclaim is never overwritten and a vanished row is not
+    /// created; an id the fence no longer matches is `fenced_out`, not a failure. Unfenced (a check
+    /// error) it is the UPSERT, as `update_agent_status(..., "error", ...)` is. The retry count and
+    /// `last_fix_at` of an existing row are kept either way. `unexpected` is returned only when
+    /// nothing could be attempted (store closed, bad argument); a chunk that fails is counted in
+    /// `failed`, and the next chunk is still attempted while the call's wall-clock budget lasts.
+    [[nodiscard]] std::expected<ErrorVerdictResult, std::string>
+    set_agents_error_status(const std::string& policy_id, const std::vector<std::string>& agent_ids,
+                            const std::string& check_result,
+                            std::optional<int64_t> expected_gen = std::nullopt,
+                            const std::function<bool()>& should_stop = {});
+
+    /// Test seams (null in production). The fault hook is called with a chunk index and the
+    /// attempt number and, when it returns true, that attempt is a failed connection-class write
+    /// (it applies to `set_agents_error_status` and to `mark_blocked`, which fails the chunk).
+    void set_chunk_fault_hook_for_test(std::function<bool(std::size_t, std::size_t)> hook) {
+        chunk_fault_hook_for_test_ = std::move(hook);
+    }
+    /// Replaces the whole-call wall-clock budget of `set_agents_error_status`.
+    void set_error_verdict_budget_for_test(std::chrono::milliseconds b) { budget_for_test_ = b; }
 
     [[nodiscard]] std::expected<std::optional<PolicyAgentStatus>, PolicyReadError>
     get_agent_status(const std::string& policy_id, const std::string& agent_id) const;
@@ -390,6 +434,8 @@ public:
 private:
     pg::PgPool& pool_;
     bool open_{false};
+    std::function<bool(std::size_t, std::size_t)> chunk_fault_hook_for_test_;
+    std::optional<std::chrono::milliseconds> budget_for_test_;
 
     // Fleet compliance cache (recomputed at most every 60s). A plain mutex
     // (not the SQLite-era shared_mutex) since the pool itself provides real
