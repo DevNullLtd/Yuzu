@@ -339,7 +339,8 @@ inline constexpr auto kUnitOs = std::to_array<UnitOsRow>({
     // process_introspect: Linux and macOS are constrained, Windows `planned` (applicable).
     {"process_introspect", "inspect", kWin | kLin | kMac},
     // file_search: search is constrained on Linux, macOS and Windows; package_files is constrained on
-    // Linux, macOS and Windows `planned` (applicable on all three).
+    // Linux, and macOS and Windows are `planned` (applicable on all three: a planned leg is still
+    // dispatchable and answers unsupported).
     {"file_search", "search", kWin | kLin | kMac},
     {"file_search", "package_files", kWin | kLin | kMac},
     // shares: Linux, Windows and macOS are all supported.
