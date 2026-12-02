@@ -619,7 +619,10 @@ TEST_CASE("file_search package probe: a directory the account cannot enter is de
     fs::permissions(locked, fs::perms::none);
     // The case holds only where the refusal is real for this account: not root, and no capability the
     // probe's lookup hook could raise.
-    bool refused = ::open(locked.c_str(), O_RDONLY | O_DIRECTORY) < 0 && errno == EACCES;
+    const int entered = ::open(locked.c_str(), O_RDONLY | O_DIRECTORY);
+    bool refused = entered < 0 && errno == EACCES;
+    if (entered >= 0)
+        ::close(entered);
 #if defined(__linux__)
     const auto own = caps::detail::read_caps();
     refused = refused && own.has_value() && !own->permitted.has(caps::kCapDacReadSearch);
