@@ -326,6 +326,11 @@ public:
     void set_chunk_fault_hook_for_test(std::function<bool(std::size_t, std::size_t)> hook) {
         chunk_fault_hook_for_test_ = std::move(hook);
     }
+    /// Called by `reapprove_fragment` after its read and checks, immediately before the
+    /// compare-and-set UPDATE, so a test can change the row in between (qa-3).
+    void set_reapprove_before_write_hook_for_test(std::function<void()> hook) {
+        reapprove_before_write_hook_for_test_ = std::move(hook);
+    }
     /// Replaces the whole-call wall-clock budget of `set_agents_error_status`.
     void set_error_verdict_budget_for_test(std::chrono::milliseconds b) { budget_for_test_ = b; }
 
@@ -474,6 +479,7 @@ public:
 private:
     pg::PgPool& pool_;
     bool open_{false};
+    std::function<void()> reapprove_before_write_hook_for_test_;
     std::function<bool(std::size_t, std::size_t)> chunk_fault_hook_for_test_;
     std::optional<std::chrono::milliseconds> budget_for_test_;
 

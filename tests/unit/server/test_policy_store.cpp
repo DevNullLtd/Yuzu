@@ -3517,6 +3517,45 @@ TEST_CASE("PolicyStore re-approve (red, D4): a snapshot that does not meet the c
     CHECK(snapshot_text(store, id).empty());
 }
 
+TEST_CASE("PolicyStore re-approve (qa-3): a snapshot changed, or a fragment deleted, between the read "
+          "and the write is Stale, decided by the UPDATE itself",
+          "[policy_store][pg][reapprove][qa3]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, policy_store_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    PolicyStore store{pool};
+    const auto id = legacy_fragment(store, db.dsn(), kSnapshotFragment);
+    const auto exec_sql = [&db](const std::string& sql) {
+        PgConn conn{PQconnectdb(db.dsn().c_str())};
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        PgResult r{PQexec(conn.get(), sql.c_str())};
+        REQUIRE(r.ok());
+    };
+
+    SECTION("changed in between") {
+        const std::string sibling = R"({"sibling":"approval"})";
+        store.set_reapprove_before_write_hook_for_test([&] {
+            exec_sql("UPDATE policy_store.policy_fragments SET instruction_pairs = '" + sibling +
+                     "', approved_by = 'sibling' WHERE id = '" + id + "'");
+        });
+        auto r = store.reapprove_fragment(id, "", kFullSnapshot, "test-approver");
+        REQUIRE(r.has_value());
+        CHECK(*r == PolicyStore::ReapproveOutcome::Stale);
+        auto f = store.get_fragment(id);
+        REQUIRE(f.has_value());
+        REQUIRE(f->has_value());
+        CHECK((*f)->instruction_pairs == sibling); // the newer approval was not overwritten
+        CHECK((*f)->approved_by == "sibling");
+    }
+    SECTION("deleted in between") {
+        store.set_reapprove_before_write_hook_for_test([&] {
+            exec_sql("DELETE FROM policy_store.policy_fragments WHERE id = '" + id + "'");
+        });
+        auto r = store.reapprove_fragment(id, "", kFullSnapshot, "test-approver");
+        REQUIRE(r.has_value());
+        CHECK(*r == PolicyStore::ReapproveOutcome::Stale);
+    }
+}
+
 TEST_CASE("PolicyStore re-approve (red, D4): a missing fragment, and a fragment that names no "
           "instruction",
           "[policy_store][pg][reapprove][d4]") {

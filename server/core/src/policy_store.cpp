@@ -688,6 +688,8 @@ PolicyStore::reapprove_fragment(const std::string& fragment_id, const std::strin
     if (stored != expected_pairs)
         return ReapproveOutcome::Stale;
 
+    if (reapprove_before_write_hook_for_test_)
+        reapprove_before_write_hook_for_test_();
     // Compare-and-set. Only the snapshot, its approver and approval time, and `updated_at` change:
     // the YAML and every parsed column are left exactly as created.
     pg::PgResult upd = pg::exec_params(
