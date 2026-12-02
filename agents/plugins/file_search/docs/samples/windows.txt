@@ -1,4 +1,4 @@
-captured: windows Windows 10.0.26200 x86_64 · bare-metal · 2026-12-02 · interactive user (elevated) · leg-hash pending
+captured: windows Windows 10.0.26200 x86_64 · bare-metal · 2026-12-02 · interactive user (elevated) · leg-hash 897e39a9c8b0
 == action=search root=C:\yuzu-dev\yuzu_test_file_search_sample pattern=yuzu-fs-control-* kinds=both
 match|/C:/yuzu-dev/yuzu_test_file_search_sample/n1/n2/n3/n4/n5/n6/n7/n8/n9/n10/n11/yuzu-fs-control-d12.bin|file|342805ea2805abc4:007c0000000a78cb|2|1796246964|system
 extents|342805ea2805abc4:007c0000000a78cb|ok|1|0:0:2:resident

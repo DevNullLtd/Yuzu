@@ -290,37 +290,47 @@ The gap causes `network_mount` and `private_namespace` are reserved for a search
 ## Sample output
 
 <!-- BEGIN GENERATED: plugin-doc-gen samples -->
-**Windows** — captured: windows Windows 10.0.26200 x86_64 · bare-metal · 2026-11-28 · interactive user (elevated) · leg-hash d2997fe1071a
+**Windows** — captured: windows Windows 10.0.26200 x86_64 · bare-metal · 2026-12-02 · interactive user (elevated) · leg-hash 897e39a9c8b0
 
 ```
-== action=search root=C:\yuzu-dev\snr-8786\fixture pattern=yuzu-fs-control-* kinds=both
-match|/C:/yuzu-dev/snr-8786/fixture/level01/level02/level03/level04/level05/level06/level07/level08/level09/level10/level11/yuzu-fs-control-depth12.dat|file|342805ea2805abc4:001f000000065632|262144|1795881335|system
-extents|342805ea2805abc4:001f000000065632|ok|1|0:635335651328:262144:-
-match|/C:/yuzu-dev/snr-8786/fixture/yuzu-fs-control-depth1.dat|file|342805ea2805abc4:0028000000065626|262144|1795881335|system
-extents|342805ea2805abc4:0028000000065626|ok|1|0:624997658624:262144:-
-match|/C:/yuzu-dev/snr-8786/fixture/yuzu-fs-control-dir|directory|342805ea2805abc4:0045000000065633|-|-|system
-volume|/C:|NTFS|complete|none|extents=collected|entries=16
+== action=search root=C:\yuzu-dev\yuzu_test_file_search_sample pattern=yuzu-fs-control-* kinds=both
+match|/C:/yuzu-dev/yuzu_test_file_search_sample/n1/n2/n3/n4/n5/n6/n7/n8/n9/n10/n11/yuzu-fs-control-d12.bin|file|342805ea2805abc4:007c0000000a78cb|2|1796246964|system
+extents|342805ea2805abc4:007c0000000a78cb|ok|1|0:0:2:resident
+match|/C:/yuzu-dev/yuzu_test_file_search_sample/yuzu-fs-control-d1.bin|file|342805ea2805abc4:00bb0000000a78cc|2|1796246964|system
+extents|342805ea2805abc4:00bb0000000a78cc|ok|1|0:0:2:resident
+match|/C:/yuzu-dev/yuzu_test_file_search_sample/yuzu-fs-control-dir|directory|342805ea2805abc4:00380000000a78ce|-|-|system
+volume|/C:|NTFS|complete|none|extents=collected|entries=17
 coverage|complete|slices=1|prior_gaps=0|consistency=single_pass|load_busy=none|load_unchecked=none
-search|ok|none|windows_upcase_v1|seq=0|q=47d62f5d|links_skipped=1
+search|ok|none|windows_upcase_v1|seq=0|q=4efbf165|links_skipped=1
 [result_status] OK / FULL
+
+== action=package_files package=tar
+coverage|partial|slices=1|prior_gaps=0|consistency=single_pass|load_busy=none|load_unchecked=all
+search|failed|unsupported|-|seq=0|q=-|links_skipped=0
+[result_status] UNAVAILABLE / UNKNOWN / file_search:unsupported
 ```
 
-**macOS** — captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-11-28 · euid 501 · leg-hash d2997fe1071a
+**macOS** — captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-12-02 · euid 501 · leg-hash 897e39a9c8b0
 
 ```
 == action=search root=/private/tmp/yuzu_test_file_search_sample pattern=yuzu-fs-control-* kinds=both
-match|/private/tmp/yuzu_test_file_search_sample/n1/n2/n3/n4/n5/n6/n7/n8/n9/n10/n11/yuzu-fs-control-d12.bin|file|0000000001000011:000000003bdca86a|2|1795869671|system
-extents|0000000001000011:000000003bdca86a|ok|1|0:8080384000:2:-
-match|/private/tmp/yuzu_test_file_search_sample/yuzu-fs-control-d1.bin|file|0000000001000011:000000003bdca86b|2|1795869671|system
-extents|0000000001000011:000000003bdca86b|ok|1|0:8080957440:2:-
-match|/private/tmp/yuzu_test_file_search_sample/yuzu-fs-control-dir|directory|0000000001000011:000000003bdca86c|-|-|system
-volume|/|apfs|complete|none|extents=collected|entries=16
+match|/private/tmp/yuzu_test_file_search_sample/n1/n2/n3/n4/n5/n6/n7/n8/n9/n10/n11/yuzu-fs-control-d12.bin|file|0000000001000011:000000003d52491e|2|1796246935|system
+extents|0000000001000011:000000003d52491e|ok|1|0:456829878272:2:-
+match|/private/tmp/yuzu_test_file_search_sample/yuzu-fs-control-d1.bin|file|0000000001000011:000000003d52491f|2|1796246935|system
+extents|0000000001000011:000000003d52491f|ok|1|0:456829886464:2:-
+match|/private/tmp/yuzu_test_file_search_sample/yuzu-fs-control-dir|directory|0000000001000011:000000003d524921|-|-|system
+volume|/|apfs|complete|none|extents=collected|entries=17
 coverage|complete|slices=1|prior_gaps=0|consistency=single_pass|load_busy=none|load_unchecked=none
 search|ok|none|macos_nfc_casefold_v1|seq=0|q=f25c9ba4|links_skipped=1
 [result_status] OK / FULL
+
+== action=package_files package=tar
+coverage|partial|slices=1|prior_gaps=0|consistency=single_pass|load_busy=none|load_unchecked=all
+search|failed|unsupported|-|seq=0|q=-|links_skipped=0
+[result_status] UNAVAILABLE / UNKNOWN / file_search:unsupported
 ```
 
-**Linux** — captured: linux Ubuntu 26.04.1 LTS x86_64 · vm · 2026-11-28 · euid 0 · leg-hash d2997fe1071a
+**Linux** — captured: linux Ubuntu 26.04.1 LTS x86_64 · vm · 2026-12-02 · euid 0 · leg-hash 897e39a9c8b0
 
 ```
 == action=search root=/tmp/yuzu_test_file_search_sample pattern=yuzu-fs-control-* kinds=both
@@ -332,6 +342,22 @@ match|/tmp/yuzu_test_file_search_sample/yuzu-fs-control-dir|directory|0000000000
 volume|/tmp|ext4|complete|none|extents=collected|entries=16
 coverage|complete|slices=1|prior_gaps=0|consistency=single_pass|load_busy=none|load_unchecked=none
 search|ok|none|bytes|seq=0|q=a3032aca|links_skipped=1
+[result_status] OK / FULL
+
+== action=package_files package=tar
+package|tar|dpkg|1.35+dfsg-4ubuntu0.4|amd64|installed|listed=27
+match|/usr/bin/tar|file|0000000000000830:000000000000089b|452624|1784555102|system
+extents|0000000000000830:000000000000089b|ok|1|0:8784793600:454656:-
+match|/usr/lib/mime/packages/tar|file|0000000000000830:0000000000000aa9|321|1764809848|system
+extents|0000000000000830:0000000000000aa9|ok|1|0:8837939200:4096:-
+match|/usr/sbin/rmt-tar|file|0000000000000830:0000000000003f06|56104|1784555102|system
+extents|0000000000000830:0000000000003f06|ok|1|0:9565888512:57344:-
+match|/usr/sbin/tarcat|file|0000000000000830:0000000000003f1c|936|1764809848|system
+extents|0000000000000830:0000000000003f1c|ok|1|0:9566355456:4096:-
+match|/usr/share/doc/tar/AUTHORS|file|0000000000000830:0000000000006288|601|1703056522|system
+extents|0000000000000830:0000000000006288|ok|1|0:9652989952:4096:-
+match|/usr/share/doc/tar/NEWS.gz|file|0000000000000830:0000000000006289|23590|1703056522|system
+… 12 of 31 rows shown
 [result_status] OK / FULL
 ```
 <!-- END GENERATED -->

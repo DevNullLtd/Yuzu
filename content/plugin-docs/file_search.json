@@ -529,12 +529,32 @@
             "match|/tmp/yuzu_test_file_search_sample/yuzu-fs-control-dir|directory|0000000000000830:000000000007725c|-|-|system"
           ],
           "truncated": false
+        },
+        {
+          "action": "package_files",
+          "not_captured": null,
+          "params": "package=tar",
+          "rc": 0,
+          "result_status": {
+            "completeness": "FULL",
+            "provenance": "",
+            "status": "OK"
+          },
+          "row_count": 31,
+          "rows": [
+            "package|tar|dpkg|1.35+dfsg-4ubuntu0.4|amd64|installed|listed=27",
+            "match|/usr/bin/tar|file|0000000000000830:000000000000089b|452624|1784555102|system",
+            "extents|0000000000000830:000000000000089b|ok|1|0:8784793600:454656:-",
+            "match|/usr/lib/mime/packages/tar|file|0000000000000830:0000000000000aa9|321|1764809848|system",
+            "extents|0000000000000830:0000000000000aa9|ok|1|0:8837939200:4096:-"
+          ],
+          "truncated": false
         }
       ],
       "stamp": {
-        "date": "2026-11-28",
+        "date": "2026-12-02",
         "host_class": "vm",
-        "leg_hash": "d2997fe1071a",
+        "leg_hash": "897e39a9c8b0",
         "os": "linux",
         "os_version": "Ubuntu 26.04.1 LTS x86_64",
         "privilege": "euid 0"
@@ -554,19 +574,36 @@
           },
           "row_count": 8,
           "rows": [
-            "match|/private/tmp/yuzu_test_file_search_sample/n1/n2/n3/n4/n5/n6/n7/n8/n9/n10/n11/yuzu-fs-control-d12.bin|file|0000000001000011:000000003bdca86a|2|1795869671|system",
-            "extents|0000000001000011:000000003bdca86a|ok|1|0:8080384000:2:-",
-            "match|/private/tmp/yuzu_test_file_search_sample/yuzu-fs-control-d1.bin|file|0000000001000011:000000003bdca86b|2|1795869671|system",
-            "extents|0000000001000011:000000003bdca86b|ok|1|0:8080957440:2:-",
-            "match|/private/tmp/yuzu_test_file_search_sample/yuzu-fs-control-dir|directory|0000000001000011:000000003bdca86c|-|-|system"
+            "match|/private/tmp/yuzu_test_file_search_sample/n1/n2/n3/n4/n5/n6/n7/n8/n9/n10/n11/yuzu-fs-control-d12.bin|file|0000000001000011:000000003d52491e|2|1796246935|system",
+            "extents|0000000001000011:000000003d52491e|ok|1|0:456829878272:2:-",
+            "match|/private/tmp/yuzu_test_file_search_sample/yuzu-fs-control-d1.bin|file|0000000001000011:000000003d52491f|2|1796246935|system",
+            "extents|0000000001000011:000000003d52491f|ok|1|0:456829886464:2:-",
+            "match|/private/tmp/yuzu_test_file_search_sample/yuzu-fs-control-dir|directory|0000000001000011:000000003d524921|-|-|system"
+          ],
+          "truncated": false
+        },
+        {
+          "action": "package_files",
+          "not_captured": null,
+          "params": "package=tar",
+          "rc": 0,
+          "result_status": {
+            "completeness": "UNKNOWN",
+            "provenance": "file_search:unsupported",
+            "status": "UNAVAILABLE"
+          },
+          "row_count": 2,
+          "rows": [
+            "coverage|partial|slices=1|prior_gaps=0|consistency=single_pass|load_busy=none|load_unchecked=all",
+            "search|failed|unsupported|-|seq=0|q=-|links_skipped=0"
           ],
           "truncated": false
         }
       ],
       "stamp": {
-        "date": "2026-11-28",
+        "date": "2026-12-02",
         "host_class": "bare-metal",
-        "leg_hash": "d2997fe1071a",
+        "leg_hash": "897e39a9c8b0",
         "os": "macos",
         "os_version": "macOS 27.2.1 arm64",
         "privilege": "euid 501"
@@ -577,7 +614,7 @@
         {
           "action": "search",
           "not_captured": null,
-          "params": "root=C:\\yuzu-dev\\snr-8786\\fixture pattern=yuzu-fs-control-* kinds=both",
+          "params": "root=C:\\yuzu-dev\\yuzu_test_file_search_sample pattern=yuzu-fs-control-* kinds=both",
           "rc": 0,
           "result_status": {
             "completeness": "FULL",
@@ -586,19 +623,36 @@
           },
           "row_count": 8,
           "rows": [
-            "match|/C:/yuzu-dev/snr-8786/fixture/level01/level02/level03/level04/level05/level06/level07/level08/level09/level10/level11/yuzu-fs-control-depth12.dat|file|342805ea2805abc4:001f000000065632|262144|1795881335|system",
-            "extents|342805ea2805abc4:001f000000065632|ok|1|0:635335651328:262144:-",
-            "match|/C:/yuzu-dev/snr-8786/fixture/yuzu-fs-control-depth1.dat|file|342805ea2805abc4:0028000000065626|262144|1795881335|system",
-            "extents|342805ea2805abc4:0028000000065626|ok|1|0:624997658624:262144:-",
-            "match|/C:/yuzu-dev/snr-8786/fixture/yuzu-fs-control-dir|directory|342805ea2805abc4:0045000000065633|-|-|system"
+            "match|/C:/yuzu-dev/yuzu_test_file_search_sample/n1/n2/n3/n4/n5/n6/n7/n8/n9/n10/n11/yuzu-fs-control-d12.bin|file|342805ea2805abc4:007c0000000a78cb|2|1796246964|system",
+            "extents|342805ea2805abc4:007c0000000a78cb|ok|1|0:0:2:resident",
+            "match|/C:/yuzu-dev/yuzu_test_file_search_sample/yuzu-fs-control-d1.bin|file|342805ea2805abc4:00bb0000000a78cc|2|1796246964|system",
+            "extents|342805ea2805abc4:00bb0000000a78cc|ok|1|0:0:2:resident",
+            "match|/C:/yuzu-dev/yuzu_test_file_search_sample/yuzu-fs-control-dir|directory|342805ea2805abc4:00380000000a78ce|-|-|system"
+          ],
+          "truncated": false
+        },
+        {
+          "action": "package_files",
+          "not_captured": null,
+          "params": "package=tar",
+          "rc": 0,
+          "result_status": {
+            "completeness": "UNKNOWN",
+            "provenance": "file_search:unsupported",
+            "status": "UNAVAILABLE"
+          },
+          "row_count": 2,
+          "rows": [
+            "coverage|partial|slices=1|prior_gaps=0|consistency=single_pass|load_busy=none|load_unchecked=all",
+            "search|failed|unsupported|-|seq=0|q=-|links_skipped=0"
           ],
           "truncated": false
         }
       ],
       "stamp": {
-        "date": "2026-11-28",
+        "date": "2026-12-02",
         "host_class": "bare-metal",
-        "leg_hash": "d2997fe1071a",
+        "leg_hash": "897e39a9c8b0",
         "os": "windows",
         "os_version": "Windows 10.0.26200 x86_64",
         "privilege": "interactive user (elevated)"
