@@ -3714,6 +3714,69 @@ TEST_CASE("policy remediate (UP-g8-1): an exception after the fix may have been 
     CHECK(h.dispatch_calls == before + 1); // no second fix was sent
 }
 
+TEST_CASE("policy remediate (UP-g8b-1, UP-g8b-2): a fix that may have been sent before the call "
+          "failed is counted, and its devices are marked fixing with the attempt counted",
+          "[pg][policy][evaluator][snapshot][f1][claim]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    h.capability_registry = &full_registry();
+    yuzu::MetricsRegistry metrics;
+    can_non_compliant(h, "echo");
+    h.canned["agentA|tags"] = {1, "ok"};
+    const auto f = author_fix_flow(h, "tags", "set", "tags", "set");
+    bool throw_after_send = false;
+    auto deps = h.deps();
+    deps.metrics = &metrics;
+    auto send = deps.dispatch_fn;
+    deps.dispatch_fn = [&throw_after_send, send](
+                           const std::string& plugin, const std::string& action,
+                           const std::vector<std::string>& agents, const std::string& scope,
+                           const std::unordered_map<std::string, std::string>& params,
+                           const std::string& execid) {
+        auto outcome = send(plugin, action, agents, scope, params, execid);
+        if (throw_after_send)
+            throw std::runtime_error("failed after the send");
+        return outcome;
+    };
+    PolicyEvaluator ev(deps);
+    make_non_compliant(h, ev, f.pid);
+    CHECK(metrics.counter("yuzu_server_policy_eval_errors_total",
+                          {{"phase", "remediate_after_send"}})
+              .value() == 0); // seeded
+
+    PolicyEvaluator::RemediateCaller allowed;
+    allowed.visible = std::nullopt;
+    allowed.authorize = [](const std::string&, const std::string&,
+                           const std::string&) -> std::optional<PolicyEvaluator::CallerRefusal> {
+        return std::nullopt;
+    };
+    throw_after_send = true;
+    CHECK_THROWS_AS(ev.remediate(f.pid, {"agentA"}, allowed), std::runtime_error);
+
+    // UP-g8b-1: the kept claim is counted, not only logged.
+    CHECK(metrics.counter("yuzu_server_policy_eval_errors_total",
+                          {{"phase", "remediate_after_send"}})
+              .value() == 1);
+    // UP-g8b-2: the device reads `fixing` and the attempt counts against the retry cap, as a
+    // fix that returned normally would.
+    auto st = h.ps.get_agent_status(f.pid, "agentA");
+    REQUIRE(st);
+    REQUIRE(st->has_value());
+    CHECK((*st)->status == "fixing");
+    CHECK((*st)->last_fix_at > 0);
+    PgConn conn{PQconnectdb(db.dsn().c_str())};
+    REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+    PgResult r{PQexecParams(conn.get(),
+                            "SELECT fix_attempt_count FROM policy_store.policy_status "
+                            "WHERE policy_id = $1 AND agent_id = 'agentA'",
+                            1, nullptr, std::array<const char*, 1>{f.pid.c_str()}.data(), nullptr,
+                            nullptr, 0)};
+    REQUIRE(PQresultStatus(r.get()) == PGRES_TUPLES_OK);
+    REQUIRE(PQntuples(r.get()) == 1);
+    CHECK(std::string(PQgetvalue(r.get(), 0, 0)) == "1");
+}
+
 TEST_CASE("policy remediate (UP-8): a claim that cannot be released is counted",
           "[pg][policy][evaluator][snapshot][f1][claim]") {
     YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);

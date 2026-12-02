@@ -6309,7 +6309,11 @@ caller is `denied` with `reason=fix_instruction_not_authorized` (`403`),
 `reason=fix_instruction_changed` (`409`); `error` with
 `reason=fix_instruction_authorization_unavailable` or `reason=visibility_unavailable` (`503`) when the
 check could not be answered. The response's `error.reason` carries the same `fix_instruction_*` or
-`visibility_unavailable` token. A refused dispatch is `denied` with `reason=<token>`.
+`visibility_unavailable` token. A refused dispatch is `denied` with `reason=<token>`. A remediation
+that fails inside the server answers `500` and is audited `error` with `reason=remediate_failed`; if
+the fix may already have been sent, its devices read `fixing`, the attempt counts against the retry
+cap, and the targets stay claimed until `fixing_stale_seconds` passes, so read the policy's device
+status before trying again.
 
 ---
 

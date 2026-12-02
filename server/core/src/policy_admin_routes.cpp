@@ -996,7 +996,21 @@ void PolicyAdminRoutes::register_routes(HttpRouteSink& sink,
                              "try again"};
                 return std::nullopt;
             };
-            auto result = policy_evaluator_->remediate(id, agent_ids, caller);
+            PolicyEvaluator::RemediateResult result;
+            try {
+                result = policy_evaluator_->remediate(id, agent_ids, caller);
+            } catch (...) {
+                // UP-g8b-1: a remediation that threw still leaves a policy.remediate row. Before the
+                // send the evaluator released the claim; once the send may have started it counted
+                // the failure, marked the devices fixing and kept the claim.
+                audit_fn_(req, "policy.remediate", "error", "policy", id, "reason=remediate_failed");
+                res.status = 500;
+                res.set_content(detail::a4_error(res, "the remediation failed; check the policy's "
+                                                      "device status before trying again",
+                                                 detail::A4ErrorOpts{}),
+                                "application/json");
+                return;
+            }
             if (!result.ok && result.caller_refusal) {
                 // The operator may not run the fix, the fix changed under the request, or the
                 // authoriser could not answer: the authoriser's own status, no status row was

@@ -528,6 +528,8 @@ struct RefusalRoutes {
     std::string group_id;
     std::string empty_group_id;
     int dispatch_calls{0};
+    /// UP-g8b-1: the dispatch counts the send, then throws.
+    bool throw_after_send{false};
     std::optional<PolicyEvaluator> evaluator;
     // Declared before `routes`, which counts refusals into it.
     yuzu::MetricsRegistry metrics;
@@ -570,6 +572,8 @@ struct RefusalRoutes {
                                const std::unordered_map<std::string, std::string>&,
                                const std::string& execid) -> yuzu::server::ConfinedDispatchOutcome {
             ++dispatch_calls;
+            if (throw_after_send)
+                throw std::runtime_error("failed after the send");
             yuzu::server::ConfinedDispatchOutcome o;
             o.command_id = "cmd-" + execid;
             o.sent = static_cast<int>(agents.size());
@@ -2113,6 +2117,26 @@ TEST_CASE("POST /api/policies/:id/remediate (sec-g8-1): an authoriser 401 is aud
     REQUIRE(audit != nullptr);
     CHECK(audit->result == "denied");
     CHECK(audit->detail.find("reason=fix_instruction_unauthenticated") != std::string::npos);
+}
+
+TEST_CASE("POST /api/policies/:id/remediate (UP-g8b-1): a remediation that fails after the fix "
+          "may have been sent answers 500 and writes a policy.remediate error row",
+          "[pg][policy][admin][snapshot][f1]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, policy_admin_store_tpl);
+    RefusalRoutes r(db.dsn(), &route_full_registry());
+    const auto pid = non_compliant_policy(r, "tags", "set");
+    r.throw_after_send = true;
+
+    auto res = r.sink.Post("/api/policies/" + pid + "/remediate", R"({"agent_ids":["agentA"]})",
+                           "application/json");
+    REQUIRE(res);
+    CHECK(res->status == 500);
+    CHECK(nlohmann::json::parse(res->body).contains("error"));
+    CHECK(r.dispatch_calls == 1);
+    const auto* audit = remediate_audit(r);
+    REQUIRE(audit != nullptr);
+    CHECK(audit->result == "error");
+    CHECK(audit->detail == "reason=remediate_failed");
 }
 
 TEST_CASE("classify_authority_refusal and dispatch_denial_is_outage: one mapping for every surface",

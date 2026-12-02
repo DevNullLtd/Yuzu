@@ -515,6 +515,13 @@ use-after-free guard any shutdown refactor must preserve.
 > than `fixing_stale_seconds` (default 1800s) — not immediately, and not tied
 > to any restart.
 >
+> A manual remediation that fails inside the server after its fix may have been sent answers `500`
+> (audited `policy.remediate` `error`, `reason=remediate_failed`). Its devices read `fixing`, the
+> attempt counts against the fix-retry cap, the failure is counted under
+> `yuzu_server_policy_eval_errors_total{phase="remediate_after_send"}`, and the targets stay claimed
+> until the same `fixing_stale_seconds` sweep ages them out, so a second fix is not sent while the
+> first may be running.
+>
 > **High Availability (HA): manual remediation is safe on multi-replica servers once the safe-to-scale gate lifts (ADR-2002 §7c); exactly one server replica is supported today.** Each target
 > is claimed durably before the fix is dispatched, so two replicas cannot independently remediate
 > the same agent. If a target has already exhausted its fix-retry cap for the policy, the

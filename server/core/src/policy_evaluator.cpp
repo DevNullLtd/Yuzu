@@ -338,7 +338,7 @@ PolicyEvaluator::PolicyEvaluator(Deps deps) : d_(std::move(deps)) {
             d_.metrics->counter("yuzu_server_policy_eval_errors_total", {{"phase", ph}});
         // The error-verdict writer's two failure classes, seeded for the same reason.
         for (const char* ph : {"error_verdict_write", "error_verdict_retry", "blocked_verdict_write",
-                               "remediate_release"})
+                               "remediate_release", "remediate_after_send"})
             d_.metrics->counter("yuzu_server_policy_eval_errors_total", {{"phase", ph}});
         // WP06 F4: the snapshot signals, one series per phase. `pair_mismatch` is a definition that
         // now resolves to another pair than the author was authorised for; `snapshot_missing` is a
@@ -614,7 +614,11 @@ namespace {
 /// entry and the guard is `disarm()`ed. UP-g8-1: once the send may have started (`watch_send`'s
 /// flag is set), the destructor never releases: an exception thrown during or after the send
 /// leaves the claim to the stale sweep, so a second fix cannot be claimed and sent while the
-/// first may be running. A release that fails is logged and counted
+/// first may be running. That path is counted (`phase="remediate_after_send"`, UP-g8b-1) and
+/// marks every claimed device `fixing`, fenced on the claim's generation, so the attempt counts
+/// against the retry cap as a fix that returned normally would (UP-g8b-2); a device the send did
+/// not reach is counted too, the safe direction for a cap on a fix that may not be idempotent.
+/// A release that fails is logged and counted
 /// (`yuzu_server_policy_eval_errors_total{phase="remediate_release"}`, UP-8); the claim then ages
 /// out through the stale sweep. The destructor never throws.
 class RemediationClaimGuard {
@@ -628,12 +632,7 @@ public:
     ~RemediationClaimGuard() {
         if (armed_ && send_started_ && *send_started_) {
             armed_ = false;
-            try {
-                spdlog::warn("policy_evaluator: remediate: policy {} failed after the fix may have "
-                             "been sent; its claim is left to expire after fixing_stale_seconds",
-                             policy_id_);
-            } catch (...) {
-            }
+            keep_after_send();
             return;
         }
         release("before the fix was sent");
@@ -669,6 +668,37 @@ public:
     void disarm() noexcept { armed_ = false; }
 
 private:
+    /// UP-g8b-1/2: the call failed once the send may have started. Count it, mark the claimed
+    /// devices `fixing` (each write fenced on this claim's generation; it counts the attempt),
+    /// and keep the claim for the stale sweep. Never throws.
+    void keep_after_send() noexcept {
+        try {
+            if (metrics_)
+                metrics_
+                    ->counter("yuzu_server_policy_eval_errors_total",
+                              {{"phase", "remediate_after_send"}})
+                    .increment();
+        } catch (...) {
+        }
+        std::size_t unmarked = 0;
+        for (const auto& id : ids_) {
+            try {
+                auto r = store_.update_agent_status(policy_id_, id, "fixing", "", generation_);
+                if (!r)
+                    ++unmarked;
+            } catch (...) {
+                ++unmarked;
+            }
+        }
+        try {
+            spdlog::warn("policy_evaluator: remediate: policy {} failed after the fix may have "
+                         "been sent; {} device(s) marked fixing ({} not marked), and the claim is "
+                         "left to expire after fixing_stale_seconds",
+                         policy_id_, ids_.size() - unmarked, unmarked);
+        } catch (...) {
+        }
+    }
+
     PolicyStore& store_;
     yuzu::MetricsRegistry* metrics_;
     std::string policy_id_;
