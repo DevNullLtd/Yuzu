@@ -3206,12 +3206,13 @@ groups:
             when the fragment was stored. The affected devices show `blocked` with reason
             instruction_pair_mismatch (the pair they were authorised for is in the policy.dispatch
             audit row, not in the status). Find the policy in the server log (policy_evaluator
-            warning), then restore the instruction or store the fragment again under an account
-            that is authorised for it as it is now.
+            warning), then restore the instruction or re-approve the fragment
+            (POST /api/policy-fragments/{id}/reapprove) under an account that is authorised for
+            it as it is now.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/policy-engine.md"
 
       # WP06 F4: a fragment stored before the authorised-pair snapshot existed has none, so its
-      # policies are refused (`blocked`, reason snapshot_missing) until it is stored again. Its OWN
+      # policies are refused (`blocked`, reason snapshot_missing) until it is re-approved. Its OWN
       # signal and alert, so the mismatch alert above does not fire on every upgraded install.
       - alert: YuzuPolicySnapshotMissing
         expr: |
@@ -3227,7 +3228,8 @@ groups:
             fragment was stored before the actions its author was authorised for were recorded. Every
             policy that uses such a fragment shows `blocked` (reason snapshot_missing) for its devices
             and does no checking, so after an upgrade this is expected to fire until each fragment is
-            stored again under an account that is authorised for its instructions.
+            re-approved (POST /api/policy-fragments/{id}/reapprove) under an account that is
+            authorised for its instructions.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/policy-engine.md"
 
       # WP06 F4: the check, fix or post-fix check instruction of a policy no longer resolves to a

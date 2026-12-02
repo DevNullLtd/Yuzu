@@ -5055,6 +5055,7 @@ row fails to persist, the response carries a `Sec-Audit-Failed: true` header
 | `bundle.dispatch` | Live-query bundle dispatched via `POST /api/v1/bundles` (ADR-0011). `target_type=Execution`. `result=success` (`target_id=<bundle-… correlation id>`, detail `agent=<id> steps=<n>`) or `result=failure` (dispatch threw — `target_id` empty, detail `agent=<id> error=<…>`). |
 | `bundle.<plugin>.<action>` | One step of a live-query bundle, emitted per step at dispatch — the device-access lens. `target_type=Agent`, `target_id=<agent_id>`. `result=dispatched` (reached the agent) or `result=no_agents` (reached zero agents → `dispatch_failed` on collate). A bundle of N steps emits N of these, so it is exactly as auditable as N separate executions (works-council parity). Emitted on **both** the REST and MCP surfaces (the per-step verb is transport-agnostic; the MCP tool-call envelope additionally audits as `mcp.execute_bundle`). |
 | `bundle.collate` | Live-query bundle collated via `GET /api/v1/bundles/{id}`. `target_type=Execution`, `target_id=<correlation id>`. `result=success` (detail `complete=0\|1`), `result=denied` (`not found or not owned` — the 404 covers both an unknown id and a non-owner, so the audit row is where the real reason is recorded), or `result=failure` (`response store degraded` — a 503, distinct from `denied`: the bundle WAS found and owned, the read just could not be served; retryable, `retry_after_ms:5000`). A collation that serves a Forensics-tier step's output also writes `response.forensics.read` with `surface=bundle` (see `response.forensics.read` in the [Audit log](audit-log.md) guide). |
+| `policy_fragment.reapprove` | A stored fragment's authorised-pair record was re-approved via `POST /api/policy-fragments/{id}/reapprove`. `result` ∈ {`success`, `denied`, `error`}; `target_id` the fragment id. Success detail `changed=<true\|false> old=<pairs> new=<pairs>` (the old and new pair of every instruction id, as JSON). Denied detail `reason=<token>`: `instruction_not_authorized role=<role>`, `stale`, `not_found`, or a refused instruction. |
 | `policy_fragment.create` | Policy fragment created. `result` ∈ {`success`, `denied`}. The denied row's `target_id` is the `displayName`, name or id the submitted YAML carries (no policy or fragment exists yet). Denied detail values: `duplicate_name` (409, fragment with the same `name` already exists) and `reason=<token> instruction=<id>` (400, an instruction policy evaluation does not dispatch; see `POST /api/policy-fragments`). |
 | `policy.create` | Policy created via `POST /api/policies`. `result` = `success`. Detail (#2123) records the targeting **as stored**: `scope=<scope_expression>` (`-` when empty; cut to 1024 bytes, then `~` appended; the cut can fall inside a multi-byte character) and `groups=<n>` followed by `:<id>,<id>…` (at most 32 ids, then `,~`; each id cut to 64 bytes, then `~`), each value neutralised with `audit_token` (space, `=`, `,` and control bytes become `_`), e.g. `scope=ostype____"windows"_AND_EXISTS_tag:prod groups=1:abc123def456`. `scope=unreadable groups=unreadable` means the read-back after the write failed. A create refused because its fragment names an instruction policy evaluation does not dispatch (`400`) writes a `result=denied` row with detail `reason=<token> instruction=<id>` and a `target_id` of the `displayName`, name or id the submitted YAML carries (no policy exists yet); any other refused create (`400`/`503`) writes no row, and a policy installed from a product pack writes none (#7011). |
 | `policy.dispatch` | Written by the server (principal `system`) when policy evaluation refuses to dispatch a check, fix or post-fix check; `result=denied`. When it is written and when it can be lost: see the audit log manual. |
@@ -5838,6 +5839,37 @@ Create a new policy fragment from YAML.
 **Response (400), refused instruction:** a fragment whose `check`, `fix` or `postCheck` instruction names an action policy evaluation will not dispatch (an execute gate, a destructive or reserved action, or one the server cannot classify) or has an approval mode other than `auto` is refused before it is stored. Body is the A4 error envelope, `{"error":{"code":400,"message":"instruction <id> names an action that policy evaluation does not dispatch (<reason>)","correlation_id":"<id>","retry_after_ms":null,"remediation":"policy_dispatch_refused: <reason>. ..."},"meta":{"api_version":"v1"}}`, with the same `X-Correlation-Id` header, where `<reason>` is `unclassified`, `ambiguous`, `gated`, `destructive`, `reserved`, `approval_required` or `dispatch_identifier_invalid` (`unwired` answers `503`, below). For `approval_required` the message reads `instruction <id> has an approval mode that policy evaluation does not dispatch (approval_required)`: the instruction's approval mode is not `auto`. Unlike the other `400`s on these routes, whose `error` is a string, the `error` of this one is an object, and its `remediation` starts `policy_dispatch_refused: ` followed by the reason; that is how a client tells it apart. Audit event `policy_fragment.create / denied`, detail `reason=<reason> instruction=<id>`. The check is advisory: an instruction that does not exist yet is accepted, and the dispatch check is the control.
 
 **Response (503):** Policy store not yet initialized, or a genuine internal store failure on the write (safe to retry — distinct from the 400/409 rejections above, and the internal error string is never included in the body). Also `503` when the refused-instruction check cannot be answered, and the fragment is never accepted in that case. The body is the A4 error envelope with a correlation id. When the instruction store failed (a retry may clear it) the message is `instruction lookup unavailable, try again` and `retry_after_ms` is 5000; when the evaluator has no capability registry or instruction store (`unwired`, which no retry clears) the message is `instruction lookup unavailable` and `retry_after_ms` is `null`.
+
+---
+
+#### `POST /api/policy-fragments/{id}/reapprove`
+
+Replace a stored policy fragment's record of what its author was authorised for. A fragment is
+stored once and cannot be edited, so this is how a policy that shows `blocked` with reason
+`snapshot_missing` (a fragment stored before the record existed) or `instruction_pair_mismatch` (an
+instruction was edited since) is cleared. It is never automatic.
+
+**Permission:** `Policy:Write`, and the caller must be authorised, exactly as an interactive dispatch
+would require, for the `plugin.action` of every instruction the fragment names. No request body. No MCP
+twin (`POST /api/policy-fragments` has none either).
+
+**Response (200):** `{"id": "<fragment id>", "status": "reapproved"}` when the record was replaced, or
+`{"id": "<fragment id>", "status": "unchanged"}` when it already equalled what the caller is authorised
+for, or the fragment names no instruction (nothing is written, so a repeat call is a no-op).
+
+**Response (400):** an instruction the fragment names is unknown or has no `plugin.action`, or names an
+action policy evaluation will not dispatch (the same body as `POST /api/policy-fragments`).
+**Response (403):** the caller is not authorised for an instruction. **Response (404):** no such
+fragment. **Response (409):** someone else re-approved the fragment while this request was being
+processed; their approval stands, read the fragment again and retry. **Response (503):** the policy
+store or the authoriser could not answer, or no authoriser is wired (refused, never admitted).
+
+**Audit:** `policy_fragment.reapprove` (`target_id` the fragment id). `success` detail
+`changed=<true|false> old=<pairs> new=<pairs>`, the pairs as one JSON object of `{plugin, action}` per
+instruction id (`old=none` when the fragment held none); `denied` detail `reason=<token>`
+(`instruction_not_authorized role=<check|fix|postCheck>`, `stale`, `not_found`, or a refused
+instruction as on create); `error` detail `reason=store_degraded`. A change also emits the event
+`policy_fragment.reapproved`.
 
 ---
 

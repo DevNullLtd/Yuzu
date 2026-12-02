@@ -313,7 +313,7 @@ Otherwise nothing is sent, and the policy shows `blocked` for its devices. The d
 | `approval_required` | The instruction's approval mode is not `auto` (`role-gated`, `always`, or a value that is not one of the modes). The action itself is one policy evaluation would dispatch; only the instruction's own approval requirement refuses it. It is reported after every other reason, so an action that is also gated, destructive or reserved shows that reason. |
 | `dispatch_identifier_invalid` | The plugin or action is over 128 bytes or uses a character other than letters, digits, `_`, `.` and `-`. The row stores no plugin or action text. |
 | `instruction_pair_mismatch` | The instruction now resolves to a different `plugin` and `action` than the pair its fragment's author was authorised for when the fragment was stored (the definition was edited since). The row shows the current pair; the pair that was authorised is in the `policy.dispatch` audit row. Every other reason above takes precedence in the row, but the mismatch is still counted. |
-| `snapshot_missing` | The fragment holds no record of what its author was authorised for (it was stored before that was recorded). Store the fragment again under an account that is authorised for its instructions. |
+| `snapshot_missing` | The fragment holds no record of what its author was authorised for (it was stored before that was recorded). Re-approve the fragment (see "Re-approving a fragment" below). |
 
 What this means in use:
 
@@ -330,6 +330,15 @@ What this means in use:
   retry that names `agent_ids` answers the refusal `409` again; a retry with no `agent_ids`
   selects `non_compliant` devices only, so it answers "no non_compliant agents" until the
   next check scores the devices.
+- **Re-approving a fragment.** A fragment is stored once and cannot be edited, so a `blocked`
+  `snapshot_missing` or `instruction_pair_mismatch` policy is cleared by re-approving its fragment:
+  `POST /api/policy-fragments/{id}/reapprove`. The caller needs `Policy:Write` and must be
+  authorised, as an interactive dispatch would require, for every instruction the fragment names;
+  the pairs they are told are stored as the fragment's new record, replacing the old one.
+  Nothing re-approves automatically (no upgrade step and no scheduler does), a second call changes
+  nothing, and a caller who read the record before someone else re-approved gets `409` and the
+  newer approval stands. The `policy_fragment.reapprove` audit row carries the old and the new
+  pairs. Policies that were `blocked` change at their next check or the next manual evaluate.
 - **Who may run the fix.** A manual remediation runs the fix as the server, so it also checks
   the person who asked: they must be authorised for the fix instruction's `plugin.action` as an
   interactive dispatch would require, and the fix reaches only the devices they may execute on.

@@ -105,19 +105,19 @@ TEST_CASE("step-up policy: kFactorCredential is exactly the two factor-credentia
 
 TEST_CASE("step-up policy: the table's total and per-class row counts are pinned",
           "[stepup][policy]") {
-    // Executable pins for the table counts (262 mutating REST routes: 40 required, 2
-    // factor-credential, 3 own-gate, 144 exempt, 73 pending; #2146 batch C added the eight v1
+    // Executable pins for the table counts (263 mutating REST routes: 40 required, 2
+    // factor-credential, 3 own-gate, 145 exempt, 73 pending; #2146 batch C added the eight v1
     // instruction-definition and instruction-set authoring rows (create, update, delete, import,
     // yaml, validate-yaml, set create, set delete); #2146 batch B added the two v1 execution
     // cancel/rerun rows, the v1 commands row, the v1 instruction-definition execute row and the
     // v1 workflow execute row, the software-title curation routes added the aliases, reject and
     // pack rows, the per-group collection settings added its PUT row, the lifecycle rule import
     // added its POST and DELETE rows, ADR-0070 R1 added four revocation-source rows, the DEX
-    // Scoring tab added its save, preview and reset rows, and the removals feed epoch bump added its
-    // POST row). A row added or reclassified without
+    // Scoring tab added its save, preview and reset rows, the removals feed epoch bump added its
+    // POST row, and the policy fragment re-approve route added its POST row). A row added or reclassified without
     // these numbers moving together fails here.
-    CHECK(kStepUpPolicyCount == 262);
-    CHECK(count_class(StepUpClass::kExempt) == 144);
+    CHECK(kStepUpPolicyCount == 263);
+    CHECK(count_class(StepUpClass::kExempt) == 145);
     CHECK(count_class(StepUpClass::kPendingRuling) == 73);
     CHECK(count_class(StepUpClass::kRequired) + count_class(StepUpClass::kFactorCredential) +
               count_class(StepUpClass::kOwnGate) + count_class(StepUpClass::kStrong) +
@@ -138,6 +138,21 @@ TEST_CASE("step-up policy: the DEX Scoring tab's three POSTs are exempt operatio
         CHECK(e->cls == StepUpClass::kExempt);
         CHECK(e->reason == step_up_detail::kOperationalData);
     }
+}
+
+TEST_CASE("step-up policy: the policy fragment re-approve route is classified like fragment create",
+          "[stepup][policy]") {
+    // WP06 F4 (F7): re-approving a snapshot blesses a pair for system-caller dispatch, but the
+    // ruling is to match fragment create, which is exempt under the Policy securable. This pins the
+    // exact key and class so a change of that decision is deliberate, not a drift.
+    const auto* create = step_up_policy_for("POST", R"(/api/policy-fragments)");
+    const auto* reapprove = step_up_policy_for("POST", R"(/api/policy-fragments/([^/]+)/reapprove)");
+    REQUIRE(create != nullptr);
+    REQUIRE(reapprove != nullptr);
+    CHECK(reapprove->cls == StepUpClass::kExempt);
+    CHECK(reapprove->cls == create->cls);
+    CHECK(reapprove->reason == create->reason);
+    CHECK(reapprove->reason == step_up_detail::kPolicyLifecycle);
 }
 
 TEST_CASE("step-up policy: kOwnGate is the three elevation routes", "[stepup][policy]") {

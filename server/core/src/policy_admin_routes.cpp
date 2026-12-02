@@ -89,13 +89,15 @@ std::string refusal_remediation(PolicyDispatchDenialReason reason, bool authorin
     if (reason == PolicyDispatchDenialReason::InstructionPairMismatch)
         return out + "The action behind an instruction the policy's check or fix names is no "
                      "longer the one its author was authorised for when the fragment was stored. "
-                     "Restore the instruction's action, or store the fragment again under an "
-                     "account that is authorised for the instruction as it is now.";
+                     "Restore the instruction's action, or re-approve the fragment "
+                     "(POST /api/policy-fragments/{id}/reapprove) under an account that is "
+                     "authorised for the instruction as it is now.";
     if (reason == PolicyDispatchDenialReason::SnapshotMissing)
         return out + "The fragment was stored before the actions its author was authorised for were "
                      "recorded, so policy evaluation cannot confirm who approved the action it "
-                     "would dispatch. Store the fragment again under an account that is authorised "
-                     "for its instructions.";
+                     "would dispatch. Re-approve the fragment "
+                     "(POST /api/policy-fragments/{id}/reapprove) under an account that is "
+                     "authorised for its instructions.";
     if (reason == PolicyDispatchDenialReason::ApprovalRequired) {
         if (authoring)
             return out + "The instruction has an approval mode that needs approval, and policy "
@@ -204,10 +206,13 @@ bool PolicyAdminRoutes::refuse_unusable_instructions(
 bool PolicyAdminRoutes::authorize_fragment_instructions(const httplib::Request& req,
                                                         httplib::Response& res,
                                                         const std::string& yaml_source,
-                                                        std::string& instruction_pairs_out) {
+                                                        std::string& instruction_pairs_out,
+                                                        const char* audit_verb,
+                                                        const std::string& audit_target) {
     const auto refuse = [&](int status, const std::string& message, const std::string& detail_text) {
-        audit_fn_(req, "policy_fragment.create", "denied", "policy_fragment",
-                  PolicyStore::peek_fragment_name(yaml_source), detail_text);
+        audit_fn_(req, audit_verb, "denied", "policy_fragment",
+                  audit_target.empty() ? PolicyStore::peek_fragment_name(yaml_source) : audit_target,
+                  detail_text);
         res.status = status;
         res.set_content(detail::a4_error(res, message), "application/json");
         return false;
@@ -342,6 +347,108 @@ void PolicyAdminRoutes::register_routes(HttpRouteSink& sink,
             res.status = 201;
             res.set_content(nlohmann::json({{"id", *result}, {"status", "created"}}).dump(),
                             "application/json");
+        });
+
+    // POST /api/policy-fragments/:id/reapprove -- WP06 F4 (D4, F7): replace a stored fragment's
+    // authorised-pair snapshot. The ONLY way a snapshot changes after creation, and never automatic:
+    // a fragment stored before the snapshot existed stays `snapshot_missing` until someone who is
+    // authorised for every instruction it names says so here. Permission is the same as creating a
+    // fragment (Policy:Write), PLUS the caller authorised for each instruction through the same
+    // authoriser the create route and pack install use, so approving is never easier than storing.
+    sink.Post(R"(/api/policy-fragments/([^/]+)/reapprove)",
+        [this](const httplib::Request& req, httplib::Response& res) {
+            if (!perm_fn_(req, res, "Policy", "Write"))
+                return;
+            if (!policy_store_ || !policy_store_->is_open()) {
+                res.status = 503;
+                res.set_content(R"({"error":{"code":503,"message":"policy store not available"},"meta":{"api_version":"v1"}})", "application/json");
+                return;
+            }
+            const auto id = req.matches[1].str();
+            const auto answer = [&](int status, const std::string& message) {
+                res.status = status;
+                res.set_content(detail::a4_error(res, message), "application/json");
+            };
+            const auto deny = [&](int status, const std::string& message, const std::string& reason) {
+                audit_fn_(req, "policy_fragment.reapprove", "denied", "policy_fragment", id,
+                          "reason=" + reason);
+                answer(status, message);
+            };
+
+            auto frag = policy_store_->get_fragment(id);
+            if (!frag) {
+                audit_fn_(req, "policy_fragment.reapprove", "error", "policy_fragment", id,
+                          "reason=store_degraded");
+                answer(503, "policy store degraded - try again");
+                return;
+            }
+            if (!*frag) {
+                deny(404, "policy fragment not found", "not_found");
+                return;
+            }
+            const PolicyFragment& f = **frag;
+
+            // G01's advisory check first, as on create: there is no point approving a pair policy
+            // evaluation will refuse to dispatch.
+            std::vector<std::string> named_ids;
+            for (const auto& named : PolicyStore::peek_fragment_instructions(f.yaml_source))
+                named_ids.push_back(named.id);
+            if (refuse_unusable_instructions(req, res, named_ids, "policy_fragment.reapprove",
+                                             "policy_fragment", id))
+                return;
+
+            // The caller must be authorised for every instruction NOW; what they were told is the
+            // new snapshot. A refusal (or an unwired authoriser) stores nothing.
+            std::string instruction_pairs;
+            if (!authorize_fragment_instructions(req, res, f.yaml_source, instruction_pairs,
+                                                 "policy_fragment.reapprove", id))
+                return;
+
+            // The snapshot as it stands in audit text: re-serialised, never the stored bytes.
+            const auto compact = [](const std::string& s) {
+                const auto j = nlohmann::json::parse(s, nullptr, false);
+                return j.is_discarded() ? std::string(s.empty() ? "none" : "unreadable") : j.dump();
+            };
+            // Compare-and-set against the snapshot this request read, so an approver cannot
+            // overwrite a newer approval that landed while they were being authorised.
+            auto outcome = policy_store_->reapprove_fragment(id, f.instruction_pairs, instruction_pairs);
+            if (!outcome) {
+                const bool degraded = is_db_error(outcome.error());
+                audit_fn_(req, "policy_fragment.reapprove", degraded ? "error" : "denied",
+                          "policy_fragment", id,
+                          degraded ? "reason=store_degraded" : "reason=snapshot_refused");
+                answer(degraded ? 503 : 400,
+                       degraded ? std::string(strip_db_error_prefix(outcome.error())) : outcome.error());
+                return;
+            }
+            switch (*outcome) {
+                case PolicyStore::ReapproveOutcome::Updated:
+                case PolicyStore::ReapproveOutcome::Unchanged: {
+                    const bool changed = *outcome == PolicyStore::ReapproveOutcome::Updated;
+                    // Both the pair the fragment held and the pair now authorised are recorded: the
+                    // approval is evidence of who blessed what, and what it replaced.
+                    audit_fn_(req, "policy_fragment.reapprove", "success", "policy_fragment", id,
+                              std::string("changed=") + (changed ? "true" : "false") +
+                                  " old=" + compact(f.instruction_pairs) +
+                                  " new=" + compact(instruction_pairs));
+                    if (changed)
+                        emit_event_fn_("policy_fragment.reapproved", req, {}, {{"fragment_id", id}});
+                    res.status = 200;
+                    res.set_content(nlohmann::json({{"id", id},
+                                                    {"status", changed ? "reapproved" : "unchanged"}})
+                                        .dump(),
+                                    "application/json");
+                    return;
+                }
+                case PolicyStore::ReapproveOutcome::Stale:
+                    deny(409, "the fragment's authorization changed while this request was being "
+                              "processed; read it again and retry",
+                         "stale");
+                    return;
+                case PolicyStore::ReapproveOutcome::NotFound:
+                    deny(404, "policy fragment not found", "not_found");
+                    return;
+            }
         });
 
     // DELETE /api/policy-fragments/:id

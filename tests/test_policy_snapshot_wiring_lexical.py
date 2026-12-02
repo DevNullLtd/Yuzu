@@ -9,7 +9,7 @@ Three properties, all about what a storing path is allowed to say:
    that names no instruction legitimately stores no snapshot, but that is decided from the YAML
    (`pairs.empty() ? std::string{} : ...`), never a literal at the call.
 2. `policy_fragments` has exactly the writers this change knows about: `create_fragment`'s INSERT,
-   the migration steps, and (once it exists) the re-approve UPDATE. Anything else is a new way to
+   the migration steps, and the re-approve UPDATE. Anything else is a new way to
    store or rewrite a snapshot and needs a decision, not a silent addition.
 
 3. The wiring that gives those callers an authoriser is still there: server.cpp hands the one
@@ -41,7 +41,16 @@ REQUIRED = [
      "the remediation route is handed the operator's visible device set"),
     ("policy_admin_routes.cpp", "remediate(id, agent_ids, caller)",
      "an operator remediation passes the operator to the evaluator"),
+    ("policy_admin_routes.cpp", "authorize_fragment_instructions(req, res, f.yaml_source, instruction_pairs,",
+     "the re-approve route authorises the caller for every instruction before it stores"),
+    ("policy_admin_routes.cpp", "reapprove_fragment(id, ",
+     "the re-approve route is the writer of a snapshot after creation"),
 ]
+
+# `PolicyStore::reapprove_fragment` replaces a stored snapshot. It runs from the authorised
+# re-approve route and nowhere else: never from the evaluator, a tick or any other background path.
+REAPPROVE_CALLERS = {"policy_store.cpp", "policy_admin_routes.cpp"}
+REAPPROVE_CALL = re.compile(r"reapprove_fragment\s*\(")
 
 # The two-argument PolicyEvaluator::remediate is the SYSTEM caller (no operator, no visibility
 # filter). Nothing outside the evaluator itself may call it from production code.
@@ -53,7 +62,7 @@ WRITE_SQL = re.compile(r"(INSERT\s+INTO|UPDATE)\s+(?:policy_store\.)?policy_frag
 
 # Files allowed to hold a write to policy_fragments, and how many writes each may hold.
 ALLOWED_WRITERS = {
-    "policy_store.cpp": 3,  # create_fragment INSERT, migration v5 UPDATE, re-approve UPDATE (when it lands)
+    "policy_store.cpp": 3,  # create_fragment INSERT, migration v5 UPDATE, re-approve UPDATE
 }
 
 
@@ -113,6 +122,13 @@ def main():
         for m in SYSTEM_REMEDIATE.finditer(path.read_text(encoding="utf-8")):
             failures.append(f"{path.name}: the system-caller remediate(id, ids) is called from "
                             f"production code ({m.group(0)!r}); an operator route passes the operator")
+
+    for path in sorted(SRC.glob("*.cpp")):
+        if path.name in REAPPROVE_CALLERS:
+            continue
+        if REAPPROVE_CALL.search(path.read_text(encoding="utf-8")):
+            failures.append(f"{path.name}: calls reapprove_fragment; only the authorised re-approve "
+                            "route may replace a stored snapshot (never the evaluator or a tick)")
 
     for name, needle, what in REQUIRED:
         path = SRC / name

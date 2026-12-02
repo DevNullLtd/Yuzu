@@ -115,9 +115,13 @@ private:
     /// `{"plugin","action"}` object per id, as JSON text in `instruction_pairs_out`). A fragment
     /// that names none is admitted with an empty snapshot. Writes the refusal and a denied audit
     /// row, and returns false, on the first refusal; an unwired authoriser refuses (503).
+    /// `audit_verb` and `audit_target` name the denied audit row (`policy_fragment.create` for the
+    /// fragment's name, `policy_fragment.reapprove` for its id).
     bool authorize_fragment_instructions(const httplib::Request& req, httplib::Response& res,
                                          const std::string& yaml_source,
-                                         std::string& instruction_pairs_out);
+                                         std::string& instruction_pairs_out,
+                                         const char* audit_verb = "policy_fragment.create",
+                                         const std::string& audit_target = {});
 
     /// The 409 for a refused dispatch on /evaluate and /remediate, through the shared A4
     /// builder. The reason token is in the remediation text.

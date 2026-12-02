@@ -335,6 +335,7 @@ inline constexpr StepUpPolicyEntry kStepUpPolicy[] = {
     // policy_admin_routes.cpp
     step_up_detail::exempt("POST",  R"(/api/policy-fragments)",                                                   step_up_detail::kPolicyLifecycle),
     step_up_detail::exempt("DELETE",R"(/api/policy-fragments/([^/]+))",                                           step_up_detail::kPolicyLifecycle),
+    step_up_detail::exempt("POST",  R"(/api/policy-fragments/([^/]+)/reapprove)",                                 step_up_detail::kPolicyLifecycle),
     step_up_detail::exempt("POST",  R"(/api/policies)",                                                           step_up_detail::kPolicyLifecycle),
     step_up_detail::exempt("DELETE",R"(/api/policies/([^/]+))",                                                   step_up_detail::kPolicyLifecycle),
     step_up_detail::exempt("POST",  R"(/api/policies/([^/]+)/enable)",                                            step_up_detail::kPolicyLifecycle),
