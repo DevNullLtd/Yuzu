@@ -3226,6 +3226,44 @@ TEST_CASE("PolicyStore error writer (red, D7): a failed chunk is counted in ids,
     CHECK(healed->retries == 1);
 }
 
+TEST_CASE("PolicyStore error writer (UP-5): an unfenced check-phase write never lands over a verdict "
+          "newer than the call",
+          "[policy_store][pg][error_writer][up5]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, policy_store_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    PolicyStore store{pool};
+    const auto pid = error_writer_policy(store);
+    REQUIRE(store.update_agent_status(pid, "fresh", "compliant", R"({"by":"sibling"})").has_value());
+    REQUIRE(store.update_agent_status(pid, "stale", "compliant", R"({"by":"old"})").has_value());
+    {
+        // `fresh` was written by a sibling after this call's decision: dated ahead of the database
+        // clock (a retry's view of a write that landed while it waited). `stale` is an hour old.
+        PgConn conn{PQconnectdb(db.dsn().c_str())};
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        PgResult a{PQexec(conn.get(),
+                          ("UPDATE policy_store.policy_status SET last_check_at = "
+                           "EXTRACT(EPOCH FROM NOW())::bigint + 60 WHERE policy_id = '" + pid +
+                           "' AND agent_id = 'fresh'").c_str())};
+        REQUIRE(a.ok());
+        PgResult b{PQexec(conn.get(),
+                          ("UPDATE policy_store.policy_status SET last_check_at = "
+                           "EXTRACT(EPOCH FROM NOW())::bigint - 3600 WHERE policy_id = '" + pid +
+                           "' AND agent_id = 'stale'").c_str())};
+        REQUIRE(b.ok());
+    }
+
+    auto r = store.set_agents_error_status(pid, {"fresh", "stale", "new"},
+                                           R"({"phase":"check","result":"x"})");
+    REQUIRE(r.has_value());
+    CHECK(r->written == 2);    // stale and new
+    CHECK(r->superseded == 1); // fresh
+    CHECK(r->failed == 0);
+    CHECK(r->failed_ids.empty());
+    CHECK(status_of(store, pid, "fresh") == "compliant");
+    CHECK(status_of(store, pid, "stale") == "error");
+    CHECK(status_of(store, pid, "new") == "error");
+}
+
 TEST_CASE("PolicyStore error writer (red, D7): the call's wall-clock budget stops later chunks and "
           "counts them failed",
           "[policy_store][pg][error_writer][d7]") {

@@ -297,6 +297,7 @@ public:
         std::size_t requested{0};  ///< distinct, non-empty ids
         std::size_t written{0};    ///< rows written
         std::size_t fenced_out{0}; ///< fenced mode: ids whose claim generation no longer owns the row
+        std::size_t superseded{0}; ///< unfenced mode: ids whose row holds a verdict newer than the call (UP-5)
         std::size_t failed{0};     ///< ids in chunks that were never written (a store failure)
         std::size_t retries{0};    ///< connection-class retry attempts
         std::vector<std::string> failed_ids; ///< the `failed` ids themselves
@@ -306,7 +307,9 @@ public:
     /// `expected_gen` is set (a fix or verify error while the claim is held): a guarded UPDATE,
     /// never an INSERT, so a sibling's reclaim is never overwritten and a vanished row is not
     /// created; an id the fence no longer matches is `fenced_out`, not a failure. Unfenced (a check
-    /// error) it is the UPSERT, as `update_agent_status(..., "error", ...)` is. The retry count and
+    /// error) it is the UPSERT, as `update_agent_status(..., "error", ...)` is, except that a row
+    /// whose verdict is newer than the start of the call is left alone and counted `superseded`
+    /// (a sibling replica wrote it while this call retried). The retry count and
     /// `last_fix_at` of an existing row are kept either way. `unexpected` is returned only when
     /// nothing could be attempted (store closed, bad argument); a chunk that fails is counted in
     /// `failed`, and the next chunk is still attempted while the call's wall-clock budget lasts.

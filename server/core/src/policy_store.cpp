@@ -1405,6 +1405,15 @@ PolicyStore::set_agents_error_status(const std::string& policy_id,
     // Unfenced (a check error): the UPSERT, as update_agent_status(..., "error", ...) is, since the
     // first verdict for an agent may be its first row. `ORDER BY a` takes the row locks in one order.
     // The retry count and last_fix_at of an existing row are kept.
+    //
+    // UP-5: never over a FRESHER verdict. The decision this write records was taken when the call
+    // started; a row whose last_check_at is later than that (a sibling replica wrote a verdict while
+    // this call waited on retries) is left alone and counted `superseded`. The call's start is
+    // expressed on the database clock as NOW() minus the whole seconds elapsed since it began
+    // ($4, steady clock), so the server's wall clock never enters the comparison. On the first
+    // attempt that is NOW() itself, so the guard changes nothing unless a row is dated in the
+    // future. Residual: a sibling write less than a second after the call began can still be
+    // overwritten on a retry (second granularity, rounded toward writing).
     const std::string unfenced_sql =
         "INSERT INTO policy_store.policy_status "
         "(policy_id, agent_id, status, last_check_at, last_fix_at, check_result, "
@@ -1415,7 +1424,10 @@ PolicyStore::set_agents_error_status(const std::string& policy_id,
         "ON CONFLICT (policy_id, agent_id) DO UPDATE SET "
         "  status = 'error', last_check_at = EXCLUDED.last_check_at, "
         "  check_result = EXCLUDED.check_result "
+        "WHERE policy_store.policy_status.last_check_at <= "
+        "      EXTRACT(EPOCH FROM NOW())::bigint - $4::bigint "
         "RETURNING agent_id";
+    const auto call_start = std::chrono::steady_clock::now();
 
     bool logged_first_error = false;
     bool budget_exhausted = false;
@@ -1443,6 +1455,11 @@ PolicyStore::set_agents_error_status(const std::string& policy_id,
             std::vector<std::string> params{policy_id, pg::to_text_array(chunk), cr};
             if (expected_gen)
                 params.push_back(std::to_string(*expected_gen));
+            else
+                params.push_back(std::to_string(
+                    std::chrono::duration_cast<std::chrono::seconds>(
+                        std::chrono::steady_clock::now() - call_start)
+                        .count()));
             pg::PgResult res = pg::exec_params(
                 lease.get(), expected_gen ? fenced_sql.c_str() : unfenced_sql.c_str(), params);
             if (res.status() != PGRES_TUPLES_OK) {
@@ -1472,6 +1489,8 @@ PolicyStore::set_agents_error_status(const std::string& policy_id,
             out.written += wrote;
             if (expected_gen)
                 out.fenced_out += chunk.size() - wrote; // the fence no longer owns them: not a failure
+            else
+                out.superseded += chunk.size() - wrote; // a fresher verdict stands: not a failure
             done = true;
         }
         if (!done) {

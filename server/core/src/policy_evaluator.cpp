@@ -520,6 +520,10 @@ void PolicyEvaluator::write_error_verdicts(const std::string& policy_id,
             d_.metrics->counter("yuzu_server_policy_remediation_fence_skip_total")
                 .increment(static_cast<double>(r->fenced_out));
     }
+    if (r->superseded > 0)
+        spdlog::info("policy_evaluator: error-verdict write for policy {} left {} target(s) alone: "
+                     "a newer verdict was written meanwhile",
+                     policy_id, r->superseded);
     if (r->failed > 0) {
         spdlog::warn("policy_evaluator: error-verdict write failed for policy {}: {} of {} "
                      "target(s) not written",
