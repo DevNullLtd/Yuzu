@@ -2091,6 +2091,30 @@ TEST_CASE("POST /api/policies/:id/remediate (C-1): an authoriser outage answers 
     CHECK(status_row(r, pid, "agentA") == "non_compliant");
 }
 
+TEST_CASE("POST /api/policies/:id/remediate (sec-g8-1): an authoriser 401 is audited "
+          "fix_instruction_unauthenticated, never fix_instruction_not_authorized",
+          "[pg][policy][admin][snapshot][f1][outage]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, policy_admin_store_tpl);
+    RefusalRoutes r(db.dsn(), &route_full_registry());
+    const auto pid = non_compliant_policy(r, "tags", "set");
+    r.routes.set_authorize_instruction_fn([](const httplib::Request&, const std::string&) {
+        return refused_authority(401, "sign in");
+    });
+
+    auto res = r.sink.Post("/api/policies/" + pid + "/remediate", R"({"agent_ids":["agentA"]})",
+                           "application/json");
+    REQUIRE(res);
+    CHECK(res->status == 401);
+    const auto err = nlohmann::json::parse(res->body).at("error");
+    CHECK(err.at("reason") == "fix_instruction_unauthenticated");
+    CHECK(r.dispatch_calls == 0); // no fix was sent
+    CHECK(status_row(r, pid, "agentA") == "non_compliant");
+    const auto* audit = remediate_audit(r);
+    REQUIRE(audit != nullptr);
+    CHECK(audit->result == "denied");
+    CHECK(audit->detail.find("reason=fix_instruction_unauthenticated") != std::string::npos);
+}
+
 TEST_CASE("classify_authority_refusal and dispatch_denial_is_outage: one mapping for every surface",
           "[policy][admin][outage]") {
     using yuzu::server::classify_authority_refusal;
