@@ -3,11 +3,11 @@
 <!-- BEGIN GENERATED: plugin-doc-gen header -->
 | | |
 |---|---|
-| **What it does** | Exploit-mitigation and kernel-hardening posture (read-only) |
-| **Version** | 1.0.0 |
-| **Kind** | Collector · read-only · gathered (crossplatform.system_hardening.posture) |
+| **What it does** | Exploit-mitigation and kernel-hardening posture, and Windows ETW trace sessions (read-only) |
+| **Version** | 1.1.0 |
+| **Kind** | Collector · read-only · gathered (crossplatform.system_hardening.posture, windows.system_hardening.trace_sessions) |
 | **Platforms** | Windows ✅ · macOS ✅ · Linux ✅ |
-| **Actions** | `posture` (definition `crossplatform.system_hardening.posture`) |
+| **Actions** | `posture` (definition `crossplatform.system_hardening.posture`) · `trace_sessions` (definition `windows.system_hardening.trace_sessions`) |
 | **Security** | securable `Security` · operation Read · risk Low · dispatch ReadOnly · approval gate None |
 | **Roles** | execute: endpoint-admin, endpoint-operator, security-admin · author: content-author |
 <!-- END GENERATED -->
@@ -121,10 +121,14 @@ The registry half reports the system-wide override; the process half reports the
 | Action | Windows | macOS | Linux |
 |---|---|---|---|
 | `posture` | ✅ supported · rung 1 · HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\kernel mitigation registry + GetProcessMitigationPolicy (agent process) | ✅ supported · rung 1 · allowlisted sysctlbyname reads (kern.securelevel/coredump/sugid_coredump/bootargs) | ✅ supported · rung 1 · allowlisted /proc/sys reads (open/read, errno-classified absent/unreadable; a missing key is absent only when statfs confirms its nearest existing directory is procfs) |
+| `trace_sessions` | 🟡 constrained · rung 1 · QueryAllTracesW over an array sized from the kernel's logger limit (bounded read in agent-core); a session is named only when it is on a closed allowlist, every other session is a count | ⛔ unsupported | ⛔ unsupported |
 
 **Declared limits per leg** (descriptor fallback text, verbatim):
 
 - **`posture` / Windows** — Rig-verified 2026-09-21: MitigationOptions/MitigationAuditOptions are ABSENT on a default Windows 11 install (rows read `absent`, not a failure); a present value decodes as 16 two-bit nibbles (dep, sehop, aslr_bottom_up, aslr_high_entropy and cfg confirmed on hardware); GetProcessMitigationPolicy succeeds for DEP/ASLR/CFG on x64.
+- **`trace_sessions` / Windows** — Names outside the allowlist are a count only; private in-process sessions and sessions the account may not query are not returned or counted; the listing is complete only as LocalSystem or an elevated administrator and any other account is reported restricted_view. Probed 2026-11-28 on one Windows 11 host: LocalSystem and an elevated administrator read 32 sessions, a virtual service account in Performance Log Users, Event Log Readers and Performance Monitor Users read 25, a virtual account with no group read 0 (return code 0).
+- **`trace_sessions` / macOS** — Windows-only: ETW sessions are a Windows feature
+- **`trace_sessions` / Linux** — Windows-only: ETW sessions are a Windows feature
 <!-- END GENERATED -->
 
 ## Privileges and prerequisites
@@ -142,7 +146,7 @@ Binaries and subprocesses: none. Every leg is an in-process read (`/proc/sys`, `
 ### Inputs
 
 <!-- BEGIN GENERATED: plugin-doc-gen inputs -->
-The action takes no parameters.
+Neither action takes parameters.
 <!-- END GENERATED -->
 
 ### Outputs
@@ -165,6 +169,20 @@ Pipe-delimited rows, one per allowlisted key, in allowlist order, written via `w
 | `key` | string | - | Windows, Linux, macOS | `kernel.randomize_va_space` | Allowlisted key: a sysctl name (Linux, macOS) or a policy name (Windows: mitigation.<policy> and mitigation_audit.<policy> from the registry, self.<policy> from the agent process; a registry value that was not decoded (absent or unreadable) reports under mitigation_options or mitigation_audit_options, and a failed self policy under self.dep, self.aslr or self.cfg; the trailing QWORDs of a longer registry blob appear as ext_q<n> rows). |
 | `raw` | string | - | Windows, Linux, macOS | `2` | The raw value read (integer, string, or 0x-prefixed hex on Windows); "-" when nothing was read (absent or unreadable). An empty macOS kern.bootargs is a successful read and an empty column. |
 | `state` | string | `enabled` `disabled` `partial` `on` `off` `default` `unmodelled` `absent` `unreadable` | Windows, Linux, macOS | `enabled` | Linux and macOS: enabled/disabled/partial describe the hardening (enabled = protection on, partial = on at a weaker level), not the sysctl value. Windows: on/off/default, because a system-wide mitigation nibble is a tri-state override (not set / always on / always off), not a hardening level. unmodelled = a value was read that this table has no interpretation for. absent = the key does not exist here (only where the surface being read is confirmed present). unreadable = the read failed, or the surface itself (a hidden /proc/sys, a missing Session Manager\kernel key) was not there. |
+
+**`windows.system_hardening.trace_sessions` — `row_kind|name|logger_mode|events_lost|rt_buffers_lost|buffers|other_sessions|slots_used|slots_max`**
+
+| Field | Type | Values | Available | Example | Description |
+|---|---|---|---|---|---|
+| `row_kind` | string | `session` `summary` `unsupported` `constrained` | Windows | `session` | Row family: `session` (one per allowlisted session), `summary` (exactly one; all dashes when the read gave no answer), `unsupported` (an OS with no ETW) or `constrained` (an internal error). |
+| `name` | string | - | Windows | `EventLog-System` | The session name, only on a `session` row and only for an allowlisted name (a Windows built-in in its table spelling, or a Yuzu Echo session name); "-" elsewhere. |
+| `logger_mode` | string | - | Windows | `0x98800180` | The session's raw LogFileMode bits as 0x-prefixed 8-digit hex, reported as read (the secure-mode bit 0x80 included); "-" on a non-session row. |
+| `events_lost` | string | - | Windows | `0` | Events the session lost (decimal); "-" on a non-session row. |
+| `rt_buffers_lost` | string | - | Windows | `0` | Real-time buffers the session lost (decimal); "-" on a non-session row. |
+| `buffers` | string | - | Windows | `2` | The session's buffer count (decimal); "-" on a non-session row. |
+| `other_sessions` | string | - | Windows | `3` | summary: the number of sessions the query returned whose names are not on the allowlist (a lower bound under `trace_sessions:restricted_view`; a session the array could not hold is not counted here). "-" on every other row. |
+| `slots_used` | string | - | Windows | `12` | summary: the number of session slots in use on the host, "-" when the caller is not LocalSystem or an elevated administrator (the kernel's count is then only what that account may query) and when no read happened. |
+| `slots_max` | string | - | Windows | `128` | summary: the host's session limit as the kernel reports it, "-" when it could not be read or is reported as zero (the session array then holds 64 entries). |
 <!-- END GENERATED -->
 
 ### Result status
@@ -194,7 +212,7 @@ Pipe-delimited rows, one per allowlisted key, in allowlist order, written via `w
 ## Sample output
 
 <!-- BEGIN GENERATED: plugin-doc-gen samples -->
-**Windows** — captured: windows Windows 10.0.26200 x86_64 · bare-metal · 2026-09-24 · LocalSystem (elevated) · leg-hash e678758a486f
+**Windows** — captured: windows Windows 10.0.26200 x86_64 · bare-metal · 2026-12-02 · LocalSystem (elevated) · leg-hash 876faf1912b4
 
 ```
 == action=posture
@@ -208,9 +226,18 @@ posture|windows|self.cfg|0|off
 posture|windows|self.cfg_export_suppression|0|off
 posture|windows|self.cfg_strict_mode|0|off
 [result_status] OK / FULL
+
+== action=trace_sessions
+session|Circular Kernel Context Logger|0x02800480|0|0|32|-|-|-
+session|Eventlog-Security|0x188001c0|0|0|2|-|-|-
+session|DiagLog|0x10800180|0|0|2|-|-|-
+session|EventLog-Application|0x19800180|0|0|3|-|-|-
+session|EventLog-System|0x98800180|0|0|2|-|-|-
+summary|-|-|-|-|-|28|33|128
+[result_status] OK / FULL
 ```
 
-**macOS** — captured: macos macOS 26.6.2 arm64 · bare-metal · 2026-09-23 · euid 501 · leg-hash e678758a486f
+**macOS** — captured: macos macOS 26.6.2 arm64 · bare-metal · 2026-09-23 · euid 501 · leg-hash 876faf1912b4
 
 ```
 == action=posture
@@ -221,7 +248,7 @@ posture|macos|kern.bootargs||enabled
 [result_status] OK / FULL
 ```
 
-**Linux** — captured: linux Ubuntu 26.04.1 LTS x86_64 · vm · 2026-11-30 · euid 65534 in the host network namespace · leg-hash e678758a486f
+**Linux** — captured: linux Ubuntu 26.04.1 LTS x86_64 · vm · 2026-11-30 · euid 65534 in the host network namespace · leg-hash 876faf1912b4
 
 ```
 == action=posture
@@ -253,9 +280,10 @@ posture|linux|kernel.perf_event_paranoid|2|enabled
 ## Source and tests
 
 <!-- BEGIN GENERATED: plugin-doc-gen source -->
-- Plugin: `agents/plugins/system_hardening/src/system_hardening_legs.hpp` · `agents/plugins/system_hardening/src/system_hardening_linux.cpp` · `agents/plugins/system_hardening/src/system_hardening_macos.cpp` · `agents/plugins/system_hardening/src/system_hardening_parsers.hpp` · `agents/plugins/system_hardening/src/system_hardening_plugin.cpp` · `agents/plugins/system_hardening/src/system_hardening_win.cpp` · `agents/plugins/system_hardening/src/system_hardening_win_parsers.hpp`
+- Plugin: `agents/plugins/system_hardening/src/system_hardening_legs.hpp` · `agents/plugins/system_hardening/src/system_hardening_linux.cpp` · `agents/plugins/system_hardening/src/system_hardening_macos.cpp` · `agents/plugins/system_hardening/src/system_hardening_parsers.hpp` · `agents/plugins/system_hardening/src/system_hardening_plugin.cpp` · `agents/plugins/system_hardening/src/system_hardening_trace_parsers.hpp` · `agents/plugins/system_hardening/src/system_hardening_win.cpp` · `agents/plugins/system_hardening/src/system_hardening_win_parsers.hpp`
 - Definitions: `content/definitions/system_hardening.yaml`
 - Capability rows: `server/core/src/capability_decls/plugin_action_catalogue_system_hardening.hpp`
-- Tests: `tests/unit/test_system_hardening_local_dispatcher.cpp` · `tests/unit/test_system_hardening_parsers.cpp` · `tests/unit/test_system_hardening_win_parsers.cpp`
+- Tests: `tests/unit/test_system_hardening_local_dispatcher.cpp` · `tests/unit/test_system_hardening_parsers.cpp` · `tests/unit/test_system_hardening_trace_parsers.cpp` · `tests/unit/test_system_hardening_win_parsers.cpp`
 - Privilege row: `docs/agent-privilege-model.md`
+- Changelog: `changelog.d/2026-11-28-system_hardening-trace-sessions.added.md`
 <!-- END GENERATED -->
