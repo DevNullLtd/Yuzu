@@ -3436,19 +3436,17 @@ TEST_CASE("Establishment: the live watch gate rejects a key superseded while que
 //    for any N) actually holds — thread count alone would hide a per-unit-
 //    connection regression (stage0-resource-baseline.md).
 //
-//    NOTE on bus-collapse/reconnect: killing the system bus in a test would
-//    kill the host session, so there is deliberately no live test for that
-//    path here. The fault-channel plumbing itself is proven by the
-//    cross-platform FakeMechanism-driven cases above (B1); the PER-UNIT
-//    resolve/arm/read logic mirrors guard_systemd.cpp's soak-tested pattern
-//    closely, but the reopen-then-re-arm-ALL-units fan-out is structurally
-//    NEW here (guard_systemd only ever had one unit per connection) and has
-//    NO test coverage, live or fake — a governance Gate-3 finding this
-//    session (a real bus-unref leak was found and fixed in this exact path;
-//    a mock/fake-bus-driven test of the reopen fan-out is a tracked
-//    follow-up). The churn case below (arm N, disarm all) proves no fd/slot
-//    leak across repeated arm/disarm, which is the only property a unit
-//    test here can directly observe without mocking sd-bus.
+//    NOTE on bus-collapse/reconnect: killing the HOST system bus in a test would kill the
+//    host session, so the cases that lose the bus run a PRIVATE dbus-daemon in a hidden child
+//    (the private-bus harness below: the #5719 deaf-watch case proves the fault reaches an armed
+//    key, the #8985 bus-loss case proves `backend_down`/`inert` set and clear across a daemon
+//    restart on the same socket). Both need `dbus-daemon`, which nothing in CI provisions, so
+//    on CI they are skips unless YUZU_REQUIRE_SPARK_DBUS_TESTS turns that into a failure. Still
+//    uncovered, live or fake: the reopen-then-re-arm-ALL-units fan-out with MANY units (the
+//    bus-unref leak found in that path was fixed on review; a mock/fake-bus-driven test of the
+//    fan-out is a tracked follow-up). The churn case below (arm N, disarm all) proves no
+//    fd/slot leak across repeated arm/disarm, which is the only property a unit test here can
+//    directly observe without mocking sd-bus.
 #if defined(__linux__) && defined(YUZU_HAVE_LIBSYSTEMD)
 
 #include <fcntl.h>  // open flags, pipe2
@@ -4772,6 +4770,136 @@ TEST_CASE("Service mechanism (Linux, private bus): a poll() failure stops accept
     CHECK(WEXITSTATUS(status) == 0);
     // The proof that the poll-failure branch, not a bus-lost path, ended the worker.
     CHECK(log.find("spark_service: poll failed") != std::string::npos);
+}
+
+// ── #8985: a lost system bus reads inert until the bus is confirmed again ────────────────────
+//
+// A hidden child arms an absent unit on a private bus, with the test-only retry constant
+// (`absent_retry`) lowered so the reopen is attempted within a fraction of a second rather
+// than after the 30 s backstop. The parent kills the daemon (the child must read
+// `backend_down`, hence `inert`, never `worker_dead` or `boot_inert`), then restarts it on the
+// same socket path (the child must read healthy again).
+//
+// Child report tokens: "R" = armed on the private bus and reading healthy; "B" = bus lost:
+// backend_down and inert, not worker_dead, not boot_inert; "C" = recovered: neither
+// backend_down nor inert; "T" = stop() returned. "I" = the mechanism reported inert at start.
+#define YUZU_SPARK_8985_BUSLOSS_CHILD_CASE_NAME \
+    "Service 8985 child: bus lost then recovered on a private bus"
+
+TEST_CASE(YUZU_SPARK_8985_BUSLOSS_CHILD_CASE_NAME, "[.][8985-busloss-child]") {
+    const int report_fd = private_bus_child_report_fd();
+
+    std::atomic<bool> poll_coverage{false};
+    auto mech = make_service_mechanism();
+    REQUIRE(mech);
+    REQUIRE(mech->set_established_sink([&](const std::string&, SparkIncarnation,
+                                           std::chrono::steady_clock::time_point,
+                                           SparkCoverage c) {
+        if (c == SparkCoverage::Poll)
+            poll_coverage.store(true, std::memory_order_release);
+    }));
+    {
+        // BEFORE the watch: the retry delay is read when the unit is armed.
+        ServiceMechanismTestControls c;
+        c.absent_retry = 300ms;
+        REQUIRE(set_service_test_controls_for_test(*mech, std::move(c)));
+    }
+    start_mechanism_8985(*mech);
+    if (mech->stats().boot_inert) {
+        deaf_child_report(report_fd, "I\n");
+        mech->stop();
+        FAIL("service mechanism reported inert on the private bus");
+    }
+    REQUIRE(mech->watch("k-8985-busloss", absent_unit_params_8985("bus")).has_value());
+    REQUIRE(eventually([&] { return poll_coverage.load(std::memory_order_acquire); }));
+    REQUIRE(eventually([&] { return reads_healthy_8985(*mech); }));
+    deaf_child_report(report_fd, "R\n");
+
+    // The parent now kills the daemon: the socket hangup wakes the worker (liveness only).
+    const bool lost = eventually(
+        [&] {
+            const auto s = mech->stats();
+            return s.backend_down && s.inert && !s.worker_dead && !s.boot_inert;
+        },
+        10000ms);
+    CHECK(lost);
+    if (lost)
+        deaf_child_report(report_fd, "B\n");
+
+    // The parent now restarts the daemon on the same socket; the next retry reopens the bus.
+    const bool recovered = eventually(
+        [&] {
+            const auto s = mech->stats();
+            return !s.backend_down && !s.inert;
+        },
+        60000ms);
+    CHECK(recovered);
+    const auto after = mech->stats();
+    CHECK_FALSE(after.worker_dead);
+    CHECK_FALSE(after.boot_inert);
+    CHECK_FALSE(after.stalled);
+    if (recovered)
+        deaf_child_report(report_fd, "C\n");
+
+    mech->stop();
+    deaf_child_report(report_fd, "T\n");
+    expect_all_stats_false_8985(mech->stats());
+}
+
+TEST_CASE("Service mechanism (Linux, private bus): a lost system bus reads inert until the bus "
+          "is confirmed again (#8985)",
+          "[spark][mechanism][linux][8985][busloss]") {
+    const std::string daemon = find_on_path("dbus-daemon");
+    if (daemon.empty())
+        skip_or_fail_dbus("dbus-daemon is not installed: the private-bus bus-loss case needs it");
+    yuzu::test::TempDir scratch("yuzu_test_8985_");
+    std::error_code ec;
+    std::filesystem::create_directories(scratch.path, ec);
+    REQUIRE(!ec);
+    PrivateBus bus(scratch.path, daemon);
+    if (!bus.path_fits())
+        skip_or_fail_dbus("the scratch socket path is too long for sockaddr_un: " + bus.sock());
+    const std::string child_log = (scratch.path / "child.log").string();
+    REQUIRE(bus.start());
+
+    int rpipe[2];
+    REQUIRE(::pipe2(rpipe, O_CLOEXEC) == 0);
+    yuzu::agent::ScopedFd report_r{rpipe[0]};
+    yuzu::agent::ScopedFd report_w{rpipe[1]};
+    SpawnedChild child{spawn_hidden_case(self_exe(), YUZU_SPARK_8985_BUSLOSS_CHILD_CASE_NAME,
+                                         {"DBUS_SYSTEM_BUS_ADDRESS=" + bus.address()},
+                                         report_w.get(), child_log)};
+    report_w.reset();
+
+    // 1) Wait for the child to be armed and healthy, then kill the daemon.
+    std::string reports = read_until(report_r.get(), 15000ms, [](const std::string& b) {
+        return b.find('R') != std::string::npos || b.find('I') != std::string::npos;
+    });
+    INFO("child tokens so far: " << reports << "\nchild output:\n" << slurp(child_log));
+    REQUIRE(reports.find('R') != std::string::npos);
+    bus.kill();
+
+    // 2) Wait for the child to read the loss, then bring the daemon back on the same socket.
+    reports += read_until(report_r.get(), 20000ms, [&](const std::string& b) {
+        return (reports + b).find('B') != std::string::npos;
+    });
+    REQUIRE(reports.find('B') != std::string::npos);
+    REQUIRE(bus.restart());
+
+    // 3) The child reports the recovery and then that stop() returned.
+    reports += read_until(report_r.get(), 70000ms, [&](const std::string& b) {
+        return (reports + b).find('T') != std::string::npos;
+    });
+    int status = 0;
+    const bool exited = yuzu::test::spin_until([&] { return child.try_reap(status); }, 10000ms);
+    INFO("child tokens: " << reports << "\nchild output:\n" << slurp(child_log));
+    CHECK(reports.find('R') != std::string::npos); // armed and healthy
+    CHECK(reports.find('B') != std::string::npos); // backend_down and inert after the daemon died
+    CHECK(reports.find('C') != std::string::npos); // healthy again after the daemon came back
+    CHECK(reports.find('T') != std::string::npos); // stop() returned
+    REQUIRE(exited);
+    CHECK(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == 0);
 }
 
 #endif // __linux__ && YUZU_HAVE_LIBSYSTEMD

@@ -412,13 +412,16 @@ public:
     }
 
     // ── test seam (spark_mechanism.hpp's set_service_test_controls_for_test forwards here) ──
-    // Only the fields this mechanism honours are applied; the free function refuses a control
-    // that carries a Windows-only field before it gets here. Zero leaves a value unchanged.
+    // Only the fields this mechanism honours (`stall_deadline`, `absent_retry`) are applied; the
+    // free function refuses a control that carries a Windows-only field before it gets here.
+    // Zero leaves a value unchanged.
     void apply_test_controls(const ServiceMechanismTestControls& c) {
         if (c.stall_deadline.count() > 0)
             stall_deadline_ns_.store(
                 std::chrono::duration_cast<std::chrono::nanoseconds>(c.stall_deadline).count(),
                 std::memory_order_relaxed);
+        if (c.absent_retry.count() > 0)
+            absent_retry_ms_.store(c.absent_retry.count(), std::memory_order_relaxed);
     }
 
 private:
@@ -428,6 +431,23 @@ private:
         std::string unit; // only meaningful for Add
         SparkIncarnation incarnation{kNoSparkIncarnation}; // only meaningful for Add
     };
+
+    /// The retry delay for an absent unit or a lost bus: kAbsentRetryMs unless a test control
+    /// lowered it (a relaxed read; the worker and the control setter are different threads).
+    [[nodiscard]] std::chrono::milliseconds absent_retry() const noexcept {
+        return std::chrono::milliseconds{absent_retry_ms_.load(std::memory_order_relaxed)};
+    }
+
+    /// The ONE place the bus is marked lost (#8985): worker-confined `bus_ok_` plus the atomic
+    /// `backend_down_` that stats() folds into `inert`. Every transport failure goes through
+    /// here, never a bare store to `bus_ok_`. The matching clear is in exactly one place, the
+    /// recovered site after the reopen's re-arm pass; the two `bus_ok_ = true` writes (run()
+    /// start, provisional reopen) deliberately do NOT clear it, because a reopened bus that
+    /// dies on its first use must not read healthy in between.
+    void mark_bus_lost() noexcept {
+        bus_ok_ = false;
+        backend_down_.store(true, std::memory_order_release);
+    }
 
     void wake() {
         if (wake_fd_ < 0)
@@ -533,18 +553,16 @@ private:
         stage_coverage(uw, SparkCoverage::None, established);
         switch (resolve_path(bus, uw)) {
         case ResolveResult::BusError:
-            bus_ok_ = false;
+            mark_bus_lost();
             fault_all(true, "system bus lost", faults);
             drop_coverage_all(established);
-            uw.next_backstop = std::chrono::steady_clock::now() +
-                               std::chrono::milliseconds(kAbsentRetryMs);
+            uw.next_backstop = std::chrono::steady_clock::now() + absent_retry();
             return;
         case ResolveResult::NotFound:
             uw.path.clear();
             set_terminal(uw, ServiceRunState::Stopped, emits);
             stage_coverage(uw, SparkCoverage::Poll, established);
-            uw.next_backstop = std::chrono::steady_clock::now() +
-                               std::chrono::milliseconds(kAbsentRetryMs);
+            uw.next_backstop = std::chrono::steady_clock::now() + absent_retry();
             return;
         case ResolveResult::Resolved:
             break;
@@ -559,12 +577,11 @@ private:
                 set_terminal_from_systemd(uw, *st, emits);
                 stage_coverage(uw, SparkCoverage::Poll, established);
             } else {
-                bus_ok_ = false;
+                mark_bus_lost();
                 fault_all(true, "system bus lost", faults);
                 drop_coverage_all(established);
             }
-            uw.next_backstop = std::chrono::steady_clock::now() +
-                               std::chrono::milliseconds(kAbsentRetryMs);
+            uw.next_backstop = std::chrono::steady_clock::now() + absent_retry();
             return;
         }
         uw.slot.reset(slot);
@@ -577,7 +594,7 @@ private:
             stage_coverage(uw, subscribed_ ? SparkCoverage::Notification : SparkCoverage::Poll,
                           established);
         } else {
-            bus_ok_ = false;
+            mark_bus_lost();
             fault_all(true, "system bus lost", faults);
             drop_coverage_all(established);
         }
@@ -709,7 +726,7 @@ private:
                     int r = sd_bus_process(bus, nullptr);
                     if (r < 0) {
                         spdlog::warn("spark_service: bus lost ({}) — reconnecting", err_str(-r));
-                        bus_ok_ = false;
+                        mark_bus_lost();
                         fault_all(true, "system bus lost", faults);
                         drop_coverage_all(established);
                         break;
@@ -730,7 +747,7 @@ private:
                     if (auto st = read_state(bus, *uwp)) {
                         set_terminal_from_systemd(*uwp, *st, emits);
                     } else {
-                        bus_ok_ = false;
+                        mark_bus_lost();
                         fault_all(true, "system bus lost", faults);
                         drop_coverage_all(established);
                         break;
@@ -798,8 +815,7 @@ private:
                             // recovers (governance Gate-3 cpp-expert finding).
                             uw->faulted = true;
                             uw->coverage = SparkCoverage::None;
-                            uw->next_backstop = std::chrono::steady_clock::now() +
-                                                std::chrono::milliseconds(kAbsentRetryMs);
+                            uw->next_backstop = std::chrono::steady_clock::now() + absent_retry();
                             faults.push_back({cmd.key, true, "system bus lost"});
                             established.push_back(
                                 {cmd.key, inc_slot, std::chrono::steady_clock::now(),
@@ -871,7 +887,7 @@ private:
             if (timeout_ms < 0)
                 timeout_ms = 0;
             if (!bus_ok_)
-                timeout_ms = std::min<long long>(timeout_ms, static_cast<long long>(kAbsentRetryMs));
+                timeout_ms = std::min<long long>(timeout_ms, absent_retry().count());
             if (bus_ok_) {
                 std::uint64_t bus_to_us = UINT64_MAX;
                 if (sd_bus_get_timeout(bus, &bus_to_us) >= 0 && bus_to_us != UINT64_MAX) {
@@ -1025,14 +1041,21 @@ private:
                                    // per-unit success clears a fault, only the NEXT reopen's
                                    // recovered edge does (governance Gate-3 cpp-expert finding)
                     }
-                    if (bus_ok_)
+                    if (bus_ok_) {
+                        // Honest claim (#8985): "the reopen succeeded and no re-arm in this pass
+                        // reported a transport failure", not an independent proof of connection
+                        // health. This is the only place `backend_down_` clears; clearing it at
+                        // the provisional `bus_ok_ = true` above would read healthy while the
+                        // re-arm pass can still find the new connection dead.
+                        backend_down_.store(false, std::memory_order_release);
                         fault_all(false, "recovered", faults); // only now confirmed still up
+                    }
                     dispatch(emits, faults, established);
                     spdlog::info("spark_service: system bus reconnected");
                 } else {
                     if (nb)
                         sd_bus_unref(nb);
-                    // stays down; retried again after kAbsentRetryMs
+                    // stays down; retried again after absent_retry() (kAbsentRetryMs unless lowered by a test)
                 }
             } else {
                 const auto now2 = std::chrono::steady_clock::now();

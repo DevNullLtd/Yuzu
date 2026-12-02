@@ -1249,8 +1249,10 @@ registry_watch_admission_for_test(const ISparkMechanism& mech, const std::string
 /// in spark_service.cpp's anonymous namespace). Zero / empty means "leave
 /// unchanged"; a null `probe_hook` clears any installed hook. Set-then-use: no
 /// concurrent-access support. Everything here is meaningful for the WINDOWS Service
-/// mechanism; the Linux sd-bus mechanism honours `stall_deadline` only (it has no probe
-/// lane, no SCM wait to fail), and refuses a control that sets any other Windows-only field.
+/// mechanism; the Linux sd-bus mechanism honours `stall_deadline` and `absent_retry` only (it
+/// has no probe lane, no SCM wait to fail), and refuses a control that sets any other
+/// Windows-only field (`probe_hook`, `probe_lane_cap`, `health_grace`,
+/// `admission_backoff_seed`, `fail_next_wait`).
 struct ServiceMechanismTestControls {
     /// Runs on the detached probe worker, BEFORE its own OpenServiceW call,
     /// with the service name being probed (the original, unfolded name).
@@ -1269,8 +1271,9 @@ struct ServiceMechanismTestControls {
     /// False leaves it unchanged. (#8985)
     bool fail_next_wait{false};
     /// Overrides how long the Linux Service mechanism waits before re-trying an absent unit or
-    /// a lost bus (kAbsentRetryMs, 30 s) (#8985). Zero leaves it unchanged. The Windows
-    /// mechanism has its own constant and ignores this.
+    /// a lost bus (kAbsentRetryMs, 30 s) (#8985); the Linux mechanism honours it, like
+    /// `stall_deadline`. Zero leaves it unchanged. The Windows Service mechanism has its own,
+    /// separate constant and ignores this field.
     std::chrono::milliseconds absent_retry{0};
 };
 
@@ -1298,7 +1301,7 @@ struct ServiceMechanismDebugCounters {
 
 /// Returns true if `mech` is the Windows Service mechanism and the controls
 /// were applied, or the Linux sd-bus mechanism and the controls carry only fields it
-/// honours (`stall_deadline`); false on a platform with no Service mechanism, for a Linux
+/// honours (`stall_deadline`, `absent_retry`); false on a platform with no Service mechanism, for a Linux
 /// control that sets any Windows-only field (`probe_hook`, `probe_lane_cap`, `health_grace`,
 /// `admission_backoff_seed`, `fail_next_wait`; nothing is applied then), and for any other
 /// mechanism type (a caller that forgets to check gets a visible false).
