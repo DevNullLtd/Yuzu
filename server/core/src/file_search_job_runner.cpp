@@ -19,7 +19,8 @@ namespace {
 // it and puts its stored rows in the Forensics tier.
 constexpr const CommandCapability& kSliceCapability =
     capdecls::detail::kPluginActionCatalogueFileSearch[0];
-static_assert(kSliceCapability.action == "search", "a slice runs the search action");
+static_assert(kSliceCapability.plugin == "file_search" && kSliceCapability.action == "search",
+              "a slice runs file_search's search action");
 
 fsj::DeviceView view_of(const FileSearchJobStore::DeviceRow& d) {
     return {.state = fsj::device_state_from_token(d.state).value_or(fsj::DeviceState::unknown),
