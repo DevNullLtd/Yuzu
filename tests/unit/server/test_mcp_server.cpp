@@ -21882,8 +21882,9 @@ TEST_CASE("MCP execute_instruction: the description says a late final result has
         if (t.at("name") == "execute_instruction")
             description = t.at("description").get<std::string>();
     CHECK(description.find("A final result carries neither count when the write that finished "
-                           "the run was reported failed, or when the run was cancelled or reaped, "
-                           "whoever the caller is") != std::string::npos);
+                           "the run was reported failed, or when the run was cancelled or reaped "
+                           "(a run the server finds stuck is cancelled), whoever the caller is") !=
+          std::string::npos);
 }
 
 TEST_CASE("MCP list_workflow_executions: advertised read-only with a bounded input schema",
