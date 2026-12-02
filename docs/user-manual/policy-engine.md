@@ -339,7 +339,8 @@ What this means in use:
 - **An instruction that no longer exists is an error, not a refusal.** If the check, fix or
   post-fix check names an instruction that was deleted, the devices get an `error` verdict
   (`result` `instruction_missing`, `phase` `check`, `fix` or `verify`) instead of keeping their
-  last verdict, and `yuzu_server_policy_instruction_missing_total` moves.
+  last verdict, and `yuzu_server_policy_instruction_missing_total` moves. A manual
+  `evaluate` or `remediate` answers `409` with `error.reason` `instruction_missing`.
 - **A verdict that could not be written.** `error` and `blocked` verdicts are written in
   batches. If a batch cannot be written after its retries, those devices keep their previous
   verdict, which can read compliant, until the policy next writes one.

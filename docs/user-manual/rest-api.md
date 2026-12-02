@@ -6119,7 +6119,10 @@ verdicts appear a few seconds later.
 
 **Response (404):** policy not found. **Response (409):** the policy's fragment
 has no `check` instruction, the policy matches no agents, or a check for this
-policy is already in flight; or the check names an action that policy evaluation
+policy is already in flight; or the check instruction no longer exists (it was deleted
+since the fragment was stored): that is its own 409, `error.reason` `instruction_missing`,
+`message` "policy instruction no longer exists", nothing is sent and the policy's devices are
+recorded as `error`; or the check names an action that policy evaluation
 does not run, or an instruction whose approval mode is not `auto` (a refused dispatch). The refused dispatch has its own error body,
 built like every other A4 error (`error.code` 409, `message` "policy dispatch
 refused", a `correlation_id`, and a `remediation` text that starts
@@ -6201,7 +6204,9 @@ this is decided at dispatch, after the no-fix-instruction, no-agents and claim r
 or the fix instruction now resolves to a different action than the one its fragment's author was
 authorised for (`instruction_pair_mismatch`, or `snapshot_missing` for a fragment stored before
 that was recorded; the same `409` body with its own reason, and the targets become `blocked`),
-or the fix instruction changed while the request was being authorised, the fragment defines no
+or the fix instruction changed while the request was being authorised, or the fix instruction
+no longer exists (`error.reason` `instruction_missing`, as on `/evaluate`; the claimed devices
+are recorded as `error`), the fragment defines no
 `fix` instruction, there are no non-compliant agents to remediate, or a target
 could not be claimed — either it is already claimed for remediation (a durable
 per-`(policy, agent)` claim in `PolicyStore`, safe across replicas, HA WS-3

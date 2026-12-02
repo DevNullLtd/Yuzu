@@ -112,6 +112,26 @@ std::string refusal_remediation(PolicyDispatchDenialReason reason, bool authorin
                  "dispatch. Change the instruction the policy uses.";
 }
 
+/// WP06 F4 (F2): a policy instruction that no longer exists. Its own 409 on /evaluate and
+/// /remediate, told apart from the "nothing to dispatch" and "already in flight" 409s by the A4
+/// `reason` token (the machine-readable code), not by message text. Nothing was sent; the devices
+/// were recorded as `error` with `result` `instruction_missing`.
+constexpr const char* kReasonInstructionMissing = "instruction_missing";
+
+void answer_instruction_missing(httplib::Response& res, std::string_view which) {
+    res.status = 409;
+    detail::A4ErrorOpts opts;
+    const std::string remediation =
+        std::string("The policy's ") + std::string(which) +
+        " instruction was deleted, so nothing was sent and the policy's devices are recorded as "
+        "error. Restore the instruction, or change the policy's fragment to name one that "
+        "exists.";
+    opts.remediation = remediation;
+    opts.reason = kReasonInstructionMissing;
+    res.set_content(detail::a4_error(res, "policy instruction no longer exists", opts),
+                    "application/json");
+}
+
 // The lookup could not be answered, so the request is neither accepted nor refused. When the
 // instruction store failed, a retry may answer it after this long; the constant is used only
 // then (an unwired evaluator is not retried).
@@ -644,6 +664,12 @@ void PolicyAdminRoutes::register_routes(HttpRouteSink& sink,
             // G01: a refused dispatch comes back as a value with `denial` set and no execution
             // id. It is its own 409, ahead of the "nothing to dispatch" 409 below, and is always
             // audited (an operator-triggered refusal is evidence of the attempt).
+            if (exec_res->instruction_missing) {
+                audit_fn_(req, "policy.evaluate", "denied", "policy", id,
+                          std::string("reason=") + kReasonInstructionMissing);
+                answer_instruction_missing(res, "check");
+                return;
+            }
             if (exec_res->denial) {
                 audit_fn_(req, "policy.evaluate", "denied", "policy", id,
                           "reason=" + std::string(to_string(exec_res->denial->reason)));
@@ -793,6 +819,12 @@ void PolicyAdminRoutes::register_routes(HttpRouteSink& sink,
                                                 {"meta", {{"api_version", "v1"}}}})
                                     .dump(),
                                 "application/json");
+                return;
+            }
+            if (!result.ok && result.instruction_missing) {
+                audit_fn_(req, "policy.remediate", "denied", "policy", id,
+                          std::string("reason=") + kReasonInstructionMissing);
+                answer_instruction_missing(res, "fix");
                 return;
             }
             if (!result.ok && result.denial) {

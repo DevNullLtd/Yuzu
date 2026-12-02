@@ -1654,9 +1654,9 @@ TEST_CASE("POST /api/policies/:id/evaluate (red, D4): a fragment with no snapsho
     CHECK(found->detail == "reason=snapshot_missing");
 }
 
-TEST_CASE("POST /api/policies/:id/evaluate (F2, current behaviour pinned): a deleted check "
-          "instruction writes the error rows and the route's answer is unchanged",
-          "[pg][policy][admin][snapshot][d3]") {
+TEST_CASE("POST /api/policies/:id/evaluate (red, F2): a deleted check instruction is a 409 with the "
+          "A4 reason instruction_missing, audited, and the devices are recorded as error",
+          "[pg][policy][admin][snapshot][d3][f2]") {
     YUZU_REQUIRE_PG_DB_TPL(db, policy_admin_store_tpl);
     RefusalRoutes r(db.dsn(), &route_full_registry());
     const auto check = r.define("i.status", "echo", "status");
@@ -1666,11 +1666,45 @@ TEST_CASE("POST /api/policies/:id/evaluate (F2, current behaviour pinned): a del
 
     auto res = r.sink.Post("/api/policies/" + pid + "/evaluate", "");
     REQUIRE(res);
-    // The status and A4 code of this answer are an open decision (plan flag F2): today it is the
-    // same 409 a policy with no check gives. What is decided is that the agents are no longer left
-    // with their previous verdict.
     CHECK(res->status == 409);
     CHECK(r.dispatch_calls == 0);
+    const auto err = nlohmann::json::parse(res->body).at("error");
+    CHECK(err.at("code") == 409);
+    CHECK(err.at("reason") == "instruction_missing"); // the machine token, not the "no agents" 409
+    CHECK(err.at("message").get<std::string>().find("no longer exists") != std::string::npos);
+    CHECK(err.contains("correlation_id"));
+    CHECK(res->get_header_value("X-Correlation-Id") != "");
     CHECK(status_row(r, pid, "agentA") == "error");
     CHECK(status_row(r, pid, "agentB") == "error");
+    const AuditCall* found = nullptr;
+    for (const auto& c : r.audit_calls)
+        if (c.action == "policy.evaluate")
+            found = &c;
+    REQUIRE(found != nullptr);
+    CHECK(found->result == "denied");
+    CHECK(found->detail == "reason=instruction_missing");
+}
+
+TEST_CASE("POST /api/policies/:id/remediate (red, F2): a deleted fix instruction is the same 409 and "
+          "reason, audited, and the claimed devices are recorded as error",
+          "[pg][policy][admin][snapshot][d3][f2]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, policy_admin_store_tpl);
+    RefusalRoutes r(db.dsn(), &route_full_registry());
+    const auto pid = non_compliant_policy(r, "tags", "set");
+    REQUIRE(r.is.delete_definition("i.fix").has_value());
+
+    auto res = r.sink.Post("/api/policies/" + pid + "/remediate", R"({"agent_ids":["agentA"]})",
+                           "application/json");
+    REQUIRE(res);
+    CHECK(res->status == 409);
+    CHECK(r.dispatch_calls == 0);
+    const auto err = nlohmann::json::parse(res->body).at("error");
+    CHECK(err.at("code") == 409);
+    CHECK(err.at("reason") == "instruction_missing");
+    CHECK(status_row(r, pid, "agentA") == "error");
+    CHECK(status_row(r, pid, "agentB") == "non_compliant"); // not asked for
+    const auto* audit = remediate_audit(r);
+    REQUIRE(audit != nullptr);
+    CHECK(audit->result == "denied");
+    CHECK(audit->detail == "reason=instruction_missing");
 }
