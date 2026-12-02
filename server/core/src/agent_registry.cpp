@@ -1087,7 +1087,7 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
          "readable only with Forensics:Read; busy, device_busy (the device is under load: retry "
          "after a pause with the same cursor, or with the new one when the answer carries one), "
          "timed_out, rejected, no_progress retryable "
-         "on the same cursor; bad_cursor, max_slices, mount_table_changed terminal; each slice "
+         "on the same cursor; bad_cursor, max_slices, mount_table_changed, ntfs_read_failed terminal; each slice "
          "is its own dispatch, and a non-admin on the supervised MCP tier needs ONE approval "
          "for the whole search (the first slice spends it, later slices that carry the cursor "
          "ride it for 24 hours, or until the approval's 7-day lifetime ends, whichever comes "
