@@ -20,6 +20,7 @@
 #include "guardian_convergence_scheduler.hpp" // ConvergenceScheduler (started_for_test, #2238)
 #include "guardian_journal_format.hpp" // kJournalNamespace, parse_journal_batch (item 7 PR-Ag)
 #include "guardian_health_heartbeat.hpp" // #5403: the pending-Disarm age / deadline-count emitters
+#include "guardian_detached_worker_role.hpp" // on_guardian_detached_worker_thread (#5766 E1: the send executor's role marker)
 #include "guardian_joined_thread_role.hpp" // GuardianJoinedThreadRole (death test below)
 #include "guardian_io_executor.hpp" // GuardianIoExecutor::submit() (rung 9c R5.1 death test)
 #include "guardian_journal_heartbeat.hpp" // emit_guardian_journal_heartbeat_tags (aggregate inertness)
@@ -13152,4 +13153,189 @@ TEST_CASE("#5605 CH-2 characterisation pin: a retarget followed by a crash moves
     CHECK(adopted->value("hash", std::string{}) == h_b_now);
     CHECK(adopted->value("hash", std::string{}) != h_b_retargeted);
     CHECK(boot.engine->baseline_rebaselined_at_boot() == 0); // still no signal
+}
+
+// ---------------------------------------------------------------------------
+// #5766 E1: the PRODUCTION `journaled_send` wrapper, its role marker and the sent label.
+//
+// Every other case in this file hands `wire_spark_engine` a send callback and observes the
+// entries it receives, which proves the wiring but not what the production wrapper does
+// around the callback. `GuardianEngine::journaled_send` (the lambda handed to the drain
+// worker) calls the consumer's send inside a detached send-executor worker, and only AFTER the
+// send returns Sent does it call `mark_batch_sent`, the sole place a durable batch gets its
+// `sent` label (`sent_labels_written`). Two properties of that wrapper had no test:
+//   1. the send runs on a thread carrying the `GuardianDetachedWorkerRole` marker (the marker
+//      is what makes a send callback that takes `GuardianEngine::mtx_` abort in debug and
+//      sanitizer builds instead of wedging stop(); the existing death tests cover the
+//      `GuardianIoExecutor` marker, NOT the send executor's, so deleting the send executor's
+//      `GuardianDetachedWorkerRole` left every existing test green);
+//   2. a Sent verdict for a journal-stamped lifecycle entry writes the sent label.
+//
+// Stated limit, deliberately not closed here (#2041): the production send is
+// `AgentImpl::send_guardian_outbox_entry` with its real `stream_write_mu_`; neither is
+// reachable from a unit test. This case pins the wrapper UP TO the callback, not the callback.
+//
+// The case needs no production hook. The marker is read inside the callback, so it is
+// unconditional (no `YUZU_FORCE_WORKER_MUTEX_GUARD` dependency): deleting the role in a
+// release build fails it too.
+// ---------------------------------------------------------------------------
+namespace {
+
+/// What the E1 send callback saw. Heap-owned and captured BY VALUE (as a shared_ptr) by the
+/// callback: the executor copies the callback into a detached worker that can outlive a
+/// failed assertion's unwind, so it must not borrow a stack frame.
+struct E1SendState5766 {
+    /// One entry the callback was called with (a copy of the fields the assertions read).
+    struct Seen {
+        yuzu::agent::OutboxDomain domain;
+        std::string kind;
+        std::string key;
+        bool last_in_batch;
+        bool link_was_up; ///< the link flag as it read when this call began
+    };
+    std::mutex mu; ///< guards `seen`
+    std::vector<Seen> seen;
+    std::atomic<bool> link_up{false};
+    /// Calls that returned Retain for a STAMPED lifecycle entry (`journal_last_in_batch` and a
+    /// non-empty key): the barrier the test waits on before flipping the link.
+    std::atomic<int> stamped_retains{0};
+    /// -1 unset, else the marker as read inside the call that returned Sent for a stamped
+    /// lifecycle entry (not for whichever entry happens to be sent first).
+    std::atomic<int> marker_on_stamped_sent{-1};
+    /// -1 unset, else 1 if the FIRST Sent lifecycle entry was stamped, 0 if not.
+    std::atomic<int> first_sent_stamped{-1};
+    /// Lifecycle entries the callback has returned Sent for. Incremented INSIDE the callback,
+    /// i.e. before the production wrapper has had a chance to write the label.
+    std::atomic<int> sent_lifecycle{0};
+};
+
+} // namespace
+
+TEST_CASE("#5766 E1: the production journaled_send runs on the role-marked worker and writes "
+          "the sent label",
+          "[spark][guardian][reconcile][drain][5766][5766e1]") {
+    using namespace std::chrono_literals;
+    yuzu::test::TempDbFile db{unique_kv_path()};
+    auto opened = KvStore::open(db.path);
+    REQUIRE(opened.has_value());
+    KvStore kv{std::move(*opened)};
+
+    SparkEngine spark_engine;
+    REQUIRE(spark_engine
+                .register_mechanism(SparkType::Service, std::make_unique<FakeServiceMechanism>())
+                .has_value());
+    spark_engine.start();
+
+    GuardianEngine engine{&kv, "agent-test", /*prefer_spark=*/true};
+    // A short periodic bound, so a drain pass runs without waiting for the 5 s backstop
+    // (set before wiring, which is when the worker is built).
+    engine.set_drain_worker_timing_for_test(50);
+    REQUIRE(engine.start_local().has_value());
+
+    auto state = std::make_shared<E1SendState5766>();
+    engine.wire_spark_engine(
+        &spark_engine, /*spark_disabled_by_config=*/false, [state](const OutboxEntry& e) {
+            const bool up = state->link_up.load();
+            const bool lifecycle = e.domain == yuzu::agent::OutboxDomain::Lifecycle;
+            const bool stamped = lifecycle && e.journal_last_in_batch && !e.journal_batch_key.empty();
+            if (up && stamped) {
+                // The marker is true only on a detached send-executor worker. Read it here,
+                // inside the production wrapper's call, on the thread that runs the callback.
+                state->marker_on_stamped_sent.store(
+                    yuzu::agent::on_guardian_detached_worker_thread() ? 1 : 0);
+            }
+            {
+                std::lock_guard<std::mutex> lk{state->mu};
+                state->seen.push_back(
+                    {e.domain, e.lifecycle_kind, e.journal_batch_key, e.journal_last_in_batch, up});
+            }
+            if (!up) {
+                if (stamped)
+                    state->stamped_retains.fetch_add(1);
+                return SendResult::Retain;
+            }
+            if (lifecycle) {
+                int unset = -1;
+                state->first_sent_stamped.compare_exchange_strong(unset, stamped ? 1 : 0);
+                state->sent_lifecycle.fetch_add(1);
+            }
+            return SendResult::Sent;
+        });
+    auto* worker = engine.drain_worker_for_test();
+    REQUIRE(worker != nullptr);
+
+    // One rule through the real push path. No emit_verdicts: the only outbox traffic is the
+    // lifecycle `armed` entry, which is all this case needs.
+    gpb::GuaranteedStatePush push;
+    push.set_full_sync(true);
+    *push.add_rules() = make_service_rule("r1");
+    REQUIRE(yuzu::agent::guardian_dispatch_push_bytes_for_test(engine, push.SerializeAsString())
+                .exit_code == 0);
+
+    // The maintenance tick is part of the predicate, not decoration: an io-class arm commits on
+    // a worker and can stage its `armed` record after apply_rules' exit flush has already run,
+    // and from then on only journal_maintenance_tick() persists it (the reconcile fixture's
+    // settle loop ticks for the same reason). The drain worker itself never persists.
+    REQUIRE(yuzu::test::spin_until(
+        [&] {
+            engine.journal_maintenance_tick();
+            return engine.journal_stats().batches_written >= 1 &&
+                   engine.ack_pending_count_for_test() == 0;
+        },
+        10s));
+
+    // Wait until the send has been called with a lifecycle entry that ALREADY carries its batch
+    // stamp (a stamped Retain). The executor copies the entry at launch; a launch taken before
+    // stamp_provenance ran carries an unstamped copy, and if the link came up during that call
+    // it would return Sent with no label ever written. Flipping before this barrier makes the
+    // case red (or green only by luck) for a timing reason.
+    REQUIRE(yuzu::test::spin_until(
+        [&] {
+            engine.journal_maintenance_tick();
+            return state->stamped_retains.load() >= 1;
+        },
+        10s));
+
+    const std::uint64_t labels_before = engine.journal_stats().sent_labels_written;
+    state->link_up.store(true);
+    worker->notify();
+
+    REQUIRE(yuzu::test::spin_until([&] { return state->sent_lifecycle.load() >= 1; }, 10s));
+    // The sink records Sent from INSIDE the callback, before the wrapper's mark_batch_sent has
+    // run, so reading the label counter at this point races it (observed: the stale value in
+    // 100 of 100 plain runs). The send executor reports `running` until the wrapper returns,
+    // i.e. through the label write, so waiting for it to go idle is the barrier. Keep
+    // ticking: the stamped Sent entry is persisted on the same cadence as the armed record.
+    REQUIRE(yuzu::test::spin_until(
+        [&] {
+            engine.journal_maintenance_tick();
+            return !worker->lifecycle_send_exec_for_test().in_flight_snapshot().running &&
+                   state->sent_lifecycle.load() >= 1;
+        },
+        10s));
+
+    // The calls the callback saw, as one INFO so a failure below prints them (a per-line INFO
+    // inside a loop would go out of scope before the assertions run).
+    std::string diagnostics;
+    {
+        std::lock_guard<std::mutex> lk{state->mu};
+        for (const auto& s : state->seen) {
+            diagnostics += "  lifecycle=" +
+                           std::to_string(s.domain == yuzu::agent::OutboxDomain::Lifecycle) +
+                           " kind=" + s.kind + " key=" + s.key +
+                           " last=" + std::to_string(s.last_in_batch) +
+                           " up=" + std::to_string(s.link_was_up) + "\n";
+        }
+    }
+    INFO("send callback calls, in order:\n" << diagnostics);
+    // ENTRY: the entry the wrapper sent is the journal-stamped one.
+    CHECK(state->first_sent_stamped.load() == 1);
+    // EFFECT: the wrapper wrote the sent label. `>=`, not `==`: mark_batch_sent counts every
+    // successful kv write, including a re-sent entry with the same key.
+    CHECK(engine.journal_stats().sent_labels_written >= labels_before + 1);
+    // MARKER: the send ran on a thread carrying GuardianDetachedWorkerRole.
+    CHECK(state->marker_on_stamped_sent.load() == 1);
+
+    engine.stop();
+    spark_engine.stop();
 }
