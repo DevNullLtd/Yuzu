@@ -39,6 +39,7 @@
 #include "test_log_capture.hpp" // LogCapture (#5551: the tick's persist-failure warning)
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <nlohmann/json.hpp> // #4045: the persisted baseline record
 
 #include <algorithm>
@@ -3658,7 +3659,12 @@ struct SendForwardRig {
     std::unique_ptr<GuardianEngine> engine;
     yuzu::agent::GuardianOutboxDrainWorker* worker{nullptr};
 
-    explicit SendForwardRig(std::chrono::milliseconds stall_threshold = {}, bool throw_after_open = false) {
+    /// `stall_threshold`, when set, is handed to the engine seam only if positive, matching what a
+    /// caller that has a value to apply would do. `pre_wire` runs after start_local() and before
+    /// wire_spark_engine() (the only window in which the engine seams are read), so a case can call
+    /// the setters directly, with any value and in any order.
+    explicit SendForwardRig(std::chrono::milliseconds stall_threshold = {}, bool throw_after_open = false,
+                            const std::function<void(GuardianEngine&)>& pre_wire = {}) {
         gate->throw_after_open = throw_after_open;
         auto opened = KvStore::open(unique_kv_path());
         REQUIRE(opened.has_value());
@@ -3670,6 +3676,8 @@ struct SendForwardRig {
         REQUIRE(engine->start_local().has_value());
         if (stall_threshold.count() > 0)
             engine->set_drain_worker_send_stall_threshold_for_test(stall_threshold);
+        if (pre_wire)
+            pre_wire(*engine);
         engine->wire_spark_engine(&spark_engine, /*spark_disabled_by_config=*/false,
                                   [g = gate](const OutboxEntry& e) {
                                       if (e.event_id == "c-5") {
@@ -3771,6 +3779,45 @@ TEST_CASE("#5766 F2 control: the engine seam installs the threshold the executor
     // remaining_to_stall > the production constant cannot hold on a path that ignores the seam,
     // whatever the scheduler does. This is the scheduling-proof kill for a missing wiring `if`.
     SendForwardRig rig{60s};
+    CHECK(rig.worker->wrapped_send_for_test(send_forward_entry("c-5")) == SendResult::Retain);
+    const auto snap = rig.worker->compliance_send_exec_for_test().in_flight_snapshot();
+    REQUIRE(snap.running);
+    CHECK(snap.remaining_to_stall > yuzu::agent::GuardianOutboxSendExecutor::kGuardianSendStallThreshold);
+}
+
+TEST_CASE("#5766 F2 setter contract: zero and negative keep the production threshold",
+          "[spark][guardian][reconcile][journal][drain][5766][5766f2][5766f2setter]") {
+    using namespace std::chrono_literals;
+    // SendForwardRig filters its own `stall_threshold` argument to positive values, so the engine's
+    // own `> 0` guard is never reached through it. Call the setter DIRECTLY with the two values the
+    // contract names. A guard weakened to `!= 0` hands -1 ms to the executor, which then counts
+    // every in-flight send as stalled at once: remaining_to_stall reads 0, not about 5 s.
+    const auto bad = GENERATE(0ms, -1ms);
+    SendForwardRig rig{{}, false, [&](GuardianEngine& e) { e.set_drain_worker_send_stall_threshold_for_test(bad); }};
+    CHECK(rig.worker->wrapped_send_for_test(send_forward_entry("c-5")) == SendResult::Retain);
+    const auto snap = rig.worker->compliance_send_exec_for_test().in_flight_snapshot();
+    REQUIRE(snap.running);
+    // One-sided on each side: more than 1 s proves it is not the zero a stalled-at-once threshold
+    // reads; at most the production constant proves nothing longer was installed.
+    CHECK(snap.remaining_to_stall > 1s);
+    CHECK(snap.remaining_to_stall <= yuzu::agent::GuardianOutboxSendExecutor::kGuardianSendStallThreshold);
+    CHECK(rig.engine->journal_stats().send_stalls == 0);
+}
+
+TEST_CASE("#5766 F2 setter contract: the timing setter cannot reset the stall threshold",
+          "[spark][guardian][reconcile][journal][drain][5766][5766f2][5766f2setter]") {
+    using namespace std::chrono_literals;
+    // set_drain_worker_timing_for_test assigns each of its own members unconditionally, which is
+    // why the threshold is a separate setter. Prove it in both call orders with a threshold longer
+    // than the production constant, so a reset to the default cannot satisfy the bound.
+    const bool timing_first = GENERATE(false, true);
+    SendForwardRig rig{{}, false, [&](GuardianEngine& e) {
+                           if (timing_first)
+                               e.set_drain_worker_timing_for_test(0);
+                           e.set_drain_worker_send_stall_threshold_for_test(60s);
+                           if (!timing_first)
+                               e.set_drain_worker_timing_for_test(0);
+                       }};
     CHECK(rig.worker->wrapped_send_for_test(send_forward_entry("c-5")) == SendResult::Retain);
     const auto snap = rig.worker->compliance_send_exec_for_test().in_flight_snapshot();
     REQUIRE(snap.running);

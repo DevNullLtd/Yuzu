@@ -1608,7 +1608,7 @@ private:
     std::uint64_t test_periodic_bound_ms_{0};
     std::chrono::milliseconds test_page_interval_{0};
     std::chrono::milliseconds test_prune_interval_{0};
-    /// TEST-ONLY (see set_drain_worker_send_stall_threshold_for_test); zero = production default.
+    /// TEST-ONLY (see set_drain_worker_send_stall_threshold_for_test); zero or negative = production default.
     std::chrono::milliseconds test_send_stall_threshold_{0};
     /// TEST-ONLY (see set_spark_backend_op_deadline_for_test); nullopt = production default.
     std::optional<std::chrono::milliseconds> test_spark_backend_op_deadline_;
