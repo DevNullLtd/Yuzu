@@ -26,13 +26,13 @@
  * name that matched.
  *
  * BUDGETS are walk_ordered's: entries (records finished here), rows, the byte budget and cancel hook
- * (`rows_full`, `Emitted::no_room`) and the deadline, asked before every record. A file's names are counted
- * all or none: each is made first (`NtfsEmit::make`, which counts nothing) and they are counted together
- * (`commit`). On a slice that already holds a row, a file whose names do not all fit what is left of the
- * budget is dropped whole (`discard`) and the slice ends before it, at the last finished record, so the next
- * slice emits it from its first name and no name is reported twice. On a slice that holds no row yet, what
- * fits is emitted and the rest are named as name_too_long gaps: a file larger than a whole slice must still
- * move the search on.
+ * (`rows_full`, `Emitted::no_room`) and the deadline, asked before every record and between a file's names. A
+ * file's names are counted all or none: each is made first (`NtfsEmit::make`, which counts nothing) and they
+ * are counted together (`commit`). On a slice that already holds a row, a file whose names do not all fit what
+ * is left of the budget or the time is dropped whole (`discard`) and the slice ends before it, at the last
+ * finished record, so the next slice emits it from its first name and no name is reported twice. On a slice
+ * that holds no row yet, what fits is emitted and the rest are named as name_too_long gaps: a file larger than
+ * a whole slice must still move the search on.
  *
  * THE POSITION. No new cursor grammar: Position{root_dev = the volume serial, no dirs, after = the 16 hex
  * digits of the page's start record number (the start FRN without its sequence half) then the 16 of the last
@@ -234,6 +234,15 @@ private:
         return true;
     }
 
+    /// True, with the stop set, once the deadline, a budget or the caller's hook ends the slice.
+    [[nodiscard]] bool spent() {
+        if (now_() >= deadline_) {
+            out_.walk.stop = ci::Stop::budget_time;
+            return true;
+        }
+        return capped();
+    }
+
     /// A read that gave no answer ends the slice here; with nothing advanced the slice is pending.
     void no_answer() {
         out_.walk.stop = ci::Stop::budget_time;
@@ -337,11 +346,7 @@ private:
     [[nodiscard]] bool finish(const std::vector<Item>& chunk, const std::vector<win::FileNameEntry>& names) {
         std::size_t next_name = 0;
         for (const Item& item : chunk) {
-            if (now_() >= deadline_) {
-                out_.walk.stop = ci::Stop::budget_time;
-                return false;
-            }
-            if (capped())
+            if (spent())
                 return false;
             if (item.kind == Kind::match) {
                 if (next_name == names.size() || !file(*item.record, names[next_name++]))
@@ -414,8 +419,10 @@ private:
             out_.end = SourceEnd::read_pending;
     }
 
-    /// Every name of one match, counted all or none. false: the slice already holds a row and the budget cannot
-    /// take every name, so none is counted and the slice ends before the file (the next one emits it whole).
+    /// Every name of one match, counted all or none. false: the slice already holds a row and the budget, the
+    /// deadline or the caller's hook cannot take every name, so none is counted and the slice ends before the file
+    /// (the next one emits it whole). Each name after the first is asked of the deadline and the hook again, so
+    /// a file with hundreds of links cannot run past the slice.
     [[nodiscard]] bool file(const yuzu::shared::ntfs::UsnRecord& record, const win::FileNameEntry& answer) {
         if (answer.win_error != 0) {
             ++out_.walk.gaps_dropped;
@@ -425,6 +432,7 @@ private:
         std::size_t made_rows = 0;
         std::size_t dropped = 0;
         bool full = false;
+        bool tried = false; // a name's facts have been read
         for (const std::u16string& path : answer.paths) {
             const auto label = ntfs_path_label(mount_point_, path);
             if (!label) {
@@ -439,16 +447,19 @@ private:
             entry.file_id = win_rules::stable_id(true, record.frn_lo, record.frn_hi);
             entry.leg_hint = std::uint64_t{record.attributes} << 32; // the Windows leg's: attributes, then tag 0
             if (!full) {
-                const Emitted made = out_.walk.rows + made_rows < limits_.max_rows
+                const bool over = tried && spent(); // the stop is set
+                const Emitted made = !over && out_.walk.rows + made_rows < limits_.max_rows
                                          ? emit_.make(label->substr(0, slash), entry, serial_)
                                          : Emitted::no_room;
+                tried = true;
                 if (made == Emitted::row)
                     ++made_rows;
                 if (made != Emitted::no_room)
                     continue;
                 if (!empty_slice) {
                     emit_.discard();
-                    out_.walk.stop = ci::Stop::section_rows;
+                    if (!over)
+                        out_.walk.stop = ci::Stop::section_rows;
                     return false;
                 }
                 full = true;

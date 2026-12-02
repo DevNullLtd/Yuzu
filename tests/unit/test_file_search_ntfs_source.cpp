@@ -75,6 +75,7 @@ struct Fake {
     std::map<std::uint64_t, win::FileNameEntry> names_of; // by record number
     yuzu::shared::file_search::Clock::time_point clock{yuzu::shared::file_search::Clock::time_point{} + 1000s};
     ms page_takes{0};
+    ms make_takes{0}; // what making one name costs: its hops, an open and two ioctls
     std::function<void(win::UsnEnumPage&)> page_hook;
     std::function<void(win::FileNames&)> names_hook;
     std::function<bool()> full_hook;
@@ -91,6 +92,7 @@ struct Fake {
     std::vector<ci::DirEntry> entries;
     std::vector<std::uint64_t> devs;
     int paces{0};
+    int makes{0};    // names whose facts were read
     int discards{0}; // files the slice dropped uncounted
 
     void page(std::uint64_t start, std::uint64_t next, std::vector<UsnRecord> records) {
@@ -149,6 +151,7 @@ struct Fake {
         entries.clear();
         devs.clear();
         paces = 0;
+        makes = 0;
         discards = 0;
         const NtfsOps real = ops();
         std::size_t rows = 0; // counted
@@ -171,6 +174,8 @@ struct Fake {
             [&](const std::string& dir, const ci::DirEntry& e, std::uint64_t dev) {
                 if (rows + made.size() >= room_rows)
                     return Emitted::no_room;
+                ++makes;
+                clock += make_takes;
                 made.push_back(dir + "/" + e.name);
                 made_entries.push_back(e);
                 made_devs.push_back(dev);
@@ -745,6 +750,52 @@ TEST_CASE("file_search ntfs source: a slice that holds rows emits a file whole o
     CHECK(f.emitted == Strs{"/C:/m1.hit"});
     CHECK(r.walk.gaps.size() == 2);
     CHECK(r.walk.position == at_position(0, 21));
+}
+
+TEST_CASE("file_search ntfs source: a file with many names is asked of the deadline and the stop hook between its names",
+          "[file_search][file_search_ntfs]") {
+    Fake f;
+    f.page(0, 100, {rec(20, u"a.hit"), rec(21, u"many.hit"), rec(22, u"z.hit")});
+    f.names_of[21] = links({u"\\m1.hit", u"\\m2.hit", u"\\m3.hit", u"\\m4.hit", u"\\m5.hit"});
+    f.make_takes = 4s; // against a slice of 10 s
+
+    // a slice that holds a row: the file is dropped whole once its third name finds no time, and ends the slice
+    NtfsEnumResult r = f.slice();
+    CHECK(f.emitted == Strs{"/C:/a.hit"});
+    CHECK(f.makes == 3); // a.hit, then m1 and m2 (8 s); m3 finds 12 s gone
+    CHECK(f.discards == 1);
+    CHECK(r.walk.stop == ci::Stop::budget_time);
+    CHECK(r.walk.position == at_position(0, 20)); // before the cut file: the next slice emits it from its first name
+    CHECK(r.walk.gaps.empty());
+    CHECK(r.walk.gaps_dropped == 0);
+
+    // a slice that holds none: what was made stands, the rest are named, and the file is finished
+    r = f.slice(r.walk.position);
+    CHECK(f.emitted == Strs{"/C:/m1.hit", "/C:/m2.hit", "/C:/m3.hit"});
+    CHECK(f.makes == 3);
+    CHECK(f.discards == 0);
+    CHECK(r.walk.stop == ci::Stop::budget_time);
+    REQUIRE(r.walk.gaps.size() == 2);
+    CHECK(r.walk.gaps[0].path == "/C:/m4.hit");
+    CHECK(r.walk.gaps[1].path == "/C:/m5.hit");
+    CHECK(r.walk.gaps[0].cause == fsr::GapCause::name_too_long);
+    CHECK(r.walk.position == at_position(0, 21)); // z.hit is for the next slice
+
+    // the same cut by the caller's hook (a stop request, a load yield, a worker given up on)
+    f.make_takes = 0s;
+    f.full_hook = [&f] { return f.makes >= 2; };
+    r = f.slice();
+    CHECK(f.emitted == Strs{"/C:/a.hit"});
+    CHECK(f.makes == 2); // a.hit and m1: m2 finds the hook set
+    CHECK(f.discards == 1);
+    CHECK(r.walk.stop == ci::Stop::section_rows);
+    CHECK(r.walk.position == at_position(0, 20));
+
+    // a file that fits is asked nothing more than before: every name of it is made
+    f.full_hook = nullptr;
+    r = f.slice();
+    CHECK(f.makes == 7);
+    CHECK(r.walk.stop == ci::Stop::complete);
 }
 
 TEST_CASE("file_search ntfs source: a file the row cap would cut is dropped whole, with its gaps and counts",
