@@ -3914,13 +3914,17 @@ GuardianEngine::reconcile_rule_locked(const gpb::GuaranteedStateRule& rule, bool
     if (try_spark) {
         // Capability set: registered AND ARMABLE (not boot-inert) mechanisms (#4685) -
         // NOT spark_heartbeat.hpp's own inert-filtering, which excludes the UNION of
-        // boot-inert and runtime-degraded. A mechanism mid a TRANSIENT runtime-degraded
+        // boot-inert and every runtime cause. A mechanism mid a TRANSIENT runtime-degraded
         // episode (Registry's sweeper / File's worker, three consecutive failed passes)
         // still accepts watch() and serves it once a pass next succeeds, so it must stay
         // armable here - filtering it out would strand every rule of that type
         // Unsupported for the whole episode with nothing to proactively re-reconcile on
         // recovery (the bug this fixes). Only a mechanism that could not bind its OS
-        // facility at start() (every watch() refused) is excluded. `registered` tracks
+        // facility at start() (every watch() refused) is excluded. A DEAD Linux or Windows
+        // Service worker is inert (#8985) yet is NOT excluded either: boot_inert is never set
+        // by a runtime cause, so its rule stays in this set and armed while watch() refuses
+        // (owner ruling 69: log-only for Guardian). A stalled or bus-lost Service worker is
+        // inert but still accepts watch(). `registered` tracks
         // every type this engine has ANY mechanism for, regardless of boot_inert - it
         // backs the Unsupported-branch log split below (never-registered vs
         // registered-but-boot-inert).
@@ -4065,8 +4069,11 @@ GuardianEngine::reconcile_rule_locked(const gpb::GuaranteedStateRule& rule, bool
         // placement == Unsupported (F7, #2298 rung 2 / design doc §R2 + §Platform-
         // rejection): a known spark type with NO mechanism registered on this host, OR
         // one that is registered but BOOT-INERT (#4685) - a TRANSIENT runtime-degraded
-        // mechanism is EXCLUDED from this branch (it stays armable, see the capability
-        // set above). A distinct terminal state now, not a legacy fallback - withdraw
+        // mechanism (a failed-pass File/Registry episode, a stalled or bus-lost Service worker)
+        // is EXCLUDED from this branch (it stays armable, see the capability set above), and
+        // so is a DEAD Service worker (boot_inert is never set by a runtime cause, so the rule
+        // stays armed while watch() refuses it). A distinct terminal state now, not a legacy
+        // fallback - withdraw
         // from BOTH backends and record it. Enforcement is unchanged from before F7 for
         // the common off-Windows File/Registry case (legacy already no-ops there); what
         // changes is reporting. That is NOT a universal guarantee, though:
@@ -4099,8 +4106,9 @@ GuardianEngine::reconcile_rule_locked(const gpb::GuaranteedStateRule& rule, bool
                     // mechanism's OS facility, so every watch() is refused - a real host
                     // capability was expected and did not come up, distinct from "no
                     // mechanism on this host at all" below. Loud (warn), never emitted
-                    // for a merely runtime-degraded episode (that mechanism stays in
-                    // `supported` above and never reaches this branch at all).
+                    // for a merely runtime-degraded episode, nor for a dead Service worker
+                    // (those mechanisms stay in `supported` above and never reach this
+                    // branch at all).
                     last_unsupported_log_for_test_.level = UnsupportedLogLevel::Warn;
                     spdlog::warn("Guardian: rule '{}' classified unsupported ({} is "
                                  "registered but initialisation refused at start() "

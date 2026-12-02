@@ -106,7 +106,7 @@ enum class RulePlacement {
 /// SparkEngine has a registered, ARMABLE mechanism for - registered AND NOT
 /// boot-inert (#4685). This is DELIBERATELY NARROWER than
 /// spark_heartbeat.hpp's own inert-filtering, which excludes the UNION of
-/// boot-inert and runtime-degraded: a mechanism mid a TRANSIENT runtime-degraded
+/// boot-inert and every runtime cause: a mechanism mid a TRANSIENT runtime-degraded
 /// episode (Registry's sweeper / File's worker, three consecutive failed passes,
 /// cleared on the next success) still accepts watch() and serves it once a pass
 /// next succeeds, so it must stay armable here even though the heartbeat CSV
@@ -114,7 +114,11 @@ enum class RulePlacement {
 /// too would strand every rule of that type Unsupported for the whole episode,
 /// with nothing to proactively re-reconcile once the mechanism recovers (the bug
 /// #4685 exists to close - see guardian_engine.cpp's reconcile_rule_locked for
-/// the caller). Callers therefore pass the BOOT-INERT-filtered set, never the
+/// the caller). A DEAD Linux or Windows Service worker is inert (#8985) but its
+/// rule also stays in this set and armed while watch() refuses it, because
+/// boot_inert is never set by a runtime cause (owner ruling 69: log-only for
+/// Guardian); a stalled or bus-lost Service worker is inert but still accepts
+/// watch(). This filter reads boot_inert only, by design. Callers therefore pass the BOOT-INERT-filtered set, never the
 /// heartbeat's own (union) inert-filtered set. CRITICAL: the discriminator is
 /// capability membership, NEVER the text of an arm() rejection message
 /// (ADR-0021 platform-rejection) - a string match would silently misfile a
