@@ -80,50 +80,29 @@ void check_unknown(const SliceAnswer& a, std::string_view reason) {
 } // namespace
 
 TEST_CASE("state tokens round-trip and refuse anything else", "[file_search_job]") {
-    const std::vector<std::string_view> jobs{"canary", "running", "complete", "failed",
-                                             "cancelled"};
-    for (std::size_t i = 0; i < jobs.size(); ++i) {
-        CHECK(to_token(kJobStatuses[i]) == jobs[i]);
-        CHECK(job_status_from_token(jobs[i]) == kJobStatuses[i]);
-    }
+    // The store's status CHECK and the runner's string comparisons depend on these spellings.
+    CHECK(to_token(JobStatus::canary) == "canary");
+    CHECK(to_token(JobStatus::running) == "running");
+    CHECK(to_token(JobStatus::complete) == "complete");
+    CHECK(to_token(JobStatus::failed) == "failed");
+    CHECK(to_token(JobStatus::cancelled) == "cancelled");
     const std::vector<std::string_view> devices{"pending", "in_flight", "done",
                                                 "capped",  "unknown",   "failed"};
     for (std::size_t i = 0; i < devices.size(); ++i) {
         CHECK(to_token(kDeviceStates[i]) == devices[i]);
         CHECK(device_state_from_token(devices[i]) == kDeviceStates[i]);
     }
-    CHECK_FALSE(job_status_from_token("").has_value());
-    CHECK_FALSE(job_status_from_token("pending").has_value());
     CHECK_FALSE(device_state_from_token("Done").has_value());
 }
 
-TEST_CASE("terminal states never leave", "[file_search_job]") {
+TEST_CASE("a terminal device takes no step", "[file_search_job]") {
     for (const DeviceState from : kDeviceStates) {
         if (!is_terminal(from))
             continue;
-        for (const DeviceState to : kDeviceStates)
-            CHECK_FALSE(device_transition_allowed(from, to));
         DeviceView view = in_flight();
         view.state = from;
         CHECK_FALSE(next_device_step(view, answer_of(SliceOutcome::ok)).has_value());
     }
-    CHECK(device_transition_allowed(DeviceState::pending, DeviceState::in_flight));
-    CHECK(device_transition_allowed(DeviceState::pending, DeviceState::unknown));
-    CHECK_FALSE(device_transition_allowed(DeviceState::pending, DeviceState::done));
-    CHECK(device_transition_allowed(DeviceState::in_flight, DeviceState::pending));
-    CHECK(device_transition_allowed(DeviceState::in_flight, DeviceState::capped));
-    // With pending -> unknown above: how the job window ends an unanswered device.
-    CHECK(device_transition_allowed(DeviceState::in_flight, DeviceState::unknown));
-
-    for (const JobStatus from : {JobStatus::complete, JobStatus::failed, JobStatus::cancelled}) {
-        for (const JobStatus to : kJobStatuses)
-            CHECK_FALSE(job_transition_allowed(from, to));
-    }
-    CHECK(job_transition_allowed(JobStatus::canary, JobStatus::running));
-    CHECK(job_transition_allowed(JobStatus::canary, JobStatus::failed));
-    CHECK_FALSE(job_transition_allowed(JobStatus::canary, JobStatus::complete));
-    CHECK(job_transition_allowed(JobStatus::running, JobStatus::complete));
-    CHECK_FALSE(job_transition_allowed(JobStatus::running, JobStatus::canary));
 }
 
 TEST_CASE("job creation asks for confirmation only above the threshold", "[file_search_job]") {

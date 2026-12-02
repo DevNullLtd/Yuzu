@@ -46,8 +46,6 @@ inline constexpr std::size_t kMaxAnswerBytes = 16u * 1024 * 1024;
 // ---- states ----
 
 enum class JobStatus { canary, running, complete, failed, cancelled };
-inline constexpr std::array kJobStatuses{JobStatus::canary, JobStatus::running, JobStatus::complete,
-                                         JobStatus::failed, JobStatus::cancelled};
 
 [[nodiscard]] constexpr std::string_view to_token(JobStatus s) noexcept {
     switch (s) {
@@ -63,15 +61,6 @@ inline constexpr std::array kJobStatuses{JobStatus::canary, JobStatus::running, 
         return "cancelled";
     }
     return {};
-}
-
-[[nodiscard]] constexpr std::optional<JobStatus>
-job_status_from_token(std::string_view t) noexcept {
-    for (const JobStatus s : kJobStatuses) {
-        if (to_token(s) == t)
-            return s;
-    }
-    return std::nullopt;
 }
 
 enum class DeviceState { pending, in_flight, done, capped, unknown, failed };
@@ -108,25 +97,6 @@ device_state_from_token(std::string_view t) noexcept {
 
 [[nodiscard]] constexpr bool is_terminal(DeviceState s) noexcept {
     return s != DeviceState::pending && s != DeviceState::in_flight;
-}
-
-/// One-way: a terminal status never leaves, and only a running job can complete.
-[[nodiscard]] constexpr bool job_transition_allowed(JobStatus from, JobStatus to) noexcept {
-    const bool ends_early = to == JobStatus::failed || to == JobStatus::cancelled;
-    if (from == JobStatus::canary)
-        return to == JobStatus::running || ends_early;
-    if (from == JobStatus::running)
-        return to == JobStatus::complete || ends_early;
-    return false;
-}
-
-/// One-way: a terminal state never leaves. A pending device is claimed, or its job ends under it.
-[[nodiscard]] constexpr bool device_transition_allowed(DeviceState from, DeviceState to) noexcept {
-    if (from == DeviceState::pending)
-        return to == DeviceState::in_flight || to == DeviceState::unknown;
-    if (from == DeviceState::in_flight)
-        return to != DeviceState::in_flight;
-    return false;
 }
 
 // ---- job creation ----
