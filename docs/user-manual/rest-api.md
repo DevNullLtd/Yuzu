@@ -6303,9 +6303,11 @@ is the `409` "no in-scope agents".
 **Audit:** `policy.remediate` (`result` ∈ {`success`, `denied`, `error`} — `error`
 is a store degrade or a check that could not be answered, never a business rejection). A refused
 caller is `denied` with `reason=fix_instruction_not_authorized` (`403`),
-`reason=fix_instruction_unknown` (`400`) or `reason=fix_instruction_changed` (`409`); `error` with
+`reason=fix_instruction_unauthenticated` (`401`), `reason=fix_instruction_unknown` (`400`) or
+`reason=fix_instruction_changed` (`409`); `error` with
 `reason=fix_instruction_authorization_unavailable` or `reason=visibility_unavailable` (`503`) when the
-check could not be answered. A refused dispatch is `denied` with `reason=<token>`.
+check could not be answered. The response's `error.reason` carries the same `fix_instruction_*` or
+`visibility_unavailable` token. A refused dispatch is `denied` with `reason=<token>`.
 
 ---
 

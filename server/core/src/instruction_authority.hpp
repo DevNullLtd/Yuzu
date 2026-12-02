@@ -45,8 +45,11 @@ struct InstructionAuthority {
     std::string denial_reason;
 };
 
-/// How a surface audits a refused `InstructionAuthority`, decided by its status alone so every
-/// surface (fragment create, re-approve, pack install, remediate) records the same thing.
+/// How a surface audits a refused `InstructionAuthority`, decided by its status alone. Fragment
+/// create, re-approve and pack install record its result and reason. Remediate records its result
+/// (`error` for an outage, `denied` otherwise) with a fix-specific reason for the same status
+/// (`fix_instruction_authorization_unavailable`, `_unauthenticated`, `_unknown`, `_changed`,
+/// `_not_authorized`).
 struct AuthorityRefusalAudit {
     std::string_view result; ///< audit result: `error` for an outage, `denied` otherwise
     std::string_view reason; ///< audit reason token

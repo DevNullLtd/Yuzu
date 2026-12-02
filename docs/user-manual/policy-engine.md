@@ -356,7 +356,8 @@ What this means in use:
   (`403`, or `503` when their authority cannot be checked; no device status written, claims
   released), then the stored pair (`instruction_pair_mismatch` or `snapshot_missing`, `409`,
   `blocked`). The `policy.remediate` audit row names the cause: `denied` with
-  `fix_instruction_not_authorized`, `fix_instruction_unknown` or `fix_instruction_changed`
+  `fix_instruction_not_authorized`, `fix_instruction_unauthenticated` (`401`),
+  `fix_instruction_unknown` or `fix_instruction_changed`
   (the fix instruction changed while the request ran; `409`, retry), or `error` with
   `fix_instruction_authorization_unavailable`.
 - **An instruction that no longer exists is an error, not a refusal.** If the check, fix or

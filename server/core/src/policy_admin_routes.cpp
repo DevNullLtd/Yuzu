@@ -1002,17 +1002,19 @@ void PolicyAdminRoutes::register_routes(HttpRouteSink& sink,
                 // authoriser could not answer: the authoriser's own status, no status row was
                 // written. Only a definite answer about the operator is `denied`; an outage is an
                 // `error` with a retry hint, and a definition edited mid-request is its own token.
+                // The result (`error` vs `denied`) is the shared classify_authority_refusal's; the
+                // reason is the fix-specific token for the same status.
                 const int code = result.caller_refusal->status;
-                std::string_view audit_result = "denied";
+                const std::string_view audit_result = classify_authority_refusal(code).result;
                 std::string_view reason = "fix_instruction_not_authorized";
-                if (code == 503) {
-                    audit_result = "error";
+                if (code == 503)
                     reason = "fix_instruction_authorization_unavailable";
-                } else if (code == 409) {
+                else if (code == 409)
                     reason = "fix_instruction_changed";
-                } else if (code == 400) {
+                else if (code == 400)
                     reason = "fix_instruction_unknown";
-                }
+                else if (code == 401)
+                    reason = "fix_instruction_unauthenticated";
                 audit_fn_(req, "policy.remediate", std::string(audit_result), "policy", id,
                           "reason=" + std::string(reason));
                 res.status = code;
