@@ -3806,7 +3806,7 @@ TEST_CASE("Service spark (real mechanism): live unit transition fires Running th
 // POSIX posix_spawn of /proc/self/exe (no fork-without-exec, no shell).
 //
 // Protocol (one token per line on a pipe the child inherits as
-// YUZU_5719_REPORT_FD): "R" = armed on the private bus and not yet faulted (the
+// YUZU_PRIVATE_BUS_REPORT_FD): "R" = armed on the private bus and not yet faulted (the
 // precondition, so the oracle cannot pass vacuously); then "F" = armed_faulted
 // reached 1 inside the bound after the parent killed the daemon, or "N" = it
 // did not. "I" = the mechanism reported inert (no bus reachable).
@@ -3823,18 +3823,24 @@ void deaf_child_report(int fd, const char* token) {
     const ssize_t w = ::write(fd, token, n);
     (void)w;
 }
-} // namespace
 
-TEST_CASE(YUZU_SPARK_5719_SERVICE_CHILD_CASE_NAME, "[.][5719-service-child]") {
-    const char* fd_env = std::getenv("YUZU_5719_REPORT_FD");
+/// Child-side preamble of every private-bus hidden case: the report pipe the parent advertised
+/// in YUZU_PRIVATE_BUS_REPORT_FD, and a refusal to run against anything but a private daemon (the
+/// parent points DBUS_SYSTEM_BUS_ADDRESS at it; killing a real system bus is not an option).
+int private_bus_child_report_fd() {
+    const char* fd_env = std::getenv("YUZU_PRIVATE_BUS_REPORT_FD");
     REQUIRE(fd_env != nullptr);
     const int report_fd = std::atoi(fd_env);
     REQUIRE(report_fd > 0);
-    // The parent points this at its private daemon. Refuse to run against
-    // anything else: killing a real system bus is not an option.
     const char* addr = std::getenv("DBUS_SYSTEM_BUS_ADDRESS");
     REQUIRE(addr != nullptr);
     REQUIRE(std::string_view{addr}.starts_with("unix:path="));
+    return report_fd;
+}
+} // namespace
+
+TEST_CASE(YUZU_SPARK_5719_SERVICE_CHILD_CASE_NAME, "[.][5719-service-child]") {
+    const int report_fd = private_bus_child_report_fd();
 
     SparkEngine engine;
     REQUIRE(engine.register_mechanism(SparkType::Service, make_service_mechanism()).has_value());
@@ -3925,6 +3931,11 @@ public:
     SpawnedChild(const SpawnedChild&) = delete;
     SpawnedChild& operator=(const SpawnedChild&) = delete;
     ~SpawnedChild() { kill_and_reap(); }
+    /// Takes ownership of `pid` (killing and reaping any child held before).
+    void adopt(pid_t pid) {
+        kill_and_reap();
+        pid_ = pid;
+    }
     [[nodiscard]] pid_t pid() const { return pid_; }
     void kill_and_reap() {
         if (pid_ <= 0)
@@ -3982,6 +3993,124 @@ std::string slurp(const std::filesystem::path& p) {
     std::ifstream f(p, std::ios::binary);
     return std::string(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
 }
+
+/// Absolute path of this test binary (a hidden child case is this binary re-executed).
+std::string self_exe() {
+    char exe[4096];
+    const ssize_t n = ::readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+    REQUIRE(n > 0);
+    return std::string(exe, static_cast<std::size_t>(n));
+}
+
+/// A private `dbus-daemon` on a socket under a caller-owned (salted) directory. The config has no
+/// <servicedir>, so nothing can auto-activate org.freedesktop.systemd1 (the stock session config
+/// does, and a failed activation reads as a bus fault before the test has done anything). The
+/// daemon is killed and reaped on every exit path. `restart()` brings it back on the SAME socket
+/// path (the stale socket a SIGKILLed daemon leaves is unlinked first), which is what a client
+/// reopening through DBUS_SYSTEM_BUS_ADDRESS needs.
+class PrivateBus {
+public:
+    PrivateBus(const std::filesystem::path& dir, std::string daemon)
+        : daemon_(std::move(daemon)), sock_((dir / "bus").string()),
+          conf_((dir / "bus.conf").string()) {}
+    [[nodiscard]] bool path_fits() const { return sock_.size() < 100; }
+    [[nodiscard]] const std::string& sock() const { return sock_; }
+    [[nodiscard]] std::string address() const { return "unix:path=" + sock_; }
+
+    /// Spawns the daemon; true once it printed its listening address (the readiness signal).
+    bool start() {
+        {
+            std::ofstream conf(conf_, std::ios::binary | std::ios::trunc);
+            conf << "<busconfig>\n"
+                 << "  <type>session</type>\n"
+                 << "  <listen>" << address() << "</listen>\n"
+                 << "  <auth>EXTERNAL</auth>\n"
+                 << "  <policy context=\"default\">\n"
+                 << "    <allow send_destination=\"*\" eavesdrop=\"true\"/>\n"
+                 << "    <allow eavesdrop=\"true\"/>\n"
+                 << "    <allow own=\"*\"/>\n"
+                 << "  </policy>\n"
+                 << "</busconfig>\n";
+            REQUIRE(conf.good());
+        }
+        int dpipe[2];
+        REQUIRE(::pipe2(dpipe, O_CLOEXEC) == 0);
+        yuzu::agent::ScopedFd daemon_out_r{dpipe[0]};
+        yuzu::agent::ScopedFd daemon_out_w{dpipe[1]};
+        // argv storage first (the C strings below only borrow it; posix_spawn does not retain it).
+        const std::string conf_arg = "--config-file=" + conf_;
+        std::vector<char*> dargv{const_cast<char*>(daemon_.c_str()),  // argv is non-const by the C
+                                 const_cast<char*>(conf_arg.c_str()), // signature; posix_spawn does
+                                 const_cast<char*>("--nofork"),       // not write through it
+                                 const_cast<char*>("--print-address"), nullptr};
+        pid_t dpid = -1;
+        {
+            SpawnFileActions dfa;
+            REQUIRE(dfa.inited);
+            REQUIRE(::posix_spawn_file_actions_adddup2(&dfa.fa, daemon_out_w.get(), 1) == 0);
+            REQUIRE(::posix_spawn_file_actions_addopen(&dfa.fa, 2, "/dev/null", O_WRONLY, 0) == 0);
+            REQUIRE(::posix_spawn(&dpid, daemon_.c_str(), &dfa.fa, nullptr, dargv.data(),
+                                  environ) == 0);
+        }
+        proc_.adopt(dpid);
+        daemon_out_w.reset(); // the daemon holds the only write end now
+        const std::string printed =
+            read_until(daemon_out_r.get(), 10000ms,
+                       [](const std::string& b) { return b.find('\n') != std::string::npos; });
+        return printed.find("unix:path=") != std::string::npos;
+    }
+    void kill() { proc_.kill_and_reap(); }
+    bool restart() {
+        kill();
+        std::error_code ec;
+        std::filesystem::remove(sock_, ec); // the stale socket of a killed daemon
+        return start();
+    }
+
+private:
+    std::string daemon_;
+    std::string sock_;
+    std::string conf_;
+    SpawnedChild proc_;
+};
+
+/// Re-executes this binary on the hidden case `case_name` (selected by exact name, no shell).
+/// `env_overrides` ("K=V") replace inherited variables of the same name; `report_w` is dup'd to
+/// kDeafChildReportFd in the child and advertised in YUZU_PRIVATE_BUS_REPORT_FD; the child's stdout
+/// and stderr go to `log_path`. Returns the pid; the caller owns it (SpawnedChild).
+pid_t spawn_hidden_case(const std::string& exe, const char* case_name,
+                        const std::vector<std::string>& env_overrides, int report_w,
+                        const std::string& log_path) {
+    // Environment and argv storage are built BEFORE the file actions exist, so nothing between
+    // the init and the spawn can throw (the guard would handle it, but the window is shut).
+    std::vector<std::string> overrides = env_overrides;
+    overrides.push_back("YUZU_PRIVATE_BUS_REPORT_FD=" + std::to_string(kDeafChildReportFd));
+    std::vector<std::string> env_store;
+    for (char** e = environ; e != nullptr && *e != nullptr; ++e) {
+        const std::string_view kv{*e};
+        const bool replaced = std::ranges::any_of(overrides, [&](const std::string& o) {
+            return kv.starts_with(std::string_view{o}.substr(0, o.find('=') + 1));
+        });
+        if (!replaced)
+            env_store.emplace_back(kv);
+    }
+    env_store.insert(env_store.end(), overrides.begin(), overrides.end());
+    std::vector<char*> envp;
+    for (auto& e : env_store)
+        envp.push_back(e.data());
+    envp.push_back(nullptr);
+    // argv is non-const by the C signature; posix_spawn only reads it.
+    char* cargv[] = {const_cast<char*>(exe.c_str()), const_cast<char*>(case_name), nullptr};
+    pid_t cpid = -1;
+    SpawnFileActions cfa;
+    REQUIRE(cfa.inited);
+    REQUIRE(::posix_spawn_file_actions_adddup2(&cfa.fa, report_w, kDeafChildReportFd) == 0);
+    REQUIRE(::posix_spawn_file_actions_addopen(&cfa.fa, 1, log_path.c_str(),
+                                               O_WRONLY | O_CREAT | O_TRUNC, 0600) == 0);
+    REQUIRE(::posix_spawn_file_actions_adddup2(&cfa.fa, 1, 2) == 0);
+    REQUIRE(::posix_spawn(&cpid, exe.c_str(), &cfa.fa, nullptr, cargv, envp.data()) == 0);
+    return cpid;
+}
 } // namespace
 
 TEST_CASE("Service spark (real mechanism, private bus): losing the bus faults an armed unit "
@@ -3999,97 +4128,24 @@ TEST_CASE("Service spark (real mechanism, private bus): losing the bus faults an
     std::error_code ec;
     std::filesystem::create_directories(scratch.path, ec);
     REQUIRE(!ec);
-    const std::string sock = (scratch.path / "bus").string();
+    PrivateBus bus(scratch.path, daemon);
     // sockaddr_un.sun_path is 108 bytes including the NUL: a long TMPDIR cannot host the
     // socket, which is an environment limit, not a mechanism fault.
-    if (sock.size() >= 100)
-        skip_or_fail_dbus("the scratch socket path is too long for sockaddr_un: " + sock);
-    const std::string bus_addr = "unix:path=" + sock;
+    if (!bus.path_fits())
+        skip_or_fail_dbus("the scratch socket path is too long for sockaddr_un: " + bus.sock());
     const std::string child_log = (scratch.path / "child.log").string();
 
-    // 1) The private daemon, on a minimal config of its own: no <servicedir>,
-    //    so nothing can auto-activate org.freedesktop.systemd1 (the stock
-    //    session config does, and a failed activation reads as a bus fault
-    //    before the test has done anything). --print-address writes the
-    //    address once the socket is listening, which is the readiness signal.
-    const std::string conf_path = (scratch.path / "bus.conf").string();
-    {
-        std::ofstream conf(conf_path, std::ios::binary | std::ios::trunc);
-        conf << "<busconfig>\n"
-             << "  <type>session</type>\n"
-             << "  <listen>" << bus_addr << "</listen>\n"
-             << "  <auth>EXTERNAL</auth>\n"
-             << "  <policy context=\"default\">\n"
-             << "    <allow send_destination=\"*\" eavesdrop=\"true\"/>\n"
-             << "    <allow eavesdrop=\"true\"/>\n"
-             << "    <allow own=\"*\"/>\n"
-             << "  </policy>\n"
-             << "</busconfig>\n";
-        REQUIRE(conf.good());
-    }
-    int dpipe[2];
-    REQUIRE(::pipe2(dpipe, O_CLOEXEC) == 0);
-    yuzu::agent::ScopedFd daemon_out_r{dpipe[0]};
-    yuzu::agent::ScopedFd daemon_out_w{dpipe[1]};
-    // argv storage first (the C strings below only borrow it; posix_spawn does not retain it).
-    const std::string conf_arg = "--config-file=" + conf_path;
-    std::vector<char*> dargv{const_cast<char*>(daemon.c_str()),  // argv is non-const by the C
-                             const_cast<char*>(conf_arg.c_str()), // signature; posix_spawn does
-                             const_cast<char*>("--nofork"),       // not write through it
-                             const_cast<char*>("--print-address"), nullptr};
-    pid_t dpid = -1;
-    {
-        SpawnFileActions dfa;
-        REQUIRE(dfa.inited);
-        REQUIRE(::posix_spawn_file_actions_adddup2(&dfa.fa, daemon_out_w.get(), 1) == 0);
-        REQUIRE(::posix_spawn_file_actions_addopen(&dfa.fa, 2, "/dev/null", O_WRONLY, 0) == 0);
-        REQUIRE(::posix_spawn(&dpid, daemon.c_str(), &dfa.fa, nullptr, dargv.data(), environ) == 0);
-    }
-    SpawnedChild daemon_proc{dpid};
-    daemon_out_w.reset(); // the daemon holds the only write end now
-    const std::string printed = read_until(daemon_out_r.get(), 10000ms, [](const std::string& b) {
-        return b.find('\n') != std::string::npos;
-    });
-    REQUIRE(printed.find("unix:path=") != std::string::npos); // listening
+    // 1) The private daemon (readiness: it printed its listening address).
+    REQUIRE(bus.start());
 
     // 2) The child: this binary, the hidden case selected by exact name.
-    char exe[4096];
-    const ssize_t exe_len = ::readlink("/proc/self/exe", exe, sizeof(exe) - 1);
-    REQUIRE(exe_len > 0);
-    exe[exe_len] = '\0';
-
     int rpipe[2];
     REQUIRE(::pipe2(rpipe, O_CLOEXEC) == 0);
     yuzu::agent::ScopedFd report_r{rpipe[0]};
     yuzu::agent::ScopedFd report_w{rpipe[1]};
-    // Environment and argv storage are built BEFORE the file actions exist, so nothing between
-    // the init and the spawn can throw (the guard would handle it, but the window is shut).
-    std::vector<std::string> env_store;
-    for (char** e = environ; e != nullptr && *e != nullptr; ++e) {
-        const std::string_view kv{*e};
-        if (kv.starts_with("DBUS_SYSTEM_BUS_ADDRESS=") || kv.starts_with("YUZU_5719_REPORT_FD="))
-            continue;
-        env_store.emplace_back(kv);
-    }
-    env_store.push_back("DBUS_SYSTEM_BUS_ADDRESS=" + bus_addr);
-    env_store.push_back("YUZU_5719_REPORT_FD=" + std::to_string(kDeafChildReportFd));
-    std::vector<char*> envp;
-    for (auto& e : env_store)
-        envp.push_back(e.data());
-    envp.push_back(nullptr);
-    // argv is non-const by the C signature; the macro is a string literal posix_spawn only reads.
-    char* cargv[] = {exe, const_cast<char*>(YUZU_SPARK_5719_SERVICE_CHILD_CASE_NAME), nullptr};
-    pid_t cpid = -1;
-    {
-        SpawnFileActions cfa;
-        REQUIRE(cfa.inited);
-        REQUIRE(::posix_spawn_file_actions_adddup2(&cfa.fa, report_w.get(), kDeafChildReportFd) == 0);
-        REQUIRE(::posix_spawn_file_actions_addopen(&cfa.fa, 1, child_log.c_str(),
-                                                   O_WRONLY | O_CREAT | O_TRUNC, 0600) == 0);
-        REQUIRE(::posix_spawn_file_actions_adddup2(&cfa.fa, 1, 2) == 0);
-        REQUIRE(::posix_spawn(&cpid, exe, &cfa.fa, nullptr, cargv, envp.data()) == 0);
-    }
-    SpawnedChild child{cpid};
+    SpawnedChild child{spawn_hidden_case(self_exe(), YUZU_SPARK_5719_SERVICE_CHILD_CASE_NAME,
+                                         {"DBUS_SYSTEM_BUS_ADDRESS=" + bus.address()},
+                                         report_w.get(), child_log)};
     report_w.reset();
 
     // 3) Wait for the child to be armed on the private bus, then kill the daemon.
@@ -4098,7 +4154,7 @@ TEST_CASE("Service spark (real mechanism, private bus): losing the bus faults an
     });
     INFO("child output:\n" << slurp(child_log));
     REQUIRE(reports.find('R') != std::string::npos); // armed, not yet faulted
-    daemon_proc.kill_and_reap();
+    bus.kill();
 
     // 4) The child reports whether the mechanism faulted inside its bound.
     reports += read_until(report_r.get(), 20000ms, [&](const std::string& b) {
