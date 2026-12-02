@@ -55,12 +55,15 @@
 /// every-restart reset this class's constructor used to do, which would
 /// stomp another replica's still-live remediation under N replicas).
 
+#include "authz_model.hpp"
+
 #include <cstdint>
 #include <expected>
 #include <functional>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -201,6 +204,11 @@ public:
     struct KickoffOutcome {
         std::string execution_id;
         std::optional<PolicyDispatchDenial> denial;
+        /// WP06 F4 (D3): the check instruction no longer exists. Not a refusal: every target was
+        /// recorded as `error` (`instruction_missing`), and `execution_id` is empty. A caller that
+        /// reads an empty id as "nothing to dispatch" is reading the same answer a policy with no
+        /// check gives; this flag is how it tells them apart.
+        bool instruction_missing{false};
     };
 
     [[nodiscard]] std::expected<KickoffOutcome, std::string>
@@ -225,8 +233,41 @@ public:
 
     [[nodiscard]] InstructionCheck authorize_instruction(const std::string& instruction_id) const;
 
+    /// WP06 F4 (F1): why the operator who asked for a remediation may not run the fix. Not a
+    /// status: nothing is written to any agent's row for it.
+    struct CallerRefusal {
+        int status{403};     ///< the HTTP status the authoriser chose (403, or 503 when it could not answer)
+        std::string message; ///< what to tell the caller
+    };
+    /// The request-bound authorisation of the FIX instruction, asked once per remediation. It is
+    /// invoked after the dispatch gate (so a refusal by the gate keeps its 409 and `blocked` rows)
+    /// and before the snapshot compare (so a caller who may not run the fix never causes a status
+    /// write). `nullopt` = authorised.
+    ///
+    /// It is given the (plugin, action) the evaluator has RESOLVED and is about to dispatch, not
+    /// just the id: the operator must be authorised for exactly that pair, so an implementation
+    /// that resolves the id again must refuse when its pair differs (a definition edited between
+    /// the two reads). Otherwise the fix would run as the system caller, with a pair the
+    /// operator was never authorised for.
+    using CallerAuthorizeFn = std::function<std::optional<CallerRefusal>(
+        const std::string& instruction_id, const std::string& plugin, const std::string& action)>;
+    /// Who asked for an operator remediation. `visible` is the device set the operator may execute
+    /// on: the fix reaches only targets inside it, decided BEFORE any claim is taken. nullopt means
+    /// unfiltered and present-empty means none, so the default is the fail-closed one (no device).
+    struct RemediateCaller {
+        authz::VisibleSet visible{authz::deny_all()};
+        CallerAuthorizeFn authorize;
+    };
+
     struct RemediateResult {
         bool ok{false};
+        /// WP06 F4 (F1): set when the operator may not run the fix. `ok` is false, `degraded` stays
+        /// false, nothing was sent, no status row was written, and the claims were released. The
+        /// route answers `caller_refusal->status`, ahead of any matching on `error`.
+        std::optional<CallerRefusal> caller_refusal;
+        /// WP06 F4 (D3): the fix instruction no longer exists. The claimed targets were recorded
+        /// as `error` (`instruction_missing`, phase `fix`) and the claims released.
+        bool instruction_missing{false};
         std::string error;        // set when !ok
         /// G01: set when the fix was REFUSED (policy_dispatch.hpp). `ok` is false and
         /// `degraded` stays false (a refusal is not a store failure); nothing was sent; the
@@ -256,8 +297,21 @@ public:
     /// fix_instruction (else ok=false). If `agent_ids` is empty, targets every
     /// agent currently non_compliant for the policy. Dispatches the fix, then a
     /// later tick runs the post-check and writes the verified verdict.
+    ///
+    /// This overload is the SYSTEM caller: no operator, so no caller authorisation and no
+    /// visibility filter. An operator route must use the overload below
+    /// (`tests/test_policy_snapshot_wiring_lexical.py` pins that).
     RemediateResult remediate(const std::string& policy_id,
                               const std::vector<std::string>& agent_ids);
+
+    /// An OPERATOR remediation: `caller.visible` narrows the targets before the claim, and
+    /// `caller.authorize` is asked for the fix instruction between the dispatch gate and the
+    /// snapshot compare (see `CallerAuthorizeFn`). The order of the refusals is therefore: the
+    /// gate (`denial`, `blocked`), the caller (`caller_refusal`, no write), the snapshot
+    /// (`denial`, `blocked`).
+    RemediateResult remediate(const std::string& policy_id,
+                              const std::vector<std::string>& agent_ids,
+                              const RemediateCaller& caller);
 
 private:
     enum class Phase { Check, FixWait };
@@ -281,11 +335,40 @@ private:
         std::string verify_instruction;
         std::string verify_compliance;
         std::string verify_parameters_json;
+        /// The fragment's authorised-pair snapshot as it was when the fix was dispatched, so the
+        /// post-fix check meets the same snapshot the fix did. An in-flight entry lives for about
+        /// one grace window, so a copy cannot go stale in a way that matters, and a second store
+        /// read at verify time would add a degraded-read failure mode to a path that has none.
+        std::string verify_snapshot;
     };
 
     Deps d_;
     std::mutex mu_; // guards in_flight_
     std::vector<InFlight> in_flight_;
+
+    // The agents whose per-agent `error` or `blocked` verdict write was LOST and has not been
+    // rewritten since (policy id -> {agents, when}), published as
+    // `yuzu_server_policy_error_verdict_unwritten_agents`. A STATE, not an event: it stays up while
+    // the stale (possibly compliant) verdict stands, so the alert on it does not clear one window
+    // after the last failure. Cleared for a policy by its next fully successful error or blocked
+    // write, or by a collected verdict write; an entry not rewritten within
+    // kUnwrittenMaxAgeSeconds (a deleted or disabled policy never writes again) ages out on the next
+    // tick. The count is an upper bound: the ids of the chunks that were not written. Own mutex:
+    // never held across a store call, and mu_ is never held with it.
+    static constexpr int64_t kUnwrittenMaxAgeSeconds = 24 * 3600;
+    std::mutex unwritten_mu_;
+    std::unordered_map<std::string, std::pair<std::size_t, int64_t>> unwritten_;
+    void note_unwritten(const std::string& policy_id, std::size_t agents);
+    void clear_unwritten(const std::string& policy_id);
+    void prune_and_publish_unwritten();
+    void publish_unwritten_locked();
+
+    /// Record `result_json` as the `error` verdict of every target through the batched writer,
+    /// FENCED on `claim_gen` when one is given (a fix or verify error while the claim is held).
+    /// Counts and logs a retry, a failed write and a fenced-out id, and feeds the unwritten-agents
+    /// gauge from the writer's own per-id result. Never throws on a store failure.
+    void write_error_verdicts(const std::string& policy_id, const std::vector<std::string>& targets,
+                              const std::string& result_json, std::optional<int64_t> claim_gen);
     // HA WS-3 3.4: the process-local `remediating_`/`ReservationGuard` guard
     // that used to live here (governance UP-3, 2026-08-24) is DELETED, not
     // demoted — the durable per-(policy,agent) claim in PolicyStore
@@ -310,6 +393,16 @@ private:
         std::optional<PolicyDispatchDenial> denial;
         std::string denied_plugin;
         std::string denied_action;
+        /// WP06 F4 (D3): the instruction does not exist (deleted since the fragment was stored).
+        /// `execution_id` is empty and nothing was sent; the caller records the `error`.
+        bool instruction_missing{false};
+        /// WP06 F4 (F3): when the definition now resolves to another pair than the one the author
+        /// was authorised for, the AUTHORISED pair. Audit-only: never written to the `blocked` row.
+        std::string approved_plugin;
+        std::string approved_action;
+        /// WP06 F4 (F1): the operator may not run this instruction. `execution_id` is empty and
+        /// nothing was sent or written; only an operator remediation can set it.
+        std::optional<CallerRefusal> caller_refusal;
     };
 
     /// What `record_denial_status` leaves for `emit_denial_audit`: the audit row of a refusal,
@@ -379,10 +472,25 @@ private:
     // "" a not-found id returns — every caller propagates this the same way
     // it propagates its own other degrade paths). Must be called WITHOUT mu_
     // held (invokes the blocking dispatch_fn).
+    //
+    // WP06 F4 (D6): ONE sequence, for the check, the fix and the post-fix check alike: resolve the
+    // definition (gone: `instruction_missing`), compare it with `snapshot` (the fragment's
+    // authorised pairs; counted here even when the gate refuses first), the G01 gate, the operator
+    // (`caller_authorize`, remediate only; a non-null pointer to an EMPTY function refuses, so an
+    // operator route that forgot to wire it fails closed), then the snapshot refusal, then the send.
+    // `phase` is "check", "fix" or "verify", the metric label. `snapshot` has no default: a caller
+    // cannot omit it.
     std::expected<DispatchInstructionResult, std::string>
     dispatch_instruction(const std::string& instruction_id,
                          const std::unordered_map<std::string, std::string>& parameters,
-                         const std::vector<std::string>& targets);
+                         const std::vector<std::string>& targets, std::string_view phase,
+                         const std::string& snapshot,
+                         const CallerAuthorizeFn* caller_authorize = nullptr);
+
+    /// The shared body of both `remediate` overloads. A null `caller` is the system caller.
+    RemediateResult remediate_impl(const std::string& policy_id,
+                                   const std::vector<std::string>& agent_ids,
+                                   const RemediateCaller* caller);
 
     int64_t now() const;
     static std::string gen_execution_id();
