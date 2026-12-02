@@ -4535,7 +4535,7 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                 };
                 if (!named.empty() && !authorize_instruction_fn) {
                     audit_refused("error", "reason=authorize_unwired");
-                    return std::unexpected(std::string(kProductPackAuthzUnavailablePrefix) +
+                    return std::unexpected(std::string(kProductPackAuthzMisconfiguredPrefix) +
                                            "instruction authorization is not available");
                 }
                 for (const auto& n : named) {
@@ -4563,7 +4563,7 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                     }
                     if (a.plugin.empty() || a.action.empty()) {
                         audit_refused("error", "reason=authorize_no_pair role=" + n.role);
-                        return std::unexpected(std::string(kProductPackAuthzUnavailablePrefix) +
+                        return std::unexpected(std::string(kProductPackAuthzMisconfiguredPrefix) +
                                                "instruction authorization returned no plugin and "
                                                "action for " + n.id);
                     }
@@ -4624,7 +4624,8 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             // WP06 F4: an authoriser outage is an `error` too, never an access decision.
             const bool outage =
                 yuzu::server::is_generic_db_error(result.error()) ||
-                std::string_view(result.error()).starts_with(kProductPackAuthzUnavailablePrefix);
+                std::string_view(result.error()).starts_with(kProductPackAuthzUnavailablePrefix) ||
+                std::string_view(result.error()).starts_with(kProductPackAuthzMisconfiguredPrefix);
             audit_fn(req, "product_pack.install", outage ? "error" : "denied",
                      "ProductPack", "",
                      yuzu::server::genericize_db_error("product_pack.install", result.error()));

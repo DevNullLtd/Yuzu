@@ -659,6 +659,7 @@ std::expected<std::string, std::string> ProductPackStore::install(
     int installed_count = 0;
     bool authz_denied = false;      // an item's install was refused by the authorizer (403)
     bool authz_unavailable = false; // the authorizer could not answer (503)
+    bool authz_misconfigured = false; // no authorizer, or no pair: 503 a retry cannot clear
     std::vector<std::string> errors;
     std::vector<ProductPackItem> items_to_store;
 
@@ -730,7 +731,10 @@ std::expected<std::string, std::string> ProductPackStore::install(
             // An authorization refusal keeps its HTTP class through the aggregation below (the
             // prefix must sit at byte 0 of the final error): strip it here, remember the class.
             std::string_view detail = result.error();
-            if (detail.starts_with(kProductPackAuthzUnavailablePrefix)) {
+            if (detail.starts_with(kProductPackAuthzMisconfiguredPrefix)) {
+                authz_misconfigured = true;
+                detail.remove_prefix(kProductPackAuthzMisconfiguredPrefix.size());
+            } else if (detail.starts_with(kProductPackAuthzUnavailablePrefix)) {
                 authz_unavailable = true;
                 detail.remove_prefix(kProductPackAuthzUnavailablePrefix.size());
             } else if (detail.starts_with(kProductPackAuthzDeniedPrefix)) {
@@ -764,9 +768,11 @@ std::expected<std::string, std::string> ProductPackStore::install(
             joined += errors[i];
         }
         populate_partial_result();
-        return std::unexpected(std::string(authz_unavailable ? kProductPackAuthzUnavailablePrefix
-                                           : authz_denied   ? kProductPackAuthzDeniedPrefix
-                                                            : std::string_view{}) +
+        // A misconfiguration wins over an outage (C-g8-4): a retry clears the outage but not it.
+        return std::unexpected(std::string(authz_misconfigured ? kProductPackAuthzMisconfiguredPrefix
+                                           : authz_unavailable ? kProductPackAuthzUnavailablePrefix
+                                           : authz_denied      ? kProductPackAuthzDeniedPrefix
+                                                               : std::string_view{}) +
                                "no items installed: " + joined);
     }
 

@@ -110,6 +110,11 @@ private:
                                       const char* audit_verb, const char* target_type,
                                       const std::string& target_id);
 
+    /// cpp-g8-2: answers 503 (no retry hint) and audits `error reason=session_unwired` when the
+    /// routes were registered with no session lookup and an approver must be named.
+    void refuse_session_unwired(const httplib::Request& req, httplib::Response& res,
+                                const char* audit_verb, const std::string& audit_target);
+
     /// WP06 F4: authorise the request principal for every instruction a fragment's YAML names, in
     /// check, fix, postCheck order, and build the snapshot of what was authorised (D8: one
     /// `{"plugin","action"}` object per id, as JSON text in `instruction_pairs_out`). A fragment

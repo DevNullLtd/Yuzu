@@ -222,6 +222,18 @@ bool PolicyAdminRoutes::refuse_unusable_instructions(
     return false;
 }
 
+void PolicyAdminRoutes::refuse_session_unwired(const httplib::Request& req, httplib::Response& res,
+                                               const char* audit_verb,
+                                               const std::string& audit_target) {
+    // cpp-g8-2: the approval is stored in the caller's name, so with no session lookup wired
+    // nothing is stored. A server defect a retry cannot clear: no retry hint.
+    audit_fn_(req, audit_verb, "error", "policy_fragment", audit_target, "reason=session_unwired");
+    res.status = 503;
+    res.set_content(detail::a4_error(res, "session lookup is not available on this server",
+                                     detail::A4ErrorOpts{}),
+                    "application/json");
+}
+
 bool PolicyAdminRoutes::authorize_fragment_instructions(const httplib::Request& req,
                                                         httplib::Response& res,
                                                         const std::string& yaml_source,
@@ -230,14 +242,16 @@ bool PolicyAdminRoutes::authorize_fragment_instructions(const httplib::Request& 
                                                         const std::string& audit_target) {
     // An outage (503) is audited as an `error` and carries a retry hint; only a definite answer
     // about the caller or the instruction is `denied` (classify_authority_refusal).
+    // C-g8-4: `retry` is false for a 503 that a retry cannot clear (no authoriser wired, or an
+    // answer with no pair): A4 asks for an honest hint, so those carry none.
     const auto refuse = [&](int status, const std::string& message, std::string_view result,
-                            const std::string& detail_text) {
+                            const std::string& detail_text, bool retry = true) {
         audit_fn_(req, audit_verb, std::string(result), "policy_fragment",
                   audit_target.empty() ? PolicyStore::peek_fragment_name(yaml_source) : audit_target,
                   detail_text);
         res.status = status;
         detail::A4ErrorOpts opts;
-        if (status == 503)
+        if (status == 503 && retry)
             opts.retry_after_ms = kAuthorizationRetryAfterMs;
         res.set_content(detail::a4_error(res, message, opts), "application/json");
         return false;
@@ -247,7 +261,7 @@ bool PolicyAdminRoutes::authorize_fragment_instructions(const httplib::Request& 
         return true; // nothing will be dispatched: no authoriser needed, no snapshot to take
     if (!authorize_instruction_fn_) // unwired = refused, never admitted
         return refuse(503, "instruction authorization is not available", "error",
-                      "reason=authorize_unwired");
+                      "reason=authorize_unwired", /*retry=*/false);
 
     // What was authorised, as two fields per id (D8): an instruction definition can be edited
     // later, and the evaluator compares the pair it resolves to then with this.
@@ -266,7 +280,7 @@ bool PolicyAdminRoutes::authorize_fragment_instructions(const httplib::Request& 
         }
         if (a.plugin.empty() || a.action.empty())
             return refuse(503, "instruction authorization returned no plugin and action", "error",
-                          "reason=authorize_no_pair role=" + n.role);
+                          "reason=authorize_no_pair role=" + n.role, /*retry=*/false);
         pairs[n.id] = nlohmann::json{{"plugin", a.plugin}, {"action", a.action}};
     }
     instruction_pairs_out = pairs.dump();
@@ -335,6 +349,11 @@ void PolicyAdminRoutes::register_routes(HttpRouteSink& sink,
             // comp-2: the snapshot is stored in the name of the principal it was authorised for.
             std::string approver;
             if (!instruction_pairs.empty()) {
+                if (!auth_fn_) {
+                    refuse_session_unwired(req, res, "policy_fragment.create",
+                                           PolicyStore::peek_fragment_name(yaml_source));
+                    return;
+                }
                 const auto sess = auth_fn_(req, res);
                 if (!sess)
                     return; // auth_fn_ answered 401
@@ -443,6 +462,10 @@ void PolicyAdminRoutes::register_routes(HttpRouteSink& sink,
                                                  "policy_fragment.reapprove", id))
                 return;
             // comp-2: the approval is stored in the name of the principal just authorised.
+            if (!auth_fn_) {
+                refuse_session_unwired(req, res, "policy_fragment.reapprove", id);
+                return;
+            }
             const auto approver = auth_fn_(req, res);
             if (!approver)
                 return; // auth_fn_ answered 401
@@ -985,8 +1008,8 @@ void PolicyAdminRoutes::register_routes(HttpRouteSink& sink,
                                             const std::string& plugin, const std::string& action)
                 -> std::optional<PolicyEvaluator::CallerRefusal> {
                 if (!authorize_instruction_fn_)
-                    return PolicyEvaluator::CallerRefusal{503,
-                                                          "instruction authorization is not available"};
+                    return PolicyEvaluator::CallerRefusal{
+                        503, "instruction authorization is not available", /*retryable=*/false};
                 const auto a = authorize_instruction_fn_(req, instruction_id);
                 if (!a.ok)
                     return PolicyEvaluator::CallerRefusal{a.status == 0 ? 403 : a.status, a.message};
@@ -1034,7 +1057,7 @@ void PolicyAdminRoutes::register_routes(HttpRouteSink& sink,
                 res.status = code;
                 detail::A4ErrorOpts opts;
                 opts.reason = reason;
-                if (code == 503 || code == 409)
+                if ((code == 503 && result.caller_refusal->retryable) || code == 409)
                     opts.retry_after_ms = kAuthorizationRetryAfterMs;
                 res.set_content(detail::a4_error(res, result.caller_refusal->message, opts),
                                 "application/json");

@@ -544,7 +544,9 @@ struct RefusalRoutes {
     /// An audit row with this `result` reports that it was not stored (empty: every row is).
     std::string audit_fail_result;
 
-    RefusalRoutes(const std::string& dsn, const CommandCapabilityRegistry* registry)
+    /// `with_auth_fn` false registers the routes with an empty session lookup (cpp-g8-2).
+    RefusalRoutes(const std::string& dsn, const CommandCapabilityRegistry* registry,
+                  bool with_auth_fn = true)
         : pool({.conninfo = dsn, .size = 4}), ps(pool), is(pool) {
         REQUIRE(ps.is_open());
         ManagementGroup g;
@@ -605,7 +607,11 @@ struct RefusalRoutes {
         };
         auto emit_fn = [](const std::string&, const httplib::Request&, const nlohmann::json&,
                           const nlohmann::json&) {};
-        routes.register_routes(sink, auth_fn, perm_fn, audit_fn, emit_fn, &ps, &*evaluator, &metrics);
+        PolicyAdminRoutes::AuthFn wired_auth = auth_fn;
+        if (!with_auth_fn)
+            wired_auth = nullptr;
+        routes.register_routes(sink, wired_auth, perm_fn, audit_fn, emit_fn, &ps, &*evaluator,
+                               &metrics);
         // WP06 F4: these tests are about G01's refusal, not about who is authorised, so the
         // authoriser here only resolves an id to the pair its definition has today and answers
         // 400 for an unknown id, like the production closure minus the RBAC dry run.
@@ -2137,6 +2143,89 @@ TEST_CASE("POST /api/policies/:id/remediate (UP-g8b-1): a remediation that fails
     REQUIRE(audit != nullptr);
     CHECK(audit->result == "error");
     CHECK(audit->detail == "reason=remediate_failed");
+}
+
+TEST_CASE("policy fragment routes (cpp-g8-2): an unwired session lookup refuses 503 with no retry "
+          "hint, never a call through an empty function, and stores nothing",
+          "[pg][policy][admin][snapshot][d4][reapprove]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, policy_admin_store_tpl);
+    RefusalRoutes r(db.dsn(), &route_full_registry(), /*with_auth_fn=*/false);
+    const auto check = r.define("i.status", "echo", "status");
+
+    auto created = r.sink.Post("/api/policy-fragments", fragment_yaml("unwired session", check),
+                               "text/plain");
+    REQUIRE(created);
+    CHECK(created->status == 503);
+    CHECK(nlohmann::json::parse(created->body).at("error").at("retry_after_ms").is_null());
+    REQUIRE_FALSE(r.audit_calls.empty());
+    CHECK(r.audit_calls.back().action == "policy_fragment.create");
+    CHECK(r.audit_calls.back().result == "error");
+    CHECK(r.audit_calls.back().detail == "reason=session_unwired");
+
+    const auto [fid, pid] = legacy_fragment_and_policy(r, db.dsn(), check);
+    r.audit_calls.clear();
+    auto reapproved = r.sink.Post("/api/policy-fragments/" + fid + "/reapprove", "");
+    REQUIRE(reapproved);
+    CHECK(reapproved->status == 503);
+    CHECK(nlohmann::json::parse(reapproved->body).at("error").at("retry_after_ms").is_null());
+    CHECK(stored_snapshot(r, fid).empty());
+    const auto* audit = reapprove_audit(r);
+    REQUIRE(audit != nullptr);
+    CHECK(audit->result == "error");
+    CHECK(audit->detail == "reason=session_unwired");
+}
+
+TEST_CASE("policy fragment and remediate routes (C-g8-4): a 503 a retry cannot clear (no "
+          "authoriser wired, or an answer with no pair) carries no retry hint; an outage keeps it",
+          "[pg][policy][admin][snapshot][outage]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, policy_admin_store_tpl);
+    RefusalRoutes r(db.dsn(), &route_full_registry());
+    const auto check = r.define("c84.status", "echo", "status");
+    const auto hint = [](const auto& res) {
+        return nlohmann::json::parse(res->body).at("error").at("retry_after_ms");
+    };
+
+    // Fragment create.
+    r.routes.set_authorize_instruction_fn(nullptr);
+    auto unwired = r.sink.Post("/api/policy-fragments", fragment_yaml("c-g8-4 a", check), "text/plain");
+    REQUIRE(unwired);
+    CHECK(unwired->status == 503);
+    CHECK(hint(unwired).is_null());
+    r.routes.set_authorize_instruction_fn([](const httplib::Request&, const std::string&) {
+        InstructionAuthority a;
+        a.ok = true;
+        a.status = 200;
+        a.plugin = "echo"; // no action
+        return a;
+    });
+    auto no_pair = r.sink.Post("/api/policy-fragments", fragment_yaml("c-g8-4 b", check), "text/plain");
+    REQUIRE(no_pair);
+    CHECK(no_pair->status == 503);
+    CHECK(hint(no_pair).is_null());
+    r.routes.set_authorize_instruction_fn(
+        [](const httplib::Request&, const std::string&) { return refused_authority(503, "degraded"); });
+    auto outage = r.sink.Post("/api/policy-fragments", fragment_yaml("c-g8-4 c", check), "text/plain");
+    REQUIRE(outage);
+    CHECK(outage->status == 503);
+    CHECK(hint(outage) == 5000);
+
+    // Re-approve.
+    const auto [fid, lpid] = legacy_fragment_and_policy(r, db.dsn(), check);
+    r.routes.set_authorize_instruction_fn(nullptr);
+    auto re_unwired = r.sink.Post("/api/policy-fragments/" + fid + "/reapprove", "");
+    REQUIRE(re_unwired);
+    CHECK(re_unwired->status == 503);
+    CHECK(hint(re_unwired).is_null());
+
+    // Remediate: the fix's authoriser unwired.
+    r.routes.set_authorize_instruction_fn(nullptr);
+    const auto pid = non_compliant_policy(r, "tags", "set");
+    auto rem = r.sink.Post("/api/policies/" + pid + "/remediate", R"({"agent_ids":["agentA"]})",
+                           "application/json");
+    REQUIRE(rem);
+    CHECK(rem->status == 503);
+    CHECK(hint(rem).is_null());
+    CHECK(r.dispatch_calls == 0);
 }
 
 TEST_CASE("classify_authority_refusal and dispatch_denial_is_outage: one mapping for every surface",

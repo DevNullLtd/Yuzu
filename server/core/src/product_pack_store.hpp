@@ -154,11 +154,14 @@ namespace yuzu::server {
 inline constexpr std::string_view kProductPackDbErrorPrefix = kDbErrorPrefix;
 
 /// Byte-0 markers for a pack install error that is an AUTHORIZATION outcome, not a validation one:
-/// `product_pack_error_status` maps them to 403 (the installing principal is refused) and 503
-/// (the authorizer is unwired or degraded, retryable); `product_pack_client_message` strips them.
-/// An unknown instruction is neither: it is a validation error and stays a plain 400.
+/// `product_pack_error_status` maps them to 403 (the installing principal is refused), 503 with a
+/// retry hint (the authorizer could not answer) and 503 with none (C-g8-4: no authorizer is wired,
+/// or it answered with no plugin and action, which a retry cannot clear);
+/// `product_pack_client_message` strips them. An unknown instruction is none of these: it is a
+/// validation error and stays a plain 400.
 inline constexpr std::string_view kProductPackAuthzDeniedPrefix = "authz_denied: ";
 inline constexpr std::string_view kProductPackAuthzUnavailablePrefix = "authz_unavailable: ";
+inline constexpr std::string_view kProductPackAuthzMisconfiguredPrefix = "authz_misconfigured: ";
 
 // ── Data types ───────────────────────────────────────────────────────────────
 

@@ -238,6 +238,8 @@ public:
     struct CallerRefusal {
         int status{403};     ///< the HTTP status the authoriser chose (403, or 503 when it could not answer)
         std::string message; ///< what to tell the caller
+        /// C-g8-4: false for a 503 a retry cannot clear (no authoriser wired): no retry hint.
+        bool retryable{true};
     };
     /// The request-bound authorisation of the FIX instruction, asked once per remediation. It is
     /// invoked after the dispatch gate (so a refusal by the gate keeps its 409 and `blocked` rows)

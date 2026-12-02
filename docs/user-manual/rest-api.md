@@ -5851,7 +5851,7 @@ the caller is not authorised for an instruction the fragment names (`reason=inst
 with the dispatch check's own reason as `dispatch_reason=<token>`). The body is the A4 error envelope;
 nothing is stored.
 
-**Response (503):** Policy store not yet initialized, or a genuine internal store failure on the write (safe to retry — distinct from the 400/409 rejections above, and the internal error string is never included in the body). Also `503` when the refused-instruction check cannot be answered, and the fragment is never accepted in that case. The body is the A4 error envelope with a correlation id. When the instruction store failed (a retry may clear it) the message is `instruction lookup unavailable, try again` and `retry_after_ms` is 5000; when the evaluator has no capability registry or instruction store (`unwired`, which no retry clears) the message is `instruction lookup unavailable` and `retry_after_ms` is `null`. Also `503` when the caller's authority over an instruction cannot be checked (the instruction store, or the RBAC or plugin-configuration store behind a refusal, cannot be read, or no authoriser is wired): `retry_after_ms` 5000 (the message says to try again), audited as `policy_fragment.create / error` with `reason=authorization_unavailable` (or `authorize_unwired` / `authorize_no_pair`), never as `denied`.
+**Response (503):** Policy store not yet initialized, or a genuine internal store failure on the write (safe to retry — distinct from the 400/409 rejections above, and the internal error string is never included in the body). Also `503` when the refused-instruction check cannot be answered, and the fragment is never accepted in that case. The body is the A4 error envelope with a correlation id. When the instruction store failed (a retry may clear it) the message is `instruction lookup unavailable, try again` and `retry_after_ms` is 5000; when the evaluator has no capability registry or instruction store (`unwired`, which no retry clears) the message is `instruction lookup unavailable` and `retry_after_ms` is `null`. Also `503` when the caller's authority over an instruction cannot be checked (the instruction store, or the RBAC or plugin-configuration store behind a refusal, cannot be read): `retry_after_ms` 5000 (the message says to try again), audited as `policy_fragment.create / error` with `reason=authorization_unavailable`, never as `denied`. When no authoriser is wired, or it answers with no plugin and action, the `503` carries `retry_after_ms` `null` (a server defect a retry cannot clear), audited `reason=authorize_unwired` or `reason=authorize_no_pair`; when the server has no session lookup wired and an approver must be recorded, it is `503` with `retry_after_ms` `null`, audited `reason=session_unwired`, and nothing is stored.
 
 ---
 
@@ -5881,8 +5881,9 @@ action policy evaluation will not dispatch (the same body as `POST /api/policy-f
 **Response (404):** no such fragment. **Response (409):** the record changed, or the fragment was
 deleted, between this request's read and its write (the write is compare-and-set); the other outcome
 stands, read the fragment again and retry. **Response (503):** the policy store or the authoriser
-could not answer, or no authoriser is wired (refused, never admitted; `retry_after_ms` 5000 when a
-retry can help); or the `attempted` audit row could not be stored: `error.reason`
+could not answer (`retry_after_ms` 5000), or no authoriser or session lookup is wired, or the
+authoriser answered with no plugin and action (refused, never admitted; `retry_after_ms` `null`, a
+server defect a retry cannot clear); or the `attempted` audit row could not be stored: `error.reason`
 `audit_unavailable`, `retry_after_ms` 5000, and nothing was changed.
 
 **Audit:** `policy_fragment.reapprove` (`target_id` the fragment id). First an `attempted` row,
@@ -5892,7 +5893,8 @@ detail `old=<pairs> new=<pairs>`, the pairs as one JSON object of `{plugin, acti
 (`instruction_not_authorized`, `instruction_unknown` or `unauthenticated` with
 `role=<check|fix|postCheck>`, `stale`, `not_found`, `snapshot_refused`, or a refused instruction as on
 create); `error` detail `reason=store_degraded`, or `reason=authorization_unavailable` (or
-`authorize_unwired` / `authorize_no_pair`) when the caller's authority could not be checked. A change
+`authorize_unwired` / `authorize_no_pair`) when the caller's authority could not be checked, or
+`reason=session_unwired` when no session lookup is wired. A change
 also emits the event `policy_fragment.reapproved`.
 
 ---
@@ -6282,8 +6284,9 @@ policy"`.
 not available"), the caller's visible devices could not be read (`error.reason`
 `visibility_unavailable`, `retry_after_ms` 5000; nothing was claimed), the caller authorisation
 could not be answered (`error.reason` `fix_instruction_authorization_unavailable`,
-`retry_after_ms` 5000: the instruction store, or the RBAC or plugin-configuration store behind a
-refusal, could not be read, or no authoriser is wired), or a genuine internal store failure occurred while resolving
+`retry_after_ms` 5000 when the instruction store, or the RBAC or plugin-configuration store behind a
+refusal, could not be read; `retry_after_ms` `null` when no authoriser is wired, which a retry cannot
+clear), or a genuine internal store failure occurred while resolving
 the policy or its remediation targets, including (ADR-0058) InstructionStore
 resolving the fix instruction ("policy store degraded" / "policy store
 unavailable") — safe to retry, and distinguished from the 400/409 business
@@ -16082,7 +16085,7 @@ detail ending ` source=product_pack`), and is reported like any other failed doc
   - `idempotency key already used with a different request body` (#3481) — the `Idempotency-Key` header matches a prior install whose `yaml_bundle` differs from this request's. Use a fresh key for a genuinely new install.
   - `Idempotency-Key header too long (max 200 characters)` (#3481) — rejected before the store is touched; not audited (see below).
 - `403 Forbidden` — no document installed and at least one `PolicyFragment` was refused because the installer may not run an instruction it names (and none was unavailable). The message starts `no items installed:` and lists every document's reason.
-- `503 Service Unavailable` — no document installed and the installer's authority over a `PolicyFragment`'s instruction could not be checked (the instruction store, or the RBAC or plugin-configuration store behind a refusal, could not be read, or no authoriser is wired): `retry_after_ms` 5000. Or the product pack store is unreachable (down/unmigrated) or a database error occurred persisting the pack. The response body carries only a generic `"service unavailable"` message; the specific database error is logged server-side, never echoed to the caller (migrated store — ADR-0054, mirrors `sw_deploy_client_message`/`device_token_client_message`'s established rationale for not leaking `PQerrorMessage()` fragments). **Since #3481:** any sibling-store items already installed before this failure are now best-effort compensated (rolled back) rather than silently orphaned — see `yuzu_server_product_pack_install_compensation_total` in the metrics reference.
+- `503 Service Unavailable` — no document installed and the installer's authority over a `PolicyFragment`'s instruction could not be checked: `retry_after_ms` 5000 when the instruction store, or the RBAC or plugin-configuration store behind a refusal, could not be read; `retry_after_ms` `null` when no authoriser is wired or it answered with no plugin and action (a server defect a retry cannot clear, which wins when both occur in one bundle). Or the product pack store is unreachable (down/unmigrated) or a database error occurred persisting the pack. The response body carries only a generic `"service unavailable"` message; the specific database error is logged server-side, never echoed to the caller (migrated store — ADR-0054, mirrors `sw_deploy_client_message`/`device_token_client_message`'s established rationale for not leaking `PQerrorMessage()` fragments). **Since #3481:** any sibling-store items already installed before this failure are now best-effort compensated (rolled back) rather than silently orphaned — see `yuzu_server_product_pack_install_compensation_total` in the metrics reference.
 - Both the `400` and `503` bodies use the standard **A4 error envelope** (`{"error": {"code", "message", "correlation_id", ...}, "meta": {"api_version": "v1"}}`, see [JSON Envelope](#json-envelope) above). **Breaking change (ADR-0054):** pre-migration, a rejected install returned a bare `{"error": "<message>"}` body — a client parsing that flat shape (rather than treating the body as opaque diagnostic text) must switch to reading `error.message`.
 
 **Audit:** Emits `product_pack.install` with `result=success` and `target_id=<pack-id>` on an accepted install OR an idempotent replay, or, with `target_type=ProductPack`, empty `target_id` and the rejection message in `detail`, `result=error` when the install failed because a store or the authorisation check could not answer (a `503`) and `result=denied` on any other rejection that reaches `ProductPackStore::install()` — this covers every `400`/`503` above **except** an oversized `Idempotency-Key` header, which is rejected before `install()` is ever called and is not audited, the same pre-existing convention this endpoint uses for a malformed request body or an unavailable store (see `audit-log.md`). On a partial success (#3479), the `success` row's `detail` additionally carries `"<failed>/<total> item(s) failed to install"` — an auditor doesn't need to re-fetch the response body to know a partial failure occurred, only its count; the specific per-item reasons live in the response body only.

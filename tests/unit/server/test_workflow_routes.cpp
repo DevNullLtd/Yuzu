@@ -9003,6 +9003,40 @@ TEST_CASE("POST /api/product-packs (D5): an authoriser that cannot answer is a 5
     CHECK(res->body.find("authz_unavailable") == std::string::npos);
 }
 
+TEST_CASE("POST /api/product-packs (C-g8-4): a 503 a retry cannot clear (an answer with no pair, or "
+          "no authoriser wired) carries no retry hint",
+          "[pg][workflow][product_pack][authoring][outage]") {
+    {
+        WP06_PACK_FRAGMENT_HARNESS(h, policies);
+        h.authorize_instruction_fn = [](const httplib::Request&, const std::string&) {
+            yuzu::server::InstructionAuthority a;
+            a.ok = true;
+            a.status = 200;
+            a.plugin = "os_info"; // no action
+            return a;
+        };
+        auto res = h.sink.Post("/api/product-packs", kPackFragmentNamingPreExisting, "text/x-yaml");
+        REQUIRE(res);
+        CHECK(res->status == 503);
+        CHECK(nlohmann::json::parse(res->body).at("error").at("retry_after_ms").is_null());
+        CHECK(res->body.find("authz_") == std::string::npos); // no marker is ever shown
+    }
+    {
+        YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+        PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+        PolicyStore policies{pool};
+        REQUIRE(policies.is_open());
+        ExecHarness h(pool, true, nullptr, true, /*with_workflow_engine=*/false, true,
+                      /*with_product_pack_store=*/true, {}, {}, false, {}, {}, {}, {}, {}, &policies,
+                      false, /*wire_authorize_instruction=*/false);
+        define_pre_existing(h);
+        auto res = h.sink.Post("/api/product-packs", kPackFragmentNamingPreExisting, "text/x-yaml");
+        REQUIRE(res);
+        CHECK(res->status == 503);
+        CHECK(nlohmann::json::parse(res->body).at("error").at("retry_after_ms").is_null());
+    }
+}
+
 namespace {
 
 const ExecHarness::AuditCall* find_audit(const std::vector<ExecHarness::AuditCall>& calls,

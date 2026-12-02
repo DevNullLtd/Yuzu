@@ -57,7 +57,8 @@ int product_pack_error_status(const std::string& err) {
         return 503;
     if (err.starts_with(kProductPackAuthzDeniedPrefix))
         return 403;
-    if (err.starts_with(kProductPackAuthzUnavailablePrefix))
+    if (err.starts_with(kProductPackAuthzUnavailablePrefix) ||
+        err.starts_with(kProductPackAuthzMisconfiguredPrefix))
         return 503;
     return 400;
 }
@@ -76,7 +77,8 @@ std::string product_pack_client_message(const char* op, const std::string& err) 
     }
     // The authz prefixes only select the status; the message the caller sees is the reason.
     for (const std::string_view prefix :
-         {kProductPackAuthzDeniedPrefix, kProductPackAuthzUnavailablePrefix})
+         {kProductPackAuthzDeniedPrefix, kProductPackAuthzUnavailablePrefix,
+          kProductPackAuthzMisconfiguredPrefix})
         if (err.starts_with(prefix))
             return err.substr(prefix.size());
     return err;
