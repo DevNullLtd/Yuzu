@@ -8244,11 +8244,17 @@ TEST_CASE("#4685 AC3 (Registry, real mechanism): an already-armed rule undergoin
 // drive the real engine + a REAL temp file through the fixture's File-typed fake mechanism
 // (the real File mechanism is Windows-only; GuardianStateReader::read_file is not).
 //
-// ARM-TIME EVAL: an accepted arm evaluates the key once itself (the "T_detect ... via=callback-arm"
-// pass inside apply()), so a target that EXISTS when apply() runs is captured before the test
-// can do anything. The failure-path cases (E2/E3/E5/E8) therefore apply against an ABSENT
-// target, break the KV, and only then create the file and evaluate: the capture lands with the
-// store already failing. The explicit evaluate_key calls elsewhere are redundant but harmless.
+// ARM-TIME EVAL: an accepted arm's commit marks the key pending-initial and wakes the
+// convergence scheduler's priority lane, which evaluates the key once ON ITS OWN THREAD.
+// apply() waits for the commit, not for that evaluation, so the evaluation can run after
+// apply() returns, concurrently with whatever the test does next (#9105). A target that
+// EXISTS when apply() runs is therefore captured without the test doing anything. The
+// failure-path cases (E2/E3/E5/E8, E10, #5605 T7) apply against an ABSENT target, break the
+// KV, and only then create the file and evaluate: the capture lands with the store already
+// failing.
+// Because the lane can read the target at any moment, Spark4045Target::write replaces the
+// file atomically (see its comment). The explicit evaluate_key calls elsewhere are
+// redundant but harmless.
 //
 // Waiting discipline: a FORCED persist pass (persist_now_4045) and evaluate_key make the flow
 // synchronous. The background drain worker may ALSO persist after an enqueue wake (its backstop
@@ -8264,10 +8270,31 @@ struct Spark4045Target {
     [[nodiscard]] fs::path file(const std::string& name = "target.txt") const {
         return dir.path / name;
     }
+    // Atomic replace (#9105). Writing the target in place lets a concurrent read (the priority
+    // lane's arm-time evaluation, see the ARM-TIME EVAL note) see the EMPTY file std::ofstream
+    // creates before it flushes, and baseline-on-arm then captures the empty file's hash: E8
+    // failed on exactly that in the 2026-11-30 nightly. Writing a sibling and renaming it over
+    // the target means a read sees no file, the previous content, or the whole new content.
+    // POSIX rename never minds an open reader. On Windows a replacing rename can be refused
+    // while a reader has the target open (the reader's FILE_SHARE_DELETE is necessary but not
+    // sufficient under classic NTFS rename semantics), so the rename is retried, bounded: a
+    // reader holds the target only for the length of one read.
     static void write(const fs::path& p, const std::string& content) {
-        std::ofstream o(p, std::ios::binary | std::ios::trunc);
-        o << content;
-        REQUIRE(o.good());
+        fs::path staged = p;
+        staged += ".yuzu_test_staged";
+        {
+            std::ofstream o(staged, std::ios::binary | std::ios::trunc);
+            o << content;
+            o.close();
+            REQUIRE_FALSE(o.fail());
+        }
+        std::error_code ec;
+        const bool renamed = yuzu::test::spin_until([&] {
+            fs::rename(staged, p, ec);
+            return !ec;
+        });
+        INFO("rename " << staged.string() << " -> " << p.string() << ": " << ec.message());
+        REQUIRE(renamed);
     }
 };
 
@@ -8737,7 +8764,8 @@ TEST_CASE("#4045 E9: the drain worker alone persists a capture (no seam, no appl
     Spark4045Target t;
     SparkReconcileFixture f{3'600'000, std::nullopt, SparkType::File};
     const fs::path target = t.file();
-    Spark4045Target::write(target, "content A"); // PRESENT at apply(): the capture lands inside it
+    // PRESENT at apply(): the arm-time evaluation captures it.
+    Spark4045Target::write(target, "content A");
     const std::string h_a = hash_of_4045(target);
 
     f.apply(make_file_hash_rule("r1", target.string()));
@@ -9460,7 +9488,8 @@ TEST_CASE("#4045 E24: a capture that could not be staged keeps its baseline: a l
     Spark4045Target::write(target, "content A");
     const std::string h_a = hash_of_4045(target);
 
-    rt->fail_next_stage_baseline_for_test(); // consumed by the arm-time evaluation inside apply()
+    // Consumed by the arm-time evaluation (see the ARM-TIME EVAL note).
+    rt->fail_next_stage_baseline_for_test();
     f.apply(make_file_hash_rule("r1", target.string()));
     REQUIRE(yuzu::test::spin_until([&] { return rt->staged_baseline_drops() == 1; }));
     CHECK(rt->staged_baseline_count_for_test() == 0);
@@ -12420,6 +12449,7 @@ const std::string kHash5605(64, 'a');
 TEST_CASE("#5605 T6: a pass that throws before its first write leaves the backlog visible "
           "(a pass-end count would read a false 0)",
           "[spark][guardian][baseline][5605]") {
+    Spark4045Target t; // declared first: outlives the fixture's engine
     SparkReconcileFixture f{3'600'000, std::nullopt, SparkType::File};
     f.engine->drain_worker_for_test()->stop(); // parked: only apply_rules runs a pass
     auto* persister = f.engine->baseline_persister_for_test();
@@ -12435,7 +12465,6 @@ TEST_CASE("#5605 T6: a pass that throws before its first write leaves the backlo
     // throws before any write and staging is untouched.
     const auto firewalled_before = persister->firewalled_exceptions();
     rt->fail_next_snapshot_for_test();
-    Spark4045Target t;
     f.apply(make_file_hash_rule("r2", t.file().string())); // absent target: stages nothing
     REQUIRE(persister->firewalled_exceptions() == firewalled_before + 1);
     CHECK(rt->staged_baseline_count_for_test() == 1);

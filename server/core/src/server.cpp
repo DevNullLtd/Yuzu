@@ -269,6 +269,7 @@
 #include "software_curation_routes.hpp"
 #include "home_routes.hpp" // Dashboard summary fragment (readout, attention, estate) over injected seams
 #include "home_ui.hpp"     // sign_in_location: where a signed-out page request goes
+#include "unauthenticated_response.hpp" // respond_unauthenticated: renders the signed-out answer
 #include "home_panels_routes.hpp" // HM-2: Dashboard policies + events fragments
 #include "inventory_ci_join.hpp"
 #include "network_routes.hpp"
@@ -4302,8 +4303,8 @@ public:
         metrics_.describe("yuzu_exec_outbox_poll_published_total",
                           "Durable event_outbox rows re-published onto this replica's in-memory "
                           "SSE bus by the delivery poll: other server processes' rows, and own "
-                          "completion events and standing device results of unfinished runs after "
-                          "a commit reported failed",
+                          "completion events and a device's own result that still stands on an "
+                          "unfinished run, after a commit reported failed",
                           "counter");
         metrics_.counter("yuzu_exec_outbox_poll_published_total");
         metrics_.describe("yuzu_exec_outbox_poll_horizon_rewind_total",
@@ -7818,7 +7819,7 @@ public:
                 execution_tracker_->set_event_bus(execution_event_bus_.get());
                 execution_tracker_->set_metrics(&metrics_); // ADR-1007
                 // #3834: describe + pre-seed the _checked readers' read-degrade counter
-                // (5 methods x 3 reasons) so absent-vs-zero is meaningful on a dashboard.
+                // (7 methods x 3 reasons) so absent-vs-zero is meaningful on a dashboard.
                 ExecutionTracker::seed_read_degrade_metrics(metrics_);
                 execution_tracker_->set_forensics_plugin_set(forensics_plugins()); // #4990
                 // ADR-1007: pre-seed to 0 so absent-vs-zero is meaningful —
@@ -18208,23 +18209,8 @@ private:
                 // JSON, an htmx panel gets 401 + HX-Redirect, pages get the sign-in redirect.
                 const auto answer =
                     unauthenticated_answer(req.path, !req.get_header_value("HX-Request").empty());
-                if (answer == UnauthenticatedAnswer::Json401) {
-                    res.status = 401;
-                    res.set_content(
-                        R"({"error":{"code":401,"message":"unauthorized"},"meta":{"api_version":"v1"}})",
-                        "application/json");
-                } else if (answer == UnauthenticatedAnswer::HtmxRedirect401) {
-                    // An htmx panel request: a 302 would be followed silently and the
-                    // whole sign-in page swapped (script tags included) into the panel.
-                    // 401 plus HX-Redirect makes htmx leave the page instead.
-                    res.status = 401;
-                    res.set_header("HX-Redirect", "/home");
-                    res.set_content("", "text/plain");
-                } else {
-                    // The landing page, carrying the requested screen as a
-                    // validated key so it can say "Sign in to open <area>."
-                    res.set_redirect(home_ui::sign_in_location(req.path));
-                }
+                // unauthenticated_response.hpp renders it: an exhaustive switch, no default.
+                respond_unauthenticated(answer, req, res);
                 return httplib::Server::HandlerResponse::Handled;
             }
 
