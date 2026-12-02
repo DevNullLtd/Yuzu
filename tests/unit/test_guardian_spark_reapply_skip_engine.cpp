@@ -64,6 +64,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <expected>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -4798,4 +4799,319 @@ TEST_CASE("#5718 C1: flagged pushes racing the maintenance sweep and stop() neve
     CHECK(late.exit_code != 0);
     CHECK(r.engine->spark_armed_rule_count() == armed_at_join);
     CHECK(r.engine->census_resync_line_count_for_test() == lines_at_join);
+}
+
+// =============================================================================================
+// #5676 layer B: a rule whose subscription was lost is re-armed by the next push and emits its
+// first compliant (or drift) verdict again. The runtime half is `[5676a]` in
+// test_guardian_spark_runtime.cpp; this is the same recovery through the real GuardianEngine, the
+// production boot order, the arm acknowledgement ledger and the convergence scheduler.
+//
+// The Lost producer is the raw-sibling trick the #2818 case in
+// test_guardian_engine_spark_reconcile.cpp uses: a raw consumer arms the SAME File key through
+// the SparkEngine while the File mechanism's first watch() is parked, Guardian's attach joins the
+// in-flight key, and the late refusal when the park is released fails the whole key, so every
+// subscriber (Guardian's rule included) is notified Lost.
+//
+// What this does NOT show: restart recovery (the boot re-arm walk), the operator census resync
+// push, the server side of the census, or any real File mechanism.
+// =============================================================================================
+namespace {
+
+std::vector<OutboxEntry> sent_snapshot(Rig& r) {
+    std::lock_guard<std::mutex> lk{r.sent_mu};
+    return r.sent;
+}
+
+/// The raw sibling that parks the File key's first watch(), as ONE owning object so nothing the
+/// armer thread touches is a local of a helper frame. The result slot is declared BEFORE the
+/// thread, and the destructor releases the hang and joins before any member dies, so an early
+/// exit from a REQUIRE (stack unwinding) can never leave the armer writing a dead slot. (A
+/// helper that captured a local slot by reference was a stack-use-after-return under ASan and a
+/// data race under TSan on exactly that path.) The Rig must be declared before this object.
+struct HungSibling {
+    Rig& r;
+    std::expected<SparkEngine::SubscriptionId, std::string> slot{
+        std::unexpected(std::string{"armer did not run"})};
+    std::thread armer;
+
+    explicit HungSibling(Rig& rig) : r(rig) {}
+    HungSibling(const HungSibling&) = delete;
+    HungSibling& operator=(const HungSibling&) = delete;
+    ~HungSibling() { release_and_join(); }
+
+    /// Lets the parked watch() return (the late refusal) and joins the armer. Idempotent.
+    void release_and_join() {
+        if (r.fm)
+            r.fm->release_hang();
+        if (armer.joinable())
+            armer.join();
+    }
+};
+
+/// Parks the File key's first watch() behind a raw sibling arm and waits until it is parked.
+void start_hung_sibling(Rig& r, HungSibling& hs, const fs::path& path) {
+    auto raw = r.spark->register_consumer("g3pr2-raw-sibling", [](const yuzu::agent::SparkEvent&) {});
+    REQUIRE(raw.has_value());
+    r.fm->hang_next_watch();
+    r.fm->set_late_refuse();
+    hs.armer = std::thread([&hs, p = path.string(), id = *raw] {
+        hs.slot = hs.r.spark->arm(id, SparkSpec{SparkType::File, FileSparkParams{p}});
+    });
+    REQUIRE(r.fm->wait_entered_hang(5s));
+}
+
+/// What the Lost leaves behind that the recovery assertions compare against.
+struct LostRule {
+    OutboxEntry pre_lost{};       ///< the rule's compliant entry from before the Lost
+    std::size_t pre_count{0};     ///< compliant entries for the rule before the Lost
+    OutboxEntry errored{};        ///< the `errored` lifecycle entry the Lost produced
+    std::size_t errored_idx{0};   ///< its index in `Rig::sent`
+};
+
+/// Brings `rid` (a file-exists rule on `path`) up while the sibling holds the File key's watch
+/// parked, then releases the park so the late refusal loses the key. Every wait is asserted.
+/// Returns once the rule is erased (`spark_armed_rule_count() == 0`) and the sink is quiet.
+LostRule drive_rule_to_lost(Rig& r, HungSibling& hs, const fs::path& path, const std::string& rid) {
+    start_hung_sibling(r, hs, path);
+    r.dispatch(push_bytes({file_rule(rid, path)}, kGen));
+    REQUIRE(r.wait_armed(1));
+    REQUIRE(r.wait_generation(kGen));
+    REQUIRE(r.wait_compliant({rid}));
+    REQUIRE(r.settle());
+
+    LostRule lost;
+    lost.pre_count = r.compliant_events(rid);
+    REQUIRE(lost.pre_count >= 1); // recorded, never a literal
+    bool found_pre = false;
+    for (const auto& e : sent_snapshot(r))
+        if (e.domain == OutboxDomain::Compliance && e.rule_id == rid && e.drift.compliant) {
+            lost.pre_lost = e;
+            found_pre = true;
+        }
+    REQUIRE(found_pre);
+    REQUIRE(r.fm->watch_calls(file_key(path)) == 1);
+
+    hs.release_and_join();
+    CHECK_FALSE(hs.slot.has_value()); // the sibling's own arm was the one refused
+    REQUIRE(yuzu::test::spin_until([&] { return r.lifecycle(rid, "errored") >= 1; }, 10s));
+    // The discriminator for "the rule was really erased, not just reported errored". Without it
+    // a Lost that only reports `errored` (the rule left in `rules_`) is not caught by anything
+    // below: the full_sync push runs detach_all first, so the un-erased rule is torn down and
+    // rebuilt, `wait_armed(1)` passes at once, and every recovery assertion still holds (the
+    // difference is only an extra lifecycle `disarmed` entry from that teardown). Mutant RB-1 is
+    // killed here and nowhere else.
+    REQUIRE(yuzu::test::spin_until([&] { return r.engine->spark_armed_rule_count() == 0; }, 10s));
+    REQUIRE(r.settle());
+    REQUIRE(r.fm->unwatch_calls(file_key(path)) == 1);
+
+    {
+        std::lock_guard<std::mutex> lk{r.sent_mu};
+        bool found_errored = false;
+        for (std::size_t i = 0; i < r.sent.size(); ++i) {
+            const auto& e = r.sent[i];
+            if (e.domain == OutboxDomain::Lifecycle && e.rule_id == rid && e.lifecycle_kind == "errored") {
+                lost.errored = e;
+                lost.errored_idx = i;
+                found_errored = true;
+            }
+        }
+        REQUIRE(found_errored);
+    }
+    return lost;
+}
+
+/// The entries for `rid` newer than the errored entry (selected by `seq`, never by position).
+struct Recovery {
+    std::vector<OutboxEntry> compliance; ///< compliance-lane entries after the errored entry
+    std::vector<OutboxEntry> armed;      ///< lifecycle `armed` entries after the errored entry
+    std::size_t all_compliant{0};        ///< every compliant entry for the rule, old and new
+};
+Recovery recovery_since(Rig& r, const std::string& rid, const LostRule& lost) {
+    Recovery out;
+    for (const auto& e : sent_snapshot(r)) {
+        if (e.rule_id != rid)
+            continue;
+        if (e.domain == OutboxDomain::Compliance && e.drift.compliant)
+            ++out.all_compliant;
+        if (e.seq <= lost.errored.seq)
+            continue;
+        if (e.domain == OutboxDomain::Compliance)
+            out.compliance.push_back(e);
+        if (e.domain == OutboxDomain::Lifecycle && e.lifecycle_kind == "armed")
+            out.armed.push_back(e);
+    }
+    return out;
+}
+
+/// The sink-order index of `event_id` in `Rig::sent`, or `sent.size()` when absent.
+std::size_t sent_index_of(Rig& r, const std::string& event_id) {
+    std::lock_guard<std::mutex> lk{r.sent_mu};
+    for (std::size_t i = 0; i < r.sent.size(); ++i)
+        if (r.sent[i].event_id == event_id)
+            return i;
+    return r.sent.size();
+}
+
+/// What a re-armed rule must show regardless of the verdict: the re-attach reached the
+/// mechanism (a second watch on the key, after the one teardown of the Lost) and the re-arm
+/// `armed` entry sits between the errored entry and the new verdict in `seq`.
+void check_rearm_ordering(Rig& r, const fs::path& path, const LostRule& lost, const Recovery& rec,
+                          const OutboxEntry& verdict) {
+    REQUIRE_FALSE(rec.armed.empty());
+    CHECK(rec.armed.front().seq > lost.errored.seq);
+    CHECK(rec.armed.front().seq < verdict.seq);
+    CHECK(verdict.seq > lost.errored.seq);
+    // The assertion that the re-arm reached the mechanism and was not skipped: the hung first
+    // watch and the re-arm are the two, the Lost's teardown the one unwatch.
+    CHECK(r.fm->watch_calls(file_key(path)) == 2);
+    CHECK(r.fm->unwatch_calls(file_key(path)) == 1);
+    // Sink order. This is true by this case's own serialisation (the errored entry was
+    // recorded and the sink settled before the push), so it is NOT evidence about the
+    // cross-lane hold.
+    CHECK(sent_index_of(r, lost.errored.event_id) < sent_index_of(r, verdict.event_id));
+}
+
+} // namespace
+
+TEST_CASE("#5676 layer B: a lost rule re-armed by the next push emits its first compliant edge again",
+          "[spark][guardian][reconcile][5676][5676b]") {
+    // Run at an increased policy generation and at the SAME generation, each in a fresh fixture.
+    // The same-generation push is accepted only because the arm acknowledgement ledger is drained
+    // (decide_retry answers Reapply for "nothing pending and no outstanding wedge"); the pending
+    // receipt case below shows the same bytes Suppressed while the ledger is not.
+    const bool same_generation = GENERATE(false, true);
+    CAPTURE(same_generation);
+    const std::uint64_t push_generation = same_generation ? kGen : kGen + 1;
+
+    Rig r;
+    r.open();
+    const auto path = r.make_file("g3pr2_5676b");
+    HungSibling hs{r};
+    // One id per generator branch: the mutation evidence keys process-global "second attach of
+    // this id" mutants on the `g3pr2-` prefix, and both branches run in one process.
+    const std::string rid = same_generation ? "g3pr2-5676b-same" : "g3pr2-5676b-gen";
+    const auto lost = drive_rule_to_lost(r, hs, path, rid);
+
+    if (same_generation) {
+        // The drained-ledger precondition is asserted, never assumed.
+        r.engine->journal_maintenance_tick();
+        REQUIRE(r.engine->ack_pending_count_for_test() == 0);
+        REQUIRE(r.engine->ack_failed_receipt_count_for_test() == 0);
+    }
+    r.dispatch(push_bytes({file_rule(rid, path)}, push_generation));
+    REQUIRE(r.wait_armed(1));
+    REQUIRE(r.wait_generation(push_generation));
+    REQUIRE(yuzu::test::spin_until([&] { return r.compliant_events(rid) == lost.pre_count + 1; }, 20s));
+    REQUIRE(r.settle());
+
+    const auto rec = recovery_since(r, rid, lost);
+    // Exactly one new edge in the OBSERVED completed recovery: settle() is a stable-signature
+    // poll, not quiescence, so a much later duplicate is not excluded by this.
+    REQUIRE(rec.all_compliant == lost.pre_count + 1);
+    REQUIRE(rec.compliance.size() == 1);
+    const auto& edge = rec.compliance.front();
+    CHECK(edge.drift.compliant);
+    // `generation` is the runtime's incarnation token for the attach, not the server policy
+    // generation (which is asserted through wait_generation above): a changed token is the
+    // proof the rule was rebuilt.
+    CHECK(edge.generation != lost.pre_lost.generation);
+    check_rearm_ordering(r, path, lost, rec, edge);
+}
+
+TEST_CASE("#5676 layer B: a lost rule whose file is gone re-arms and reports drift, not a compliant edge",
+          "[spark][guardian][reconcile][5676][5676bdrift]") {
+    Rig r;
+    r.open();
+    const auto path = r.make_file("g3pr2_5676bdrift");
+    HungSibling hs{r};
+    const std::string rid = "g3pr2-5676bdrift";
+    const auto lost = drive_rule_to_lost(r, hs, path, rid);
+
+    std::error_code ec;
+    REQUIRE(fs::remove(path, ec));
+    REQUIRE_FALSE(ec);
+    REQUIRE_FALSE(fs::exists(path));
+    r.dispatch(push_bytes({file_rule(rid, path)}, kGen + 1));
+    REQUIRE(r.wait_armed(1));
+    REQUIRE(r.wait_generation(kGen + 1));
+    // A drift verdict is not gated on the rule's previous compliance, so this case is expected
+    // to survive a mutant that only stales the evaluation state (RB-3); it is here for the
+    // non-compliant payload and for the re-arm ordering.
+    REQUIRE(yuzu::test::spin_until(
+        [&] {
+            const auto rec = recovery_since(r, rid, lost);
+            return std::any_of(rec.compliance.begin(), rec.compliance.end(),
+                               [](const OutboxEntry& e) { return !e.drift.compliant; });
+        },
+        20s));
+    REQUIRE(r.settle());
+
+    const auto rec = recovery_since(r, rid, lost);
+    REQUIRE(rec.compliance.size() == 1);
+    const auto& drift = rec.compliance.front();
+    CHECK_FALSE(drift.drift.compliant);
+    CHECK(drift.drift.rule_id == rid);
+    CHECK(drift.drift.guard_type == "file");
+    CHECK(drift.drift.detected_value != drift.drift.expected_value);
+    CHECK(drift.generation != lost.pre_lost.generation);
+    // No compliant edge: the file is gone, so the compliant count stays at the pre-Lost value.
+    CHECK(rec.all_compliant == lost.pre_count);
+    check_rearm_ordering(r, path, lost, rec, drift);
+}
+
+TEST_CASE("#5676 layer B: an identical same-generation push is Suppressed while a receipt is pending, "
+          "then recovers once the ledger drains",
+          "[spark][guardian][reconcile][5676][5676bsuppress]") {
+    // The same-generation recovery in the first case is conditional on a drained ledger. Here a
+    // Service sibling in the same push keeps its arm parked, so its receipt stays Pending, and
+    // the identical push after the file key's Lost is Suppressed: nothing rebuilds. Releasing the
+    // Service hang drains the ledger and the same bytes then recover the rule.
+    Rig r;
+    r.open();
+    const auto path = r.make_file("g3pr2_5676bsuppress");
+    HungSibling hs{r};
+    const std::string rid = "g3pr2-5676bsuppress";
+    start_hung_sibling(r, hs, path);
+    r.sm->hang_next_watch(); // the Service arm stays parked: its receipt stays Pending
+
+    const std::string bytes =
+        push_bytes({file_rule(rid, path), service_rule("g3pr2-5676bsuppress-svc", "g3pr2-svc")}, kGen);
+    r.dispatch(bytes);
+    REQUIRE(r.sm->wait_entered_hang(10s));
+    REQUIRE(r.wait_compliant({rid}));
+    REQUIRE(yuzu::test::spin_until([&] { return r.engine->spark_armed_rule_count() >= 1; }, 10s));
+    REQUIRE(r.settle());
+    const auto pre_count = r.compliant_events(rid);
+    REQUIRE(pre_count >= 1);
+    r.engine->journal_maintenance_tick();
+    REQUIRE(r.engine->ack_pending_count_for_test() >= 1); // the ledger is NOT drained
+
+    hs.release_and_join(); // the file key is lost
+    CHECK_FALSE(hs.slot.has_value());
+    REQUIRE(yuzu::test::spin_until([&] { return r.lifecycle(rid, "errored") >= 1; }, 10s));
+    REQUIRE(yuzu::test::spin_until([&] { return r.fm->unwatch_calls(file_key(path)) >= 1; }, 10s));
+    REQUIRE(r.settle());
+    const int watch_before = r.fm->watch_calls(file_key(path));
+
+    // Identical bytes, same generation, pending receipt: Suppressed. The window is a bounded
+    // negative poll (a rebuild, if one were going to happen, takes well under it).
+    r.dispatch(bytes);
+    REQUIRE(r.settle());
+    CHECK_FALSE(yuzu::test::spin_until([&] { return r.fm->watch_calls(file_key(path)) > watch_before; }, 3s));
+    CHECK(r.compliant_events(rid) == pre_count);
+
+    // The ledger drains once the Service arm is let go, and the SAME bytes now recover the rule.
+    r.sm->release_hang();
+    REQUIRE(yuzu::test::spin_until(
+        [&] {
+            r.engine->journal_maintenance_tick();
+            return r.engine->ack_pending_count_for_test() == 0;
+        },
+        15s));
+    REQUIRE(r.settle());
+    r.dispatch(bytes);
+    REQUIRE(yuzu::test::spin_until([&] { return r.compliant_events(rid) == pre_count + 1; }, 20s));
+    REQUIRE(r.settle());
+    CHECK(r.fm->watch_calls(file_key(path)) == 2);
 }
