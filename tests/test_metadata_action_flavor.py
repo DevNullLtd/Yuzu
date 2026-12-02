@@ -93,9 +93,10 @@ What it pins in those files:
   contract;
 - each of those jobs has exactly one step whose `run` calls
   `image-publish.sh tag`, its env `TAGS` is `${{ steps.<id>.outputs.tags }}`
-  and nothing else (spaces inside the braces optional, ASCII letters in any
-  case, as GitHub resolves them; the `steps['<id>']` index form is refused)
-  for the id of one of the job's own metadata-action steps, and its `run`
+  and nothing else (ASCII whitespace around it or inside the braces is
+  ignored, other whitespace refused; ASCII letters in any case, as GitHub
+  resolves them; the `steps['<id>']` index form is refused) for the id of
+  one of the job's own metadata-action steps, and its `run`
   reads `$TAGS`. A tag list typed by hand into TAGS would skip the flavor pin.
   tests/test_image_vuln_gate.py separately requires exactly one
   `scripts/ci/image-publish.sh tag` in each of the four publish jobs.
@@ -180,6 +181,7 @@ GIT_TIMEOUT = 20
 # job's own metadata-action output (GitHub reads the expression in any letter
 # case; re.ASCII keeps a look-alike such as U+017F from matching `s`), and its
 # script reads $TAGS.
+ASCII_WHITESPACE = " \t\n\r\f\v"  # what re.ASCII's \s matches
 TAG_RUN_RE = re.compile(r"image-publish\.sh\s+tag(?![A-Za-z0-9_-])")
 TAGS_EXPR_RE = re.compile(r"\$\{\{\s*steps\.([A-Za-z_][A-Za-z0-9_-]*)\.outputs\.tags\s*\}\}", re.IGNORECASE | re.ASCII)
 TAGS_USE_RE = re.compile(r"\$\{?TAGS(?![A-Za-z0-9_])")
@@ -236,7 +238,7 @@ def discover(root=ROOT):
     if skipped:
         raise RuntimeError(f"skip-worktree entries in {root} (a sparse checkout?): {skipped}; this lint reads "
                            f"the work tree, so run it in a full checkout (`git sparse-checkout disable`, or "
-                           f"`git update-index --no-skip-worktree <path>`)")
+                           f"`git update-index --no-skip-worktree <path>` then `git checkout -- <path>`)")
     return sorted({p for _, p in entries if is_scanned(p) and (Path(root) / p).is_file()})
 
 
@@ -436,7 +438,7 @@ def tag_step_problems(job, job_steps, meta_steps):
     env = step.get("env")
     tags = env.get("TAGS") if isinstance(env, dict) else None
     shown = repr(tags) if isinstance(env, dict) and "TAGS" in env else "missing"
-    m = TAGS_EXPR_RE.fullmatch(tags.strip()) if isinstance(tags, str) else None
+    m = TAGS_EXPR_RE.fullmatch(tags.strip(ASCII_WHITESPACE)) if isinstance(tags, str) else None
     found = []
     if m is None or m.group(1).lower() not in meta_ids:
         found.append(f"{where}: the Tag step's env TAGS is {shown}, expected `${{{{ steps.<id>.outputs.tags }}}}` "
@@ -682,6 +684,12 @@ class SelfTest(unittest.TestCase):
             "TAGS with a non-ASCII look-alike letter": (
                 r.replace(TAGS_ENV, "          TAGS: ${{ steps.meta.outputs.tag" + chr(0x17F) + " }}\n", 1),
                 "job docker-publish: the Tag step's env TAGS is '${{ steps.meta.outputs.tag" + chr(0x17F) + " }}'"),
+            "TAGS in the index form": (
+                r.replace(TAGS_ENV, "          TAGS: ${{ steps['meta'].outputs.tags }}\n", 1),
+                "job docker-publish: the Tag step's env TAGS is \"${{ steps['meta'].outputs.tags }}\""),
+            "TAGS after a no-break space": (
+                r.replace(TAGS_ENV, '          TAGS: "' + chr(0xA0) + '${{ steps.meta.outputs.tags }}"\n', 1),
+                "job docker-publish: the Tag step's env TAGS is '\\xa0${{ steps.meta.outputs.tags }}'"),
             "TAGS dropped": (r.replace(TAGS_ENV, "", 1), "job docker-publish: the Tag step's env TAGS is missing"),
             "lower-case tags key": (r.replace(TAGS_ENV, TAGS_ENV.replace("TAGS:", "tags:"), 1),
                                     "job docker-publish: the Tag step's env TAGS is missing"),
@@ -891,8 +899,9 @@ class SelfTest(unittest.TestCase):
     def test_git_overrun_and_failure_are_errors(self):
         timeout = subprocess.TimeoutExpired(["git"], GIT_TIMEOUT)
         with mock.patch.object(subprocess, "run", side_effect=timeout):
-            with self.assertRaisesRegex(RuntimeError, rf"git ls-files did not finish within {GIT_TIMEOUT} s in [^;]*$"):
+            with self.assertRaisesRegex(RuntimeError, rf"git ls-files did not finish within {GIT_TIMEOUT} s in ") as cm:
                 run_git(ROOT, "ls-files")
+            self.assertNotIn("stderr so far", str(cm.exception))
         timeout = subprocess.TimeoutExpired(["git"], GIT_TIMEOUT, stderr=b"waiting for fsmonitor")
         with mock.patch.object(subprocess, "run", side_effect=timeout):
             with self.assertRaisesRegex(RuntimeError, r"within \d+ s in .*; its stderr so far: waiting for fsmonitor$"):
