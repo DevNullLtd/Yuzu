@@ -23,8 +23,9 @@
  * THIS TU holds the descriptors, init (the module pin and the context the heartbeat keys are written
  * through), shutdown (stop and a bounded quiesce) and the two hooks a finished slice triggers: the heartbeat
  * counters and the log line. The execute body and its one try/catch are in file_search_execute.hpp
- * (package_files: both in file_search_package.hpp), the search's state machine in file_search_driver.hpp, the process-wide slot and the worker runner in
- * file_search_shell.cpp and the operating system in file_search_posix.cpp and file_search_win.cpp.
+ * (package_files: both in file_search_package.hpp), the search's state machine in file_search_driver.hpp,
+ * the process-wide slot and the worker runner in file_search_shell.cpp and the operating system in
+ * file_search_posix.cpp and file_search_win.cpp.
  *
  * THE MODULE PIN. A slice that times out leaves its worker thread running, and that worker runs this
  * plugin's own code (the walk is compiled into it). Unloading the module under it would unmap code that is
