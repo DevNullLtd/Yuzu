@@ -23975,14 +23975,17 @@ private:
         wf_deps.workflow_idempotency_lookup = workflow_idempotency_lookup_fn; // and the same lookup
         wf_deps.authorize_dispatch = authorize_dispatch; // the step-pair dry run (sec-4)
         // WP06 F4 (#6065 owns the dispatch-identity change and is NOT touched here): a policy
-        // fragment's check/postCheck/fix instruction later runs as the SYSTEM caller, so the
-        // per-action RBAC and ExecuteGate are never consulted at fire time. Authorize the AUTHOR
+        // fragment's check/postCheck/fix instruction later runs as the SYSTEM caller: at fire time
+        // the dispatch gate (G01) refuses every approval-gated, Destructive or reserved pair, but
+        // nobody's per-action RBAC or device visibility is consulted. Authorize the AUTHOR
         // (fragment create) for each instruction's (plugin, action) NOW, through the SAME
         // `authorize_dispatch` closure MCP and the workflow execute twins share, as a non-system
         // caller. A degraded instruction read refuses (503), never admits. An instruction that does
         // not exist, or has no plugin or action, is a 400. The pair comes back as two fields.
-        // Residual: a principal demoted AFTER authoring keeps the stored fragment live (closing
-        // that needs an author column).
+        // Residual (comp-4, recorded in policy-engine.md): a principal demoted or removed AFTER
+        // approving keeps the stored fragment live. The approver is recorded
+        // (`approved_by`/`approved_at`), so an access review can find their fragments, but nothing
+        // re-checks them on demotion; re-approve by a current holder re-blesses the snapshot.
         const AuthorizeInstructionFn authorize_instruction =
             [this, authorize_dispatch](const httplib::Request& req,
                                        const std::string& instruction_id) -> InstructionAuthority {

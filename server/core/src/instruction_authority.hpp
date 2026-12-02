@@ -3,8 +3,9 @@
 /// @file instruction_authority.hpp
 /// The request principal's authority over ONE instruction id, shared by every surface that stores
 /// a policy fragment (`POST /api/policy-fragments`, `POST /api/product-packs`). A fragment's
-/// check / postCheck / fix instruction later runs through the evaluator as the SYSTEM caller, so
-/// per-action RBAC, the `ExecuteGate` and per-device visibility are not consulted at fire time.
+/// check / postCheck / fix instruction later runs through the evaluator as the SYSTEM caller: at
+/// fire time the dispatch gate (G01) refuses every approval-gated, Destructive or reserved pair,
+/// but nobody's per-action RBAC or per-device visibility is consulted.
 /// The closure resolves the instruction id to its (plugin, action), runs the SHARED
 /// `authorize_dispatch` dry run for the request's principal as a NON-system caller, and reports
 /// the pair it resolved. server.cpp defines it ONCE and hands the same closure to every storing

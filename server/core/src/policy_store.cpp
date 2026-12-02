@@ -1273,7 +1273,7 @@ PolicyStore::update_agent_status(const std::string& policy_id, const std::string
     //    false, counted by the caller), never a stomp. It must be an UPDATE,
     //    NOT the UPSERT — the UPSERT's INSERT branch is unconditional, so a
     //    fenced call against a vanished row would silently create a gen-0 row
-    //    that bypasses the fence entirely.
+    //    that the fence never checks.
     //  - UNFENCED (expected_gen unset): the ordinary detection write, which may
     //    be the FIRST-ever write for a pair, so it stays the UPSERT.
     std::string sql;
@@ -1395,7 +1395,7 @@ PolicyStore::set_agents_error_status(const std::string& policy_id,
 
     // Fenced (a fix or verify error while the claim is held): a guarded UPDATE, never an INSERT, so a
     // sibling's reclaim is not overwritten and a vanished row is not created (the UPSERT's INSERT
-    // branch is unconditional and would create a generation-0 row that bypasses the fence). The ids
+    // branch is unconditional and would create a generation-0 row the fence never checks). The ids
     // are locked in one order (ORDER BY) so overlapping calls cannot deadlock (40P01).
     const std::string fenced_sql =
         "WITH matched AS ("

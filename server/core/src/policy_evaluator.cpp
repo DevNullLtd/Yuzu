@@ -739,7 +739,7 @@ PolicyEvaluator::dispatch_instruction(const std::string& instruction_id,
 
     // WP06 F4 (D2, D4): compare the definition's current pair with the pair the author was
     // authorised for. Counted HERE, before the gate, so a definition repointed at a pair the gate
-    // refuses (the most dangerous kind of repoint) still reaches the mismatch signal.
+    // refuses (a repoint to a gated or destructive pair) still reaches the mismatch signal.
     std::string approved_plugin;
     std::string approved_action;
     const auto snapshot_state = compare_snapshot(snapshot, instruction_id, def.plugin, def.action,
@@ -1089,9 +1089,11 @@ PolicyEvaluator::kickoff_check(const Policy& p, DispatchOrigin origin) {
                                       .compliance_expr = frag.check_compliance,
                                       .targets = std::move(targets),
                                       .dispatched_at = now(),
+                                      .claim_gen = 0, // a scheduled check holds no claim
                                       .verify_instruction = "",
                                       .verify_compliance = "",
-                                      .verify_parameters_json = ""});
+                                      .verify_parameters_json = "",
+                                      .verify_snapshot = ""});
     }
     return KickoffOutcome{.execution_id = execid, .denial = std::nullopt, .instruction_missing = false};
 }
@@ -1799,7 +1801,8 @@ void PolicyEvaluator::collect_ready() {
                                                   .claim_gen = f.claim_gen,
                                                   .verify_instruction = "",
                                                   .verify_compliance = "",
-                                                  .verify_parameters_json = ""});
+                                                  .verify_parameters_json = "",
+                                                  .verify_snapshot = ""});
                 } else if (d_.policy_store) {
                     // A store-unavailable verify dispatch is a transient infra failure, not
                     // a genuine post-fix verification failure — the result JSON records which
