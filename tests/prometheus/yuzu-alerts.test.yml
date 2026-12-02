@@ -12670,7 +12670,7 @@ tests:
 
   # ── WP06 F4 on G01: the snapshot signals and the unwritten-agents gauge ───────────────────────
   # CASE - a pair mismatch fires per phase at once (no hold); a flat pre-seeded counter stays quiet,
-  # and a rise of the SEPARATE snapshot_missing counter does not fire it (an upgrade must not read as
+  # and a rise of the SEPARATE snapshot_missing counter does not fire it (a fragment with no snapshot must not read as
   # a repointed instruction). RED if `> 0` becomes `>= 0`, the `sum by (phase)` loses the label, a
   # `for:` is added that delays the first firing past 2m, or the rule reads the other counter.
   - interval: 1m
@@ -12750,16 +12750,60 @@ tests:
           - labels: 'ALERTS{alertname="YuzuPolicyErrorVerdictWriteFailed", alertstate="firing", instance="s_fail", severity="critical"}'
             value: 1
 
-  # CASE - the retry alert fires on a steady retry stream (after the 10m window and the 10m hold),
-  # and stays quiet for a single burst that ended, for a flat counter and for another phase. RED if
-  # the phase matcher is lost, `for:` is dropped (s_burst fires), or the window outgrows the hold.
+  # CASE - sre-1: at an evaluation cadence longer than an hour (70 minutes here) the three signal
+  # alerts stay firing between evaluations (a one-hour window would have cleared at 135m while the
+  # devices stayed blocked), and clear 25 hours after the last refusal. RED if a window drops below
+  # the cadence (quiet at 135m) or grows past 25h (still firing at 1800m).
+  - interval: 10m
+    name: policy snapshot signals - hold between slow evaluations, clear 25h after the last one
+    input_series:
+      - series: 'yuzu_server_policy_instruction_pair_mismatch_total{job="yuzu",instance="s1",phase="check"}'
+        values: "0x6 1x6 2x6 3x200"
+      - series: 'yuzu_server_policy_snapshot_missing_total{job="yuzu",instance="s1",phase="check"}'
+        values: "0x6 1x6 2x6 3x200"
+      - series: 'yuzu_server_policy_instruction_missing_total{job="yuzu",instance="s1",phase="check"}'
+        values: "0x6 1x6 2x6 3x200"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname=~"YuzuPolicyInstructionPairMismatch|YuzuPolicySnapshotMissing|YuzuPolicyInstructionMissing", alertstate="firing"}'
+        eval_time: 135m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuPolicyInstructionPairMismatch", alertstate="firing", phase="check", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuPolicySnapshotMissing", alertstate="firing", phase="check", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuPolicyInstructionMissing", alertstate="firing", phase="check", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname=~"YuzuPolicyInstructionPairMismatch|YuzuPolicySnapshotMissing|YuzuPolicyInstructionMissing", alertstate="firing"}'
+        eval_time: 1600m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuPolicyInstructionPairMismatch", alertstate="firing", phase="check", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuPolicySnapshotMissing", alertstate="firing", phase="check", severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="YuzuPolicyInstructionMissing", alertstate="firing", phase="check", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname=~"YuzuPolicyInstructionPairMismatch|YuzuPolicySnapshotMissing|YuzuPolicyInstructionMissing", alertstate="firing"}'
+        eval_time: 1800m
+        exp_samples: []
+
+  # CASE - sre-2: the retry alert fires when retries fall in at least three separate five-minute
+  # windows of the last hour: a steady stream (s_steady) and a retry every 15 minutes (s_periodic,
+  # which the earlier `increase[10m] > 0 for 10m` rule could never fire on). One burst (s_burst), two
+  # bursts (s_two), a flat counter and another phase stay quiet. RED if the phase matcher is lost,
+  # the window count drops to two (s_two fires) or rises past three (s_periodic quiet), the rule
+  # goes back to requiring a retry in every window, or the windows go back to increase()[5m] on a
+  # five-minute step (s_periodic's rises at 31m and 47m fall just after a step and are lost).
   - interval: 1m
-    name: policy error verdict retry - a steady stream fires, a one-off burst, a flat counter and another phase do not
+    name: policy error verdict retry - retries in three windows fire; one or two bursts, flat and another phase do not
     input_series:
       - series: 'yuzu_server_policy_eval_errors_total{job="yuzu",instance="s_steady",phase="error_verdict_retry"}'
         values: "0+1x60"
+      - series: 'yuzu_server_policy_eval_errors_total{job="yuzu",instance="s_periodic",phase="error_verdict_retry"}'
+        values: "0x14 1x15 2x15 3x15"
       - series: 'yuzu_server_policy_eval_errors_total{job="yuzu",instance="s_burst",phase="error_verdict_retry"}'
         values: "0 0 5x59"
+      - series: 'yuzu_server_policy_eval_errors_total{job="yuzu",instance="s_two",phase="error_verdict_retry"}'
+        values: "0x9 1x20 2x31"
       - series: 'yuzu_server_policy_eval_errors_total{job="yuzu",instance="s_flat",phase="error_verdict_retry"}'
         values: "0x61"
       - series: 'yuzu_server_policy_eval_errors_total{job="yuzu",instance="s_other",phase="claim"}'
@@ -12769,8 +12813,10 @@ tests:
         eval_time: 8m
         exp_samples: []
       - expr: 'ALERTS{alertname="YuzuPolicyErrorVerdictWriteRetrying", alertstate="firing"}'
-        eval_time: 30m
+        eval_time: 60m
         exp_samples:
+          - labels: 'ALERTS{alertname="YuzuPolicyErrorVerdictWriteRetrying", alertstate="firing", instance="s_periodic", severity="warning"}'
+            value: 1
           - labels: 'ALERTS{alertname="YuzuPolicyErrorVerdictWriteRetrying", alertstate="firing", instance="s_steady", severity="warning"}'
             value: 1
 
