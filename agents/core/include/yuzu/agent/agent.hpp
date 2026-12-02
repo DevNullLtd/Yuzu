@@ -111,10 +111,13 @@ struct Config {
     // File spark periodic path verification (#5719 item 5, #7877 item 48):
     // --spark-file-path-verify-interval SECONDS /
     // YUZU_AGENT_SPARK_FILE_PATH_VERIFY_INTERVAL, boot-time. The DEFAULT is 5 (verification
-    // ON, every 5 s) and an unset setting changes nothing. 0 = OFF: the File mechanism then
-    // schedules no verification of any kind, so a renamed, moved or replaced watched
-    // directory stays healthy with no fault reported, and a directory that cannot be verified is no
-    // longer faulted. The setting is per agent and covers every File watch on it. Each
+    // ON, every 5 s) and an unset setting changes nothing. Windows only; the File spark is
+    // not enabled in production. 0 switches off the periodic check only; the parent-directory
+    // watch (#7877 F2) has no setting, opens each watched directory's parent at any interval
+    // including 0 (Security-log audit cost unmeasured), and only --spark-disable removes it;
+    // where the parent watch is not armed (more causes than a network share or a parent the
+    // agent may not list) nothing but the periodic check (which needs a directory file id) applies, and a shelter
+    // has only a 300 s re-confirmation. The setting is per agent and covers every File watch on it. Each
     // check re-opens every idle watched directory by path, and on a directory with an auditing
     // SACL an open can write a Security-log event. A value of 1..4 is raised to 5 s; the CLI
     // refuses a negative or a value above 86400 on every OS (also under --spark-disable).

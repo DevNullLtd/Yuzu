@@ -134,6 +134,7 @@
 #include "plugin_absence_confirmation.hpp"
 #include "pg/pg_collation_check.hpp"
 #include "pg/pg_server_encoding.hpp" // boot-time UTF8 database-encoding check (warn-only)
+#include "pg/pg_server_floor.hpp"    // the ONE PostgreSQL version floor (refuses to start below 16)
 #include "pg/pg_pool.hpp"
 #include "pg/pg_raii.hpp"
 #include "pg/secret_codec.hpp"
@@ -4294,14 +4295,22 @@ public:
                           "counter");
         metrics_.counter("yuzu_exec_outbox_store_degrade_total");
         // HA WS-2a-2 (ADR-2002 §5): events re-published onto this replica's
-        // in-memory bus by the cross-replica delivery poll — i.e. events that
-        // ORIGINATED on another replica and were fanned out to this replica's
-        // live SSE subscribers. Zero on a single-replica deployment.
+        // in-memory bus by the delivery poll — events that ORIGINATED on another
+        // process, plus some of this process's own (completion events and device
+        // results) after a COMMIT reported failed. A single replica also sees an
+        // earlier process's rows after a restart.
         metrics_.describe("yuzu_exec_outbox_poll_published_total",
-                          "Durable event_outbox rows re-published cross-replica onto this "
-                          "replica's in-memory SSE bus by the WS-2a-2 delivery poll",
+                          "Durable event_outbox rows re-published onto this replica's in-memory "
+                          "SSE bus by the delivery poll: other server processes' rows, and own "
+                          "completion events and standing device results of unfinished runs after "
+                          "a commit reported failed",
                           "counter");
         metrics_.counter("yuzu_exec_outbox_poll_published_total");
+        metrics_.describe("yuzu_exec_outbox_poll_horizon_rewind_total",
+                          "Times the delivery poll moved its cursor down because the database's "
+                          "transaction horizon went backwards (a lossy failover or restore)",
+                          "counter");
+        metrics_.counter("yuzu_exec_outbox_poll_horizon_rewind_total");
         // HA WS-4 4.2a governance fold: the reap-decline observability gap.
         // gateway_route_store.hpp's clock-guarded-retention header previously
         // claimed the parts-1/4 carve-out (no would-wipe probe, no fact-set
@@ -6053,10 +6062,21 @@ public:
                 } else {
                     spdlog::info("[PG] PostgreSQL substrate connected (pool size {})",
                                  pg_pool_->size());
-                    pg_probe_ok = true;
+                    // The ONE version floor (pg/pg_server_floor.hpp), checked before the encoding
+                    // and collation checks and before any store is built: a server below it is a
+                    // refusal to start, with one message naming the floor. Here and not in the
+                    // pool, which could only fail each connect with backoff.
+                    const int pg_server_version = PQserverVersion(probe.get());
+                    if (!pg::pg_server_version_supported(pg_server_version)) {
+                        spdlog::error("[PG] Refusing to start: {}",
+                                      pg::pg_server_floor_message(pg_server_version));
+                        startup_failed_ = true;
+                    } else {
+                        pg_probe_ok = true;
+                    }
                     // WARN-ONLY (owner decision pending on refusing to boot): the strict JSON
                     // dumps and PG's own invalid-UTF-8 rejection assume a UTF8 database.
-                    {
+                    if (pg_probe_ok) {
                         std::string enc;
                         const bool utf8 = pg::report_server_encoding(probe.get(), metrics_, &enc);
                         if (!utf8)
@@ -21382,18 +21402,18 @@ private:
                         // ~tick latency. (A LISTEN/NOTIFY hint to cut that to
                         // near-zero is a deferred optimization; the durable
                         // outbox + horizon poll is the correctness substrate.) A
-                        // degrade does NOT advance the in-memory horizon, so the
-                        // window is re-read next tick (a duplicate, never a gap).
+                        // failed window read does NOT advance the in-memory horizon,
+                        // so the window is re-read next tick (a duplicate, not a gap,
+                        // unless the failures outlast the outbox's 24 h retention). A
+                        // failed late publish does not hold the window back (#3844).
                         if (execution_tracker_ && execution_tracker_->is_open()) {
                             // WS-10 ReplicaSafe — MUST run per-replica (ADR-2002 §5); never leader-gate.
                             YUZU_ASSERT_BACKGROUND_JOB("execution_tracker.poll_event_outbox_once");
-                            if (auto published = execution_tracker_->poll_event_outbox_once()) {
-                                if (*published > 0)
-                                    metrics_.counter("yuzu_exec_outbox_poll_published_total")
-                                        .increment(static_cast<double>(*published));
-                            } else {
+                            // The poll counts what it publishes itself.
+                            if (auto polled = execution_tracker_->poll_event_outbox_once();
+                                !polled) {
                                 spdlog::warn("event_outbox cross-replica poll failed: {}",
-                                             published.error());
+                                             polled.error());
                                 metrics_.counter("yuzu_exec_outbox_store_degrade_total")
                                     .increment();
                             }
@@ -22430,11 +22450,11 @@ private:
         };
         // The keyset read of the stored CI rows behind GET /api/v1/hardware-ci and the MCP
         // list_hardware_ci_records twin: ONE closure for both, so they page the same table the same
-        // way. An unwired store reads as a degrade (nullopt), never an empty page.
+        // way. An unwired store reads as a degrade (kDegraded), never an empty page.
         auto hw_ci_page_reader =
-            [this](const DeviceCiKeysetQuery& q) -> std::optional<std::vector<DeviceCiRecord>> {
+            [this](const DeviceCiKeysetQuery& q) -> std::expected<std::vector<DeviceCiRecord>, CiReadError> {
             if (!device_inventory_store_)
-                return std::nullopt;
+                return std::unexpected(CiReadError::kDegraded);
             return device_inventory_store_->list_device_ci_after(q);
         };
         // The `changed_since` watermark both bulk-read transports stamp on the FIRST response of a
@@ -22471,6 +22491,15 @@ private:
             if (!device_inventory_store_)
                 return std::nullopt;
             return device_inventory_store_->database_epoch();
+        };
+        // The operator epoch bump (POST /api/v1/inventory/removals/epoch-bump and the MCP tool
+        // bump_device_removals_epoch), through this ONE closure. An unwired store is a closed-store
+        // refusal, never a bump.
+        auto dev_removals_epoch_bump_fn =
+            [this]() -> std::expected<RemovalsEpochBump, EpochBumpError> {
+            if (!device_inventory_store_)
+                return std::unexpected(EpochBumpError::kNotOpen);
+            return device_inventory_store_->bump_removals_epoch();
         };
         // Counts a bulk read refused as busy. The label is chosen here from the closed Surface
         // enum, never from request text.
@@ -22759,6 +22788,25 @@ private:
                              .removals_complete_since_fn = dev_removals_complete_since_fn,
                              .removals_watermark_fn = dev_removals_watermark_fn,
                              .removals_epoch_fn = dev_removals_epoch_fn,
+                             // The operator epoch bump: the durable-administrator gate (kRest, plus the
+                             // regime re-check on a write), INSTEAD OF a securable, and the MFA step-up
+                             // closure the other kRequired routes share.
+                             .removals_epoch_bump_fn = dev_removals_epoch_bump_fn,
+                             .admin_fn =
+                                 [this](const auth::Session& session, bool is_write) {
+                                     return revocation_source::decide_admin(
+                                         session, auth_db_.get(), rbac_store_.get(),
+                                         RbacAdminSurface::kRest, is_write);
+                                 },
+                             .service_scope_denied_fn =
+                                 [this](const std::string& permission) {
+                                     metrics_
+                                         .counter("yuzu_auth_service_scope_default_denied_total",
+                                                  {{"permission", permission},
+                                                   {"path_class", "rest"}})
+                                         .increment();
+                                 },
+                             .step_up_fn = step_up_fn,
                              // Actions lens (generic action runner): the connected
                              // agent's advertised plugins/actions, copied into the
                              // gRPC-free HwPluginActions shape.
@@ -25783,6 +25831,7 @@ private:
             tool_deps.removals_complete_since_fn = dev_removals_complete_since_fn;
             tool_deps.removals_watermark_fn = dev_removals_watermark_fn;
             tool_deps.removals_epoch_fn = dev_removals_epoch_fn;
+            tool_deps.removals_epoch_bump_fn = dev_removals_epoch_bump_fn;
             tool_deps.dex_score_fn = hw_dex_score_fn;
             tool_deps.quarantine_list_fn = hw_quarantine_list_fn;
             // #7624: records an operator ended by force whose device still owes a release, for

@@ -20,7 +20,7 @@ metadata:
   description: >
     Reports one row per allowlisted exploit-mitigation or kernel-hardening
     key: which OS, which key, the raw value read, and a state token. Linux
-    reads eleven /proc/sys keys, macOS four sysctl keys, Windows the
+    reads thirteen /proc/sys keys, macOS four sysctl keys, Windows the
     system-wide mitigation registry values plus the agent process's own
     DEP/ASLR/CFG policy. A key that does not exist on this host reads
     `absent`, which is a normal answer and not a failure; a key that exists
@@ -30,11 +30,13 @@ metadata:
     the surface itself is confirmed present: on Linux a hidden or unmounted
     /proc/sys makes every key `unreadable`, and on Windows a missing Session
     Manager\kernel key (present on every install) reads `unreadable`. One
-    Linux backstop is not a key's own row: all eleven keys `absent` on a
+    Linux backstop is not a key's own row: every key `absent` on a
     confirmed procfs adds the reason `proc_sys:not_visible` and reports
     CONSTRAINED/PARTIAL with every row still `absent`. In a container the
     Linux keys are those of the kernel the agent runs on (the host's under a
-    shared-kernel runtime).
+    shared-kernel runtime). kernel.bpf_stats_enabled is an
+    accounting switch, not a protection, so it always reads `unmodelled` and
+    its raw value is the answer.
   tags: [system_hardening, security, posture]
 
 spec:

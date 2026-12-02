@@ -654,7 +654,10 @@ TEST_CASE("CommandOutboxDelivery[pg]: mark_cancelled failing after an "
                 .status() == PGRES_COMMAND_OK);
 
     yuzu::MetricsRegistry metrics;
+    yuzu::server::AuditStore audit{fx.pool()};
+    REQUIRE(audit.is_open());
     CommandOutboxDelivery::Deps d;
+    d.audit_store = &audit;
     d.outbox = &fx.store();
     d.dispatch_seq_fn = fx.seq_fn(); // #3678 R4: required, fail-closed
     d.leader = &fx.elector();
@@ -685,6 +688,14 @@ TEST_CASE("CommandOutboxDelivery[pg]: mark_cancelled failing after an "
               .counter("yuzu_exec_tracker_bookkeeping_failed_total",
                        {{"op", "mark_cancelled"}, {"surface", "outbox"}})
               .value() == 1.0);
+
+    // The documented audit token for a cancel that was not confirmed (audit-log.md, #3844).
+    yuzu::server::AuditQuery q;
+    q.action = "command.outbox_delivered";
+    const auto rows = audit.query(q);
+    REQUIRE(rows.has_value());
+    REQUIRE(rows->size() == 1);
+    CHECK((*rows)[0].detail.find("exec_not_cancelled=mark_cancelled_failed") != std::string::npos);
 
     // The execution row is still 'running' — mark_cancelled genuinely failed.
     auto after = tracker.get_execution(*exec_id);
