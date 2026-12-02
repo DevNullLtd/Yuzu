@@ -233,7 +233,7 @@ raw route is tracked by `#5856` (revisit by 2026-11-14).
 | executions | 6 | 0 | 6 |
 | scope-result-sets | 1 | 0 | 1 |
 | instructions | 27 | 22 | 5 |
-| compliance-policy | 22 | 5 | 17 |
+| compliance-policy | 23 | 5 | 18 |
 | settings | 30 | 11 | 19 |
 | rbac | 17 | 6 | 11 |
 | auth-mfa | 7 | 0 | 7 |
@@ -244,11 +244,11 @@ raw route is tracked by `#5856` (revisit by 2026-11-14).
 | enrollment | 21 | 4 | 17 |
 | crypto | 5 | 5 | 0 |
 | other | 82 | 34 | 48 |
-| **Total** | **354** | **158** | **196** |
+| **Total** | **355** | **158** | **197** |
 
 Registered `/api/vN/*` routes: 310. OpenAPI `paths` entries: 309. Missing from OpenAPI: 1 (1 carried in `check-api-parity.py`'s `ALLOWLIST_OPENAPI_MISSING` pending F2, 0 unallowlisted). MCP tools: 253.
 
-Ratchet baseline (untwinned rows; shrinks as routes are twinned, or rises only with a reviewed reason stated in the change that raises it): 196. Generic `planned:#2146` placeholder baseline (shrinks only; a new row names a specific issue): 69.
+Ratchet baseline (untwinned rows; shrinks as routes are twinned, or rises only with a reviewed reason stated in the change that raises it): 197. Generic `planned:#2146` placeholder baseline (shrinks only; a new row names a specific issue): 69.
 
 <!-- END GENERATED -->
 
