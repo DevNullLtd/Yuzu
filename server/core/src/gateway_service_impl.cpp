@@ -1387,21 +1387,24 @@ gw_enrolled:
     }
 
     // #5244 / #5649: a replay of a session this replica ALREADY HOLDS is idempotent. The decision
-    // above confirmed the session against the directory (a live row just renewed), and the
-    // registry's current session for this agent is that very session, so there is nothing to
-    // install: register_agent would build a fresh AgentSession and empty its placement
-    // (gateway_node, wire capabilities, stream home) until a re-announce reaches THIS replica,
-    // which with several upstream servers it may not. Checked AFTER the interleave hook so a
-    // competing registration that lands in that window is seen, and `session_is` compares under
-    // the registry lock. Not taken when:
+    // above confirmed the session (a live directory row just renewed, or, with no directory
+    // configured, this replica's own gateway_sessions_ memory), and the registry's current session
+    // for this agent is that very session, so there is nothing to install: register_agent would
+    // build a fresh AgentSession and empty its placement (gateway_node, wire capabilities, stream
+    // home) until a re-announce reaches THIS replica, which with several upstream servers it may
+    // not. `session_is` compares under the registry lock and is checked after the interleave hook,
+    // which covers registrations that do not take this agent's registration lock (a direct
+    // Register); same-agent ProxyRegister calls are already serialised by it. Not taken when:
     //   - the adopt came from a reclaim (the registry may hold nothing for that session);
     //   - the registry's current session is a different one (a stale replay; the install below
     //     and the directory decision above already govern that case);
     //   - a single-use enrolment token was consumed to re-enrol the id, because the leaf issue,
     //     the older-leaf supersede and the no-leaf count below must still run.
-    // Skipped on purpose, none of which a same-session replay needs: the #823 device-token
-    // revoke sweep (the identity did not change), the root-group add (idempotent), the
-    // agent-online publish, and the client-leaf signer. The replay carries the stored
+    // Deliberately skipped, because a same-session replay needs none of them: the #823
+    // device-token revoke sweep (the identity did not change; it does NOT mean the sweep already
+    // ran, since a first-ever registration skips it, and a token minted since is kept: #9199),
+    // the root-group add (idempotent, but a failed first add is no longer repaired by a replay),
+    // the agent-online publish, and the client-leaf signer. The replay carries the stored
     // RegisterRequest verbatim, so the signer would mint and record a leaf the gateway discards.
     if (adopt_of_live_session && !reenrolled_with_token &&
         registry_.session_is(info.agent_id(), session_id)) {
@@ -1440,7 +1443,9 @@ gw_enrolled:
     if (!session_id.empty()) {
         // -- Adopted an existing session (replay path) -------------------------
         //
-        // register_agent above just installed a brand-new AgentSession, so
+        // Reached for a reclaim, a re-enrol, a stale or different-session replay, or when this
+        // replica did not hold the session: a same-session replay of a held live session returned
+        // above. register_agent just installed a brand-new AgentSession, so
         // this session's gateway_node/wire_capabilities/stream_home_id are
         // EMPTY again regardless of what they held a moment ago — that trio
         // is deliberately NOT carried forward here (it would risk publishing
@@ -1694,11 +1699,13 @@ grpc::Status GatewayUpstreamServiceImpl::BatchHeartbeat(grpc::ServerContext* con
                 replay_ids.insert(hb.session_id());
             // #5649: a replica that holds the session LOCALLY but never received its CONNECTED
             // (the replay reached this replica, the re-announce another) has a session with no
-            // placement and nothing else will tell it. List it so the gateway replays, which is
+            // placement and nothing else will tell it so. List it so the gateway replays, which is
             // safe: a replay of a held session is idempotent (ProxyRegister) and triggers a
             // re-announce. Convergence is probabilistic, not bounded: each round's CONNECTED lands
-            // on a replica the gateway picks. A lost-race session is skipped, as everywhere here.
-            else if (!resolution.store_only.contains(hb.session_id()) &&
+            // on a replica the gateway picks. Not done while the directory read is degraded (the
+            // replay's own renew would refuse and the gateway would retry each round), and a
+            // lost-race session is skipped, as in the other branches of this loop.
+            else if (!store_degraded && !resolution.store_only.contains(hb.session_id()) &&
                      hb.session_id().size() <= kMaxGatewaySessionIdLen &&
                      registry_.session_is(agent_id, hb.session_id()) &&
                      registry_.lacks_local_delivery_path(agent_id)) {

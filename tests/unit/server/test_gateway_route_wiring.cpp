@@ -4843,3 +4843,85 @@ TEST_CASE("#5649: a replica holding a local session with no delivery path lists 
     REQUIRE_FALSE(b.registry.lacks_local_delivery_path(agent));
     CHECK(listed_unknown(heartbeat_on(b.svc, {session})).empty());
 }
+
+TEST_CASE("#5244: a replay that RECLAIMS a tombstoned row still takes the full install "
+          "(the idempotent no-op is for a live row only)",
+          "[pg][gateway_route_wiring][grpc][ha5649]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, gwroutewiring_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GatewayRouteStore store{pool};
+    REQUIRE(store.is_open());
+    LiveGatewayWiringHarness h(store);
+
+    const std::string agent = "agent-5244-reclaim";
+    const std::string session = h.register_agent(agent).session_id();
+    connect_on(h.svc, agent, session, "node-a");
+    REQUIRE(h.registry.session_is(agent, session));
+
+    // The directory row is tombstoned (a clean DISCONNECTED reached the store) while this replica
+    // still holds the session: the registry would satisfy `session_is`, so only the adopt arm keeps
+    // the no-op from firing.
+    REQUIRE(store.deregister(agent, session).has_value());
+
+    auto resp = h.register_agent(agent, session);
+    CHECK(resp.session_id() == session);
+
+    auto sess = h.registry.get_session(agent);
+    REQUIRE(sess != nullptr);
+    CHECK(sess->gateway_node.empty()); // a fresh AgentSession: placement waits for a re-announce
+    CHECK(h.registry.lacks_local_delivery_path(agent));
+    auto row = store.lookup_route(agent);
+    REQUIRE(row.has_value());
+    REQUIRE(row->has_value());
+    CHECK((*row)->session_id == session); // re-armed
+}
+
+TEST_CASE("#5244: a stale replay is still refused and does not disturb the current session's "
+          "placement",
+          "[pg][gateway_route_wiring][grpc][ha5649]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, gwroutewiring_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GatewayRouteStore store{pool};
+    REQUIRE(store.is_open());
+    LiveGatewayWiringHarness h(store);
+
+    const std::string agent = "agent-5244-stale";
+    const std::string s1 = h.register_agent(agent).session_id();
+    const std::string s2 = h.register_agent(agent).session_id();
+    REQUIRE(s1 != s2);
+    connect_on(h.svc, agent, s2, "node-b");
+
+    auto [status, resp] = h.register_agent_status(agent, s1);
+    CHECK(status.error_code() == grpc::StatusCode::FAILED_PRECONDITION);
+
+    auto sess = h.registry.get_session(agent);
+    REQUIRE(sess != nullptr);
+    CHECK(h.registry.session_is(agent, s2));
+    CHECK(sess->gateway_node == "node-b");
+}
+
+TEST_CASE("#5649: the self-heal listing is suppressed while the directory read is degraded",
+          "[pg][gateway_route_wiring][grpc][ha5649]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, gwroutewiring_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GatewayRouteStore store{pool};
+    REQUIRE(store.is_open());
+    LiveGatewayWiringHarness a(store);
+    LiveGatewayWiringHarness b(store);
+
+    const std::string agent = "agent-5649-degraded";
+    const std::string session = a.register_agent(agent).session_id();
+    connect_on(a.svc, agent, session, "node-a");
+    REQUIRE(b.register_agent(agent, session).session_id() == session);
+    REQUIRE(b.registry.lacks_local_delivery_path(agent));
+    // Healthy read: listed (the control that makes the degraded assertion meaningful).
+    REQUIRE(listed_unknown(heartbeat_on(b.svc, {session})) == std::vector<std::string>{session});
+
+    {
+        ScopedReadBreak broken(db.dsn());
+        // The replay's own renew would be refused during a directory blip and the gateway would
+        // retry every round, so nothing is listed.
+        CHECK(listed_unknown(heartbeat_on(b.svc, {session})).empty());
+    }
+    CHECK(listed_unknown(heartbeat_on(b.svc, {session})) == std::vector<std::string>{session});
+}
