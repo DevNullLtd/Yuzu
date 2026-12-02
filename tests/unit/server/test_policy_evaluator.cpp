@@ -3061,7 +3061,7 @@ double phase_count(yuzu::MetricsRegistry& m, const char* name, const char* phase
 
 } // namespace
 
-TEST_CASE("policy snapshot (red, D2): a definition edited to another pair after authoring is "
+TEST_CASE("policy snapshot (D2): a definition edited to another pair after authoring is "
           "refused at check, blocked with instruction_pair_mismatch, nothing sent",
           "[pg][policy][evaluator][snapshot][d2]") {
     YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
@@ -3091,7 +3091,7 @@ TEST_CASE("policy snapshot (red, D2): a definition edited to another pair after 
     CHECK(phase_count(metrics, kSnapshotMissingTotal, "check") == 0);
 }
 
-TEST_CASE("policy snapshot (red, D2/D6): the same mismatch at remediate is blocked in phase fix, "
+TEST_CASE("policy snapshot (D2/D6): the same mismatch at remediate is blocked in phase fix, "
           "refused as a value, claim released",
           "[pg][policy][evaluator][snapshot][d2][d6]") {
     YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
@@ -3124,7 +3124,7 @@ TEST_CASE("policy snapshot (red, D2/D6): the same mismatch at remediate is block
     CHECK(j["action"] == "set");
 }
 
-TEST_CASE("policy snapshot (red, D2): G01's reason wins, but the mismatch is still counted",
+TEST_CASE("policy snapshot (D2): G01's reason wins, but the mismatch is still counted",
           "[pg][policy][evaluator][snapshot][d2]") {
     YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
@@ -3146,7 +3146,7 @@ TEST_CASE("policy snapshot (red, D2): G01's reason wins, but the mismatch is sti
     CHECK(phase_count(metrics, kPairMismatchTotal, "check") == 1);
 }
 
-TEST_CASE("policy snapshot (red, D8): ('a.b','c') and ('a','b.c') are different pairs",
+TEST_CASE("policy snapshot (D8): ('a.b','c') and ('a','b.c') are different pairs",
           "[pg][policy][evaluator][snapshot][d8]") {
     YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
@@ -3167,7 +3167,7 @@ TEST_CASE("policy snapshot (red, D8): ('a.b','c') and ('a','b.c') are different 
     CHECK(phase_count(metrics, kPairMismatchTotal, "check") == 1);
 }
 
-TEST_CASE("policy snapshot (red, D4): a fragment with no snapshot is blocked with "
+TEST_CASE("policy snapshot (D4): a fragment with no snapshot is blocked with "
           "snapshot_missing, counted apart from a mismatch",
           "[pg][policy][evaluator][snapshot][d4]") {
     YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
@@ -3196,7 +3196,7 @@ TEST_CASE("policy snapshot (red, D4): a fragment with no snapshot is blocked wit
     CHECK(phase_count(metrics, kPairMismatchTotal, "check") == 0);
 }
 
-TEST_CASE("policy snapshot (red, D3): a deleted check instruction is an error, "
+TEST_CASE("policy snapshot (D3): a deleted check instruction is an error, "
           "instruction_missing, not a silent no-op",
           "[pg][policy][evaluator][snapshot][d3]") {
     YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
@@ -3225,7 +3225,7 @@ TEST_CASE("policy snapshot (red, D3): a deleted check instruction is an error, "
     CHECK(phase_count(metrics, kInstructionMissingTotal, "check") == 1);
 }
 
-TEST_CASE("policy snapshot (red, D3): a deleted post-fix check instruction is recorded as "
+TEST_CASE("policy snapshot (D3): a deleted post-fix check instruction is recorded as "
           "instruction_missing in phase verify, not collapsed into dispatch_failed",
           "[pg][policy][evaluator][snapshot][d3]") {
     YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
@@ -3300,7 +3300,7 @@ void make_non_compliant(Harness& h, PolicyEvaluator& ev, const std::string& pid)
 
 } // namespace
 
-TEST_CASE("policy snapshot (red, F3): the approved pair is in the audit row, never in the blocked row",
+TEST_CASE("policy snapshot (F3): the approved pair is in the audit row, never in the blocked row",
           "[pg][policy][evaluator][snapshot][f3]") {
     YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
@@ -3334,7 +3334,7 @@ TEST_CASE("policy snapshot (red, F3): the approved pair is in the audit row, nev
     CHECK_FALSE(j.contains("approved_action"));
 }
 
-TEST_CASE("policy snapshot (red, D2): a post-fix check whose definition now resolves to another pair "
+TEST_CASE("policy snapshot (D2): a post-fix check whose definition now resolves to another pair "
           "is blocked in phase verify",
           "[pg][policy][evaluator][snapshot][d2]") {
     YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
@@ -3368,7 +3368,7 @@ TEST_CASE("policy snapshot (red, D2): a post-fix check whose definition now reso
     CHECK(j["action"] == "status");
 }
 
-TEST_CASE("policy snapshot (red, F5): an entry missing from an otherwise present snapshot is a "
+TEST_CASE("policy snapshot (F5): an entry missing from an otherwise present snapshot is a "
           "mismatch, not snapshot_missing",
           "[pg][policy][evaluator][snapshot][d2]") {
     YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
@@ -3402,7 +3402,7 @@ TEST_CASE("policy snapshot (red, F5): an entry missing from an otherwise present
     CHECK(phase_count(metrics, kSnapshotMissingTotal, "check") == 0);
 }
 
-TEST_CASE("policy snapshot (red, D3): a deleted fix instruction is recorded as error "
+TEST_CASE("policy snapshot (D3): a deleted fix instruction is recorded as error "
           "instruction_missing in phase fix and the claim is released",
           "[pg][policy][evaluator][snapshot][d3]") {
     YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
@@ -3435,7 +3435,7 @@ TEST_CASE("policy snapshot (red, D3): a deleted fix instruction is recorded as e
     CHECK(claim->ids.size() == 1);
 }
 
-TEST_CASE("policy snapshot (red, D3): an instruction_missing write at verify is fenced on the claim, "
+TEST_CASE("policy snapshot (D3): an instruction_missing write at verify is fenced on the claim, "
           "so a sibling's reclaim is not overwritten",
           "[pg][policy][evaluator][snapshot][d3][fence]") {
     YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
@@ -3474,7 +3474,7 @@ TEST_CASE("policy snapshot (red, D3): an instruction_missing write at verify is 
     CHECK(metrics.counter("yuzu_server_policy_remediation_fence_skip_total").value() >= 1);
 }
 
-TEST_CASE("policy snapshot (red, F1): the gate is decided first, so a gated fix is 409 and blocked "
+TEST_CASE("policy snapshot (F1): the gate is decided first, so a gated fix is 409 and blocked "
           "and the caller is never asked",
           "[pg][policy][evaluator][snapshot][f1]") {
     YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
@@ -3505,7 +3505,7 @@ TEST_CASE("policy snapshot (red, F1): the gate is decided first, so a gated fix 
     CHECK(row_json(h, f.pid, "agentA")["phase"] == "fix");
 }
 
-TEST_CASE("policy snapshot (red, F1): a caller who may not run the fix gets the authoriser's "
+TEST_CASE("policy snapshot (F1): a caller who may not run the fix gets the authoriser's "
           "refusal, no status row is written and the claim is released",
           "[pg][policy][evaluator][snapshot][f1]") {
     YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
@@ -3552,7 +3552,7 @@ TEST_CASE("policy snapshot (red, F1): a caller who may not run the fix gets the 
     CHECK(ok.ok);
 }
 
-TEST_CASE("policy snapshot (red, F1): the caller is decided before the snapshot, so a refused caller "
+TEST_CASE("policy snapshot (F1): the caller is decided before the snapshot, so a refused caller "
           "never causes a blocked row and an authorised one meets the snapshot",
           "[pg][policy][evaluator][snapshot][f1]") {
     YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
@@ -3596,7 +3596,7 @@ TEST_CASE("policy snapshot (red, F1): the caller is decided before the snapshot,
     CHECK(j["action"] == "set"); // the current pair
 }
 
-TEST_CASE("policy snapshot (red, F1): the fix reaches only the devices the operator may execute on, "
+TEST_CASE("policy snapshot (F1): the fix reaches only the devices the operator may execute on, "
           "decided before any claim",
           "[pg][policy][evaluator][snapshot][f1]") {
     YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
@@ -3739,7 +3739,7 @@ TEST_CASE("policy snapshot (UP-4): a deleted check instruction's fleet-wide erro
     CHECK(writes == 2);
 }
 
-TEST_CASE("policy snapshot (red, D7): the unwritten-agents gauge exists at zero on a healthy server",
+TEST_CASE("policy snapshot (D7): the unwritten-agents gauge exists at zero on a healthy server",
           "[pg][policy][evaluator][snapshot][d7]") {
     YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
@@ -3752,7 +3752,7 @@ TEST_CASE("policy snapshot (red, D7): the unwritten-agents gauge exists at zero 
     CHECK(text.find(std::string(kUnwrittenGauge) + " 0") != std::string::npos);
 }
 
-TEST_CASE("policy snapshot (red, D7): a lost error-verdict write is counted in agents, stays up until "
+TEST_CASE("policy snapshot (D7): a lost error-verdict write is counted in agents, stays up until "
           "a write lands, and ages out",
           "[pg][policy][evaluator][snapshot][d7]") {
     YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
@@ -3794,7 +3794,7 @@ TEST_CASE("policy snapshot (red, D7): a lost error-verdict write is counted in a
     CHECK(metrics.gauge(kUnwrittenGauge).value() == 0);
 }
 
-TEST_CASE("policy snapshot (red, D7/F4-gauge): a lost blocked write is counted by the same gauge",
+TEST_CASE("policy snapshot (D7/F4-gauge): a lost blocked write is counted by the same gauge",
           "[pg][policy][evaluator][snapshot][d7]") {
     YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
@@ -3891,7 +3891,7 @@ TEST_CASE("policy snapshot (UP-6): a lost verdict of a policy that is disabled o
     CHECK(metrics.gauge(kUnwrittenGauge).value() == 0);
 }
 
-TEST_CASE("policy snapshot (red, D7): a connection-class retry is counted and does not raise the gauge",
+TEST_CASE("policy snapshot (D7): a connection-class retry is counted and does not raise the gauge",
           "[pg][policy][evaluator][snapshot][d7]") {
     YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
@@ -3918,7 +3918,7 @@ TEST_CASE("policy snapshot (red, D7): a connection-class retry is counted and do
 // WP06 F4 (D4, F7): re-approve heals a snapshot_missing policy, and nothing in the evaluator writes
 // a snapshot. RED until PolicyStore::reapprove_fragment lands.
 // ---------------------------------------------------------------------------
-TEST_CASE("policy snapshot (red, D4): re-approving a fragment heals its blocked policy at the next "
+TEST_CASE("policy snapshot (D4): re-approving a fragment heals its blocked policy at the next "
           "evaluate, and a tick never writes the snapshot",
           "[pg][policy][evaluator][snapshot][d4][reapprove]") {
     YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);

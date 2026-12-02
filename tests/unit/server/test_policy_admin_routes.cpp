@@ -1460,7 +1460,7 @@ InstructionAuthority refused_authority(int status, std::string message) {
 
 } // namespace
 
-TEST_CASE("POST /api/policies/:id/remediate (red, F1): an operator the authoriser refuses gets its "
+TEST_CASE("POST /api/policies/:id/remediate (F1): an operator the authoriser refuses gets its "
           "status, nothing is sent and no status row is written",
           "[pg][policy][admin][snapshot][f1]") {
     YUZU_REQUIRE_PG_DB_TPL(db, policy_admin_store_tpl);
@@ -1486,7 +1486,7 @@ TEST_CASE("POST /api/policies/:id/remediate (red, F1): an operator the authorise
     CHECK(audit->detail == "reason=fix_instruction_not_authorized");
 }
 
-TEST_CASE("POST /api/policies/:id/remediate (red, F1): an authoriser that cannot answer is a 503, "
+TEST_CASE("POST /api/policies/:id/remediate (F1): an authoriser that cannot answer is a 503, "
           "and an unwired one refuses",
           "[pg][policy][admin][snapshot][f1]") {
     YUZU_REQUIRE_PG_DB_TPL(db, policy_admin_store_tpl);
@@ -1516,7 +1516,7 @@ TEST_CASE("POST /api/policies/:id/remediate (red, F1): an authoriser that cannot
     CHECK(status_row(r, pid, "agentA") == "non_compliant");
 }
 
-TEST_CASE("POST /api/policies/:id/remediate (red, F1): the gate is decided before the operator, so a "
+TEST_CASE("POST /api/policies/:id/remediate (F1): the gate is decided before the operator, so a "
           "gated fix is still G01's 409 and blocked for a refused operator",
           "[pg][policy][admin][snapshot][f1]") {
     YUZU_REQUIRE_PG_DB_TPL(db, policy_admin_store_tpl);
@@ -1539,7 +1539,7 @@ TEST_CASE("POST /api/policies/:id/remediate (red, F1): the gate is decided befor
     CHECK(status_row(r, pid, "agentA") == "blocked");
 }
 
-TEST_CASE("POST /api/policies/:id/remediate (red, F1): the operator is authorised for the pair the "
+TEST_CASE("POST /api/policies/:id/remediate (F1): the operator is authorised for the pair the "
           "evaluator will dispatch, not one resolved a moment later",
           "[pg][policy][admin][snapshot][f1]") {
     YUZU_REQUIRE_PG_DB_TPL(db, policy_admin_store_tpl);
@@ -1570,7 +1570,7 @@ TEST_CASE("POST /api/policies/:id/remediate (red, F1): the operator is authorise
     CHECK(audit->detail == "reason=fix_instruction_changed");
 }
 
-TEST_CASE("POST /api/policies/:id/remediate (red, F1): an authorised operator is dispatched to, and "
+TEST_CASE("POST /api/policies/:id/remediate (F1): an authorised operator is dispatched to, and "
           "only on the devices they may execute on",
           "[pg][policy][admin][snapshot][f1]") {
     YUZU_REQUIRE_PG_DB_TPL(db, policy_admin_store_tpl);
@@ -1589,7 +1589,7 @@ TEST_CASE("POST /api/policies/:id/remediate (red, F1): an authorised operator is
     CHECK(status_row(r, pid, "agentB") == "non_compliant"); // never claimed
 }
 
-TEST_CASE("POST /api/policies/:id/remediate (red, F1): an unwired visibility function means no "
+TEST_CASE("POST /api/policies/:id/remediate (F1): an unwired visibility function means no "
           "devices, never all of them",
           "[pg][policy][admin][snapshot][f1]") {
     YUZU_REQUIRE_PG_DB_TPL(db, policy_admin_store_tpl);
@@ -1605,7 +1605,7 @@ TEST_CASE("POST /api/policies/:id/remediate (red, F1): an unwired visibility fun
     CHECK(status_row(r, pid, "agentA") == "non_compliant");
 }
 
-TEST_CASE("POST /api/policies/:id/remediate (red, D2): a fix whose definition now resolves to another "
+TEST_CASE("POST /api/policies/:id/remediate (D2): a fix whose definition now resolves to another "
           "pair than the author was authorised for is G01's 409 with its own reason, and blocked",
           "[pg][policy][admin][snapshot][d2]") {
     YUZU_REQUIRE_PG_DB_TPL(db, policy_admin_store_tpl);
@@ -1643,7 +1643,7 @@ TEST_CASE("POST /api/policies/:id/remediate (red, D2): a fix whose definition no
     CHECK(audit->detail == "reason=instruction_pair_mismatch");
 }
 
-TEST_CASE("POST /api/policies/:id/evaluate (red, D4): a fragment with no snapshot is G01's 409 with "
+TEST_CASE("POST /api/policies/:id/evaluate (D4): a fragment with no snapshot is G01's 409 with "
           "its own reason, not a mismatch",
           "[pg][policy][admin][snapshot][d4]") {
     YUZU_REQUIRE_PG_DB_TPL(db, policy_admin_store_tpl);
@@ -1682,7 +1682,7 @@ TEST_CASE("POST /api/policies/:id/evaluate (red, D4): a fragment with no snapsho
     CHECK(found->detail == "reason=snapshot_missing");
 }
 
-TEST_CASE("POST /api/policies/:id/evaluate (red, F2): a deleted check instruction is a 409 with the "
+TEST_CASE("POST /api/policies/:id/evaluate (F2): a deleted check instruction is a 409 with the "
           "A4 reason instruction_missing, audited, and the devices are recorded as error",
           "[pg][policy][admin][snapshot][d3][f2]") {
     YUZU_REQUIRE_PG_DB_TPL(db, policy_admin_store_tpl);
@@ -1713,7 +1713,7 @@ TEST_CASE("POST /api/policies/:id/evaluate (red, F2): a deleted check instructio
     CHECK(found->detail == "reason=instruction_missing");
 }
 
-TEST_CASE("POST /api/policies/:id/remediate (red, F2): a deleted fix instruction is the same 409 and "
+TEST_CASE("POST /api/policies/:id/remediate (F2): a deleted fix instruction is the same 409 and "
           "reason, audited, and the claimed devices are recorded as error",
           "[pg][policy][admin][snapshot][d3][f2]") {
     YUZU_REQUIRE_PG_DB_TPL(db, policy_admin_store_tpl);
@@ -1785,7 +1785,7 @@ const AuditCall* reapprove_audit(const RefusalRoutes& r) {
 
 } // namespace
 
-TEST_CASE("POST /api/policy-fragments/:id/reapprove (red, D4): an authorised caller stores the pairs "
+TEST_CASE("POST /api/policy-fragments/:id/reapprove (D4): an authorised caller stores the pairs "
           "they were authorised for, it is audited with the old and new, and the policy then runs",
           "[pg][policy][admin][snapshot][d4][reapprove]") {
     YUZU_REQUIRE_PG_DB_TPL(db, policy_admin_store_tpl);
@@ -1825,7 +1825,7 @@ TEST_CASE("POST /api/policy-fragments/:id/reapprove (red, D4): an authorised cal
     CHECK(r.dispatch_calls == 1);
 }
 
-TEST_CASE("POST /api/policy-fragments/:id/reapprove (red, D4): a second call changes nothing and says so",
+TEST_CASE("POST /api/policy-fragments/:id/reapprove (D4): a second call changes nothing and says so",
           "[pg][policy][admin][snapshot][d4][reapprove]") {
     YUZU_REQUIRE_PG_DB_TPL(db, policy_admin_store_tpl);
     RefusalRoutes r(db.dsn(), &route_full_registry());
@@ -1845,7 +1845,7 @@ TEST_CASE("POST /api/policy-fragments/:id/reapprove (red, D4): a second call cha
     CHECK(audit->detail.find("changed=false") != std::string::npos);
 }
 
-TEST_CASE("POST /api/policy-fragments/:id/reapprove (red, D4): a caller the authoriser refuses, or "
+TEST_CASE("POST /api/policy-fragments/:id/reapprove (D4): a caller the authoriser refuses, or "
           "that cannot be asked, stores nothing",
           "[pg][policy][admin][snapshot][d4][reapprove]") {
     YUZU_REQUIRE_PG_DB_TPL(db, policy_admin_store_tpl);
@@ -1883,7 +1883,7 @@ TEST_CASE("POST /api/policy-fragments/:id/reapprove (red, D4): a caller the auth
     CHECK(stored_snapshot(r, fid).empty());
 }
 
-TEST_CASE("POST /api/policy-fragments/:id/reapprove (red, D4): the permission is Policy:Write, and a "
+TEST_CASE("POST /api/policy-fragments/:id/reapprove (D4): the permission is Policy:Write, and a "
           "refusal by the gate stops everything",
           "[pg][policy][admin][snapshot][d4][reapprove]") {
     YUZU_REQUIRE_PG_DB_TPL(db, policy_admin_store_tpl);
@@ -1901,7 +1901,7 @@ TEST_CASE("POST /api/policy-fragments/:id/reapprove (red, D4): the permission is
     CHECK(reapprove_audit(r) == nullptr); // the gate answered; the route wrote nothing
 }
 
-TEST_CASE("POST /api/policy-fragments/:id/reapprove (red, D4): an unknown fragment is a 404, and a "
+TEST_CASE("POST /api/policy-fragments/:id/reapprove (D4): an unknown fragment is a 404, and a "
           "fragment that names no instruction is unchanged without asking the authoriser",
           "[pg][policy][admin][snapshot][d4][reapprove]") {
     YUZU_REQUIRE_PG_DB_TPL(db, policy_admin_store_tpl);
@@ -1926,7 +1926,7 @@ TEST_CASE("POST /api/policy-fragments/:id/reapprove (red, D4): an unknown fragme
     CHECK(asked == 0);
 }
 
-TEST_CASE("POST /api/policy-fragments/:id/reapprove (red, D4): an approval that raced a newer one is a "
+TEST_CASE("POST /api/policy-fragments/:id/reapprove (D4): an approval that raced a newer one is a "
           "409 and the newer one stands",
           "[pg][policy][admin][snapshot][d4][reapprove]") {
     YUZU_REQUIRE_PG_DB_TPL(db, policy_admin_store_tpl);
@@ -1957,7 +1957,7 @@ TEST_CASE("POST /api/policy-fragments/:id/reapprove (red, D4): an approval that 
     CHECK(audit->detail == "reason=stale");
 }
 
-TEST_CASE("POST /api/policy-fragments/:id/reapprove (red, D4): a fragment naming an action policy "
+TEST_CASE("POST /api/policy-fragments/:id/reapprove (D4): a fragment naming an action policy "
           "evaluation will not run is refused by G01's advisory check before anything is stored",
           "[pg][policy][admin][snapshot][d4][reapprove]") {
     YUZU_REQUIRE_PG_DB_TPL(db, policy_admin_store_tpl);

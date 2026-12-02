@@ -1710,7 +1710,7 @@ TEST_CASE("pack_advisory_note folds a hostile pack id and never throws", "[produ
 // alone. Install therefore orders documents by kind (definitions, fragments, policies, workflows),
 // stably within a kind. RED today: install walks the bundle in document order.
 
-TEST_CASE("ProductPackStore::install (red, D5): documents install by kind, definitions first, "
+TEST_CASE("ProductPackStore::install (D5): documents install by kind, definitions first, "
           "stable within a kind",
           "[product_pack_store][pg][d5]") {
     YUZU_REQUIRE_PG_DB_TPL(db, product_pack_store_tpl);

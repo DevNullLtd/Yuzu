@@ -342,8 +342,8 @@ PolicyEvaluator::PolicyEvaluator(Deps deps) : d_(std::move(deps)) {
             d_.metrics->counter("yuzu_server_policy_eval_errors_total", {{"phase", ph}});
         // WP06 F4: the snapshot signals, one series per phase. `pair_mismatch` is a definition that
         // now resolves to another pair than the author was authorised for; `snapshot_missing` is a
-        // fragment with no snapshot at all (stored before the snapshot existed), kept apart so an
-        // upgrade does not read as an attack; `instruction_missing` is a deleted instruction.
+        // fragment with no snapshot at all, kept apart so it never reads as a repointed
+        // instruction; `instruction_missing` is a deleted instruction.
         d_.metrics->describe("yuzu_server_policy_instruction_pair_mismatch_total",
                              "Policy dispatches whose instruction definition resolves to a different "
                              "(plugin, action) than the pair the fragment's author was authorised "
@@ -352,7 +352,8 @@ PolicyEvaluator::PolicyEvaluator(Deps deps) : d_(std::move(deps)) {
                              "counter");
         d_.metrics->describe("yuzu_server_policy_snapshot_missing_total",
                              "Policy dispatches of a fragment that holds no authorised-pair snapshot "
-                             "(stored before the snapshot existed). One increment per dispatch call.",
+                             "(no record of the actions its instructions were approved for). One "
+                             "increment per dispatch call.",
                              "counter");
         d_.metrics->describe("yuzu_server_policy_instruction_missing_total",
                              "Policy dispatches whose instruction no longer exists (deleted since the "

@@ -2926,7 +2926,7 @@ void check_peek_shape(const std::vector<Peeked>& peeked) {
 
 } // namespace
 
-TEST_CASE("PolicyStore snapshot (red, D1): peek_fragment_instructions returns named role and id "
+TEST_CASE("PolicyStore snapshot (D1): peek_fragment_instructions returns named role and id "
           "in check, fix, postCheck order",
           "[policy_store][snapshot][d1]") {
     using Peeked = decltype(PolicyStore::peek_fragment_instructions(std::string{}))::value_type;
@@ -3020,7 +3020,7 @@ TEST_CASE("PolicyStore snapshot (ready): migration v6 adds instruction_pairs, a 
     CHECK((*frag)->instruction_pairs.empty()); // never backfilled
 }
 
-TEST_CASE("PolicyStore snapshot (red, D8): create_fragment refuses a snapshot that leaves a "
+TEST_CASE("PolicyStore snapshot (D8): create_fragment refuses a snapshot that leaves a "
           "named instruction uncovered",
           "[policy_store][pg][snapshot][d8]") {
     YUZU_REQUIRE_PG_DB_TPL(db, policy_store_tpl);
@@ -3035,7 +3035,7 @@ TEST_CASE("PolicyStore snapshot (red, D8): create_fragment refuses a snapshot th
     CHECK_THAT(r.error(), ContainsSubstring("snap.fix"));
 }
 
-TEST_CASE("PolicyStore snapshot (red, D8): create_fragment refuses an empty snapshot for a "
+TEST_CASE("PolicyStore snapshot (D8): create_fragment refuses an empty snapshot for a "
           "fragment that names instructions",
           "[policy_store][pg][snapshot][d8]") {
     YUZU_REQUIRE_PG_DB_TPL(db, policy_store_tpl);
@@ -3046,7 +3046,7 @@ TEST_CASE("PolicyStore snapshot (red, D8): create_fragment refuses an empty snap
     CHECK_FALSE(store.create_fragment(kSnapshotFragment, "[]", "test-approver").has_value());
 }
 
-TEST_CASE("PolicyStore snapshot (red, D8): an entry must be two fields, never a joined string",
+TEST_CASE("PolicyStore snapshot (D8): an entry must be two fields, never a joined string",
           "[policy_store][pg][snapshot][d8]") {
     YUZU_REQUIRE_PG_DB_TPL(db, policy_store_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
@@ -3064,7 +3064,7 @@ TEST_CASE("PolicyStore snapshot (red, D8): an entry must be two fields, never a 
     CHECK_FALSE(store.create_fragment(kSnapshotFragment, no_action, "test-approver").has_value());
 }
 
-TEST_CASE("PolicyStore snapshot (red, D8): an entry with an empty plugin or action is refused",
+TEST_CASE("PolicyStore snapshot (D8): an entry with an empty plugin or action is refused",
           "[policy_store][pg][snapshot][d8][empty_pair]") {
     YUZU_REQUIRE_PG_DB_TPL(db, policy_store_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
@@ -3106,7 +3106,7 @@ std::string error_writer_policy(PolicyStore& store) {
 
 } // namespace
 
-TEST_CASE("PolicyStore error writer (red, D7): unfenced it upserts, reports the counts and keeps "
+TEST_CASE("PolicyStore error writer (D7): unfenced it upserts, reports the counts and keeps "
           "the retry count of an existing row",
           "[policy_store][pg][error_writer][d7]") {
     YUZU_REQUIRE_PG_DB_TPL(db, policy_store_tpl);
@@ -3143,7 +3143,7 @@ TEST_CASE("PolicyStore error writer (red, D7): unfenced it upserts, reports the 
     CHECK((*a1)->last_fix_at == (*before)->last_fix_at); // kept, as update_agent_status keeps it
 }
 
-TEST_CASE("PolicyStore error writer (red, D7): fenced it never inserts and writes only the rows its "
+TEST_CASE("PolicyStore error writer (D7): fenced it never inserts and writes only the rows its "
           "claim generation still owns",
           "[policy_store][pg][error_writer][d7]") {
     YUZU_REQUIRE_PG_DB_TPL(db, policy_store_tpl);
@@ -3185,7 +3185,7 @@ TEST_CASE("PolicyStore error writer (red, D7): fenced it never inserts and write
     CHECK(status_of(store, pid, "other") == "compliant");
 }
 
-TEST_CASE("PolicyStore error writer (red, D7): a failed chunk is counted in ids, the next chunk is "
+TEST_CASE("PolicyStore error writer (D7): a failed chunk is counted in ids, the next chunk is "
           "still written, and a connection-class failure is retried",
           "[policy_store][pg][error_writer][d7]") {
     YUZU_REQUIRE_PG_DB_TPL(db, policy_store_tpl);
@@ -3320,7 +3320,7 @@ TEST_CASE("PolicyStore error writer (qa-2): a statement error is not retried, sh
     }
 }
 
-TEST_CASE("PolicyStore error writer (red, D7): the call's wall-clock budget stops later chunks and "
+TEST_CASE("PolicyStore error writer (D7): the call's wall-clock budget stops later chunks and "
           "counts them failed",
           "[policy_store][pg][error_writer][d7]") {
     YUZU_REQUIRE_PG_DB_TPL(db, policy_store_tpl);
@@ -3338,7 +3338,7 @@ TEST_CASE("PolicyStore error writer (red, D7): the call's wall-clock budget stop
     CHECK(r->failed == 1500);
 }
 
-TEST_CASE("PolicyStore error writer (red, D7): nothing to attempt is an error, an empty list is not",
+TEST_CASE("PolicyStore error writer (D7): nothing to attempt is an error, an empty list is not",
           "[policy_store][pg][error_writer][d7]") {
     YUZU_REQUIRE_PG_DB_TPL(db, policy_store_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 2}};
@@ -3351,7 +3351,7 @@ TEST_CASE("PolicyStore error writer (red, D7): nothing to attempt is an error, a
     CHECK(none->failed == 0);
 }
 
-TEST_CASE("PolicyStore mark_blocked (red, D7/F4-gauge): a later chunk failing still reports how many "
+TEST_CASE("PolicyStore mark_blocked (D7/F4-gauge): a later chunk failing still reports how many "
           "targets were written",
           "[policy_store][pg][blocked][d7]") {
     YUZU_REQUIRE_PG_DB_TPL(db, policy_store_tpl);
@@ -3415,7 +3415,7 @@ std::string snapshot_text(PolicyStore& store, const std::string& id) {
 
 } // namespace
 
-TEST_CASE("PolicyStore re-approve (red, D4): a legacy fragment's empty snapshot is replaced and "
+TEST_CASE("PolicyStore re-approve (D4): a legacy fragment's empty snapshot is replaced and "
           "nothing else about the fragment changes",
           "[policy_store][pg][reapprove][d4]") {
     YUZU_REQUIRE_PG_DB_TPL(db, policy_store_tpl);
@@ -3447,7 +3447,7 @@ TEST_CASE("PolicyStore re-approve (red, D4): a legacy fragment's empty snapshot 
     CHECK((*after)->created_at == (*before)->created_at);
 }
 
-TEST_CASE("PolicyStore re-approve (red, D4): an equal snapshot is a no-op, however its keys are ordered",
+TEST_CASE("PolicyStore re-approve (D4): an equal snapshot is a no-op, however its keys are ordered",
           "[policy_store][pg][reapprove][d4]") {
     YUZU_REQUIRE_PG_DB_TPL(db, policy_store_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
@@ -3469,7 +3469,7 @@ TEST_CASE("PolicyStore re-approve (red, D4): an equal snapshot is a no-op, howev
     CHECK(snapshot_text(store, id) == kFullSnapshot); // not rewritten
 }
 
-TEST_CASE("PolicyStore re-approve (red, D4): an approver who read an old snapshot cannot overwrite a "
+TEST_CASE("PolicyStore re-approve (D4): an approver who read an old snapshot cannot overwrite a "
           "newer one",
           "[policy_store][pg][reapprove][d4]") {
     YUZU_REQUIRE_PG_DB_TPL(db, policy_store_tpl);
@@ -3488,7 +3488,7 @@ TEST_CASE("PolicyStore re-approve (red, D4): an approver who read an old snapsho
     CHECK(snapshot_text(store, id) == kFullSnapshot); // B's approval stands
 }
 
-TEST_CASE("PolicyStore re-approve (red, D4): a snapshot that does not meet the creation rule is refused "
+TEST_CASE("PolicyStore re-approve (D4): a snapshot that does not meet the creation rule is refused "
           "and nothing is written",
           "[policy_store][pg][reapprove][d4]") {
     YUZU_REQUIRE_PG_DB_TPL(db, policy_store_tpl);
@@ -3556,7 +3556,7 @@ TEST_CASE("PolicyStore re-approve (qa-3): a snapshot changed, or a fragment dele
     }
 }
 
-TEST_CASE("PolicyStore re-approve (red, D4): a missing fragment, and a fragment that names no "
+TEST_CASE("PolicyStore re-approve (D4): a missing fragment, and a fragment that names no "
           "instruction",
           "[policy_store][pg][reapprove][d4]") {
     YUZU_REQUIRE_PG_DB_TPL(db, policy_store_tpl);
@@ -3576,7 +3576,7 @@ TEST_CASE("PolicyStore re-approve (red, D4): a missing fragment, and a fragment 
     CHECK(snapshot_text(store, *none).empty());
 }
 
-TEST_CASE("PolicyStore re-approve (red, D4): only the named fragment changes",
+TEST_CASE("PolicyStore re-approve (D4): only the named fragment changes",
           "[policy_store][pg][reapprove][d4]") {
     YUZU_REQUIRE_PG_DB_TPL(db, policy_store_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};

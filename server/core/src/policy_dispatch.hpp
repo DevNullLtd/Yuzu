@@ -58,8 +58,8 @@ enum class PolicyDispatchDenialReason : uint8_t {
     /// fragment's author was authorised for when the fragment was stored. Decided AFTER every
     /// reason above, so a pair the gate refuses keeps its own reason.
     InstructionPairMismatch,
-    /// WP06 F4: the fragment holds no authorised-pair snapshot (a fragment stored before the
-    /// snapshot existed). Its own reason, so an upgrade does not read as a mismatch.
+    /// WP06 F4: the fragment holds no authorised-pair snapshot (no record of the actions its
+    /// instructions were approved for). Its own reason, so it never reads as a mismatch.
     SnapshotMissing,
 };
 

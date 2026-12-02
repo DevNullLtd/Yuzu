@@ -387,7 +387,7 @@ void PolicyAdminRoutes::register_routes(HttpRouteSink& sink,
 
     // POST /api/policy-fragments/:id/reapprove -- WP06 F4 (D4, F7): replace a stored fragment's
     // authorised-pair snapshot. The ONLY way a snapshot changes after creation, and never automatic:
-    // a fragment stored before the snapshot existed stays `snapshot_missing` until someone who is
+    // a fragment with no snapshot stays `snapshot_missing` until someone who is
     // authorised for every instruction it names says so here. Permission is the same as creating a
     // fragment (Policy:Write), PLUS the caller authorised for each instruction through the same
     // authoriser the create route and pack install use, so approving is never easier than storing.
