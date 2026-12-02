@@ -12,15 +12,18 @@
  * asked again after kNtfsRetrySleep while the slice has room; one that timed out or was refused ends the
  * slice where it stands. Either of the two with nothing advanced is read_pending, a stalled attempt.
  *
- * PER RECORD, in the record order of the page, which must rise (a page out of order is read_failed: a
- * resume inside it would skip names). Record numbers below kNtfsFirstUserRecord are NTFS's own and are
- * passed over. A record with a 128-bit id, or a name that is not valid UTF-16, is counted in gaps_dropped
- * (it has no path to name). `consider` judges kind and pattern on the record's own name. A match marked
- * offline or recall (wr::has_recall) is never opened by id: counted in gaps_dropped. Every other match is
- * resolved by id, in batches, and EVERY name the answer holds is emitted, whatever its leaf. An id that
- * failed, a name that is missing (`truncated`, or an answer with no name) and a name that is not valid
- * UTF-16 are each counted in gaps_dropped. So a file with another name is found only through a name that
- * matched.
+ * PER RECORD, in the record order of the page, which must rise (a page out of order is read_failed: a resume
+ * inside it would skip names). Record numbers below kNtfsFirstUserRecord are NTFS's own and are passed over. A
+ * record with a 128-bit id, a name that is not valid UTF-16 or that a Position cannot hold
+ * (fsr::valid_component), or a name the pattern cannot judge (a walk names that one as a name_too_long gap;
+ * this source has no path to name) is counted in gaps_dropped. `consider` judges kind and pattern on the
+ * record's own name. A match marked offline or recall (wr::has_recall) is never opened by id: counted in
+ * gaps_dropped. Every other match is resolved by id, in batches, and EVERY name the answer holds is emitted,
+ * whatever its leaf. An id that failed, a name that is missing (`truncated`, which includes a link whose own
+ * name holds a backslash, or an answer with no name), a name that is not valid UTF-16 and a name with a
+ * component fsr::valid_component refuses (empty, `.`, `..`, over the name bound, or holding a slash or NUL: a
+ * walk would gap it too) are each counted in gaps_dropped. So a file with another name is found only through a
+ * name that matched.
  *
  * BUDGETS are walk_ordered's: entries (records finished here), rows, the byte budget and cancel hook
  * (`rows_full`, `Emitted::no_room`) and the deadline, asked before every record. A file's names are counted
@@ -152,13 +155,20 @@ struct NtfsEmit {
 }
 
 /// The label of a volume-relative path the names read answered (`\a\b`) under the volume's label; nullopt
-/// when it has not that shape or is not valid UTF-16.
+/// when it has not that shape, is not valid UTF-16 or has a component a walk would gap (fsr::valid_component:
+/// the rule the record's own name and every walked entry answer to), checked before the separators become `/`.
 [[nodiscard]] inline std::optional<std::string> ntfs_path_label(std::string_view mount_point, std::u16string_view path) {
     if (path.size() < 2 || path.front() != u'\\' || path.back() == u'\\')
         return std::nullopt;
     auto text = utf8_of_valid_utf16(path);
     if (!text)
         return std::nullopt;
+    for (std::size_t from = 1; from <= text->size();) { // every component, one after the leading separator
+        const std::size_t end = std::min(text->find('\\', from), text->size());
+        if (!fsr::valid_component(std::string_view(*text).substr(from, end - from)))
+            return std::nullopt;
+        from = end + 1;
+    }
     std::ranges::replace(*text, '\\', '/');
     return std::string(mount_point) + *text;
 }

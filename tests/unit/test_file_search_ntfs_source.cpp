@@ -359,6 +359,33 @@ TEST_CASE("file_search ntfs source: a failed id and a cut name list each count o
     CHECK(r.walk.stop == ci::Stop::complete);
 }
 
+TEST_CASE("file_search ntfs source: a name whose leaf or folder a walk would gap is counted and never made, the good name stays",
+          "[file_search][file_search_ntfs]") {
+    Fake f;
+    f.page(0, 100, {rec(20, u"a.hit"), rec(21, u"b.hit")});
+    f.names_of[20] = links({
+        u"\\good.hit",
+        u"\\x\\a/b.hit",                               // a slash in the leaf
+        u"\\d/e\\f.hit",                               // a slash in a folder
+        std::u16string(u"\\x\\n") + char16_t{0} + u"l.hit", // a NUL in the leaf
+        std::u16string(u"\\n") + char16_t{0} + u"l\\f.hit", // a NUL in a folder
+        u"\\x\\.",                                     // a dot leaf
+        u"\\x\\..",                                    // a dot-dot leaf
+        u"\\.\\f.hit",                                 // a dot folder
+        u"\\..\\f.hit",                                // a dot-dot folder
+        u"\\x\\\\f.hit",                               // an empty folder component
+        u"\\x\\" + std::u16string(766, u'a'),          // a leaf over the name bound
+    });
+    f.names_of[21] = links({u"\\y\\ok.hit"});
+    const NtfsEnumResult r = f.slice();
+    CHECK(f.emitted == Strs{"/C:/good.hit", "/C:/y/ok.hit"}); // no split path, no altered name
+    CHECK(f.discards == 0);
+    CHECK(r.walk.gaps_dropped == 10); // one for each bad name, none named: naming one would print the wrong path
+    CHECK(r.walk.gaps.empty());
+    CHECK(r.walk.stats.entries == 2); // the record finished
+    CHECK(r.walk.stop == ci::Stop::complete);
+}
+
 TEST_CASE("file_search ntfs source: a names answer that stops short is asked again from the first unattempted id",
           "[file_search][file_search_ntfs]") {
     Fake f;
