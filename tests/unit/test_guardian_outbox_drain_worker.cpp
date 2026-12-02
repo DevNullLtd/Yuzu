@@ -14,6 +14,7 @@
 #include "test_helpers.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -3208,6 +3209,138 @@ TEST_CASE("#5766 H4: the hold-read fault seam's own contract",
     f.worker->set_hold_read_fault_point_for_test(1);
     f.worker->set_hold_read_fault_point_for_test(2);
     CHECK(f.worker->hold_read_fault_pending_for_test() == 2);
+}
+
+// ---------------------------------------------------------------------------
+// #5766: cross-lane hold edges with no seam. Every case is hand-fed (wrapped_send_for_test, never
+// start()ed) with H = 0 unless stated, so the state machine advances call by call with no clock
+// in it, and each asserts a denial BEFORE any release (a release needs a prior denial to start
+// the clock).
+// ---------------------------------------------------------------------------
+
+TEST_CASE("#5766 C1: an allowance of 0 behaves as 1, and both differ from 2",
+          "[spark][guardian][drain][order][5766][5766c1]") {
+    const auto c5 = hand_entry(OutboxDomain::Compliance, 5, "c-5");
+    const auto l7 = hand_entry(OutboxDomain::Lifecycle, 7, "l-7");
+    const auto l8 = hand_entry(OutboxDomain::Lifecycle, 8, "l-8");
+    // 0 is a configured value, not "none": a release always grants at least the launch that
+    // released it, so 0 and 1 are the same script and only 2 gets a second overtake for free.
+    const std::size_t n = GENERATE(std::size_t{0}, std::size_t{1}, std::size_t{2});
+    CAPTURE(n);
+    HoldRig f(20, 0ms, n);
+    f.sink.set_permits(kComplianceIdx, 0);
+    CHECK(f.worker->wrapped_send_for_test(c5) == SendResult::Retain);
+    REQUIRE(f.compliance().in_flight_snapshot().running);
+
+    CHECK(f.worker->wrapped_send_for_test(l7) == SendResult::Retain);
+    CHECK(f.worker->denials_for_test(OutboxDomain::Lifecycle) == 1);
+    CHECK(offer_until_consumed(*f.worker, l7).last == SendResult::Sent); // the release
+    CHECK(f.worker->releases_for_test(OutboxDomain::Lifecycle) == 1);
+    if (n < 2) {
+        // The unit was spent by the launch that released: l-8 is held again and needs its own
+        // denial and release.
+        CHECK(f.worker->wrapped_send_for_test(l8) == SendResult::Retain);
+        CHECK(f.worker->denials_for_test(OutboxDomain::Lifecycle) == 2);
+        CHECK(offer_until_consumed(*f.worker, l8).last == SendResult::Sent);
+        CHECK(f.worker->releases_for_test(OutboxDomain::Lifecycle) == 2);
+    } else {
+        // A second unit is left: l-8 overtakes with no denial and no second release.
+        CHECK(offer_until_consumed(*f.worker, l8).last == SendResult::Sent);
+        CHECK(f.worker->denials_for_test(OutboxDomain::Lifecycle) == 1);
+        CHECK(f.worker->releases_for_test(OutboxDomain::Lifecycle) == 1);
+    }
+}
+
+TEST_CASE("#5766 C2: a non-positive hold behaves as zero",
+          "[spark][guardian][drain][order][5766][5766c2]") {
+    // Production H is a compile-time constant, so a negative value is reachable only from a test;
+    // this pins the "H <= 0 means the second call releases" sentence of the config header. It
+    // shares T11's mutants and is not an independent kill. apply_cross_lane_tail() is not
+    // exercised hand-fed.
+    const auto c5 = hand_entry(OutboxDomain::Compliance, 5, "c-5");
+    const auto l7 = hand_entry(OutboxDomain::Lifecycle, 7, "l-7");
+    const auto hold = GENERATE(std::chrono::milliseconds{-1}, std::chrono::milliseconds{0});
+    CAPTURE(hold.count());
+    HoldRig f(20, hold, 2);
+    f.sink.set_permits(kComplianceIdx, 0);
+    CHECK(f.worker->wrapped_send_for_test(c5) == SendResult::Retain);
+    REQUIRE(f.compliance().in_flight_snapshot().running);
+
+    CHECK(f.worker->wrapped_send_for_test(l7) == SendResult::Retain);
+    CHECK(f.worker->denials_for_test(OutboxDomain::Lifecycle) == 1);
+    CHECK(f.worker->releases_for_test(OutboxDomain::Lifecycle) == 0);
+    CHECK(offer_until_consumed(*f.worker, l7).last == SendResult::Sent);
+    CHECK(f.worker->releases_for_test(OutboxDomain::Lifecycle) == 1);
+    CHECK(f.worker->denials_for_test(OutboxDomain::Lifecycle) == 1);
+}
+
+TEST_CASE("#5766 C3: a release that launches nothing still counts as a release",
+          "[spark][guardian][drain][order][5766][5766c3]") {
+    const auto c5 = hand_entry(OutboxDomain::Compliance, 5, "c-5");
+    const auto l7 = hand_entry(OutboxDomain::Lifecycle, 7, "l-7");
+    // A release needs a prior denial (that is what starts the hold clock). If stop() runs FIRST,
+    // offer() returns stopping_retain and no denial, hence no release, ever happens; so the
+    // no-denial branch pins that nothing is counted, and the denial branch is the one that
+    // exercises "released, launched nothing".
+    const bool prior_denial = GENERATE(true, false);
+    CAPTURE(prior_denial);
+    HoldRig f(20, 0ms, 2);
+    f.sink.set_permits(kComplianceIdx, 0);
+    CHECK(f.worker->wrapped_send_for_test(c5) == SendResult::Retain);
+    REQUIRE(f.compliance().in_flight_snapshot().running);
+    if (prior_denial) {
+        CHECK(f.worker->wrapped_send_for_test(l7) == SendResult::Retain);
+        CHECK(f.worker->denials_for_test(OutboxDomain::Lifecycle) == 1);
+    }
+    // stop() flips both executors to stopping and joins nothing on a never-started worker; it
+    // cancels no send, so the blocker is still running.
+    f.worker->stop();
+    REQUIRE(f.compliance().in_flight_snapshot().running);
+
+    CHECK(f.worker->wrapped_send_for_test(l7) == SendResult::Retain);
+    CHECK(f.sink.n_started(OutboxDomain::Lifecycle) == 0); // the release launched nothing
+    CHECK(f.worker->denials_for_test(OutboxDomain::Lifecycle) == (prior_denial ? 1u : 0u));
+    CHECK(f.worker->releases_for_test(OutboxDomain::Lifecycle) == (prior_denial ? 1u : 0u));
+}
+
+TEST_CASE("#5766 C4: a launch that throws under an allowance of one still spends the unit",
+          "[spark][guardian][drain][order][5766][5766c4]") {
+    const auto c5 = hand_entry(OutboxDomain::Compliance, 5, "c-5");
+    const auto l7 = hand_entry(OutboxDomain::Lifecycle, 7, "l-7");
+    const auto l8 = hand_entry(OutboxDomain::Lifecycle, 8, "l-8");
+    // The decrement runs in the LAUNCHING call whether or not that call threw, and a later
+    // same-entry offer is not a launch. So the launching offer itself must be the one that threw:
+    // if on a slow box it returned Retain with the send still in flight, that rig has no
+    // information about the decrement. Build a fresh rig and retry a bounded number of times,
+    // then fail with an explicit message instead of a spurious red on a correct tree.
+    bool observed = false;
+    for (int attempt = 0; attempt < 5 && !observed; ++attempt) {
+        HoldRig f(20, 0ms, 1);
+        f.sink.throws[kLifecycleIdx] = true;
+        f.sink.set_permits(kComplianceIdx, 0);
+        CHECK(f.worker->wrapped_send_for_test(c5) == SendResult::Retain);
+        REQUIRE(f.compliance().in_flight_snapshot().running);
+        CHECK(f.worker->wrapped_send_for_test(l7) == SendResult::Retain); // the denial
+        CHECK(f.worker->denials_for_test(OutboxDomain::Lifecycle) == 1);
+
+        bool threw = false;
+        try {
+            (void)f.worker->wrapped_send_for_test(l7); // the release: launches, and the send throws
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        if (!threw)
+            continue;
+        observed = true;
+        CHECK(f.worker->releases_for_test(OutboxDomain::Lifecycle) == 1);
+        // The single unit went to the throwing launch, so l-8 is held again: a denial, not a launch.
+        SendResult r{SendResult::Sent};
+        CHECK_NOTHROW(r = f.worker->wrapped_send_for_test(l8));
+        CHECK(r == SendResult::Retain);
+        CHECK(f.worker->denials_for_test(OutboxDomain::Lifecycle) == 2);
+    }
+    INFO("precondition not observed: the launching offer never threw in 5 fresh rigs");
+    CHECK(observed);
 }
 
 namespace {
