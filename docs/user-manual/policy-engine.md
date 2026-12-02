@@ -312,6 +312,8 @@ Otherwise nothing is sent, and the policy shows `blocked` for its devices. The d
 | `unwired` | The server holds no capability catalogue for policy evaluation, so every dispatch is refused. |
 | `approval_required` | The instruction's approval mode is not `auto` (`role-gated`, `always`, or a value that is not one of the modes). The action itself is one policy evaluation would dispatch; only the instruction's own approval requirement refuses it. It is reported after every other reason, so an action that is also gated, destructive or reserved shows that reason. |
 | `dispatch_identifier_invalid` | The plugin or action is over 128 bytes or uses a character other than letters, digits, `_`, `.` and `-`. The row stores no plugin or action text. |
+| `instruction_pair_mismatch` | The instruction now resolves to a different `plugin` and `action` than the pair its fragment's author was authorised for when the fragment was stored (the definition was edited since). The row shows the current pair; the pair that was authorised is in the `policy.dispatch` audit row. Every other reason above takes precedence in the row, but the mismatch is still counted. |
+| `snapshot_missing` | The fragment holds no record of what its author was authorised for (it was stored before that was recorded). Store the fragment again under an account that is authorised for its instructions. |
 
 What this means in use:
 
@@ -328,6 +330,21 @@ What this means in use:
   retry that names `agent_ids` answers the refusal `409` again; a retry with no `agent_ids`
   selects `non_compliant` devices only, so it answers "no non_compliant agents" until the
   next check scores the devices.
+- **Who may run the fix.** A manual remediation runs the fix as the server, so it also checks
+  the person who asked: they must be authorised for the fix instruction's `plugin.action` as an
+  interactive dispatch would require, and the fix reaches only the devices they may execute on.
+  The order of refusals is: the action itself (`409`, `blocked`, as above), then the person
+  (`403` or `503`, no device status written, claims released), then the stored pair
+  (`instruction_pair_mismatch` or `snapshot_missing`, `409`, `blocked`).
+- **An instruction that no longer exists is an error, not a refusal.** If the check, fix or
+  post-fix check names an instruction that was deleted, the devices get an `error` verdict
+  (`result` `instruction_missing`, `phase` `check`, `fix` or `verify`) instead of keeping their
+  last verdict, and `yuzu_server_policy_instruction_missing_total` moves.
+- **A verdict that could not be written.** `error` and `blocked` verdicts are written in
+  batches. If a batch cannot be written after its retries, those devices keep their previous
+  verdict, which can read compliant, until the policy next writes one.
+  `yuzu_server_policy_error_verdict_unwritten_agents` counts them (an upper bound) and
+  `YuzuPolicyErrorVerdictWriteFailed` alerts on it.
 - `blocked` counts as **failing** in the "N failing" pill, the Failing checks readout and
   the home page tile. A later dispatch that records a real result replaces it. A
   refusal that repeats on every interval changes no status and writes no audit row, but it

@@ -12668,6 +12668,112 @@ tests:
           - labels: 'ALERTS{alertname="YuzuPolicyCollectSkipped", alertstate="firing", severity="warning"}'
             value: 1
 
+  # ── WP06 F4 on G01: the snapshot signals and the unwritten-agents gauge ───────────────────────
+  # CASE - a pair mismatch fires per phase at once (no hold); a flat pre-seeded counter stays quiet,
+  # and a rise of the SEPARATE snapshot_missing counter does not fire it (an upgrade must not read as
+  # a repointed instruction). RED if `> 0` becomes `>= 0`, the `sum by (phase)` loses the label, a
+  # `for:` is added that delays the first firing past 2m, or the rule reads the other counter.
+  - interval: 1m
+    name: policy pair mismatch - an increase fires per phase, a flat counter and snapshot_missing stay quiet
+    input_series:
+      - series: 'yuzu_server_policy_instruction_pair_mismatch_total{job="yuzu",instance="s1",phase="check"}'
+        values: "0x5 1x10"
+      - series: 'yuzu_server_policy_instruction_pair_mismatch_total{job="yuzu",instance="s1",phase="fix"}'
+        values: "0x15"
+      - series: 'yuzu_server_policy_snapshot_missing_total{job="yuzu",instance="s1",phase="verify"}'
+        values: "0x5 1x10"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuPolicyInstructionPairMismatch", alertstate="firing"}'
+        eval_time: 7m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuPolicyInstructionPairMismatch", alertstate="firing", phase="check", severity="warning"}'
+            value: 1
+
+  # CASE - a fragment with no snapshot has its own alert, per phase, and a mismatch does not fire it.
+  - interval: 1m
+    name: policy snapshot missing - an increase fires per phase, a flat counter and a mismatch stay quiet
+    input_series:
+      - series: 'yuzu_server_policy_snapshot_missing_total{job="yuzu",instance="s1",phase="check"}'
+        values: "0x5 1x10"
+      - series: 'yuzu_server_policy_snapshot_missing_total{job="yuzu",instance="s1",phase="fix"}'
+        values: "0x15"
+      - series: 'yuzu_server_policy_instruction_pair_mismatch_total{job="yuzu",instance="s1",phase="verify"}'
+        values: "0x5 1x10"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuPolicySnapshotMissing", alertstate="firing"}'
+        eval_time: 7m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuPolicySnapshotMissing", alertstate="firing", phase="check", severity="warning"}'
+            value: 1
+
+  # CASE - a deleted instruction fires per phase; a flat counter stays quiet.
+  - interval: 1m
+    name: policy instruction missing - an increase fires per phase, a flat counter stays quiet
+    input_series:
+      - series: 'yuzu_server_policy_instruction_missing_total{job="yuzu",instance="s1",phase="check"}'
+        values: "0x5 1x10"
+      - series: 'yuzu_server_policy_instruction_missing_total{job="yuzu",instance="s1",phase="verify"}'
+        values: "0x15"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuPolicyInstructionMissing", alertstate="firing"}'
+        eval_time: 7m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuPolicyInstructionMissing", alertstate="firing", phase="check", severity="warning"}'
+            value: 1
+
+  # CASE - the unwritten-agents gauge fires after `for: 5m` and STAYS firing past one hour (the point
+  # of a state gauge: an increase() alert would clear an hour after the last failure while the stale
+  # verdict still stood). s_blip (one minute above zero) and s_flat (0) stay quiet. RED if the rule
+  # goes back to an increase() window (s_fail clears by 75m), if `for:` is dropped (s_blip fires),
+  # if `> 0` becomes `>= 0` (s_flat fires), or if the metric name drifts.
+  - interval: 1m
+    name: policy error verdict unwritten gauge - fires after 5m and outlives one hour; blip and zero quiet
+    input_series:
+      - series: 'yuzu_server_policy_error_verdict_unwritten_agents{job="yuzu",instance="s_fail"}'
+        values: "0 0 0 3x100"
+      - series: 'yuzu_server_policy_error_verdict_unwritten_agents{job="yuzu",instance="s_blip"}'
+        values: "0 0 3 0x100"
+      - series: 'yuzu_server_policy_error_verdict_unwritten_agents{job="yuzu",instance="s_flat"}'
+        values: "0x103"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuPolicyErrorVerdictWriteFailed", alertstate="firing"}'
+        eval_time: 6m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuPolicyErrorVerdictWriteFailed", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuPolicyErrorVerdictWriteFailed", alertstate="firing", instance="s_fail", severity="critical"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuPolicyErrorVerdictWriteFailed", alertstate="firing"}'
+        eval_time: 80m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuPolicyErrorVerdictWriteFailed", alertstate="firing", instance="s_fail", severity="critical"}'
+            value: 1
+
+  # CASE - the retry alert fires on a steady retry stream (after the 10m window and the 10m hold),
+  # and stays quiet for a single burst that ended, for a flat counter and for another phase. RED if
+  # the phase matcher is lost, `for:` is dropped (s_burst fires), or the window outgrows the hold.
+  - interval: 1m
+    name: policy error verdict retry - a steady stream fires, a one-off burst, a flat counter and another phase do not
+    input_series:
+      - series: 'yuzu_server_policy_eval_errors_total{job="yuzu",instance="s_steady",phase="error_verdict_retry"}'
+        values: "0+1x60"
+      - series: 'yuzu_server_policy_eval_errors_total{job="yuzu",instance="s_burst",phase="error_verdict_retry"}'
+        values: "0 0 5x59"
+      - series: 'yuzu_server_policy_eval_errors_total{job="yuzu",instance="s_flat",phase="error_verdict_retry"}'
+        values: "0x61"
+      - series: 'yuzu_server_policy_eval_errors_total{job="yuzu",instance="s_other",phase="claim"}'
+        values: "0+1x60"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuPolicyErrorVerdictWriteRetrying", alertstate="firing"}'
+        eval_time: 8m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuPolicyErrorVerdictWriteRetrying", alertstate="firing"}'
+        eval_time: 30m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuPolicyErrorVerdictWriteRetrying", alertstate="firing", instance="s_steady", severity="warning"}'
+            value: 1
+
   # CASE WP07-D -- the encoding gauge at 1 fires YuzuPgServerEncodingNotUtf8; at 0 it stays quiet.
   - interval: 1m
     name: pg server encoding - not UTF8 fires

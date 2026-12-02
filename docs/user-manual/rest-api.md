@@ -6189,10 +6189,19 @@ absent) releases its claim without consuming a retry attempt and is excluded
 from the count, so `agents` may be smaller than the number of `agent_ids`
 requested.
 
+**Response (403):** the caller is not authorised to run the fix instruction's
+`plugin.action` (the same per-action check an interactive dispatch makes; the fix itself is
+sent by the server, so it is checked here). The authoriser's own message is the body, no
+device status is written and the claims are released. It is decided after the dispatch gate
+(a gated or destructive fix is still the `409` below) and before the stored-pair check below.
 **Response (404):** policy not found. **Response (409):** the fix names an action
 that policy evaluation does not run, or an instruction whose approval mode is not `auto` (a refused dispatch, with the same error body
 as `/evaluate` above; the targets become `blocked` and their claims are released;
-this is decided at dispatch, after the no-fix-instruction, no-agents and claim rejections below, which answer first), the fragment defines no
+this is decided at dispatch, after the no-fix-instruction, no-agents and claim rejections below, which answer first),
+or the fix instruction now resolves to a different action than the one its fragment's author was
+authorised for (`instruction_pair_mismatch`, or `snapshot_missing` for a fragment stored before
+that was recorded; the same `409` body with its own reason, and the targets become `blocked`),
+or the fix instruction changed while the request was being authorised, the fragment defines no
 `fix` instruction, there are no non-compliant agents to remediate, or a target
 could not be claimed — either it is already claimed for remediation (a durable
 per-`(policy, agent)` claim in `PolicyStore`, safe across replicas, HA WS-3
@@ -6200,7 +6209,8 @@ per-`(policy, agent)` claim in `PolicyStore`, safe across replicas, HA WS-3
 message is `"remediation already in flight or retry cap reached for this
 policy"`.
 **Response (503):** either the policy evaluator isn't wired ("policy evaluation
-not available"), or a genuine internal store failure occurred while resolving
+not available"), the caller authorisation could not be answered (instruction store degraded,
+or no authoriser wired), or a genuine internal store failure occurred while resolving
 the policy or its remediation targets, including (ADR-0058) InstructionStore
 resolving the fix instruction ("policy store degraded" / "policy store
 unavailable") — safe to retry, and distinguished from the 400/409 business
@@ -6215,8 +6225,14 @@ fine and genuinely excluded the requested agents. This path does not apply when
 `agent_ids` is omitted (the "remediate every non-compliant agent" case reads
 compliance status directly, not the scope expression).
 
+The fix reaches only the devices the caller may execute on. Agents outside that set are not
+claimed or touched, and if none of the requested or non-compliant agents is inside it the answer
+is the `409` "no in-scope agents".
+
 **Audit:** `policy.remediate` (`result` ∈ {`success`, `denied`, `error`} — `error`
-is a store degrade, never a business rejection).
+is a store degrade, never a business rejection; a refused caller is `denied` with
+`reason=fix_instruction_not_authorized`, or `error` with
+`reason=fix_instruction_authorization_unavailable` when the authorisation could not be answered).
 
 ---
 

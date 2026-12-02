@@ -3185,6 +3185,116 @@ groups:
             exception line carries the policy id only), check Postgres health and memory
             pressure, and remember the status shown for the affected devices may be stale.
 
+      # WP06 F4: the dispatch seam compares each instruction's (plugin, action) with the pair the
+      # fragment's author was authorised for. `instruction_pair_mismatch` is a definition that now
+      # resolves to ANOTHER pair, counted before the dispatch gate, so a definition repointed at a pair
+      # the gate refuses still reaches this alert. Rare by construction: a healthy deployment never
+      # edits an instruction under a stored policy, so one refusal is enough, and the window supplies
+      # the memory (no `for:`). The metric is per phase and pre-seeded at 0.
+      - alert: YuzuPolicyInstructionPairMismatch
+        expr: |
+          sum by (phase) (increase(yuzu_server_policy_instruction_pair_mismatch_total[1h])) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "A policy {{ $labels.phase }} step was refused: its instruction no longer matches the authorised pair"
+          description: >-
+            yuzu_server_policy_instruction_pair_mismatch_total{phase="{{ $labels.phase }}"}
+            increased in the last hour: the policy evaluator did not dispatch a policy instruction
+            because its plugin.action differs from the pair the fragment's author was authorised for
+            when the fragment was stored. The affected devices show `blocked` with reason
+            instruction_pair_mismatch (the pair they were authorised for is in the policy.dispatch
+            audit row, not in the status). Find the policy in the server log (policy_evaluator
+            warning), then restore the instruction or store the fragment again under an account
+            that is authorised for it as it is now.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/policy-engine.md"
+
+      # WP06 F4: a fragment stored before the authorised-pair snapshot existed has none, so its
+      # policies are refused (`blocked`, reason snapshot_missing) until it is stored again. Its OWN
+      # signal and alert, so the mismatch alert above does not fire on every upgraded install.
+      - alert: YuzuPolicySnapshotMissing
+        expr: |
+          sum by (phase) (increase(yuzu_server_policy_snapshot_missing_total[1h])) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "A policy {{ $labels.phase }} step was refused: its fragment holds no authorised-pair snapshot"
+          description: >-
+            yuzu_server_policy_snapshot_missing_total{phase="{{ $labels.phase }}"} increased in the
+            last hour: the policy evaluator did not dispatch a policy instruction because the
+            fragment was stored before the actions its author was authorised for were recorded. Every
+            policy that uses such a fragment shows `blocked` (reason snapshot_missing) for its devices
+            and does no checking, so after an upgrade this is expected to fire until each fragment is
+            stored again under an account that is authorised for its instructions.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/policy-engine.md"
+
+      # WP06 F4: the check, fix or post-fix check instruction of a policy no longer resolves to a
+      # definition (it was deleted). Any increase is a signal; no `for:` hold, the window supplies the
+      # memory. The affected devices carry an explicit `error` verdict (result instruction_missing)
+      # instead of the last verdict standing as current.
+      - alert: YuzuPolicyInstructionMissing
+        expr: |
+          sum by (phase) (increase(yuzu_server_policy_instruction_missing_total[1h])) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "A policy {{ $labels.phase }} step was skipped: its instruction no longer exists"
+          description: >-
+            yuzu_server_policy_instruction_missing_total{phase="{{ $labels.phase }}"} increased in
+            the last hour: the policy evaluator did not dispatch a policy instruction because its
+            instruction id no longer resolves to a definition. The affected devices carry an
+            `error` verdict (result instruction_missing, phase check, fix or verify). Restore the
+            instruction, or point the policy's fragment at an existing one.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/policy-engine.md"
+
+      # WP06 F4: the evaluator could not write a per-device `error` or `blocked` verdict (a chunk
+      # failed after its retries). Those devices keep their PREVIOUS verdict, which may read
+      # compliant, until the policy next writes one. A STATE alert on a gauge, not an increase()
+      # alert: the gauge stays above zero until the policy next writes a verdict on that server, for
+      # at most 24 hours and not across a restart, so the alert does not clear one window after the
+      # last failure. The gauge is seeded at 0, so a healthy server exports it, and `for: 5m` ignores
+      # a blip that the next write already cleared.
+      - alert: YuzuPolicyErrorVerdictWriteFailed
+        expr: |
+          max by (instance) (yuzu_server_policy_error_verdict_unwritten_agents) > 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Policy error or blocked verdicts are unwritten on {{ $labels.instance }}"
+          description: >-
+            yuzu_server_policy_error_verdict_unwritten_agents is above zero: a policy check or fix
+            was refused or failed (a deleted instruction, a mismatched pair, a gated action), but its
+            per-device `error` or `blocked` verdict could not be written for at least one chunk of
+            devices, so those devices still show their previous verdict, which may read compliant.
+            The figure is an upper bound (the devices of each failed chunk). Check Postgres
+            reachability and the policy store, then wait for the current evaluation to finish and run
+            POST /api/policies/{id}/evaluate once; do not call it in a loop during database trouble.
+            The gauge returns to zero when the policy next writes a verdict on that server, and is
+            dropped after 24 hours or a server restart.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/policy-engine.md"
+
+      # WP06 F4: a chunk of the error-verdict write needed a retry on a fresh pool lease, steadily
+      # for ten minutes: the policy store connection is unhealthy even if every write eventually
+      # succeeds. A single retry after a Postgres restart is normal and stays quiet.
+      - alert: YuzuPolicyErrorVerdictWriteRetrying
+        expr: |
+          sum by (instance) (increase(yuzu_server_policy_eval_errors_total{phase="error_verdict_retry"}[10m])) > 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Policy error-verdict writes keep retrying on {{ $labels.instance }}"
+          description: >-
+            yuzu_server_policy_eval_errors_total{phase="error_verdict_retry"} has increased for ten
+            minutes: error-verdict chunk writes are being retried on fresh pool leases. Check
+            Postgres reachability and pool health before the retries run out and
+            YuzuPolicyErrorVerdictWriteFailed fires.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/policy-engine.md"
+
       # WP07: the server's boot-time check found the PostgreSQL database encoding is not UTF8.
       # The gauge is per replica but the fact is per database (every replica shares one), so the
       # alert groups by job only: one alert for the deployment, not one per replica. The check is
