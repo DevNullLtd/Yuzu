@@ -909,7 +909,8 @@ inline PruneResult prune_old_quarantines(const std::filesystem::path& db_path,
                                          std::size_t keep,
                                          std::string_view suffix = ".corrupt-",
                                          const std::function<void(const std::filesystem::path&,
-                                                                  std::error_code&)>& remove = {}) noexcept {
+                                                                  std::error_code&)>&
+                                             remove = {}) noexcept {
     PruneResult result;
     try {
         const std::string stem = db_path.filename().string() + std::string{suffix};

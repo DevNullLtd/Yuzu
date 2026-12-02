@@ -1662,18 +1662,29 @@ TEST_CASE("KvStore quarantine: no aside store is ever removed", "[kv_store][quar
         put_file(db, "main-" + std::to_string(epoch));
         if (epoch <= 101)
             put_file(fs::path{db.string() + "-wal"}, "wal-" + std::to_string(epoch));
+        if (epoch == 103) // an EMPTY live sidecar is the one thing a move removes
+            put_file(fs::path{db.string() + "-journal"}, "");
         const auto moved = kvq::move_refused_store_aside(db, epoch, c.ops);
         REQUIRE(moved.dest.has_value());
     }
     for (const auto& n : existing)
         CHECK(slurp_file(dir.path / n) == n);
+    // The colliding name 101 took the next number, and the sidecars moved with their sets.
+    CHECK(slurp_file(dir.path / "kv_store.db.planted-100") == "main-100");
+    CHECK(slurp_file(dir.path / "kv_store.db.planted-100-wal") == "wal-100");
+    CHECK(slurp_file(dir.path / "kv_store.db.planted-101-1") == "main-101");
+    CHECK(slurp_file(dir.path / "kv_store.db.planted-101-1-wal") == "wal-101");
     CHECK(aside_main_names(dir.path).size() == 4 + 7); // four existing main names + seven moves
-    CHECK(c.removes == 0);
+    // Only the one empty live -journal went; no aside file was removed (their contents are
+    // checked above).
+    CHECK(c.removes == 1);
 }
 
 TEST_CASE("KvStore quarantine: a corrupt store is not moved aside", "[kv_store][quarantine]") {
     // The move-aside is for a file the agent must not read (not its own, hard-linked, closed to
     // it), never for a corrupt one. Whatever the open answers for garbage, no aside set appears.
+    // Off Windows KvStore has no move-aside at all, so this passes there whatever the code does:
+    // the proof is the Windows leg.
     // The `db_unread` refusal (the kind or size of kv_store.db unreadable) is covered by its
     // decision and wording cases only; it has not run end to end.
     yuzu::test::TempDir dir{"yuzu_test_kvq_"};
@@ -2891,7 +2902,7 @@ TEST_CASE("KvStore (Windows): a taken aside name is not replaced and the next on
     // left alone and a taken name is never overwritten". This one adds only what that cannot: the
     // production rename answering ERROR_ALREADY_EXISTS and being read as a taken name. It sleeps
     // and polls nothing: it plants the two names that a move in this second or the next takes
-    // first. On a runner stalled past both it SKIPs, which Catch2 reports; any other unexpected name fails.
+    // first. On a runner stalled past both it SKIPs, which Catch2 reports; any other name fails.
     KvAclDir d;
     if (!volume_has_hard_links(d.dir.path))
         SKIP("hard links unavailable on this volume");

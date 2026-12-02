@@ -3303,8 +3303,8 @@ public:
                             // out, was moved aside at THIS process start and the store opened
                             // empty (Windows, kv_store.cpp). Carried on the heartbeat because the
                             // agent has no /metrics endpoint; absent otherwise, and gone at the
-                            // next restart. It is carried in the heartbeat; what the server does with
-                            // it is #9026.
+                            // next restart. It is carried in the heartbeat; what the server
+                            // does with it is #9026.
                             if (kv_store_ && kv_store_->moved_aside_at_open())
                                 tags["yuzu.kv_store_reset"] = "1";
                             // kv_store.db failed to open at THIS process start (it is not
