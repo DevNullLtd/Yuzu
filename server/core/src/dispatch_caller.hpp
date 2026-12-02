@@ -173,8 +173,9 @@ struct DispatchCaller {
     /// ceiling; the bundle surfaces (`POST /api/v1/bundles`, MCP `execute_bundle`) are where that
     /// was missing (the live device reads also decide the ceiling explicitly, before and after their
     /// dispatch). A dispatch from a caller that is NOT derived from the session (see below) is not held
-    /// to it: the REST quarantine routes and the deployment routes decide a service-scoped token by
-    /// the scoped-permission gate's service confinement on the minter's grant alone. It is threaded
+    /// to it: the REST quarantine routes, the REST echo retention-paused purge, REST result-set create and
+    /// the deployment routes decide a service-scoped token by the scoped-permission gate's service
+    /// confinement on the minter's grant alone. It is threaded
     /// unchanged through `BundleOrchestrator::dispatch`, which rebuilds the caller per step and
     /// must pass it on (the #1398 defect class: a rebuild that drops a field silently defeats its
     /// gate). NOT carried by every caller built by hand rather than derived from a session (the REST
