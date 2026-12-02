@@ -368,8 +368,8 @@ back for earlier rows. After a change of database history (a restore into a new 
 copied rows; polls moving between two histories) rows at or above the cursor can still be delivered again
 or late. Not covered: that transaction's other events, more than 1024 outstanding such transactions,
 other processes' rows below the moved cursor or under reused ids that `xmin` has already passed (left to
-the durable replay), a restart (remembered transactions are lost), rows that settled before the first pass
-when the boot cursor read failed, events past the 24 h retention,
+the durable replay), a restart (remembered transactions are lost), a failover to a standby (#9106), rows that settled before the
+first pass when the boot cursor read failed, events past the 24 h retention,
 and loss-free reconnect to a different replica. Detail: `docs/executions-history-ladder.md`.
 
 ### 6. Background workers — fenced leader + transactional outbox (Q6)
