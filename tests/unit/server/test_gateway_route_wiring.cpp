@@ -302,6 +302,10 @@ struct BatchHbFixture {
         auto req = make_gw_register(auth_mgr, agent_id);
         apb::RegisterResponse resp;
         REQUIRE(svc.ProxyRegister(/*context=*/nullptr, &req, &resp).ok());
+        // #5649: a live session on this replica has the placement its CONNECTED published. A
+        // session holding none is listed for replay by BatchHeartbeat, which the cases built on
+        // this helper are not about.
+        REQUIRE(registry.set_gateway_route(agent_id, resp.session_id(), "node-local", {}));
         return resp.session_id();
     }
 
@@ -2262,6 +2266,9 @@ TEST_CASE("BatchHeartbeat: a session this replica's gateway_sessions_ doesn't re
     apb::RegisterResponse resp_live;
     REQUIRE(gateway_svc.ProxyRegister(/*context=*/nullptr, &req_live, &resp_live).ok());
     const std::string live_session = resp_live.session_id();
+    // #5649: the placement this replica's CONNECTED would have published (a session without one
+    // is listed for replay, which this case is not about).
+    REQUIRE(registry.set_gateway_route("agent-hb-unknown-1", live_session, "node-unk", {}));
     // HA WS-4 4.4 round-2 review fix (sec-H1): converge placement so the
     // "still renews normally" assertion below is meaningful under the new
     // cluster_id-gated renew_leases semantics.
@@ -2466,6 +2473,7 @@ TEST_CASE("BatchHeartbeat verdict: a mixed batch lists exactly the distinct unkn
 
     // known: a normally minted session.
     const auto known = h.register_agent("agent-mixed-known").session_id();
+    REQUIRE(h.registry.set_gateway_route("agent-mixed-known", known, "node-mixed", {}));
     // known: a session that lost its register_fresh epoch race.
     h.register_agent("agent-mixed-race");
     auto row = store.lookup_route("agent-mixed-race");
@@ -2549,6 +2557,8 @@ TEST_CASE("BatchHeartbeat verdict: with no route store a KNOWN session is still 
     auto req = make_gw_register(auth_mgr, "agent-nostore-known");
     apb::RegisterResponse reg;
     REQUIRE(svc.ProxyRegister(/*context=*/nullptr, &req, &reg).ok());
+    // #5649: a session with no placement is listed for replay; give it the one a CONNECTED sets.
+    REQUIRE(registry.set_gateway_route("agent-nostore-known", reg.session_id(), "node-ns", {}));
 
     gw::BatchHeartbeatRequest batch;
     batch.set_gateway_node("node-hb-nostore-known");
@@ -3048,9 +3058,15 @@ TEST_CASE("WS-5 BatchHeartbeat: server-only restart reconcile lists the director
     CHECK(replay.session_id() == sid);
     CHECK(other.registry.get_session(agent));
 
+    // #5649: the adopted session has no placement on `other` until a CONNECTED reaches it, so
+    // `other` keeps asking for a replay; the heartbeat stops listing it once that lands.
     auto resp2 = batch_hb(other.svc, {sid});
     CHECK(resp2.acknowledged_count() == 1);
-    CHECK(listed_unknown(resp2).empty());
+    CHECK(listed_unknown(resp2) == std::vector<std::string>{sid});
+    REQUIRE(other.registry.set_gateway_route(agent, sid, "node-ws5", {}));
+    auto resp3 = batch_hb(other.svc, {sid});
+    CHECK(resp3.acknowledged_count() == 1);
+    CHECK(listed_unknown(resp3).empty());
 }
 
 TEST_CASE("WS-5 BatchHeartbeat: a non-owning replica threads the directory-resolved session id "
@@ -4723,3 +4739,107 @@ TEST_CASE("NotifyStreamStatus: the same CONNECTED without an embedded NUL is acc
     }
 }
 
+
+// ── #5649 / #5244: the registration reconcile on several replicas ────────────
+//
+// ADR-2002 7c's reconcile converges only if a gateway's replay ProxyRegister and its re-announce
+// CONNECTED reach the SAME replica. With several upstream servers (7g) they do not. Two server
+// properties are needed, each pinned here:
+//   1. a same-session replay never wipes a placement this replica already holds (#5244);
+//   2. a replica that holds a local session with no delivery path asks for a replay itself
+//      (BatchHeartbeat lists it), so every holder is eventually told to re-announce.
+
+namespace {
+void connect_on(GatewayUpstreamServiceImpl& svc, const std::string& agent_id,
+                const std::string& session_id, const std::string& node) {
+    gw::StreamStatusNotification notif;
+    notif.set_agent_id(agent_id);
+    notif.set_session_id(session_id);
+    notif.set_event(gw::StreamStatusNotification::CONNECTED);
+    notif.set_cluster_id("cluster-a");
+    notif.set_gateway_node(node);
+    gw::StreamStatusAck ack;
+    REQUIRE(svc.NotifyStreamStatus(/*context=*/nullptr, &notif, &ack).ok());
+    REQUIRE(ack.acknowledged());
+}
+
+gw::BatchHeartbeatResponse heartbeat_on(GatewayUpstreamServiceImpl& svc,
+                                        const std::vector<std::string>& session_ids) {
+    gw::BatchHeartbeatRequest batch;
+    batch.set_gateway_node("node-5649");
+    for (const auto& id : session_ids)
+        batch.add_heartbeats()->set_session_id(id);
+    gw::BatchHeartbeatResponse resp;
+    REQUIRE(svc.BatchHeartbeat(/*context=*/nullptr, &batch, &resp).ok());
+    return resp;
+}
+} // namespace
+
+TEST_CASE("#5244: replaying ProxyRegister for a session this replica already holds keeps its "
+          "placement (the adopt is idempotent)",
+          "[pg][gateway_route_wiring][grpc][ha5649]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, gwroutewiring_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GatewayRouteStore store{pool};
+    REQUIRE(store.is_open());
+    LiveGatewayWiringHarness h(store);
+
+    const std::string agent = "agent-5244-adopt";
+    const std::string session = h.register_agent(agent).session_id();
+    connect_on(h.svc, agent, session, "node-a");
+    {
+        auto sess = h.registry.get_session(agent);
+        REQUIRE(sess != nullptr);
+        REQUIRE(sess->gateway_node == "node-a"); // placement is set before the replay
+    }
+
+    // The gateway's circuit-recovery replay presents the same session.
+    auto resp = h.register_agent(agent, session);
+    CHECK(resp.session_id() == session); // adopted, not minted
+
+    auto sess = h.registry.get_session(agent);
+    REQUIRE(sess != nullptr);
+    CHECK(sess->gateway_node == "node-a"); // not wiped until a re-announce lands
+    CHECK_FALSE(h.registry.lacks_local_delivery_path(agent));
+}
+
+TEST_CASE("#5649: a replica holding a local session with no delivery path lists it for replay "
+          "on BatchHeartbeat, and stops once its own CONNECTED lands",
+          "[pg][gateway_route_wiring][grpc][ha5649]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, gwroutewiring_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GatewayRouteStore store{pool};
+    REQUIRE(store.is_open());
+    // Two server replicas: separate registries and services on one route directory.
+    LiveGatewayWiringHarness a(store);
+    LiveGatewayWiringHarness b(store);
+
+    const std::string agent = "agent-5649-two-replica";
+    // The first registration lands on A, and the CONNECTED lands on A as well.
+    const std::string session = a.register_agent(agent).session_id();
+    connect_on(a.svc, agent, session, "node-a");
+    // A later replay lands on B, which does not hold the session: B adopts it from the directory
+    // and installs a session with no placement.
+    REQUIRE(b.register_agent(agent, session).session_id() == session);
+
+    REQUIRE_FALSE(a.registry.lacks_local_delivery_path(agent));
+    REQUIRE(b.registry.lacks_local_delivery_path(agent));
+    REQUIRE(b.registry.session_is(agent, session));
+
+    // B must ask for a replay: its holder has no placement and nothing else will tell it.
+    auto verdict = heartbeat_on(b.svc, {session});
+    CHECK(listed_unknown(verdict) == std::vector<std::string>{session});
+    // It is a replay request, not a desync: the directory knows the session.
+    CHECK(b.metrics
+              .counter("yuzu_server_gateway_route_desync_total",
+                       {{"op", "renew_leases"}, {"outcome", "unknown_session"}})
+              .value() == 0);
+
+    // A holds a delivery path, so A asks for nothing.
+    CHECK(listed_unknown(heartbeat_on(a.svc, {session})).empty());
+
+    // The re-announce reaches B: it now has placement and the requests stop.
+    connect_on(b.svc, agent, session, "node-a");
+    REQUIRE_FALSE(b.registry.lacks_local_delivery_path(agent));
+    CHECK(listed_unknown(heartbeat_on(b.svc, {session})).empty());
+}

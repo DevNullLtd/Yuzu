@@ -1227,6 +1227,11 @@ gw_enrolled:
 
     std::string session_id; // non-empty here means "adopting an existing session"
     bool store_confirmed_adopt = false; // did renew_leases/reclaim actually touch a row?
+    // #5244 / #5649: true only when the adopt rests on a LIVE row this replica just renewed
+    // (`renew_leases` >= 1), or, with no directory configured, on this replica's own
+    // gateway_sessions_ entry. A reclaim of a tombstoned or absent row is NOT this: it re-arms a
+    // row for a session the registry may hold nothing for, so it must still install one.
+    bool adopt_of_live_session = false;
     if (!presented_session.empty()) {
         if (!is_server_minted_session_id(presented_session)) {
             record_directory_desync(metrics_, "proxy_register", "malformed_session_id");
@@ -1299,6 +1304,7 @@ gw_enrolled:
                 // known it — either way the store just confirmed it).
                 adopt = true;
                 store_confirmed_adopt = true;
+                adopt_of_live_session = true;
             } else {
                 // Zero rows: no LIVE row under this session. Try to reclaim a
                 // TOMBSTONED (or entirely absent) row — a guarded CAS that
@@ -1339,6 +1345,7 @@ gw_enrolled:
             std::lock_guard lock(sessions_mu_);
             auto it = gateway_sessions_.find(presented_session);
             adopt = it != gateway_sessions_.end() && it->second == info.agent_id();
+            adopt_of_live_session = adopt;
         }
 
         if (held_by_other_agent) {
@@ -1377,6 +1384,34 @@ gw_enrolled:
         auto hook = std::move(proxy_register_interleave_hook_for_test_);
         proxy_register_interleave_hook_for_test_ = nullptr;
         hook();
+    }
+
+    // #5244 / #5649: a replay of a session this replica ALREADY HOLDS is idempotent. The decision
+    // above confirmed the session against the directory (a live row just renewed), and the
+    // registry's current session for this agent is that very session, so there is nothing to
+    // install: register_agent would build a fresh AgentSession and empty its placement
+    // (gateway_node, wire capabilities, stream home) until a re-announce reaches THIS replica,
+    // which with several upstream servers it may not. Checked AFTER the interleave hook so a
+    // competing registration that lands in that window is seen, and `session_is` compares under
+    // the registry lock. Not taken when:
+    //   - the adopt came from a reclaim (the registry may hold nothing for that session);
+    //   - the registry's current session is a different one (a stale replay; the install below
+    //     and the directory decision above already govern that case);
+    //   - a single-use enrolment token was consumed to re-enrol the id, because the leaf issue,
+    //     the older-leaf supersede and the no-leaf count below must still run.
+    // Skipped on purpose, none of which a same-session replay needs: the #823 device-token
+    // revoke sweep (the identity did not change), the root-group add (idempotent), the
+    // agent-online publish, and the client-leaf signer. The replay carries the stored
+    // RegisterRequest verbatim, so the signer would mint and record a leaf the gateway discards.
+    if (adopt_of_live_session && !reenrolled_with_token &&
+        registry_.session_is(info.agent_id(), session_id)) {
+        response->set_session_id(session_id);
+        response->set_accepted(true);
+        response->set_enrollment_status("enrolled");
+        spdlog::debug("[gateway] ProxyRegister: replay of held session {} for agent {} is a "
+                      "no-op (placement kept)",
+                      ::yuzu::log_key_token(session_id), safe_agent_id);
+        return grpc::Status::OK;
     }
 
     // #3401 Gap 2: register_agent fails closed if the W1.5/#823 device-token revoke sweep
@@ -1657,6 +1692,20 @@ grpc::Status GatewayUpstreamServiceImpl::BatchHeartbeat(grpc::ServerContext* con
             if (resolution.store_only.contains(hb.session_id()) &&
                 hb.session_id().size() <= kMaxGatewaySessionIdLen)
                 replay_ids.insert(hb.session_id());
+            // #5649: a replica that holds the session LOCALLY but never received its CONNECTED
+            // (the replay reached this replica, the re-announce another) has a session with no
+            // placement and nothing else will tell it. List it so the gateway replays, which is
+            // safe: a replay of a held session is idempotent (ProxyRegister) and triggers a
+            // re-announce. Convergence is probabilistic, not bounded: each round's CONNECTED lands
+            // on a replica the gateway picks. A lost-race session is skipped, as everywhere here.
+            else if (!resolution.store_only.contains(hb.session_id()) &&
+                     hb.session_id().size() <= kMaxGatewaySessionIdLen &&
+                     registry_.session_is(agent_id, hb.session_id()) &&
+                     registry_.lacks_local_delivery_path(agent_id)) {
+                std::lock_guard lock(sessions_mu_);
+                if (!lost_race_sessions_.contains(hb.session_id()))
+                    replay_ids.insert(hb.session_id());
+            }
         } else {
             const auto& sid = hb.session_id();
             if (sid.empty()) {
