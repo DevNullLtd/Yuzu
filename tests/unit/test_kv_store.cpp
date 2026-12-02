@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
@@ -1670,6 +1671,19 @@ TEST_CASE("KvStore quarantine: no aside store is ever removed", "[kv_store][quar
     CHECK(c.removes == 0);
 }
 
+TEST_CASE("KvStore quarantine: a corrupt store is not moved aside", "[kv_store][quarantine]") {
+    // The move-aside is for a file the agent must not read (not its own, hard-linked, closed to
+    // it), never for a corrupt one. Whatever the open answers for garbage, no aside set appears.
+    // The `db_unread` refusal (the kind or size of kv_store.db unreadable) is covered by its
+    // decision and wording cases only; it has not run end to end.
+    yuzu::test::TempDir dir{"yuzu_test_kvq_"};
+    fs::create_directories(dir.path);
+    const fs::path db = dir.path / "kv_store.db";
+    put_file(db, "this is not a sqlite database, it is only text of some length");
+    (void)KvStore::open(db);
+    CHECK(aside_main_names(dir.path).empty());
+}
+
 TEST_CASE("KvStore quarantine: look-alike names are left alone and a taken name is never "
           "overwritten",
           "[kv_store][quarantine]") {
@@ -2877,7 +2891,7 @@ TEST_CASE("KvStore (Windows): a taken aside name is not replaced and the next on
     // left alone and a taken name is never overwritten". This one adds only what that cannot: the
     // production rename answering ERROR_ALREADY_EXISTS and being read as a taken name. It sleeps
     // and polls nothing: it plants the two names that a move in this second or the next takes
-    // first. On a runner stalled past both it SKIPs, which Catch2 reports; never a false pass.
+    // first. On a runner stalled past both it SKIPs, which Catch2 reports; any other unexpected name fails.
     KvAclDir d;
     if (!volume_has_hard_links(d.dir.path))
         SKIP("hard links unavailable on this volume");
@@ -2897,8 +2911,19 @@ TEST_CASE("KvStore (Windows): a taken aside name is not replaced and the next on
     auto asides = aside_main_names(d.dir.path);
     std::erase_if(asides, [&](const std::string& n) { return n == first || n == second; });
     REQUIRE(asides.size() == 1);
-    if (asides[0] != first + "-1" && asides[0] != second + "-1")
-        SKIP("the move landed after both taken seconds (stalled runner)");
+    // A stalled runner (the aside epoch parses and is past both planted seconds) is the only SKIP;
+    // any other name is epoch or name-format drift and fails.
+    if (asides[0] != first + "-1" && asides[0] != second + "-1") {
+        constexpr std::string_view stem = "kv_store.db.planted-";
+        const auto epoch_text = asides[0].substr(stem.size(), asides[0].find('-', stem.size()) -
+                                                                  stem.size());
+        std::int64_t epoch = 0;
+        const auto parsed = std::from_chars(epoch_text.data(),
+                                            epoch_text.data() + epoch_text.size(), epoch);
+        if (parsed.ec == std::errc{} && epoch > now + 1)
+            SKIP("the move landed after both taken seconds (stalled runner)");
+        FAIL("aside name " << asides[0] << " is neither of the expected names");
+    }
     CHECK(read_file(d.dir.path / first) == "marker");
     CHECK(read_file(d.dir.path / second) == "marker");
 }
