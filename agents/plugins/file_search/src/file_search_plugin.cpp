@@ -235,8 +235,8 @@ public:
     std::string_view name() const noexcept override { return "file_search"; }
     std::string_view version() const noexcept override { return "1.0.0"; }
     std::string_view description() const noexcept override {
-        return "On-demand, resumable search of the local disks by file or directory name, with the extents "
-               "of every matched file; names, types, sizes, times and extents only";
+        return "On-demand, resumable search of the local disks by file or directory name, and on Linux where "
+               "the files of a package are; names, types, sizes, times and extents only";
     }
 
     const char* const* actions() const noexcept override {

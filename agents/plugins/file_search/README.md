@@ -3,7 +3,7 @@
 <!-- BEGIN GENERATED: plugin-doc-gen header -->
 | | |
 |---|---|
-| **What it does** | On-demand, resumable search of the local disks by file or directory name, with the extents of every matched file; names, types, sizes, times and extents only |
+| **What it does** | On-demand, resumable search of the local disks by file or directory name, and on Linux where the files of a package are; names, types, sizes, times and extents only |
 | **Version** | 1.0.0 |
 | **Kind** | Collector · read-only · gathered (crossplatform.file_search.search, crossplatform.file_search.package_files) |
 | **Platforms** | Windows 🟡 constrained · macOS 🟡 constrained · Linux 🟡 constrained |
