@@ -11,11 +11,16 @@
  * on Linux and macOS by tests/unit/test_spark_registry_chain.cpp (cases tagged
  * [spark][mechanism][7877]). The same shape as spark_registry_verdict.hpp.
  *
- * WHAT IT IS NOT. It holds no state transition. The chain-debt record and its transitions are a
- * separate, later part of this header's design; the verdict header promises no state transitions
- * (its banner), which is why the chain is a header of its own. Nothing here decides a verdict, arms
- * a handle or touches a RegWatch: spark_registry.cpp does that under its lock and calls these
- * functions for the arithmetic. Everything here is private to agents/core/src.
+ * THE DEBT HALF. The record of "an ancestor signalled and no decided verification has looked since"
+ * (`ChainDebt`) and the five transitions that are the ONLY writers of its scalars live here as well,
+ * because they are functions of plain values and Linux CI can then drive every row of the transition
+ * table through them (design record 4.1 and 4.2). The verdict header promises no state transitions
+ * (its banner), which is why the chain is a header of its own.
+ *
+ * WHAT IT IS NOT. Nothing here decides a verdict, arms a handle, takes a lock or touches a RegWatch:
+ * spark_registry.cpp does that under its lock and calls these functions for the arithmetic. The
+ * transitions take `now` and the floor as parameters and read no clock. Everything here is private
+ * to agents/core/src.
  *
  * Counts. A "component" is one backslash-separated part of a configured key path. A path of K
  * components has K-1 candidate chain nodes (its ancestors; the watched key's own handle already
@@ -31,6 +36,7 @@
 #include <cstdint>
 #include <limits>
 #include <string_view>
+#include <type_traits>
 
 namespace yuzu::agent::registry_chain {
 
@@ -125,6 +131,15 @@ enum class ChainWatchMode : std::uint8_t { Target, Ancestor };
 [[nodiscard]] constexpr bool kept_chain_stale(ChainCause installed, std::uint8_t nodes,
                                               std::uint8_t held) noexcept {
     return installed != ChainCause::off && nodes != expected_nodes(held);
+}
+
+/// Whether a KEEP that trips the tripwire starts a new episode and is counted: once per episode, so
+/// a KEEP over a chain that is ALREADY `stale` re-marks it and does not count again. The install
+/// marks the chain `stale` whenever `kept_chain_stale` holds and bumps `chain_kept_stale` only when
+/// this holds as well.
+[[nodiscard]] constexpr bool kept_chain_counts(ChainCause installed, std::uint8_t nodes,
+                                               std::uint8_t held) noexcept {
+    return kept_chain_stale(installed, nodes, held) && installed != ChainCause::stale;
 }
 
 /// The cause the install records for a result that attempted a chain, by PRECEDENCE, never by the
@@ -265,6 +280,112 @@ inline constexpr std::size_t kPrefixNone = static_cast<std::size_t>(-1);
 }
 [[nodiscard]] constexpr std::size_t prefix_end(std::string_view path, std::size_t k) noexcept {
     return detail::prefix_end_impl(path, k);
+}
+
+// -- Chain debt --------------------------------------------------------------------------------
+
+using ChainClock = std::chrono::steady_clock;
+using ChainTime = ChainClock::time_point;
+
+/// The chain debt of one watch: plain scalars that persist across loss, drain, retry and
+/// re-establishment (the watch carries them, not the chain). Chain debt says "an ancestor signalled
+/// and no DECIDED verification has looked since"; it is distinct from resync debt (`needs_resync`),
+/// which says "Guardian must re-read this key". Nothing but a decided harvest changes `settled`:
+/// staging, launching, a refused or failed launch and a plain commit never clear it.
+///
+/// Every write of a debt scalar goes through the functions below, except one: the sweeper's "due,
+/// no lane room" row writes `due_at = now + sweep_cadence()` directly (record row 3).
+///
+/// Invariants the transitions keep (and the L1 cases assert): `settled <= gen`;
+/// `snap == 0 || (settled < snap && snap <= gen)`; `owed() == (gen != settled)`; `settled` and `gen`
+/// never decrease. The fourth, `snap != 0` implies an event verification is staged or outstanding,
+/// is the caller's: a snapshot-consuming site that clears the purpose flag must also consume `snap`.
+struct ChainDebt {
+    std::uint64_t gen{0};     ///< bumped by every signal
+    std::uint64_t settled{0}; ///< highest gen covered by a DECIDED harvest of an event verification
+    std::uint64_t snap{0};    ///< gen captured when the outstanding event verification was STAGED (0 = none)
+    ChainTime due_at{};       ///< earliest next event launch
+    ChainTime last_launch_at{}; ///< floor anchor: the last event verification that STARTED
+
+    [[nodiscard]] constexpr bool owed() const noexcept { return gen != settled; }
+    friend constexpr bool operator==(const ChainDebt&, const ChainDebt&) = default;
+};
+static_assert(std::is_trivially_copyable_v<ChainDebt>, "the debt is plain scalars, copied by value");
+static_assert(!ChainDebt{}.owed(), "a fresh watch owes nothing");
+
+namespace detail {
+
+/// `max(now, last_launch_at + floor)`: the earliest launch that keeps the floor between two event
+/// verifications of one watch. The default `last_launch_at` is the clock's epoch, so a watch that
+/// never launched is due at `now`.
+[[nodiscard]] constexpr ChainTime floor_due(const ChainDebt& d, ChainTime now,
+                                            std::chrono::milliseconds floor) noexcept {
+    const ChainTime anchored = d.last_launch_at + floor;
+    return anchored > now ? anchored : now;
+}
+
+} // namespace detail
+
+/// Row 1, a signal (an ancestor's name notification): `++gen`, and when the watch was not already
+/// owing, `due_at = max(now, last_launch_at + floor)`. A signal while debt is owed restamps nothing:
+/// the standing `due_at` already covers it. Touches no other field.
+constexpr void note_signal(ChainDebt& d, ChainTime now, std::chrono::milliseconds floor) noexcept {
+    const bool owed_before = d.owed();
+    ++d.gen;
+    if (!owed_before)
+        d.due_at = detail::floor_due(d, now, floor);
+}
+
+/// Row 2, an event verification is STAGED: `due_at = now + seed` FIRST (so a staging that fails can
+/// never spin), then `snap = gen`. Settles nothing and never writes `last_launch_at`.
+constexpr void stage(ChainDebt& d, ChainTime now, std::chrono::milliseconds seed) noexcept {
+    d.due_at = now + seed;
+    d.snap = d.gen;
+}
+
+/// Row 4, an event verification LAUNCHED (admitted to a worker): `last_launch_at = now`, whether or
+/// not the target fired meanwhile. A periodic verification never calls this.
+constexpr void launched(ChainDebt& d, ChainTime now) noexcept {
+    d.last_launch_at = now;
+}
+
+/// The snapshot is void: no decided harvest will consume it. `snap = 0` and
+/// `due_at = max(now, last_launch_at + floor)`. The restamp is what keeps the floor across a
+/// strike, a worker exception, a recommit, a fault and a fire-converted cycle: row 2 pre-wrote
+/// `due_at = now + seed` and row 1 does not restamp while debt is owed, so a bare `snap = 0` would
+/// let the next commit be followed by an immediate restage. `gen` and `settled` are untouched, so the
+/// debt stays owed. The caller guards on `snap != 0` (rows 7 to 9; row 6 when its install failed).
+constexpr void void_snapshot(ChainDebt& d, ChainTime now, std::chrono::milliseconds floor) noexcept {
+    d.snap = 0;
+    d.due_at = detail::floor_due(d, now, floor);
+}
+
+/// Row 6 (iii) and (vi), a DECIDED harvest of an event verification whose install installed:
+/// `settled = max(settled, snap)` (never lower it), `snap = 0`, and when a trailing signal left debt
+/// owed, `due_at = max(now, last_launch_at + floor)`. The caller guards on `snap != 0`: a periodic
+/// harvest settles nothing. A decided harvest whose install FAILED calls `void_snapshot` instead, so
+/// the debt stays owed over a chain that may be deaf.
+constexpr void settle_decided(ChainDebt& d, ChainTime now, std::chrono::milliseconds floor) noexcept {
+    d.settled = d.settled > d.snap ? d.settled : d.snap;
+    d.snap = 0;
+    if (d.owed())
+        d.due_at = detail::floor_due(d, now, floor);
+}
+
+/// The snapshot-consuming step of a FIRE-CONVERTED job: the target fired while a verification was
+/// staged or outstanding, so the job is the watch's re-arm and is never judged as a verification.
+/// `void_snapshot` guarded on `snap != 0`: a converted PERIODIC job (`snap == 0`) owed nothing, so it
+/// must leave EVERY debt scalar untouched, `due_at` included (an unguarded restamp would move a
+/// standing `due_at` for a job that never advanced the launch anchor).
+///
+/// Called by the three snapshot-consuming sites, so the guard is one copy that Linux tests and each
+/// site can be pinned to call: row 10 (`resolve_probe_locked`, right after the purpose flag is
+/// exchanged, for all of 10a to 10e), row 5b (the `!armed && verify_probe` conversion in
+/// `reconcile_probe_launches_locked`, through the shared refusal helper) and row 5c (`on_fire`'s
+/// Deferred arm). All three sites land with A-6; until then no production code calls this.
+constexpr void fire_converted_void(ChainDebt& d, ChainTime now, std::chrono::milliseconds floor) noexcept {
+    if (d.snap != 0)
+        void_snapshot(d, now, floor);
 }
 
 } // namespace yuzu::agent::registry_chain
