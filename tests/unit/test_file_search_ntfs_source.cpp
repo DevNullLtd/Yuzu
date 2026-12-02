@@ -283,6 +283,43 @@ TEST_CASE("file_search ntfs source: resume from a page start and from the middle
     CHECK(slices > 9);
 }
 
+TEST_CASE("file_search ntfs source: a start id with a sequence half orders by its record number, in the guard, the read and the position",
+          "[file_search][file_search_ntfs]") {
+    // the next start ids come back with sequence halves that FALL while their record numbers rise, and so do the
+    // records' own
+    constexpr auto with_sequence = [](std::uint64_t sequence, std::uint64_t number) { return (sequence << 48) | number; };
+    Fake f;
+    UsnRecord g = rec(103, u"g.hit");
+    g.frn_lo = with_sequence(2, 103);
+    f.page(0, with_sequence(9, 100), {rec(20, u"a.hit"), rec(21, u"b.txt")});
+    f.page(100, with_sequence(3, 200), {rec(101, u"e.hit"), g});
+    f.page(200, with_sequence(1, 300), {rec(201, u"h.txt"), rec(202, u"i.hit")});
+    const Strs hits{"/C:/a.hit", "/C:/e.hit", "/C:/g.hit", "/C:/i.hit"};
+    NtfsEnumResult r = f.slice();
+    CHECK(f.emitted == hits);
+    CHECK(r.walk.stop == ci::Stop::complete);
+    CHECK_FALSE(r.end);
+    std::vector<std::uint64_t> asked; // every read is made with the sequence-free id
+    for (const auto& call : f.page_calls)
+        asked.push_back(call.first);
+    CHECK(asked == std::vector<std::uint64_t>{0, 100, 200, 300});
+
+    // a cut inside the second page: the position holds the record number, and the resume loses and repeats nothing
+    f.limits.max_rows = 2;
+    r = f.slice();
+    CHECK(f.emitted == Strs{"/C:/a.hit", "/C:/e.hit"});
+    CHECK(r.walk.position == at_position(100, 101));
+    REQUIRE(parse_frn_position(r.walk.position.after));
+    CHECK(parse_frn_position(r.walk.position.after)->first <= kNtfsRecordNumberMask);
+    f.limits = {};
+    r = f.slice(r.walk.position);
+    CHECK(f.emitted == Strs{"/C:/g.hit", "/C:/i.hit"});
+    CHECK(r.walk.stop == ci::Stop::complete);
+    // one row a slice: every cut resumes to the same answer, each position strictly later than the last
+    f.limits.max_rows = 1;
+    CHECK(f.run_to_end() == hits);
+}
+
 TEST_CASE("file_search ntfs source: a full row budget stops before the next file and the position names the last finished record",
           "[file_search][file_search_ntfs]") {
     Fake f;

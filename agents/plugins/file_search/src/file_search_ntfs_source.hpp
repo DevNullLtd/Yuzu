@@ -35,9 +35,10 @@
  * move the search on.
  *
  * THE POSITION. No new cursor grammar: Position{root_dev = the volume serial, no dirs, after = the 16 hex
- * digits of the page's start FRN then the 16 of the last finished record number}. Fixed width, so the byte
- * order of `after` is the numeric order and fsr::strictly_advances holds. A slice that finished nothing
- * returns its resume position unchanged. The journal id is not bound.
+ * digits of the page's start record number (the start FRN without its sequence half) then the 16 of the last
+ * finished record number}. Fixed width, so the byte order of `after` is the numeric order and
+ * fsr::strictly_advances holds. A slice that finished nothing returns its resume position unchanged. The
+ * journal id is not bound.
  *
  * PACING is the caller's: `pace` is called after every page and names batch that answered.
  */
@@ -281,13 +282,16 @@ private:
                 out_.walk.stop = ci::Stop::complete;
                 return;
             }
-            if (page.next_frn <= page_start_) { // asking again would answer the same page for ever
+            // The start id's record number: its sequence half is no part of an order, so the guard, the
+            // position and the next read all hold the 48-bit number, and the order of `after` holds by construction.
+            const std::uint64_t next = page.next_frn & kNtfsRecordNumberMask;
+            if (next <= page_start_) { // asking again would answer the same page for ever
                 out_.end = SourceEnd::read_failed;
                 return;
             }
             if (!records(page.records))
                 return;
-            page_start_ = page.next_frn;
+            page_start_ = next;
             last_ = 0;
             moved_ = true;
         }
