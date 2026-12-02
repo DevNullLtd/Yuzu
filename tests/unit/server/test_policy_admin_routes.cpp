@@ -2114,6 +2114,78 @@ TEST_CASE("classify_authority_refusal and dispatch_denial_is_outage: one mapping
         CHECK_FALSE(dispatch_denial_is_outage(reason, true, true));
 }
 
+TEST_CASE("decide_exec_visible_reads_available (clause 4): availability comes from the reads "
+          "derive_exec_visible makes, never the cached enforcement label",
+          "[policy][admin][outage]") {
+    using yuzu::server::ExecVisibleReads;
+    using yuzu::server::decide_exec_visible_reads_available;
+    int reads = 0;
+    const auto ok_grant = [&](bool v) {
+        return [&reads, v]() -> std::optional<bool> { ++reads; return v; };
+    };
+    const auto failed_grant = [&]() -> std::optional<bool> { ++reads; return std::nullopt; };
+    const auto scoped = [&](bool ok) { return [&reads, ok] { ++reads; return ok; }; };
+
+    SECTION("a stale view over a working store is not an outage: the reads answer") {
+        // rbac_enforcement_in_effect() is true for a stale "disabled" view; the grant read works.
+        ExecVisibleReads r{.enforcement_in_effect = true, .store_open = true, .engine = false,
+                           .elevated = false, .global_grant = ok_grant(true), .scoped_read_ok = {}};
+        CHECK(decide_exec_visible_reads_available(r));
+        r.global_grant = ok_grant(false);
+        r.scoped_read_ok = scoped(true);
+        CHECK(decide_exec_visible_reads_available(r));
+    }
+    SECTION("legacy-open is decided without a read") {
+        ExecVisibleReads r{.enforcement_in_effect = false, .store_open = true, .engine = true,
+                           .elevated = false, .global_grant = failed_grant,
+                           .scoped_read_ok = scoped(false)};
+        CHECK(decide_exec_visible_reads_available(r));
+        CHECK(reads == 0);
+    }
+    SECTION("a missing or closed store is an outage") {
+        ExecVisibleReads r{.enforcement_in_effect = true, .store_open = false, .engine = false,
+                           .elevated = true, .global_grant = ok_grant(true),
+                           .scoped_read_ok = scoped(true)};
+        CHECK_FALSE(decide_exec_visible_reads_available(r));
+        CHECK(reads == 0);
+    }
+    SECTION("an elevated human needs no read; an elevated engine does") {
+        ExecVisibleReads r{.enforcement_in_effect = true, .store_open = true, .engine = false,
+                           .elevated = true, .global_grant = failed_grant,
+                           .scoped_read_ok = scoped(false)};
+        CHECK(decide_exec_visible_reads_available(r));
+        CHECK(reads == 0);
+        r.engine = true;
+        CHECK_FALSE(decide_exec_visible_reads_available(r)); // the grant read failed
+    }
+    SECTION("a failed grant read, or a failed scoped read after a definite no, is an outage") {
+        ExecVisibleReads r{.enforcement_in_effect = true, .store_open = true, .engine = false,
+                           .elevated = false, .global_grant = failed_grant,
+                           .scoped_read_ok = scoped(true)};
+        CHECK_FALSE(decide_exec_visible_reads_available(r));
+        r.global_grant = ok_grant(false);
+        r.scoped_read_ok = scoped(false);
+        CHECK_FALSE(decide_exec_visible_reads_available(r));
+        r.scoped_read_ok = {};
+        CHECK_FALSE(decide_exec_visible_reads_available(r)); // unwired read: never available
+    }
+}
+
+TEST_CASE("decide_rbac_read_unavailable (clause 4): 503 only for a closed store or a failed read "
+          "of the named grant",
+          "[policy][admin][outage]") {
+    using yuzu::server::decide_rbac_read_unavailable;
+    int reads = 0;
+    const auto read = [&](bool ok) { return [&reads, ok] { ++reads; return ok; }; };
+    CHECK(decide_rbac_read_unavailable(false, true, read(true)));
+    CHECK(reads == 0);
+    CHECK_FALSE(decide_rbac_read_unavailable(true, false, read(false))); // no grant decided it
+    CHECK(reads == 0);
+    CHECK_FALSE(decide_rbac_read_unavailable(true, true, read(true)));  // a definite 403
+    CHECK(decide_rbac_read_unavailable(true, true, read(false)));       // the read failed
+    CHECK(decide_rbac_read_unavailable(true, true, {}));                // unwired: unavailable
+}
+
 // ── WP06 F4 (comp-1): re-approval writes nothing it cannot audit ───────────────────────────────
 
 TEST_CASE("POST /api/policy-fragments/:id/reapprove (comp-1): an attempted row is written before the "

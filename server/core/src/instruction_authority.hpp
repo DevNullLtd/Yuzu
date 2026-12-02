@@ -28,6 +28,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -96,5 +97,55 @@ struct CallerVisibility {
     authz::VisibleSet visible{authz::deny_all()};
 };
 using CallerVisibleFn = std::function<CallerVisibility(const httplib::Request&)>;
+
+/// WP06 F4: the RBAC reads `derive_exec_visible` makes for a session that is not service-scoped,
+/// each as a lazy callable, so `decide_exec_visible_reads_available` can tell an outage from a
+/// definite answer from the SAME reads. It never takes the cached enforcement label
+/// (`rbac_enforcement_label()` is reserved by routed A2/A1 clause 4): `enforcement_in_effect` is
+/// `rbac_enforcement_in_effect()`, the input `derive_exec_visible` itself uses.
+struct ExecVisibleReads {
+    bool enforcement_in_effect{true}; ///< `rbac_enforcement_in_effect(store)`; a null store is true
+    bool store_open{false};           ///< the RBAC store exists and is open
+    bool engine{false};
+    bool elevated{false};             ///< `auth::is_elevated(session)`
+    /// `check_permission_checked(user, "Execution", "Execute")`: nullopt = the read failed.
+    std::function<std::optional<bool>()> global_grant;
+    /// `visible_agents_for_permission(...)` answered (an empty set is an answer).
+    std::function<bool()> scoped_read_ok;
+};
+
+/// True when the answer `derive_exec_visible` would give rests on reads that succeeded, so the
+/// remediate route may use it; false is an outage (503 `visibility_unavailable`). It can only
+/// refuse a request `derive_exec_visible` would have decided: when it returns true the route uses
+/// `derive_exec_visible`'s own answer unchanged. A read is made only when the decision needs it.
+[[nodiscard]] inline bool decide_exec_visible_reads_available(const ExecVisibleReads& r) {
+    if (!r.enforcement_in_effect)
+        return true; // legacy-open: decided without a read
+    if (!r.store_open)
+        return false;
+    if (!r.engine && r.elevated)
+        return true; // a human admitted by JIT elevation is unfiltered without a read
+    if (!r.global_grant)
+        return false;
+    const auto global = r.global_grant();
+    if (!global)
+        return false;
+    if (*global)
+        return true;
+    return r.scoped_read_ok && r.scoped_read_ok();
+}
+
+/// WP06 F4: whether a `forbidden` dispatch dry run rests on an RBAC read that failed. Called only
+/// after the dry run has refused, so both answers refuse: true selects 503, false 403. A closed or
+/// missing store is unavailable; a denial that names no securable was not decided by a grant
+/// read; otherwise the checked read of the named grant decides (`grant_read_ok` false = failed).
+[[nodiscard]] inline bool decide_rbac_read_unavailable(bool store_open, bool securable_named,
+                                                       const std::function<bool()>& grant_read_ok) {
+    if (!store_open)
+        return true;
+    if (!securable_named)
+        return false;
+    return !(grant_read_ok && grant_read_ok());
+}
 
 } // namespace yuzu::server

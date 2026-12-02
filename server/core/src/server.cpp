@@ -14851,8 +14851,9 @@ private:
     /// WP06 F4: whether the RBAC reads `derive_exec_visible` depends on for `sess` can be
     /// answered now. `derive_exec_visible` narrows a failed read to "nothing visible" (fail
     /// closed); a caller that must tell an outage from a definite "none" asks this first. It
-    /// mirrors the reads, not the decision: a service-scoped session's tag read, the RBAC
-    /// store's own state, the global Execution:Execute grant and the scoped visible set.
+    /// makes the same reads, not the decision: a service-scoped session's tag read, the
+    /// enforcement state (`rbac_enforcement_in_effect`), the global Execution:Execute grant and
+    /// the scoped visible set.
     /// Residual: a read that degrades between this probe and `derive_exec_visible` still yields
     /// an empty set, so the route then answers "outside your visible device scope".
     [[nodiscard]] bool exec_visible_reads_available(const auth::Session& sess) {
@@ -14863,48 +14864,43 @@ private:
                 ->agents_with_tag(std::string(authz::kServiceTagKey), sess.token_scope_service)
                 .has_value();
         }
-        using L = RbacEnforcementLabel;
-        const bool engine = sess.is_engine();
-        switch (rbac_enforcement_label(rbac_store_.get())) {
-            case L::kDisabled:
-                return true; // legacy-open: a human is unfiltered, an engine is a definite "none"
-            case L::kDegraded:
-                // A human admitted by JIT elevation is unfiltered without a read; everyone
-                // else's answer rests on a read that cannot be trusted now.
-                return !engine && auth::is_elevated(sess);
-            case L::kEnabled: break;
-        }
-        if (!engine && auth::is_elevated(sess))
-            return true;
-        auto global = rbac_store_->check_permission_checked(sess.username, "Execution", "Execute");
-        if (!global)
-            return false;
-        if (*global)
-            return true;
-        return rbac_store_
-            ->visible_agents_for_permission(sess.username, "Execution", "Execute",
-                                            mgmt_group_store_.get())
-            .has_value();
+        // Routed A2/A1 clause 4: never the cached enforcement label; the same reads
+        // derive_exec_visible makes, through the one pure decision.
+        ExecVisibleReads r;
+        r.enforcement_in_effect = rbac_enforcement_in_effect(rbac_store_.get());
+        r.store_open = rbac_store_ && rbac_store_->is_open();
+        r.engine = sess.is_engine();
+        r.elevated = auth::is_elevated(sess);
+        r.global_grant = [&]() -> std::optional<bool> {
+            auto g = rbac_store_->check_permission_checked(sess.username, "Execution", "Execute");
+            if (!g)
+                return std::nullopt;
+            return *g;
+        };
+        r.scoped_read_ok = [&] {
+            return rbac_store_
+                ->visible_agents_for_permission(sess.username, "Execution", "Execute",
+                                                mgmt_group_store_.get())
+                .has_value();
+        };
+        return decide_exec_visible_reads_available(r);
     }
 
     /// WP06 F4: whether a `forbidden` dispatch dry run for `principal` rests on an RBAC read that
-    /// could not be answered: the enforcement state itself is degraded (a null, not-open or stale
-    /// store), or the checked read of the securable the denial names failed.
+    /// could not be answered: the RBAC store is missing or closed, or the checked read of the
+    /// securable the denial names failed.
     [[nodiscard]] bool rbac_read_unavailable(const std::string& principal,
                                              const std::string& securable,
                                              yuzu::server::authz::Operation op) const {
-        using L = RbacEnforcementLabel;
-        switch (rbac_enforcement_label(rbac_store_.get())) {
-            case L::kDisabled: return false; // legacy-open: decided without a read
-            case L::kDegraded: return true;
-            case L::kEnabled: break;
-        }
-        if (securable.empty())
-            return false;
-        return !rbac_store_
+        // Routed A2/A1 clause 4: never the cached enforcement label; a closed store or a failed
+        // checked read of the named grant is the outage.
+        return decide_rbac_read_unavailable(
+            rbac_store_ && rbac_store_->is_open(), !securable.empty(), [&] {
+                return rbac_store_
                     ->check_permission_checked(principal, securable,
                                                std::string(yuzu::server::authz::to_string(op)))
                     .has_value();
+            });
     }
 
     /// WP06 F4: whether a `kill_switched` dispatch dry run rests on a kill-switch read that
