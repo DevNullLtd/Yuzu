@@ -388,19 +388,21 @@ public:
     /// This mechanism tracks none of the File-mechanism counters (retiring/quarantine/
     /// slow-op are ReadDirectoryChangesW-specific — #1979/#1980/#1982); its own
     /// fault-tiering and retry counters are tracked separately (#1929/#1931). What it
-    /// MUST publish is `inert`, so the fleet can tell a service mechanism that bound
-    /// the system bus from one that never did (the container case). `inert_` here is
-    /// ENTIRELY boot-time (#4685) — Linux Service has no runtime-inert concept, unlike
-    /// File/Registry — so `.boot_inert` is the same atomic, not a separate flag.
+    /// MUST publish is `inert`, so the fleet can tell a service mechanism that is a
+    /// capability from one that is not. `inert_` is ENTIRELY boot-time (#4685: the system
+    /// bus never opened, the container case), and that alone is `.boot_inert`. `.inert` is
+    /// the union of that and the three runtime causes (#8985): the poll thread died
+    /// (`worker_dead_`), the system bus was lost and not yet confirmed again
+    /// (`backend_down_`), or the poll thread has been inside one pass past the stall
+    /// deadline (`pulse_`). A runtime cause NEVER sets `.boot_inert`: Guardian arms against
+    /// `!boot_inert`, and a runtime cause must not read as a bind failure.
     [[nodiscard]] SparkMechanismStats stats() const override {
         const bool boot = inert_.load(std::memory_order_acquire);
         const bool dead = worker_dead_.load(std::memory_order_acquire);
         const bool down = backend_down_.load(std::memory_order_acquire);
         const bool stalled = pulse_.stalled(
             std::chrono::nanoseconds{stall_deadline_ns_.load(std::memory_order_relaxed)});
-        // Shape only (#8985): nothing raises the three cause fields yet, and `inert` is not
-        // yet folded from them.
-        return {.inert = boot,
+        return {.inert = boot || dead || down || stalled,
                 .boot_inert = boot,
                 .stalled = stalled,
                 .worker_dead = dead,
@@ -631,9 +633,9 @@ private:
 
     // MF3: invalidate every currently-tracked key's coverage to None, by
     // reference (no SparkEstablishedFn copy, no allocation) — called as the
-    // FIRST statement of each of run()'s exception catch blocks, before any
-    // log call, so a worker-thread exception leaves no stale positive coverage
-    // for the engine to keep trusting. Hard constraint: zero spdlog calls
+    // first statement after the single worker_dead_ store of each of run()'s
+    // exception catch blocks, before any log call, so a worker-thread exception
+    // leaves no stale positive coverage for the engine to keep trusting. Hard constraint: zero spdlog calls
     // inside the per-key loop (#2270 is exactly logging breaking a guarantee
     // like this one). noexcept: every fallible call inside is caught, and
     // std::terminate is the honest outcome if that invariant is ever wrong.
@@ -991,22 +993,26 @@ private:
             }
         }
     } catch (const std::exception& e) {
-        // MF3, first statement of the catch block: invalidate every currently-
-        // tracked key's coverage to None BEFORE anything else, so an exception
-        // mid-loop can never leave a stale positive coverage the engine keeps
-        // trusting after this thread is gone.
+        // The worker is dead: publish it FIRST (#8985), one atomic store that is not coverage
+        // state. It folds into stats().inert, never into boot_inert, and clears only when
+        // stop() resets it after the join.
+        worker_dead_.store(true, std::memory_order_release);
+        // MF3, first after that single store: invalidate every currently-tracked key's
+        // coverage to None BEFORE anything else, so an exception mid-loop can never leave a
+        // stale positive coverage the engine keeps trusting after this thread is gone.
         invalidate_established_noexcept();
         // Governance UP-1(B): mark this mechanism no longer accepting new watches.
         // Without this, watch_incarnation() (gated only on started_/inert_, neither
         // of which this catch block otherwise touches) would keep silently queuing
         // Cmd::Add into a pending_ deque nobody will ever drain again, returning
         // SUCCESS to the engine forever — a zombie mechanism indistinguishable
-        // from a healthy idle one (I6 false-assurance). started_, NOT inert_: the
-        // heartbeat's stats() publishes inert_ fleet-wide ("no system bus" is the
-        // documented common-case meaning) — flipping it here would misreport a
+        // from a healthy idle one (I6 false-assurance). started_, NOT inert_: inert_ is
+        // the BOOT-time bind failure and is what boot_inert publishes ("no system bus" is
+        // the documented common-case meaning) — flipping it here would misreport a
         // worker-thread-death fault as a boot-time bus-unavailable condition, a
-        // DIFFERENT false diagnostic. started_ is unpublished and mu_-guarded like
-        // every other write to it in this class.
+        // DIFFERENT false diagnostic. The death is published through worker_dead_ above
+        // instead. started_ is unpublished and mu_-guarded like every other write to it
+        // in this class.
         {
             std::lock_guard lk(mu_);
             started_ = false;
@@ -1017,18 +1023,20 @@ private:
         } catch (...) {
         }
     } catch (...) {
+        // See the std::exception handler above: worker_dead_ first, then MF3.
+        worker_dead_.store(true, std::memory_order_release);
         invalidate_established_noexcept();
         // Governance UP-1(B): mark this mechanism no longer accepting new watches.
         // Without this, watch_incarnation() (gated only on started_/inert_, neither
         // of which this catch block otherwise touches) would keep silently queuing
         // Cmd::Add into a pending_ deque nobody will ever drain again, returning
         // SUCCESS to the engine forever — a zombie mechanism indistinguishable
-        // from a healthy idle one (I6 false-assurance). started_, NOT inert_: the
-        // heartbeat's stats() publishes inert_ fleet-wide ("no system bus" is the
-        // documented common-case meaning) — flipping it here would misreport a
-        // worker-thread-death fault as a boot-time bus-unavailable condition, a
-        // DIFFERENT false diagnostic. started_ is unpublished and mu_-guarded like
-        // every other write to it in this class.
+        // from a healthy idle one (I6 false-assurance). started_, NOT inert_: inert_ is
+        // the BOOT-time bind failure and is what boot_inert publishes — flipping it here
+        // would misreport a worker-thread-death fault as a boot-time bus-unavailable
+        // condition, a DIFFERENT false diagnostic. The death is published through
+        // worker_dead_ above instead. started_ is unpublished and mu_-guarded like every
+        // other write to it in this class.
         {
             std::lock_guard lk(mu_);
             started_ = false;

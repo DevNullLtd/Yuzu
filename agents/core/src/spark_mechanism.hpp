@@ -201,25 +201,26 @@ struct SparkMechanismStats {
     ///    consecutive failed passes and clear it on the next successful pass, both while
     ///    running. watch() is still accepted (the obligation is served when a pass next
     ///    succeeds), so `inert` then means "not a capability right now", not "refusing
-    ///    arms".
+    ///    arms". The Linux Service mechanism raises it when its poll thread has died
+    ///    (`worker_dead`, #8985). That cause DOES refuse watch() ("service mechanism not
+    ///    started") and never clears while the mechanism runs: only stop() resets it.
     /// The mechanism stays REGISTERED in both cases (so a boot-time refusal is an honest
     /// rejection rather than "unknown type"), which is exactly why this bit is needed:
     /// without it, `registered` and `functional` are indistinguishable on the wire, and an
     /// inert mechanism reports byte-identically to a healthy idle one: "looks healthy, can
-    /// detect nothing". Not every worker failure is reported through this flag: Service
-    /// worker death deliberately is NOT reported through `inert`. It refuses new watches
-    /// (the Linux mechanism clears `started_`, the Windows one clears `scm_ok_`) and
-    /// invalidates every tracked coverage, so `stats().inert` stays false and `service` stays
-    /// in the heartbeat CSV; spark_service.cpp keeps it out of this bit so a dead poll thread
-    /// is not misread as a bind failure at start(). `inert` stays the UNION of both cases —
-    /// what the heartbeat CSV (spark_heartbeat.hpp) and the subscription_establishment()
-    /// coverage overlay (spark_engine.cpp) both read, since either kind of gap means "not
-    /// currently serviceable" for their purposes.
+    /// detect nothing". A Linux Service poll thread that has died is reported through `inert`
+    /// and `worker_dead` (#8985), never through `boot_inert`: the mechanism also clears
+    /// `started_` so watch() refuses, and invalidates every tracked coverage. `inert` stays
+    /// the UNION of every cause, boot-time and runtime alike — what the heartbeat CSV
+    /// (spark_heartbeat.hpp) and the subscription_establishment() coverage overlay
+    /// (spark_engine.cpp) both read, since any kind of gap means "not currently
+    /// serviceable" for their purposes.
     bool inert{false};
     /// TRUE for the BOOT-TIME case above ONLY (#4685) — start() could not bind this
     /// mechanism's OS facility, so every watch() is refused; a mechanism mid a RUNTIME
     /// episode still accepts watch() and serves it once a pass next succeeds, so it is
-    /// NOT boot-inert. Declared AFTER `inert` deliberately: every stats() implementation
+    /// NOT boot-inert, and no RUNTIME cause (`stalled`, `worker_dead`, `backend_down`, #8985)
+    /// ever sets it. Declared AFTER `inert` deliberately: every stats() implementation
     /// (spark_file.cpp, spark_registry.cpp, spark_service.cpp) uses a designated
     /// initializer, and C++20 requires designated-initializer order to match declaration
     /// order. The sole consumer today is Guardian's capability filter
@@ -320,8 +321,9 @@ public:
     /// (governance Gate-2 security). `SparkEngine::stats_by_type()` calls this while
     /// holding the engine's `mu_`, and a mechanism worker can hold its own lock while
     /// calling `emit_event()`, which takes `mu_`. A mechanism that acquires a lock in
-    /// stats() therefore closes an ABBA cycle and can deadlock the agent. All three
-    /// shipped mechanisms read only `std::atomic`s here. Keep it that way.
+    /// stats() therefore closes an ABBA cycle and can deadlock the agent. The three
+    /// shipped mechanisms read only `std::atomic`s plus a monotonic clock read here (the
+    /// #8985 stall check). Keep it that way.
     [[nodiscard]] virtual SparkMechanismStats stats() const { return {}; }
 
     /// Additive establishment-signal seam (rung 9c PR-6 item 1). Default forwards to

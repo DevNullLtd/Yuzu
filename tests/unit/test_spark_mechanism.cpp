@@ -4113,6 +4113,90 @@ TEST_CASE("Service spark (real mechanism, private bus): losing the bus faults an
     CHECK(WEXITSTATUS(status) == 0);
 }
 
+// ── #8985: a dead or wedged Linux Service poll thread must not read healthy ─────────────────
+//
+// Direct-mechanism cases on the host system bus (no private bus, no child process): an absent
+// unit is watched, so the worker stages an establishment report, which reaches the sink the
+// case installs. A sink that throws kills the worker through run()'s catch blocks.
+
+namespace {
+
+/// The one absent unit every [8985] case watches.
+SparkParams absent_unit_params_8985() {
+    return SparkParams{ServiceSparkParams{"yuzu-nosuch-8985-" + std::to_string(::getpid()) + ".service"}};
+}
+
+/// True when the mechanism started on a host with no usable system bus (boot-inert): the
+/// caller then skips, or fails when YUZU_REQUIRE_SPARK_DBUS_TESTS demands the bus.
+bool boot_inert_host_8985(ISparkMechanism& mech) {
+    return mech.stats().boot_inert;
+}
+
+void expect_all_stats_false_8985(const SparkMechanismStats& s) {
+    CHECK_FALSE(s.inert);
+    CHECK_FALSE(s.boot_inert);
+    CHECK_FALSE(s.stalled);
+    CHECK_FALSE(s.worker_dead);
+    CHECK_FALSE(s.backend_down);
+}
+
+/// Kills the poll thread with whatever `thrower` throws from the establishment sink, then
+/// checks the death reads inert (and never boot_inert), refuses a fresh watch(), and that
+/// stop() returns and clears every stat.
+template <typename Thrower> void service_exception_death_case_8985(Thrower thrower) {
+    auto mech = make_service_mechanism();
+    REQUIRE(mech);
+    REQUIRE(mech->set_established_sink([thrower](const std::string&, SparkIncarnation,
+                                                  std::chrono::steady_clock::time_point,
+                                                  SparkCoverage) { thrower(); }));
+    mech->start([](const std::string&, SparkData) {},
+                [](const std::string&, bool, std::string_view) {});
+    if (boot_inert_host_8985(*mech)) {
+        mech->stop();
+        skip_or_fail_dbus("no system bus on this host: the Service worker-death case cannot run");
+        return;
+    }
+    const auto params = absent_unit_params_8985();
+    REQUIRE(mech->watch("k-8985-a", params).has_value());
+
+    REQUIRE(eventually([&] { return mech->stats().worker_dead; }));
+    const auto s = mech->stats();
+    CHECK(s.worker_dead);
+    CHECK(s.inert);
+    CHECK_FALSE(s.boot_inert);
+    CHECK_FALSE(s.backend_down);
+    CHECK_FALSE(s.stalled);
+
+    // watch() is refused once the thread has cleared started_ (a moment after worker_dead is
+    // published: Option B stores worker_dead first), so poll for the refusal.
+    std::string refusal;
+    CHECK(eventually([&] {
+        auto r = mech->watch("k-8985-b", params);
+        if (r.has_value())
+            return false;
+        refusal = r.error();
+        return true;
+    }));
+    CHECK(refusal.find("not started") != std::string::npos);
+
+    mech->stop(); // must return: the worker is already gone
+    expect_all_stats_false_8985(mech->stats());
+}
+
+} // namespace
+
+TEST_CASE("Service mechanism (Linux, direct): a poll thread killed by a std::exception reads "
+          "inert, never boot_inert (#8985)",
+          "[spark][mechanism][linux][8985]") {
+    service_exception_death_case_8985([] { throw std::runtime_error("sink threw (8985)"); });
+}
+
+TEST_CASE("Service mechanism (Linux, direct): a poll thread killed by a non-std exception reads "
+          "inert, never boot_inert (#8985)",
+          "[spark][mechanism][linux][8985]") {
+    service_exception_death_case_8985([] { throw 8985; });
+}
+
 #endif // __linux__ && YUZU_HAVE_LIBSYSTEMD
 
 // ── Windows-only smoke: drive the REAL IOCP / TP_WAIT mechanisms against a live
