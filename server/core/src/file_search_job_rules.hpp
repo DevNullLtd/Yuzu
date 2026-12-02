@@ -27,7 +27,20 @@ inline constexpr std::size_t kCanaryDevices = 5;
 /// The JOB-CREATION threshold only: a job of more distinct devices needs an explicit confirm. The
 /// guard for direct dispatch is the follow-up to #8471.
 inline constexpr std::size_t kConfirmAbove = 100;
-/// Reasoned, not measured; #8472 owns the number.
+/// Slices in flight across ALL jobs, one device per slice: the throughput lever. Scale, reasoned
+/// from the constants here and not measured (#8472 owns the number):
+///  - The count is fleet-wide and admission starts from it. A slice is seen finished only at a tick
+///    (one per schedule-thread pass, about 30 s), and what a tick frees is admitted in that tick,
+///    so at most kMaxInFlightSlices slices start per tick: about 288,000 in one kJobWindowMs (24 h).
+///  - A job for 2,000,000 devices therefore cannot finish in its window, even at one slice per
+///    device (about 20,000 ticks, 6.9 days). At the window it ends `failed` with reason
+///    `job_window`, and every device it had not answered is `unknown`, never `done`.
+///  - Each tick, for each active job, the runner reads every device row of the job, and one bounded
+///    stored-answer read (kMaxAnswerChunks, kMaxAnswerBytes) per in-flight device. Tick work and
+///    memory grow with the device count of the active jobs, on the thread that also evaluates
+///    schedules and delivers the command outbox.
+///  - A device keeps at most 50 matches: up to 100,000,000 rows for such a job, and nothing prunes
+///    them yet.
 inline constexpr std::size_t kMaxInFlightSlices = 100;
 inline constexpr int kMaxDeviceStalls = 3;
 inline constexpr std::int64_t kSliceAnswerTimeoutMs = 120'000;
