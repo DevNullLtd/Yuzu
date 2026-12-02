@@ -31,7 +31,7 @@ inline constexpr std::size_t kConfirmAbove = 100;
 /// from the constants here and not measured (#8472 owns the number):
 ///  - The count is fleet-wide and admission starts from it. A slice is seen finished only at a tick
 ///    (one per schedule-thread pass, about 30 s), and what a tick frees is admitted in that tick,
-///    so at most kMaxInFlightSlices slices start per tick: about 288,000 in one kJobWindowMs (24 h).
+///    so at most kMaxInFlightSlices slices start per tick: about 288,000 per kJobWindowMs (24 h).
 ///  - A job for 2,000,000 devices therefore cannot finish in its window, even at one slice per
 ///    device (about 20,000 ticks, 6.9 days). At the window it ends `failed` with reason
 ///    `job_window`, and every device it had not answered is `unknown`, never `done`.
