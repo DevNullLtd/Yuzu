@@ -706,6 +706,110 @@ TEST_CASE("#2818 poll backstop: revalidate_subscriptions detects and reports a d
     }));
 }
 
+namespace {
+/// Drains EVERY outbox domain (compliance, health and lifecycle) into one vector. `drain_all`
+/// keeps only the non-lifecycle lanes and `drain_lifecycle` keeps only lifecycle, and each
+/// discards the other lane's entries (it acks them as Sent), so a test that must see the
+/// lifecycle `armed` / `errored` entries AND the compliance edges, and compare their `seq`
+/// across the two lanes, needs its own all-domain drain.
+std::vector<OutboxEntry> drain_every_domain(GuardianSparkRuntime& rt) {
+    std::vector<OutboxEntry> got;
+    rt.drain([&](const OutboxEntry& e) {
+        got.push_back(e);
+        return SendResult::Sent;
+    });
+    return got;
+}
+
+/// The compliant (`drift.compliant == true`) compliance entries for `rule_id` in `entries`.
+std::vector<OutboxEntry> compliant_entries_for(const std::vector<OutboxEntry>& entries,
+                                               const std::string& rule_id) {
+    std::vector<OutboxEntry> out;
+    for (const auto& e : entries)
+        if (e.domain == OutboxDomain::Compliance && e.rule_id == rule_id && e.drift.compliant)
+            out.push_back(e);
+    return out;
+}
+} // namespace
+
+TEST_CASE("#5676 layer A: a rule re-attached after a lost subscription emits its first compliant "
+          "verdict again",
+          "[spark][runtime][5676][5676a]") {
+    // The runtime half of the #5676 recovery chain: after the subscription behind a rule is
+    // reported Lost the rule really is erased, so the next attach builds a fresh rule with a
+    // fresh evaluation state and its first Known read emits a compliant edge again. This case
+    // is hand-driven (every evaluation is a synchronous evaluate_key), so who drives that first
+    // evaluation in production (the convergence scheduler) is the subject of the engine-level
+    // Layer B case, not of this one.
+    //
+    // The pre-Lost compliant edge is recorded first so that "a compliant entry exists after the
+    // re-attach" cannot be satisfied by the ORIGINAL arm's edge: the new entry must carry a
+    // `seq` beyond the errored lifecycle entry and a different incarnation token.
+    auto r = std::make_shared<FakeReader>();
+    auto b = std::make_shared<FakeBackend>();
+    auto rt = make_rt(r, b);
+    // A distinctive id (not the file's usual "r1"): the mutation evidence keys a process-global
+    // "second attach of this id" mutant on it, and a common id would trip on every other case.
+    const std::string rid = "g3pr2-5676a";
+    const auto spec = file_spec("/a");
+    const auto key = spark_key(spec);
+
+    // 1. Attach and evaluate once: the bring-up compliant edge, shown working once.
+    REQUIRE(rt->attach_rule(rid, spec, file_exists_rule(rid), true));
+    const int reads_before_first = r->reads.load();
+    rt->evaluate_key(key, EvalReason::Convergence);
+    REQUIRE(r->reads.load() > reads_before_first); // positive reach: the evaluation really read
+    const auto pre_lost = compliant_entries_for(drain_every_domain(*rt), rid);
+    REQUIRE(pre_lost.size() == 1);
+
+    // 2. The subscription dies; the backstop reports it Lost and the rule is really erased.
+    REQUIRE(b->armed_ids().size() == 1);
+    b->set_health_for_test(b->armed_ids().front(), SubscriptionHealth::Dead);
+    rt->revalidate_subscriptions();
+    REQUIRE(rt->rule_count() == 0);
+    REQUIRE(rt->armed_key_count() == 0);
+    std::vector<OutboxEntry> errored;
+    for (const auto& e : drain_every_domain(*rt))
+        if (e.domain == OutboxDomain::Lifecycle && e.rule_id == rid && e.lifecycle_kind == "errored")
+            errored.push_back(e);
+    REQUIRE(errored.size() == 1);
+
+    // 3. Re-attach the same spec and evaluate once.
+    REQUIRE(rt->attach_rule(rid, spec, file_exists_rule(rid), true));
+    REQUIRE(rt->rule_count() == 1);
+    const int reads_before_second = r->reads.load();
+    rt->evaluate_key(key, EvalReason::Convergence);
+    REQUIRE(r->reads.load() > reads_before_second);
+    const auto after = drain_every_domain(*rt);
+
+    // 4. Exactly ONE new compliant entry, ordered after the errored entry, with the lifecycle
+    //    `armed` of the re-attach between the two.
+    const auto fresh = compliant_entries_for(after, rid);
+    std::vector<OutboxEntry> armed;
+    for (const auto& e : after)
+        if (e.domain == OutboxDomain::Lifecycle && e.rule_id == rid && e.lifecycle_kind == "armed")
+            armed.push_back(e);
+    REQUIRE(fresh.size() == 1);
+    REQUIRE(armed.size() == 1);
+    CHECK(pre_lost[0].seq < errored[0].seq);
+    CHECK(errored[0].seq < armed[0].seq);
+    CHECK(armed[0].seq < fresh[0].seq);
+    // `generation` is the runtime's own incarnation token for the attach, not the server policy
+    // generation: a changed token is what shows the rule was rebuilt rather than reused.
+    CHECK(fresh[0].generation != pre_lost[0].generation);
+
+    // 5. Steady compliant is silent: another evaluation, proved to have read, emits nothing
+    //    new. This shows step 4 was an edge and not a re-emit on every pass.
+    const int reads_before_third = r->reads.load();
+    rt->evaluate_key(key, EvalReason::Convergence);
+    REQUIRE(r->reads.load() > reads_before_third);
+    std::size_t further = 0;
+    for (const auto& e : drain_every_domain(*rt))
+        if (e.domain == OutboxDomain::Compliance && e.rule_id == rid)
+            ++further;
+    CHECK(further == 0);
+}
+
 TEST_CASE("#2818 poll backstop: a Healthy/Faulted subscription is left alone",
           "[spark][runtime]") {
     // Scoped to Dead only (Dave's call, 2026-09-06): a Faulted key is still armed at
