@@ -2588,8 +2588,8 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
        /api/policy-fragments/{id}/reapprove"); operator procedure:
        `docs/user-manual/policy-engine.md`; audit row:
        `docs/user-manual/audit-log.md`.
-     - Raised by fjarvis in review of #9285 (review 6159980953), who accepted
-       this form in that PR; recorded by the change author.
+     - Raised by fjarvis in review of #9285 (review 6159980953). Recorded by
+       the change author; ADR-owner acceptance pending.
 
 ## Interim rules (until the named follow-ups ship)
 
