@@ -43,29 +43,40 @@ constexpr const char* kStoreName = "execution_tracker";
 constexpr std::chrono::milliseconds kReadTimeout{1500};
 constexpr std::chrono::milliseconds kWriteTimeout{2000};
 
+// The cross-replica poll (poll_event_outbox_once). The batch cap MUST exceed the most outbox
+// rows any ONE transaction appends, or a full batch can sit inside a single xid and the drain
+// stops advancing. The largest writer is the stuck-execution reaper (static_assert at its cap).
+// A compile-time constant, never a runtime knob.
+constexpr int kPollBatchCap = 512;
+
+// Transactions with an unconfirmed COMMIT: how many are remembered, and published per pass.
+constexpr std::size_t kMaxUnconfirmedXids = 1024;
+constexpr std::size_t kUnconfirmedXidsPerPass = 16;
+
 // Read-degrade observability (#3834, #1675 convention; mirrors InstructionStore's
-// note_read_degrade). One bounded-label counter for the five degrade-distinguishable
-// `_checked` readers, so an operator watching dashboards (not tailing logs) sees the store
-// degrade. Both label sets are CLOSED, and a label value is spelled in exactly ONE place: the
-// two arrays below. The named constants the emit sites use are INDEXED OUT of those arrays and
-// are never spelled a second time, so a value that is emitted but absent from the startup
-// pre-seed (seed_read_degrade_metrics reads the same arrays) cannot occur WHILE every emit site
-// uses them. note_read_degrade itself accepts any string, so that is a convention held by review
-// and the tests, not by the type system. A new `_checked` reader, or a new degrade cause, adds an
-// element to the array first and then names it - never pass a free-form string. The
-// index-to-name pairing is pinned by the tests (a swapped index would put a reader's degrade on
-// another reader's series).
+// note_read_degrade). One bounded-label counter for the degrade-distinguishable `_checked`
+// readers and `overlay_server_outcomes`, so an operator watching dashboards (not tailing logs)
+// sees the store degrade. Both label sets are CLOSED, and a label value is spelled in exactly
+// ONE place: the two arrays below. The named constants the emit sites use are INDEXED OUT of
+// those arrays and are never spelled a second time, so a value that is emitted but absent from
+// the startup pre-seed (seed_read_degrade_metrics reads the same arrays) cannot occur WHILE
+// every emit site uses them. note_read_degrade itself accepts any string, so that is a
+// convention held by review and the tests, not by the type system. A new `_checked` reader, or
+// a new degrade cause, adds an element to the array first and then names it - never pass a
+// free-form string. The index-to-name pairing is pinned by the tests (a swapped index would put
+// a reader's degrade on another reader's series).
 constexpr const char* kReadDegradeMetric = "yuzu_server_execution_tracker_read_degrade_total";
 
 constexpr std::array kReadDegradeMethods{ // CTAD: the compiler counts, so no trailing null slot
     "query_executions", "get_execution", "get_agent_statuses", "get_agent_statuses_for_executions",
-    "get_children",     "get_coverage"};
+    "get_children",     "get_coverage",  "overlay_server_outcomes"};
 constexpr const char* kMethodQueryExecutions = kReadDegradeMethods[0];
 constexpr const char* kMethodGetExecution = kReadDegradeMethods[1];
 constexpr const char* kMethodGetAgentStatuses = kReadDegradeMethods[2];
 constexpr const char* kMethodGetAgentStatusesForExecutions = kReadDegradeMethods[3];
 constexpr const char* kMethodGetChildren = kReadDegradeMethods[4];
 constexpr const char* kMethodGetCoverage = kReadDegradeMethods[5];
+constexpr const char* kMethodOverlayServerOutcomes = kReadDegradeMethods[6];
 
 constexpr std::array kReadDegradeReasons{"store_not_open", "pool_acquire_timeout",
                                          "query_error"};
@@ -479,9 +490,9 @@ const std::vector<pg::PgMigration>& migrations() {
         // HA WS-2a (durable event outbox), ADR-2002 §5. An append-only durable
         // shadow of the events ExecutionEventBus fans out in-memory, written
         // ATOMICALLY inside the same transaction as the state mutation that
-        // produced each one (append_event_outbox rides the caller's conn). No
-        // consumer in this slice — the in-memory bus still serves live SSE; the
-        // durable feed is drained by a later slice's LISTEN/cursor-poll loop.
+        // produced each one (append_event_outbox rides the caller's conn). The
+        // in-memory bus serves live SSE; the durable feed is drained by the
+        // cursor poll (poll_event_outbox_once).
         //   event_id  — global durable MONOTONIC id (BIGINT IDENTITY), replacing
         //               the in-memory per-process channel counter. A forward-poll
         //               consumer must NOT advance by a bare id>cursor (nor by a
@@ -527,7 +538,7 @@ const std::vector<pg::PgMigration>& migrations() {
         //     single xid8 COMMIT-SETTLE HORIZON: each pass reads rows whose w_xid
         //     is in [last_horizon, xmin) where xmin =
         //     pg_snapshot_xmin(pg_current_snapshot()), then advances last_horizon
-        //     to xmin. Because xmin (the oldest RUNNING xid) is monotonic and
+        //     to xmin. Because xmin (the oldest RUNNING xid) only rises on one primary history and
         //     never passes an uncommitted xid, no still-in-flight lower-id row can
         //     be straddled and skipped — the id-ordering hazard the WS-2a-1 append
         //     contract records. A bare `event_id > cursor` skips a slow-committing
@@ -669,18 +680,19 @@ const std::vector<pg::PgMigration>& migrations() {
 // event-without-state). Returns false on the INSERT failing; the caller MUST
 // propagate that false out of the enclosing with_txn callback so the whole
 // transaction rolls back — that propagation is what makes the pairing atomic
-// (see the four call sites in upsert_agent_status_once / refresh_counts_once /
-// mark_cancelled). `origin_replica` is the appending process's instance id,
-// stamped so a replica's cross-replica poll loop skips its OWN rows (already
-// published in-process) and re-publishes only other replicas'. The durable
-// `event_id` (BIGINT IDENTITY assigned at INSERT) and `w_xid` are for the poll's
-// settle-horizon cursor + the slice-2 durable replay; they are NOT threaded to
-// the in-memory bus (HA WS-2a-2 Option A — the live bus id stays the per-channel
-// counter, see the bus publish body). `created_at` is authored from Postgres
-// now() IN-SQL, so
-// the reap cutoff and the row share one DB clock domain (the same
-// DB-clock-authority reason record_command_dispatch authors created_at
-// in-SQL).
+// (see the call sites in upsert_agent_status_once, refresh_counts_in_txn,
+// mark_cancelled_checked and reap_stuck_running_executions). `origin_replica` is
+// the appending process's instance id, stamped so a replica's cross-replica poll
+// loop skips its OWN rows (already published in-process; the exception is
+// publish_unconfirmed_commits). `outbox_xid` receives the appending transaction's xid, which
+// `with_outbox_txn` (the only caller-side way an appending transaction is meant
+// to run) needs when the COMMIT is reported failed. The durable `event_id`
+// (BIGINT IDENTITY assigned at INSERT) and `w_xid` are for the poll's cursor and
+// the later durable replay; they are NOT threaded to the in-memory bus (HA
+// WS-2a-2 Option A — the live bus id stays the per-channel counter, see the bus
+// publish body). `created_at` is authored from Postgres now() IN-SQL, so the reap
+// cutoff and the row share one DB clock domain (the same DB-clock-authority
+// reason record_command_dispatch authors created_at in-SQL).
 //
 // ID-ORDERING CONTRACT for future consumers (HA WS-2a-2 forward poll): an
 // IDENTITY id is assigned at INSERT but the row becomes visible only at COMMIT,
@@ -701,14 +713,12 @@ const std::vector<pg::PgMigration>& migrations() {
 // database's all-committed xmin horizon (pg_snapshot_xmin(pg_current_snapshot())),
 // which is exactly the "no in-flight lower id can still appear" guarantee.
 // WS-2a-2 implements (b) — see poll_event_outbox_once (an xmin-horizon WINDOW,
-// endorsed by the 2026-09-02 architect review). Only a
-// per-execution RECONNECT replay (`execution_id = $1 AND event_id > $since` on a
-// `Last-Event-ID` reconnect) is safe with a bare id cursor — those rows are
-// long-committed by the time the consumer reconnects. A per-execution LIVE
-// forward poll at the write edge faces the same out-of-order-commit hazard
-// (concurrent transitions on one execution_id) and needs (a)/(b) too: the safety
-// is a property of reading only the COMMITTED-and-settled prefix, not of the
-// per-execution filter.
+// endorsed by the 2026-09-02 architect review). A per-execution reader has the
+// same hazard: concurrent transitions on one execution_id commit out of id order,
+// and a client can reconnect (a failover) while a lower id is still in flight, so
+// `execution_id = $1 AND event_id > $since` is NOT a safe resume on its own. The
+// safety is a property of reading only the COMMITTED-and-settled prefix, not of
+// the per-execution filter.
 //
 // The table carries NO foreign key to executions(id) and no UNIQUE/CHECK beyond
 // the event_id PK, DELIBERATELY: with no constraint, the append cannot fail on a
@@ -730,28 +740,31 @@ const std::vector<pg::PgMigration>& migrations() {
 // is idempotent; now a COMMIT that succeeds server-side but reads as failed
 // client-side (a dropped connection at the COMMIT ack) makes the retry durably
 // append a SECOND row for one real event. This is the ADR-2002 §5 "events: at-
-// least-once, consumers tolerate duplicates" contract, NOT a bug — the WS-2a-2
-// forward-poll consumer MUST dedup on content/command_id, never assume one row
-// per transition. A retry after a genuine rollback (attempt 1 committed nothing)
-// produces no duplicate; only the rare ambiguous-commit case does.
+// least-once, consumers tolerate duplicates" contract, NOT a bug: payloads carry
+// no event or command id, so a consumer MUST be safe to apply an event twice and
+// never assume one row per transition. A retry after a genuine rollback (attempt 1
+// committed nothing) produces no duplicate; only the rare ambiguous-commit case does.
 bool append_event_outbox(PGconn* conn, const std::string& execution_id,
                          const std::string& event_type, const std::string& data,
-                         bool is_terminal, const std::string& origin_replica) {
+                         bool is_terminal, const std::string& origin_replica,
+                         std::string& outbox_xid) {
     pg::PgResult res = pg::exec_params(
         conn,
         "INSERT INTO execution_tracker.event_outbox "
         "(execution_id, event_type, data, is_terminal, created_at, origin_replica) "
-        "VALUES ($1, $2, $3, $4, extract(epoch FROM now())::bigint, $5)",
+        "VALUES ($1, $2, $3, $4, extract(epoch FROM now())::bigint, $5) "
+        "RETURNING w_xid::text",
         std::vector<std::string>{execution_id, event_type, data, is_terminal ? "true" : "false",
                                  origin_replica});
     // w_xid is filled by the column DEFAULT pg_current_xact_id() — the appending
     // txn's xid, the settle-horizon the cross-replica poll cursors on. The durable
-    // event_id is assigned by the IDENTITY column and read back by the poll from
-    // the outbox (HA WS-2a-2 Option A) — it is deliberately NOT returned to the
-    // caller for the in-memory bus publish (see the bus publish body for why the
-    // live bus id stays the per-channel counter).
-    if (res.status() == PGRES_COMMAND_OK)
+    // event_id is deliberately NOT returned to the caller for the in-memory bus
+    // publish (HA WS-2a-2 Option A: see the bus publish body for why the live bus
+    // id stays the per-channel counter).
+    if (res.status() == PGRES_TUPLES_OK && PQntuples(res.get()) == 1) {
+        outbox_xid = col_str(res.get(), 0, 0);
         return true;
+    }
     // Log the durable-append failure DISTINCTLY (PR #3842 review): the caller's
     // own error log now covers TWO independent statements (its state write and
     // this append) with one opaque bool, so an event_outbox-only degrade would
@@ -764,6 +777,44 @@ bool append_event_outbox(PGconn* conn, const std::string& execution_id,
 }
 
 } // namespace
+
+bool ExecutionTracker::with_outbox_txn(
+    const std::function<bool(pg_conn*, std::string& outbox_xid)>& body) {
+    std::string outbox_xid;
+    bool body_ok = false;
+    bool committed = pool_.with_txn_for(kWriteTimeout, [&](PGconn* conn) -> bool {
+        outbox_xid.clear();
+        body_ok = body(conn, outbox_xid);
+        return body_ok;
+    });
+    if (committed && commit_failures_to_report_.load() > 0) {
+        --commit_failures_to_report_;
+        committed = false;
+    }
+    // The body succeeded and the transaction did not: the COMMIT may have reached the server.
+    // Skip-own would then hide these rows from this replica for good, so remember the xid; the
+    // poll publishes what publish_unconfirmed_commits selects under it. A rolled-back
+    // transaction leaves no rows.
+    if (!committed && body_ok && !outbox_xid.empty()) {
+        spdlog::warn("ExecutionTracker: outbox transaction {} was reported failed after its writes "
+                     "succeeded; if it committed, the poll will try to publish its completion "
+                     "event, and a device's own final result while the run is unfinished",
+                     outbox_xid);
+        bool forgot_oldest = false;
+        {
+            std::lock_guard lock(unconfirmed_mu_);
+            if (unconfirmed_xids_.size() >= kMaxUnconfirmedXids) {
+                unconfirmed_xids_.erase(unconfirmed_xids_.begin());
+                forgot_oldest = true;
+            }
+            unconfirmed_xids_.push_back(std::move(outbox_xid));
+        }
+        if (forgot_oldest) // logged outside the lock
+            spdlog::error("ExecutionTracker: too many unconfirmed outbox commits; forgetting the "
+                          "oldest (its live events may be lost on this replica)");
+    }
+    return committed;
+}
 
 ExecutionTracker::ExecutionTracker(pg::PgPool& pool) : pool_(pool) {
     // HA WS-2a-2: this process's outbox instance identity, stamped as
@@ -968,9 +1019,10 @@ void ExecutionTracker::seed_read_degrade_metrics(yuzu::MetricsRegistry& metrics)
     // HELP text is 7-bit ASCII (scripts/ci/check-metrics-help-ascii.sh).
     metrics.describe(
         kReadDegradeMetric,
-        "ExecutionTracker reads (the six _checked readers) that returned a degraded answer "
-        "instead of data, by method (query_executions|get_execution|get_agent_statuses|"
-        "get_agent_statuses_for_executions|get_children|get_coverage) and reason: store_not_open (the "
+        "ExecutionTracker reads (the six _checked readers and overlay_server_outcomes) that "
+        "returned a degraded answer instead of data, by method (query_executions|get_execution|"
+        "get_agent_statuses|get_agent_statuses_for_executions|get_children|get_coverage|"
+        "overlay_server_outcomes) and reason: store_not_open (the "
         "tracker never opened; a running server refuses to boot in that state, so this stays 0), "
         "pool_acquire_timeout (no connection lease was obtained: pool saturated, database "
         "unreachable or in connect backoff, or shutdown), query_error (a lease was held and "
@@ -1455,7 +1507,7 @@ ExecutionTracker::upsert_agent_status_once(const std::string& execution_id,
     // correctly rejects must not publish OR durably append an "agent-transition"
     // claiming status="running". The in-memory bus publish still runs AFTER the
     // transaction commits and the lease is released, and only when a bus is set.
-    bool ok = pool_.with_txn_for(kWriteTimeout, [&](PGconn* conn) -> bool {
+    bool ok = with_outbox_txn([&](PGconn* conn, std::string& outbox_xid) -> bool {
         auto now = now_epoch();
         // #2673: the first final result stands against every later write, except that a
         // server-made delivery failure gives way to the device's own answer.
@@ -1540,7 +1592,7 @@ ExecutionTracker::upsert_agent_status_once(const std::string& execution_id,
 
         // Durable append, atomic with the upsert above. A false rolls both back.
         if (!append_event_outbox(conn, execution_id, "agent-transition", payload.dump(),
-                                 /*is_terminal=*/false, replica_id_))
+                                 /*is_terminal=*/false, replica_id_, outbox_xid))
             return false;
 
         if (event_bus_)
@@ -1580,8 +1632,9 @@ bool ExecutionTracker::update_agent_status(const std::string& execution_id,
         if (is_agent_final(s.status))
             note_lost_reply(execution_id, s.agent_id);
         spdlog::error("ExecutionTracker::update_agent_status: upsert failed twice for "
-                      "execution_id={} agent_id={} — this agent's status is NOT recorded and "
-                      "will not be reconciled (agents do not re-send)",
+                      "execution_id={} agent_id={} — this agent's status may not be recorded "
+                      "(a lost COMMIT acknowledgement leaves it stored) and will not be "
+                      "reconciled (agents do not re-send)",
                       execution_id, s.agent_id);
         return false;
     }
@@ -1738,9 +1791,9 @@ bool ExecutionTracker::refresh_counts_once(const std::string& execution_id,
     // Snapshot-and-release (perf-B1 / UP-A9): the transaction below snapshots up to two SSE
     // payloads, which are published after it commits and the lease is released.
     RefreshEvents events;
-    const bool ok = pool_.with_txn_for(kWriteTimeout, [&](PGconn* conn) -> bool {
+    const bool ok = with_outbox_txn([&](PGconn* conn, std::string& outbox_xid) -> bool {
         events = RefreshEvents{};
-        return refresh_counts_in_txn(conn, execution_id, events, only_agents);
+        return refresh_counts_in_txn(conn, execution_id, events, outbox_xid, only_agents);
     }); // transaction committed / lease released here — publishes below run lease-free.
 
     if (!ok)
@@ -1751,7 +1804,7 @@ bool ExecutionTracker::refresh_counts_once(const std::string& execution_id,
 }
 
 bool ExecutionTracker::refresh_counts_in_txn(pg_conn* conn, const std::string& execution_id,
-                                             RefreshEvents& events,
+                                             RefreshEvents& events, std::string& outbox_xid,
                                              const std::vector<std::string>* only_agents,
                                              bool force_incomplete) {
     // Reconcile first: a reply can commit before its target row exists.
@@ -1875,7 +1928,8 @@ bool ExecutionTracker::refresh_counts_in_txn(pg_conn* conn, const std::string& e
         if (events.terminal)
             events.progress_payload["status"] = final_status_str;
         if (!append_event_outbox(conn, execution_id, "execution-progress",
-                                 events.progress_payload.dump(), events.terminal, replica_id_))
+                                 events.progress_payload.dump(), events.terminal, replica_id_,
+                                 outbox_xid))
             return false;
         if (events.terminal) {
             events.terminal_payload["status"] = final_status_str;
@@ -1883,7 +1937,7 @@ bool ExecutionTracker::refresh_counts_in_txn(pg_conn* conn, const std::string& e
             events.terminal_payload["agents_failure"] = exec->agents_failure;
             if (!append_event_outbox(conn, execution_id, "execution-completed",
                                      events.terminal_payload.dump(), /*is_terminal=*/true,
-                                     replica_id_))
+                                     replica_id_, outbox_xid))
                 return false;
         }
         events.progress = true;
@@ -2034,7 +2088,7 @@ ExecutionTracker::mark_cancelled_checked(const std::string& id, const std::strin
     //    ("not cancelled — no such live execution", distinct from a store
     //    failure). This also closes the earlier double-cancel duplicate-frame.
     bool matched = false;
-    bool ok = pool_.with_txn_for(kWriteTimeout, [&](PGconn* conn) -> bool {
+    bool ok = with_outbox_txn([&](PGconn* conn, std::string& outbox_xid) -> bool {
         pg::PgResult res = pg::exec_params(
             conn,
             "UPDATE execution_tracker.executions SET status='cancelled', completed_at=$1 "
@@ -2047,7 +2101,7 @@ ExecutionTracker::mark_cancelled_checked(const std::string& id, const std::strin
         matched = true;
 
         if (!append_event_outbox(conn, id, "execution-completed", payload.dump(),
-                                 /*is_terminal=*/true, replica_id_))
+                                 /*is_terminal=*/true, replica_id_, outbox_xid))
             return false;
 
         if (event_bus_)
@@ -2071,8 +2125,9 @@ ExecutionTracker::mark_cancelled_checked(const std::string& id, const std::strin
 
     if (!ok) {
         spdlog::error("ExecutionTracker::mark_cancelled: cancel transaction failed for execution "
-                      "id={} — the execution was NOT actually cancelled (pool exhaustion or a "
-                      "failed statement rolled the whole transaction back)",
+                      "id={} — the cancel is not confirmed: pool exhaustion or a failed statement "
+                      "rolled it back, or only the COMMIT acknowledgement was lost and it "
+                      "landed. Check the execution's status",
                       id);
         return MarkCancelledOutcome::kFailed;
     }
@@ -3429,6 +3484,9 @@ namespace {
 // has to be sized for the synchronous path this sweep actually targets.
 constexpr std::int64_t kStuckExecWindowSecs = 30 * 60;
 constexpr int kStuckExecReapCap = 500;
+// One reap pass appends up to this many outbox rows in one transaction.
+static_assert(kStuckExecReapCap < kPollBatchCap,
+              "the outbox poll's batch cap must exceed the largest single transaction");
 // Same reasoning as kMaxPlausibleSkewSecs/kEventOutboxMaxPlausibleSkewSecs
 // above: real margin over THIS sweep's own nominal cadence
 // (kStuckExecReapEveryNTicks, server.cpp, ~15 minutes), not merely equal to
@@ -3635,7 +3693,7 @@ ExecutionTracker::reap_stuck_running_executions() {
     payload["status"] = "cancelled";
     std::int64_t now_s = 0;
     std::string err;
-    const bool ok = pool_.with_txn_for(kWriteTimeout, [&](PGconn* c) -> bool {
+    const bool ok = with_outbox_txn([&](PGconn* c, std::string& outbox_xid) -> bool {
         // #4982 fix round 2 (Fix 2/3): NON-BLOCKING lock — was a blocking
         // pg_advisory_xact_lock before this fix. The redesign below moves the
         // ENTIRE claim+mutate sequence (candidate select, would-wipe check,
@@ -4093,7 +4151,7 @@ ExecutionTracker::reap_stuck_running_executions() {
         // retried in full next tick, since nothing here is durable yet.
         for (const auto& id : confirmed_ids) {
             if (!append_event_outbox(c, id, "execution-completed", payload.dump(),
-                                     /*is_terminal=*/true, replica_id_)) {
+                                     /*is_terminal=*/true, replica_id_, outbox_xid)) {
                 err = "stuck-exec reap event-outbox append failed for execution_id=" + id;
                 return false;
             }
@@ -4156,6 +4214,83 @@ ExecutionTracker::reap_stuck_running_executions() {
     return out;
 }
 
+namespace {
+
+/// #3844: whether a LATE "agent-transition" payload is a device's OWN final result that the
+/// database still stores: status, exit code, completion time, plugin result status and error
+/// text (the stored text, or its reduced Forensics form). A stored delivery failure that the
+/// server or gateway made up (`server_outcome` set) never qualifies, because the device's
+/// answer may still replace it; a device's own final result is never replaced. False also for
+/// a non-final status and for a payload that cannot be read. Only a failed query is an error.
+std::expected<bool, std::string> late_result_is_current(PGconn* conn,
+                                                        const std::string& execution_id,
+                                                        const std::string& data) {
+    const auto payload = nlohmann::json::parse(data, nullptr, false);
+    if (!payload.is_object())
+        return false;
+    const auto agent = payload.find("agent_id");
+    const auto status = payload.find("status");
+    const auto exit_code = payload.find("exit_code");
+    const auto completed_at = payload.find("completed_at");
+    if (agent == payload.end() || !agent->is_string() || status == payload.end() ||
+        !status->is_string() || !is_agent_final(status->get_ref<const std::string&>()) ||
+        exit_code == payload.end() || !exit_code->is_number_integer() ||
+        completed_at == payload.end() || !completed_at->is_number_integer())
+        return false;
+    // Written into the payload only when non-zero.
+    std::int64_t plugin_status = 0;
+    if (const auto it = payload.find("plugin_result_status"); it != payload.end()) {
+        if (!it->is_number_integer())
+            return false;
+        plugin_status = it->get<std::int64_t>();
+    }
+    // Written into the payload only when non-empty.
+    std::string error_detail;
+    if (const auto it = payload.find("error_detail"); it != payload.end()) {
+        if (!it->is_string())
+            return false;
+        error_detail = it->get<std::string>();
+    }
+    pg::PgResult res = pg::exec_params(
+        conn,
+        "SELECT error_detail FROM execution_tracker.agent_exec_status "
+        "WHERE execution_id = $1 AND agent_id = $2 AND status = $3 AND exit_code = $4::bigint "
+        "  AND completed_at = $5::bigint AND plugin_result_status = $6::bigint "
+        "  AND server_outcome = ''",
+        std::vector<std::string>{execution_id, agent->get<std::string>(),
+                                 status->get<std::string>(),
+                                 std::to_string(exit_code->get<std::int64_t>()),
+                                 std::to_string(completed_at->get<std::int64_t>()),
+                                 std::to_string(plugin_status)});
+    if (res.status() != PGRES_TUPLES_OK)
+        return std::unexpected(std::string("event_outbox unconfirmed device result: ") +
+                               PQerrorMessage(conn));
+    if (PQntuples(res.get()) == 0)
+        return false;
+    // Compared here, not in SQL: the payload may hold the reduced form of the stored text.
+    const std::string stored = col_str(res.get(), 0, 0);
+    return stored == error_detail || sanitize_forensics_error_detail(stored) == error_detail;
+}
+
+/// #3844: `data` (a LATE completion payload) without the run counts it carries. A device
+/// answer after the finish can move them, and any count sent late can arrive after a newer
+/// one. A payload that carries no count (cancel, reap) or cannot be read is returned as
+/// written.
+std::string without_run_counts(std::string data) {
+    auto payload = nlohmann::json::parse(data, nullptr, false);
+    if (!payload.is_object())
+        return data;
+    std::size_t removed = 0;
+    for (const char* name :
+         {"agents_targeted", "agents_responded", "agents_success", "agents_failure"})
+        removed += payload.erase(name);
+    if (removed == 0)
+        return data;
+    return payload.dump();
+}
+
+} // namespace
+
 // HA WS-2a-2 (ADR-2002 §5): the cross-replica delivery poll. Reference: the
 // enterprise-architect design review 2026-09-02 (verdict ENDORSE/SOUND) + the
 // ID-ORDERING CONTRACT on append_event_outbox above.
@@ -4177,9 +4312,9 @@ ExecutionTracker::reap_stuck_running_executions() {
 //     xid — an in-flight low xid PINS xmin until it settles, then the window
 //     sweeps it up exactly once. No committed row can appear below an
 //     already-advanced horizon.                                              ✓
-// Init poll_horizon_ = xmin at boot: skips all pre-boot history (a reconnecting
-// subscriber replays history from the durable outbox by execution_id — the
-// SEPARATE slice-2 path — NOT this live poll, whose only job is the live tail).
+// Init poll_horizon_ = xmin at boot: skips all pre-boot history (replaying history
+// to a reconnecting subscriber is a SEPARATE, not yet built, path — NOT this live
+// poll, whose only job is the live tail).
 // The horizon is a CONSERVATIVE cut: it re-delivers the small tail of
 // pre-boot-committed rows whose xid >= boot-xmin (committed while an older txn
 // still ran) — a bounded DUP, never a loss; do NOT "fix" it into a commit-TIME
@@ -4197,26 +4332,44 @@ ExecutionTracker::reap_stuck_running_executions() {
 // batch the horizon advances to the LAST row's w_xid (re-reading that one xid's
 // rows next pass — a bounded, tolerated dup) rather than to xmin. That is
 // lossless AND progress-guaranteed ONLY IF the cap exceeds the max rows a SINGLE
-// txn appends (refresh_counts writes 2; upsert/cancel 1 — so <= 3).
-// kPollBatchCap is a compile-time constant far above that, never a runtime knob
-// that could drop to <= 3 and livelock the drain into silent loss. Belt-and-
-// suspenders: a full batch whose first and last w_xid are EQUAL (impossible
-// under <=3-per-xid) is logged as a loud invariant violation, not silently
-// re-pinned.
+// txn appends: the stuck-execution reaper writes up to kStuckExecReapCap
+// (static_assert beside it), every other writer at most four. kPollBatchCap is a
+// compile-time constant above that, never a runtime knob. Belt-and-suspenders: a
+// full batch whose first and last w_xid are EQUAL (impossible while the cap holds)
+// is logged as a loud invariant violation, not silently re-pinned.
 //
 // SKIP-OWN: rows this replica appended (origin_replica == replica_id_) were
 // already published in-process at append time, so the poll excludes them via
 // `($2 = '' OR origin_replica <> $2)`. An empty replica_id_ (secure-RNG failure
 // at construction) disables self-exclusion — this replica then re-publishes its
-// OWN events onto its own bus, a tolerated dup (§5), never a miss.
+// OWN events onto its own bus, a tolerated dup (§5), never a miss. The one own row
+// that was NOT published at append time is from a transaction whose COMMIT was
+// reported failed but landed: with_outbox_txn remembers its xid and
+// publish_unconfirmed_commits delivers, once that xid is below xmin and whether
+// or not the horizon has passed it, its completion event (without run counts) and any
+// device's own final result that still stands on an unfinished run. Nothing else of it
+// is re-sent.
+//
+// FAILOVER / RESTORE. xmin only rises on ONE primary history. After a lossy promotion
+// or a restore it can be below the horizon: the window is then empty, the horizon moves
+// down to xmin (logged and counted), and rows at or above it are delivered.
+// The poll does NOT go back for earlier rows (#3844, maintainer decision): re-delivery
+// would put older state after newer. That does not rule out repeats once the database
+// history has changed: after a restore into a new server (#9106), a logical copy of the
+// rows, or polls moving between two histories, rows at or above the horizon can be
+// delivered again or late. Other processes' rows below the new horizon are not
+// delivered, nor are rows under reused transaction ids that lie below a horizon xmin has
+// already passed by the next pass; recovering them belongs to the durable replay (not
+// built). A row destroyed by the failover itself is gone with its paired state write.
 //
 // OPERATIONAL (head-of-line, architect review): the horizon is the server's
 // GLOBAL all-committed xmin, so one long-running transaction anywhere on that
-// PostgreSQL pins it and DELAYS — never drops — cross-replica delivery until
-// that txn commits. Fine here (outbox txns are tiny/short and the server owns
-// its PG); a long analytic query or a stuck 2PC sharing the substrate would
-// spike cross-replica SSE latency to that txn's lifetime. This is inherent to a
-// loss-free forward drain over an outbox (the id-gap-pending alternative stalls
+// PostgreSQL pins it and DELAYS cross-replica delivery until that txn commits
+// (a delay past the outbox's 24 h retention does lose rows: the reap does not
+// wait for the horizon). Fine here (outbox txns are tiny/short and the server
+// owns its PG); a long analytic query or a stuck 2PC sharing the substrate would
+// spike cross-replica SSE latency to that txn's lifetime. The delay is inherent
+// to a forward drain that skips no row (the id-gap-pending alternative stalls
 // the same way); a NOTIFY hint does not change it.
 //
 // The re-publish is bus-LOCAL — nothing is written back to the outbox — so no
@@ -4225,21 +4378,136 @@ ExecutionTracker::reap_stuck_running_executions() {
 // reasoning holds only against the PRIMARY; the pool DSN points at the primary
 // (ADR-0007), so this is safe as wired — a future standby-read routing would
 // need it re-argued per connection.
+std::expected<int, std::string> ExecutionTracker::publish_unconfirmed_commits() {
+    std::vector<std::string> xids;
+    {
+        std::lock_guard lock(unconfirmed_mu_);
+        xids = unconfirmed_xids_;
+    }
+    if (xids.empty())
+        return 0;
+    std::vector<std::string_view> views(xids.begin(), xids.end());
+    // Everything is read before anything is published, so a failed read leaves the whole late
+    // publish to be retried on the next pass.
+    struct LateEvent {
+        std::string execution_id;
+        std::string type;
+        std::string data;
+        bool terminal;
+    };
+    std::vector<LateEvent> late;
+    std::unordered_set<std::string> settled;
+    // The reads use their own lease, returned before anything is published.
+    {
+        auto lease = pool_.try_acquire_for(kReadTimeout);
+        if (!lease)
+            return std::unexpected(
+                std::string("event_outbox unconfirmed commits: no database connection — ") +
+                pool_.last_error());
+        PGconn* conn = lease.get();
+
+        // Only SETTLED xids come back (below xmin: committed or rolled back); a rolled-back one
+        // joins no row. The per-pass limit is applied AFTER that filter, over every remembered
+        // xid, so one that cannot settle yet (e.g. above a promoted primary's counter) never holds
+        // back the others. The origin filter keeps a reused xid on another history to our own rows.
+        //
+        // WHAT IS SENT, AND WHY NOT EVERYTHING. This publish is LATE: newer events of the same run
+        // may already be on the bus, and a subscriber applies what arrives last. So:
+        //   - the run's `execution-completed` event is sent, WITHOUT its run counts: a finished
+        //     run's status does not change, but a device answer after the finish can move the
+        //     counts, and a count sent now could arrive after a newer one. The terminal-flagged
+        //     `execution-progress` of the same commit carries the counts, so it is not sent.
+        //   - a DEVICE'S OWN FINAL RESULT ("agent-transition") is sent only while the database
+        //     still stores it (see late_result_is_current) and the run is unfinished. After a
+        //     finish it is skipped: a non-terminal publish would recreate a collected bus channel
+        //     that nothing collects. A made-up delivery failure is never sent late.
+        //   - progress and 'running' updates are not re-sent.
+        // The device-result check is a read made before the publish. A stored device result is
+        // never replaced, but the run can finish in between. The row filters stay in ON: a settled
+        // xid with no matching row must still come back, or it is never forgotten.
+        pg::PgResult res = pg::exec_params(
+            conn,
+            "WITH settled AS (SELECT u.x FROM unnest($1::text[]::xid8[]) AS u(x) "
+            "  WHERE u.x < pg_snapshot_xmin(pg_current_snapshot()) ORDER BY u.x LIMIT $3::int) "
+            "SELECT s.x::text, e.execution_id, e.event_type, e.data, e.is_terminal, "
+            "  r.status IN ('succeeded','completed','cancelled') "
+            "FROM settled s LEFT JOIN execution_tracker.event_outbox e "
+            "  ON e.w_xid = s.x AND e.origin_replica = $2 "
+            "  AND (e.is_terminal OR e.event_type = 'agent-transition') "
+            "LEFT JOIN execution_tracker.executions r ON r.id = e.execution_id "
+            "ORDER BY s.x, e.event_id",
+            std::vector<std::string>{pg::to_text_array(views), replica_id_,
+                                     std::to_string(kUnconfirmedXidsPerPass)});
+        if (res.status() != PGRES_TUPLES_OK)
+            return std::unexpected(std::string("event_outbox unconfirmed commits: ") +
+                                   PQerrorMessage(conn));
+        for (int i = 0; i < PQntuples(res.get()); ++i) {
+            settled.insert(col_str(res.get(), i, 0));
+            if (PQgetisnull(res.get(), i, 1))
+                continue;
+            LateEvent ev{col_str(res.get(), i, 1), col_str(res.get(), i, 2),
+                         col_str(res.get(), i, 3), std::string_view(col(res.get(), i, 4)) == "t"};
+            const bool has_run = !PQgetisnull(res.get(), i, 5);
+            if (ev.terminal) {
+                if (ev.type != "execution-completed")
+                    continue;
+                ev.data = without_run_counts(std::move(ev.data));
+            } else {
+                if (!has_run || std::string_view(col(res.get(), i, 5)) == "t")
+                    continue;
+                auto current = late_result_is_current(conn, ev.execution_id, ev.data);
+                if (!current)
+                    return std::unexpected(current.error());
+                if (!*current)
+                    continue;
+            }
+            late.push_back(std::move(ev));
+        }
+    }
+    int published = 0;
+    for (const auto& ev : late) {
+        event_bus_->publish(ev.execution_id, ev.type, ev.data, ev.terminal);
+        note_published();
+        ++published;
+    }
+    {
+        std::lock_guard lock(unconfirmed_mu_);
+        std::erase_if(unconfirmed_xids_,
+                      [&](const std::string& x) { return settled.contains(x); });
+    }
+    if (published > 0)
+        spdlog::info("ExecutionTracker: published {} late event(s) from transactions whose "
+                     "commit was reported failed",
+                     published);
+    return published;
+}
+
+void ExecutionTracker::note_published() {
+    // Counted per event, so a later failure in the same pass cannot drop the count.
+    if (metrics_)
+        metrics_->counter("yuzu_exec_outbox_poll_published_total").increment();
+}
+
 std::expected<int, std::string> ExecutionTracker::poll_event_outbox_once() {
     if (!open_ || !event_bus_)
         return 0; // nothing to drain into
-    static constexpr int kPollBatchCap = 512; // >> max rows per single txn (<= 3)
+
+    // The late publish runs first, before this pass takes its own lease, and not on a pass
+    // that only sets the cursor. If it fails it must not hold back the window read below: the
+    // ids stay remembered for the next pass, and the failure is returned once the window has
+    // been delivered.
+    std::expected<int, std::string> recovered{0};
+    if (poll_initialized_)
+        recovered = publish_unconfirmed_commits();
 
     auto lease = pool_.try_acquire_for(kReadTimeout);
     if (!lease)
-        return std::unexpected(std::string("event_outbox poll: pool acquire timeout — ") +
+        return std::unexpected(std::string("event_outbox poll: no database connection — ") +
                                pool_.last_error());
     PGconn* conn = lease.get();
 
-    // Lazy boot-init: horizon = the current all-committed xmin, so this replica
-    // delivers only events that settle AFTER it booted (pre-boot history is the
-    // reconnect-replay path's job). The first pass establishes the horizon and
-    // delivers nothing.
+    // Lazy boot-init, only if the construction-time read failed: this replica then delivers
+    // only events that settle AFTER this pass, and the pass itself delivers nothing.
     if (!poll_initialized_) {
         pg::PgResult x = pg::exec_params(
             conn, "SELECT pg_snapshot_xmin(pg_current_snapshot())::text", std::vector<std::string>{});
@@ -4251,31 +4519,42 @@ std::expected<int, std::string> ExecutionTracker::poll_event_outbox_once() {
         return 0;
     }
 
-    // s LEFT JOIN outbox: the settle-horizon xmin (s.x) always comes back — even
-    // when the window matches no cross-replica rows — so the horizon can advance
-    // to the SAME xmin the filter used. Filter conditions live in ON, not WHERE,
-    // so the null-padded sentinel row survives when there is no match.
+    // s LEFT JOIN outbox: the settle-horizon xmin (s.x) always comes back — even when the
+    // window matches no cross-replica rows — so the horizon can advance to the SAME xmin the
+    // filter used. Filter conditions live in ON, not WHERE, so the null-padded sentinel row
+    // survives when there is no match. The last column says xmin is below the horizon.
     pg::PgResult res = pg::exec_params(
         conn,
         "WITH s AS (SELECT pg_snapshot_xmin(pg_current_snapshot()) AS x) "
         "SELECT e.event_id, e.execution_id, e.event_type, e.data, e.is_terminal, "
-        "       e.w_xid::text, s.x::text "
+        "       e.w_xid::text, s.x::text, s.x < $1::xid8 "
         "FROM s LEFT JOIN execution_tracker.event_outbox e "
         "  ON e.w_xid >= $1::xid8 AND e.w_xid < s.x "
         "     AND ($2 = '' OR e.origin_replica <> $2) "
         "ORDER BY e.w_xid, e.event_id "
         "LIMIT $3::int",
         std::vector<std::string>{poll_horizon_, replica_id_, std::to_string(kPollBatchCap)});
-    if (res.status() != PGRES_TUPLES_OK)
+    if (res.status() != PGRES_TUPLES_OK || PQntuples(res.get()) == 0)
         return std::unexpected(std::string("event_outbox poll: ") + PQerrorMessage(conn));
 
+    // Identical on every row.
+    const std::string cur_xmin = col_str(res.get(), 0, 6);
+    if (std::string_view(col(res.get(), 0, 7)) == "t") {
+        // See FAILOVER / RESTORE above: the window is empty and the horizon moves to xmin below.
+        spdlog::warn("ExecutionTracker::poll_event_outbox_once: the database's transaction "
+                     "horizon went backwards (xmin {} below cursor {}); moving the cursor down. "
+                     "This pass reads no earlier rows, but later passes can deliver rows stored "
+                     "before the change. Live subscribers may see events again or late, or miss "
+                     "events, so read a run to confirm its state",
+                     cur_xmin, poll_horizon_);
+        if (metrics_)
+            metrics_->counter("yuzu_exec_outbox_poll_horizon_rewind_total").increment();
+    }
+
     const int n = PQntuples(res.get());
-    std::string cur_xmin;
     std::string first_wxid, last_wxid;
     int published = 0;
     for (int i = 0; i < n; ++i) {
-        if (i == 0)
-            cur_xmin = col_str(res.get(), i, 6); // s.x — identical on every row
         if (PQgetisnull(res.get(), i, 0))
             continue; // empty-window sentinel (LEFT JOIN, no matching outbox row)
         const std::string execution_id = col_str(res.get(), i, 1);
@@ -4288,11 +4567,12 @@ std::expected<int, std::string> ExecutionTracker::poll_event_outbox_once() {
         last_wxid = wxid;
         // Re-publish onto the LOCAL bus with a per-channel counter id (HA WS-2a-2
         // Option A) — NOT the durable event_id. The durable id (col 0) drives
-        // this poll's ORDER BY / cursor only; the live bus id stays the
-        // reconnect-safe local counter (see the bus publish body). Cross-replica
-        // cursor stability (a failover subscriber resuming by durable id) is the
-        // slice-2 durable-replay concern, not this live re-publish.
+        // this poll's ORDER BY only; the live bus id stays the reconnect-safe
+        // local counter (see the bus publish body). Resuming a subscriber on
+        // another replica is the later durable-replay concern, not this live
+        // re-publish.
         event_bus_->publish(execution_id, event_type, data, is_terminal);
+        note_published();
         ++published;
     }
 
@@ -4301,16 +4581,18 @@ std::expected<int, std::string> ExecutionTracker::poll_event_outbox_once() {
     } else {
         // Backlog: advance to the last row's xid rather than xmin, re-reading
         // that one xid's rows next pass (a bounded, tolerated dup). Progress is
-        // guaranteed because a batch of kPollBatchCap rows spans many xids
-        // (<= 3 rows/xid) — UNLESS the invariant is violated, which we surface.
+        // guaranteed because no single xid holds kPollBatchCap rows — UNLESS
+        // that invariant is violated, which we surface.
         if (first_wxid == last_wxid)
             spdlog::error("ExecutionTracker::poll_event_outbox_once: a full batch ({}) fell "
-                          "entirely within one xid {} — the <=3-rows-per-txn invariant is "
-                          "violated and the cross-replica drain may stall",
+                          "entirely within one xid {} — a transaction appended too many outbox "
+                          "rows and the cross-replica drain may stall",
                           kPollBatchCap, last_wxid);
         poll_horizon_ = last_wxid;
     }
-    return published;
+    if (!recovered)
+        return std::unexpected(recovered.error());
+    return *recovered + published;
 }
 
 // ---------------------------------------------------------------------------
@@ -4321,8 +4603,8 @@ namespace {
 
 /// Rows per multi-row insert, bounding one statement's bind size for a fleet-wide dispatch.
 constexpr std::size_t kTargetInsertChunk = 5000;
-/// Runs one sweep pass handles. Each appends at most two outbox events, keeping the pass well
-/// under the cross-replica poll's rows-per-transaction bound (`poll_event_outbox_once`).
+/// Runs one sweep pass handles. Each run is its own transaction of at most three outbox rows,
+/// far under the cross-replica poll's batch cap (`kPollBatchCap`).
 constexpr int kDeadlineSweepCap = 100;
 /// The sweep runs about every 30 s; a larger jump of the database clock against the persisted
 /// anchor is declined once (docs/clock-guarded-retention.md).
@@ -4590,13 +4872,23 @@ bool ExecutionTracker::overlay_server_outcomes(
     std::unordered_map<std::string, std::vector<AgentExecStatus>>& by_execution,
     const std::vector<std::string>& execution_ids,
     const std::optional<std::vector<std::string>>& visible_agents) const {
-    if (!open_)
+    if (!open_) {
+        note_read_degrade(metrics_, kMethodOverlayServerOutcomes, kReasonStoreNotOpen);
         return false;
+    }
     if (execution_ids.empty())
         return true;
     auto lease = pool_.try_acquire_for(kReadTimeout);
-    if (!lease)
+    if (!lease) {
+        note_read_degrade(metrics_, kMethodOverlayServerOutcomes, kReasonPoolTimeout);
+        // The drawer repeats this read, so the line is throttled; the counter is not.
+        static RefusalLogThrottle throttle;
+        if (throttle.should_warn("overlay_server_outcomes_no_connection"))
+            spdlog::warn("ExecutionTracker::overlay_server_outcomes: could not get a database "
+                         "connection: {}",
+                         pool_.last_error());
         return false;
+    }
     std::vector<std::string_view> views(execution_ids.begin(), execution_ids.end());
     std::string sql =
         "SELECT execution_id, agent_id, outcome FROM execution_tracker.execution_target "
@@ -4609,8 +4901,12 @@ bool ExecutionTracker::overlay_server_outcomes(
     }
     pg::PgResult res = pg::exec_params(lease.get(), sql.c_str(), binds);
     if (res.status() != PGRES_TUPLES_OK) {
-        spdlog::warn("ExecutionTracker::overlay_server_outcomes: query failed: {}",
-                     PQresultErrorMessage(res.get()));
+        note_read_degrade(metrics_, kMethodOverlayServerOutcomes, kReasonQueryError);
+        // The drawer repeats this read, so the line is throttled; the counter above is not.
+        static RefusalLogThrottle throttle;
+        if (throttle.should_warn("overlay_server_outcomes_query_failed"))
+            spdlog::warn("ExecutionTracker::overlay_server_outcomes: query failed: {}",
+                         PQresultErrorMessage(res.get()));
         return false;
     }
     std::unordered_map<std::string, std::unordered_map<std::string, std::string>> outcomes;
@@ -4950,7 +5246,7 @@ ExecutionTracker::sweep_response_deadlines(const std::function<bool()>& should_s
         run.execution_id = id;
         RefreshEvents events;
         std::string why = "transaction failed";
-        const bool ok = pool_.with_txn_for(kWriteTimeout, [&](PGconn* c) -> bool {
+        const bool ok = with_outbox_txn([&](PGconn* c, std::string& outbox_xid) -> bool {
             run = {};
             run.execution_id = id;
             events = RefreshEvents{};
@@ -5009,7 +5305,7 @@ ExecutionTracker::sweep_response_deadlines(const std::function<bool()>& should_s
                 std::vector<std::string>{id});
             if (repair.status() != PGRES_COMMAND_OK)
                 return fail("repairing the target count", repair);
-            if (!refresh_counts_in_txn(c, id, events)) {
+            if (!refresh_counts_in_txn(c, id, events, outbox_xid)) {
                 why = "recount failed";
                 return false;
             }
@@ -5029,7 +5325,8 @@ ExecutionTracker::sweep_response_deadlines(const std::function<bool()>& should_s
                     return fail("overdue check", od);
                 if (PQntuples(od.get()) > 0) {
                     events = RefreshEvents{};
-                    if (!refresh_counts_in_txn(c, id, events, nullptr, /*force_incomplete=*/true)) {
+                    if (!refresh_counts_in_txn(c, id, events, outbox_xid, nullptr,
+                                               /*force_incomplete=*/true)) {
                         why = "finishing an overdue run failed";
                         return false;
                     }
@@ -5053,8 +5350,8 @@ ExecutionTracker::sweep_response_deadlines(const std::function<bool()>& should_s
         }
         if (!ok) {
             ++out.failed_runs;
-            spdlog::warn("ExecutionTracker::sweep_response_deadlines: execution_id={} not "
-                         "swept: {}",
+            spdlog::warn("ExecutionTracker::sweep_response_deadlines: execution_id={} sweep "
+                         "not confirmed: {}",
                          id, why);
             continue;
         }

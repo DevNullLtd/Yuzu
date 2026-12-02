@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace yuzu::server {
@@ -115,13 +116,30 @@ struct DeviceCiRecord {
     std::int64_t changed_at{0};
 };
 
-/// Error type for the authoritative single-record read. The success type is
+/// Error type for the device-CI reads. The single-record read's success type is
 /// `std::optional<DeviceCiRecord>`: a value == found, `std::nullopt` == absent
 /// (read succeeded, no CI record for this agent yet). `std::unexpected(kDegraded)`
 /// == store/pool/query failure (the caller shows an error banner vs a "not yet
-/// synced" note). Out-params are forbidden in new code (docs/cpp-conventions.md) —
+/// synced" note). Out-params are forbidden in new code (docs/cpp-conventions.md) -
 /// hence `std::expected` rather than an enum + out-param.
-enum class CiReadError { kDegraded };
+///
+/// `kStatementTimeout` is produced ONLY by the bulk keyset read
+/// (`DeviceInventoryStore::list_device_ci_after`): the page's SELECT was cancelled by its
+/// `statement_timeout` (SQLSTATE 57014). It is the one failure that is deterministic for a given
+/// request, so a surface must not advise repeating it. The per-id reads (`get_device_ci*`)
+/// never produce it.
+enum class CiReadError { kDegraded, kStatementTimeout };
+
+/// PURE: the `CiReadError` for a failed statement's SQLSTATE. 57014 (query_canceled, which is what
+/// the statement timeout raises) is `kStatementTimeout`; any other state, empty or null is
+/// `kDegraded`. Never matches message text. 57014 is also what `pg_cancel_backend` raises, so an
+/// operator cancelling the page's backend reads as a timeout: an accepted ambiguity. A lock stall
+/// longer than the keyset statement timeout also surfaces as 57014 and is classified the same way
+/// (the 55P03 lock-timeout branch maps to `kDegraded`).
+[[nodiscard]] inline CiReadError ci_read_error_from_sqlstate(const char* sqlstate) noexcept {
+    return sqlstate != nullptr && std::string_view(sqlstate) == "57014" ? CiReadError::kStatementTimeout
+                                                                       : CiReadError::kDegraded;
+}
 
 /// Result of `DeviceInventoryStore::get_device_ci_with_sections`: the record and its v2
 /// sections read in ONE snapshot, so the scalars and the section rows are always the same
@@ -173,6 +191,23 @@ struct DeviceRemovalRow {
     std::string agent_id;
     /// Epoch seconds, authored by the PostgreSQL clock when the removal was recorded.
     std::int64_t removed_at{0};
+};
+
+/// Why `DeviceInventoryStore::bump_removals_epoch` did not bump. `kNotOpen`: the store is closed.
+/// `kPoolTimeout`: no connection in time, or BEGIN failed (nothing was written). `kRolledBack`: a
+/// statement failed inside the transaction (an upsert error, a lock or statement timeout, an epoch that
+/// could not be read or had a bad shape), which rolled back: the nonce is unchanged. `kFailed`: the
+/// COMMIT did not confirm, so the nonce may or may not have changed and the caller reads the epoch to
+/// find out.
+enum class EpochBumpError { kNotOpen, kPoolTimeout, kRolledBack, kFailed };
+
+/// A successful bump: `epoch` is the new database epoch (`e1:` and 16 lowercase hex digits) and
+/// `previous_epoch` the one it replaced. Both are read in the SAME transaction that wrote the nonce,
+/// after a transaction-scoped lock that serialises bumps, so `previous_epoch` is exactly the epoch the
+/// previous committed bump (or the unbumped state) left, even under concurrent bumps.
+struct RemovalsEpochBump {
+    std::string epoch;
+    std::string previous_epoch;
 };
 
 } // namespace yuzu::server
