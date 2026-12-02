@@ -888,7 +888,8 @@ class SelfTest(unittest.TestCase):
                     discover(Path(tmp))
                 # The remedy it names must not discard the edits a skip-worktree bit can hide.
                 self.assertIn("`git sparse-checkout disable`", str(cm.exception))
-                for destructive in ("git checkout", "git update-index", "git reset", "git restore", "git stash"):
+                for destructive in ("git checkout", "git update-index", "git reset", "git restore", "git stash",
+                                    "git clean", "--force"):
                     self.assertNotIn(destructive, str(cm.exception))
         finally:
             # Drop every GIT_* (ours and any the test left), then restore the caller's own.
