@@ -26,6 +26,7 @@ flowchart LR
   EX --> MAC[macOS leg<br/>mount table, sorted walk, F_LOG2PHYS_EXT]
   EX --> LIN[Linux leg<br/>mountinfo, sorted walk, FIEMAP]
   WIN & MAC & LIN --> ROWS[match, extents, volume, gap, coverage, cursor and search rows + typed result status] --> RS[(ResponseStore, Forensics read tier)] --> API[REST /api/responses]
+  EX --> PKG[package_files, Linux only<br/>one bounded dpkg and rpm database read, no-follow lookups of each listed path, FIEMAP] --> PROWS[package, match, extents, volume, gap, files, coverage and search rows + typed result status] --> RS
 ```
 
 ### The request
