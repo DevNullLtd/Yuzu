@@ -328,7 +328,7 @@ yuzu::shared::sqlite_quarantine::FsOps kv_move_ops() {
 // aside. Where such a file does not read as the agent's own (measured on a Windows host on FAT32
 // and exFAT, where its owner reads S-1-1-0), its owner cannot be read (that counts as not ours), or
 // it cannot be created, nothing says anything about kv_store.db, and a move at every start would
-// age the original out of the kept aside stores. The file is deleted when its handle closes.
+// leave one more permanent aside copy per start. The file is deleted when its handle closes.
 bool new_file_reads_as_ours(const std::filesystem::path& db, yuzu::win::OwnerOnlyDbDacl& dacl) {
     LARGE_INTEGER ticks{};
     ::QueryPerformanceCounter(&ticks);
