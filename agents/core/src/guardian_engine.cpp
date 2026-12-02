@@ -4283,6 +4283,8 @@ void GuardianEngine::wire_spark_engine(SparkEngine* engine, bool spark_disabled_
             maint.page_interval = test_page_interval_;
         if (test_prune_interval_.count() > 0)
             maint.prune_interval = test_prune_interval_;
+        if (test_send_stall_threshold_.count() > 0)
+            maint.send_stall_threshold = test_send_stall_threshold_;
         spark_drain_worker_ = std::make_unique<GuardianOutboxDrainWorker>(
             *spark_runtime_, std::move(journaled_send),
             test_periodic_bound_ms_ > 0 ? test_periodic_bound_ms_
