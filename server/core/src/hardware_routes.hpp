@@ -134,7 +134,7 @@ std::string render_hardware_software_lens(const std::string& agent_id,
 inline constexpr std::string_view kHwTagKeyHint =
     "Common keys: role, environment (Dev, UAT or Production, exact case), location, service.";
 inline constexpr std::string_view kHwServiceTagSetNote =
-    "Setting it also creates the service's management group if it does not exist. The service "
+    "Setting it creates no management group. The service "
     "tag decides which service-scoped API tokens can reach this device.";
 inline constexpr std::string_view kHwServiceTagRemoveNote =
     "The service tag decides which service-scoped API tokens can reach this device. Removing it "
