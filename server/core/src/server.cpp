@@ -14848,6 +14848,81 @@ private:
         return yuzu::server::authz::compose_exec_visible(facts);
     }
 
+    /// WP06 F4: whether the RBAC reads `derive_exec_visible` depends on for `sess` can be
+    /// answered now. `derive_exec_visible` narrows a failed read to "nothing visible" (fail
+    /// closed); a caller that must tell an outage from a definite "none" asks this first. It
+    /// mirrors the reads, not the decision: a service-scoped session's tag read, the RBAC
+    /// store's own state, the global Execution:Execute grant and the scoped visible set.
+    /// Residual: a read that degrades between this probe and `derive_exec_visible` still yields
+    /// an empty set, so the route then answers "outside your visible device scope".
+    [[nodiscard]] bool exec_visible_reads_available(const auth::Session& sess) {
+        if (!sess.token_scope_service.empty()) {
+            if (!tag_store_)
+                return false;
+            return tag_store_
+                ->agents_with_tag(std::string(authz::kServiceTagKey), sess.token_scope_service)
+                .has_value();
+        }
+        using L = RbacEnforcementLabel;
+        const bool engine = sess.is_engine();
+        switch (rbac_enforcement_label(rbac_store_.get())) {
+            case L::kDisabled:
+                return true; // legacy-open: a human is unfiltered, an engine is a definite "none"
+            case L::kDegraded:
+                // A human admitted by JIT elevation is unfiltered without a read; everyone
+                // else's answer rests on a read that cannot be trusted now.
+                return !engine && auth::is_elevated(sess);
+            case L::kEnabled: break;
+        }
+        if (!engine && auth::is_elevated(sess))
+            return true;
+        auto global = rbac_store_->check_permission_checked(sess.username, "Execution", "Execute");
+        if (!global)
+            return false;
+        if (*global)
+            return true;
+        return rbac_store_
+            ->visible_agents_for_permission(sess.username, "Execution", "Execute",
+                                            mgmt_group_store_.get())
+            .has_value();
+    }
+
+    /// WP06 F4: whether a `forbidden` dispatch dry run for `principal` rests on an RBAC read that
+    /// could not be answered: the enforcement state itself is degraded (a null, not-open or stale
+    /// store), or the checked read of the securable the denial names failed.
+    [[nodiscard]] bool rbac_read_unavailable(const std::string& principal,
+                                             const std::string& securable,
+                                             yuzu::server::authz::Operation op) const {
+        using L = RbacEnforcementLabel;
+        switch (rbac_enforcement_label(rbac_store_.get())) {
+            case L::kDisabled: return false; // legacy-open: decided without a read
+            case L::kDegraded: return true;
+            case L::kEnabled: break;
+        }
+        if (securable.empty())
+            return false;
+        return !rbac_store_
+                    ->check_permission_checked(principal, securable,
+                                               std::string(yuzu::server::authz::to_string(op)))
+                    .has_value();
+    }
+
+    /// WP06 F4: whether a `kill_switched` dispatch dry run rests on a kill-switch read that
+    /// failed. The shared gate reads a degraded config store as "switched off"; this re-reads the
+    /// switch and calls it unavailable only when the store is closed or that read fails too. A
+    /// read that succeeds is taken as the answer, whatever it says, because "switched off for
+    /// every OS" also reaches the gate as a refusal with the base switch on. Residual: a
+    /// transient failure of the gate's read that has cleared by this one is reported as a
+    /// refusal (fail closed).
+    [[nodiscard]] bool kill_switch_read_unavailable(const std::string& plugin,
+                                                    const std::string& action) const {
+        if (!plugin_config_store_)
+            return false; // unwired gate is legacy-open; a kill_switched answer did not come from it
+        if (!plugin_config_store_->is_open())
+            return true;
+        return !plugin_config_store_->get_kill_switch(plugin, action).has_value();
+    }
+
     /// PLAN-006: wraps `derive_exec_visible` with the caller's IDENTITY, so a
     /// dispatch surface with a live Session can hand `dispatch_confined` a
     /// principal to work with, not only a visibility filter. Pure plumbing —
@@ -23938,10 +24013,26 @@ private:
             const auto caller = derive_dispatch_caller(*sess);
             auto decision = authorize_dispatch(caller, (*def)->plugin, (*def)->action);
             if (!decision) {
+                const auto& denial = decision.error();
+                // An outage is never a denial: a `forbidden` answer whose RBAC read could not be
+                // confirmed, or a `kill_switched` answer whose kill-switch read failed, is 503.
+                const bool outage = yuzu::server::dispatch_denial_is_outage(
+                    denial.reason,
+                    denial.reason == yuzu::server::detail::DispatchDenialReason::Forbidden &&
+                        rbac_read_unavailable(sess->username, denial.securable, denial.operation),
+                    denial.reason == yuzu::server::detail::DispatchDenialReason::KillSwitched &&
+                        kill_switch_read_unavailable((*def)->plugin, (*def)->action));
+                if (outage) {
+                    out.status = 503;
+                    out.message = "instruction " + ::yuzu::log_token(instruction_id) +
+                                  ": authorization could not be checked, try again";
+                    return out;
+                }
                 const auto text = yuzu::server::describe_dispatch_denial(
-                    decision.error().reason, (*def)->plugin, (*def)->action, decision.error(),
+                    denial.reason, (*def)->plugin, (*def)->action, denial,
                     yuzu::server::DenialSurface::kRest);
                 out.status = 403;
+                out.denial_reason = std::string(yuzu::server::detail::to_string(denial.reason));
                 out.message = "instruction " + ::yuzu::log_token(instruction_id) + " (" +
                               (*def)->plugin + "." + (*def)->action + "): " + text.message;
                 return out;
@@ -23959,12 +24050,21 @@ private:
         // The operator of a manual remediation reaches only the devices they may execute on: the
         // SAME `derive_dispatch_caller` the closure above authorises through, so the two cannot
         // disagree about who the operator is. No session means no devices (never unfiltered).
+        // An RBAC read that failed is reported as unavailable (503 on the route), never as an
+        // empty visible set that would read "outside your visible device scope".
         const CallerVisibleFn caller_visible =
-            [this](const httplib::Request& req) -> authz::VisibleSet {
+            [this](const httplib::Request& req) -> CallerVisibility {
+            CallerVisibility out;
             auto sess = auth_routes_ ? auth_routes_->resolve_session(req) : std::nullopt;
-            if (!sess)
-                return authz::deny_all();
-            return derive_dispatch_caller(*sess).exec_visible;
+            if (!sess) {
+                out.available = true; // no principal: a definite "none"
+                return out;
+            }
+            if (!exec_visible_reads_available(*sess))
+                return out; // available=false, visible=deny-all
+            out.available = true;
+            out.visible = derive_dispatch_caller(*sess).exec_visible;
+            return out;
         };
         if (policy_admin_routes_)
             policy_admin_routes_->set_caller_visible_fn(caller_visible);

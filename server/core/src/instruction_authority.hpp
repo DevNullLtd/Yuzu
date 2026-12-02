@@ -14,13 +14,21 @@
 ///
 /// The pair is TWO fields, `plugin` and `action`, never one joined string: both parts may contain
 /// '.', so `("a.b","c")` and `("a","b.c")` would join to the same text.
+///
+/// An outage is never a denial. When a store the decision depends on cannot be read (the
+/// instruction store, the RBAC store behind a `forbidden` answer, the plugin-config store behind
+/// a `kill_switched` answer), the closure answers 503, and every surface audits a 503 as an
+/// `error` with reason `authorization_unavailable`, never as `denied`.
 
 #include "authz_model.hpp"
+#include "dispatch_denial.hpp"
 
 #include <httplib.h>
 
+#include <cstdint>
 #include <functional>
 #include <string>
+#include <string_view>
 
 namespace yuzu::server {
 
@@ -30,15 +38,62 @@ struct InstructionAuthority {
     std::string message; ///< operator-facing refusal text when !ok
     std::string plugin;  ///< the plugin the instruction id resolved to (when ok)
     std::string action;  ///< the action the instruction id resolved to (when ok)
+    /// When `status` is 403 from the dispatch dry run: its reason token (`forbidden`,
+    /// `kill_switched`, ...), for the audit row. Empty otherwise.
+    std::string denial_reason;
 };
+
+/// How a surface audits a refused `InstructionAuthority`, decided by its status alone so every
+/// surface (fragment create, re-approve, pack install, remediate) records the same thing.
+struct AuthorityRefusalAudit {
+    std::string_view result; ///< audit result: `error` for an outage, `denied` otherwise
+    std::string_view reason; ///< audit reason token
+    bool retryable{false};   ///< the answer may change on retry (an outage)
+};
+
+[[nodiscard]] constexpr AuthorityRefusalAudit classify_authority_refusal(int status) noexcept {
+    switch (status) {
+        case 503: return {"error", "authorization_unavailable", true};
+        case 400: return {"denied", "instruction_unknown", false};
+        case 401: return {"denied", "unauthenticated", false};
+        default: return {"denied", "instruction_not_authorized", false};
+    }
+}
+
+/// Whether a dispatch dry-run refusal is really an outage: a `forbidden` answer while the RBAC
+/// read behind it could not be confirmed, or a `kill_switched` answer while the kill-switch read
+/// could not be confirmed (the shared gate reads a degraded config store as "disabled"). Every
+/// other reason is a definite answer.
+[[nodiscard]] constexpr bool dispatch_denial_is_outage(detail::DispatchDenialReason reason,
+                                                       bool rbac_read_unavailable,
+                                                       bool kill_switch_read_unavailable) noexcept {
+    switch (reason) {
+        case detail::DispatchDenialReason::Forbidden: return rbac_read_unavailable;
+        case detail::DispatchDenialReason::KillSwitched: return kill_switch_read_unavailable;
+        case detail::DispatchDenialReason::Unclassified:
+        case detail::DispatchDenialReason::Ambiguous:
+        case detail::DispatchDenialReason::AnonymousOperator:
+        case detail::DispatchDenialReason::ApprovalRequired: return false;
+    }
+    return false;
+}
+
+/// How long a client should wait before retrying an `authorization_unavailable` answer.
+inline constexpr std::int64_t kAuthorizationRetryAfterMs = 5000;
 
 using AuthorizeInstructionFn =
     std::function<InstructionAuthority(const httplib::Request&, const std::string& instruction_id)>;
 
 /// The devices the request's principal may execute on (`derive_exec_visible`, through the same
-/// `derive_dispatch_caller` the closure above uses). `nullopt` means unfiltered and present-empty
-/// means none; a request with no principal resolves to NONE. An UNWIRED function must never be
-/// read as unfiltered: the operator remediation route substitutes `authz::deny_all()` for it.
-using CallerVisibleFn = std::function<authz::VisibleSet(const httplib::Request&)>;
+/// `derive_dispatch_caller` the closure above uses). In `visible`, `nullopt` means unfiltered and
+/// present-empty means none; a request with no principal resolves to NONE. `available` is false
+/// when an RBAC read the answer depends on failed: `visible` is then deny-all, and the route
+/// answers 503 rather than "outside your visible device scope". An UNWIRED function must never be
+/// read as unfiltered: the operator remediation route substitutes deny-all for it.
+struct CallerVisibility {
+    bool available{false};
+    authz::VisibleSet visible{authz::deny_all()};
+};
+using CallerVisibleFn = std::function<CallerVisibility(const httplib::Request&)>;
 
 } // namespace yuzu::server

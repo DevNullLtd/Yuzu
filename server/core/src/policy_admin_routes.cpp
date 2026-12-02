@@ -209,19 +209,26 @@ bool PolicyAdminRoutes::authorize_fragment_instructions(const httplib::Request& 
                                                         std::string& instruction_pairs_out,
                                                         const char* audit_verb,
                                                         const std::string& audit_target) {
-    const auto refuse = [&](int status, const std::string& message, const std::string& detail_text) {
-        audit_fn_(req, audit_verb, "denied", "policy_fragment",
+    // An outage (503) is audited as an `error` and carries a retry hint; only a definite answer
+    // about the caller or the instruction is `denied` (classify_authority_refusal).
+    const auto refuse = [&](int status, const std::string& message, std::string_view result,
+                            const std::string& detail_text) {
+        audit_fn_(req, audit_verb, std::string(result), "policy_fragment",
                   audit_target.empty() ? PolicyStore::peek_fragment_name(yaml_source) : audit_target,
                   detail_text);
         res.status = status;
-        res.set_content(detail::a4_error(res, message), "application/json");
+        detail::A4ErrorOpts opts;
+        if (status == 503)
+            opts.retry_after_ms = kAuthorizationRetryAfterMs;
+        res.set_content(detail::a4_error(res, message, opts), "application/json");
         return false;
     };
     const auto named = PolicyStore::peek_fragment_instructions(yaml_source);
     if (named.empty())
         return true; // nothing will be dispatched: no authoriser needed, no snapshot to take
     if (!authorize_instruction_fn_) // unwired = refused, never admitted
-        return refuse(503, "instruction authorization is not available", "reason=authorize_unwired");
+        return refuse(503, "instruction authorization is not available", "error",
+                      "reason=authorize_unwired");
 
     // What was authorised, as two fields per id (D8): an instruction definition can be edited
     // later, and the evaluator compares the pair it resolves to then with this.
@@ -230,11 +237,16 @@ bool PolicyAdminRoutes::authorize_fragment_instructions(const httplib::Request& 
         if (pairs.contains(n.id))
             continue; // one id named by two sections is authorised once; the first names the role
         const auto a = authorize_instruction_fn_(req, n.id);
-        if (!a.ok)
-            return refuse(a.status == 0 ? 403 : a.status, a.message,
-                          "reason=instruction_not_authorized role=" + n.role);
+        if (!a.ok) {
+            const int status = a.status == 0 ? 403 : a.status;
+            const auto cls = classify_authority_refusal(status);
+            std::string detail_text = "reason=" + std::string(cls.reason) + " role=" + n.role;
+            if (!a.denial_reason.empty())
+                detail_text += " dispatch_reason=" + audit_token(a.denial_reason);
+            return refuse(status, a.message, cls.result, detail_text);
+        }
         if (a.plugin.empty() || a.action.empty())
-            return refuse(503, "instruction authorization returned no plugin and action",
+            return refuse(503, "instruction authorization returned no plugin and action", "error",
                           "reason=authorize_no_pair role=" + n.role);
         pairs[n.id] = nlohmann::json{{"plugin", a.plugin}, {"action", a.action}};
     }
@@ -894,7 +906,26 @@ void PolicyAdminRoutes::register_routes(HttpRouteSink& sink,
             // the fix reaches only the devices the operator may execute on. Unwired means none
             // and refused, never everything and allowed.
             PolicyEvaluator::RemediateCaller caller;
-            caller.visible = caller_visible_fn_ ? caller_visible_fn_(req) : authz::deny_all();
+            {
+                const CallerVisibility visibility =
+                    caller_visible_fn_ ? caller_visible_fn_(req) : CallerVisibility{true, authz::deny_all()};
+                if (!visibility.available) {
+                    // An RBAC read failed: an outage, not "outside your visible device scope".
+                    // Decided before the evaluator runs, so nothing is claimed or written.
+                    audit_fn_(req, "policy.remediate", "error", "policy", id,
+                              "reason=visibility_unavailable");
+                    res.status = 503;
+                    detail::A4ErrorOpts opts;
+                    opts.retry_after_ms = kAuthorizationRetryAfterMs;
+                    opts.reason = "visibility_unavailable";
+                    res.set_content(
+                        detail::a4_error(res, "the devices you may act on could not be read, try again",
+                                         opts),
+                        "application/json");
+                    return;
+                }
+                caller.visible = visibility.visible;
+            }
             caller.authorize = [this, &req](const std::string& instruction_id,
                                             const std::string& plugin, const std::string& action)
                 -> std::optional<PolicyEvaluator::CallerRefusal> {
@@ -912,19 +943,29 @@ void PolicyAdminRoutes::register_routes(HttpRouteSink& sink,
             };
             auto result = policy_evaluator_->remediate(id, agent_ids, caller);
             if (!result.ok && result.caller_refusal) {
-                // The operator may not run the fix (or the authoriser could not answer): the
-                // authoriser's own status, no status row was written, and a refusal is audited as
-                // denied while an unavailable answer is an infrastructure error.
+                // The operator may not run the fix, the fix changed under the request, or the
+                // authoriser could not answer: the authoriser's own status, no status row was
+                // written. Only a definite answer about the operator is `denied`; an outage is an
+                // `error` with a retry hint, and a definition edited mid-request is its own token.
                 const int code = result.caller_refusal->status;
-                const bool unavailable = code == 503;
-                audit_fn_(req, "policy.remediate", unavailable ? "error" : "denied", "policy", id,
-                          unavailable ? "reason=fix_instruction_authorization_unavailable"
-                                      : "reason=fix_instruction_not_authorized");
+                std::string_view audit_result = "denied";
+                std::string_view reason = "fix_instruction_not_authorized";
+                if (code == 503) {
+                    audit_result = "error";
+                    reason = "fix_instruction_authorization_unavailable";
+                } else if (code == 409) {
+                    reason = "fix_instruction_changed";
+                } else if (code == 400) {
+                    reason = "fix_instruction_unknown";
+                }
+                audit_fn_(req, "policy.remediate", std::string(audit_result), "policy", id,
+                          "reason=" + std::string(reason));
                 res.status = code;
-                res.set_content(nlohmann::json({{"error", {{"code", code},
-                                                           {"message", result.caller_refusal->message}}},
-                                                {"meta", {{"api_version", "v1"}}}})
-                                    .dump(),
+                detail::A4ErrorOpts opts;
+                opts.reason = reason;
+                if (code == 503 || code == 409)
+                    opts.retry_after_ms = kAuthorizationRetryAfterMs;
+                res.set_content(detail::a4_error(res, result.caller_refusal->message, opts),
                                 "application/json");
                 return;
             }

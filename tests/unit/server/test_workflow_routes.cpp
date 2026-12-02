@@ -9003,6 +9003,81 @@ TEST_CASE("POST /api/product-packs (D5): an authoriser that cannot answer is a 5
     CHECK(res->body.find("authz_unavailable") == std::string::npos);
 }
 
+namespace {
+
+const ExecHarness::AuditCall* find_audit(const std::vector<ExecHarness::AuditCall>& calls,
+                                         const std::string& action) {
+    for (const auto& c : calls)
+        if (c.action == action)
+            return &c;
+    return nullptr;
+}
+
+} // namespace
+
+TEST_CASE("POST /api/product-packs (WP06 F4, C-1): an authoriser that cannot answer is an error in "
+          "the audit, never a denial, and the 503 carries a retry hint",
+          "[pg][workflow][product_pack][authoring][outage]") {
+    WP06_PACK_FRAGMENT_HARNESS(h, policies);
+    h.authorize_instruction_fn = [](const httplib::Request&, const std::string&) {
+        return pack_authority_refused(503, "authorization could not be checked, try again");
+    };
+    auto res = h.sink.Post("/api/product-packs", kPackFragmentNamingPreExisting, "text/x-yaml");
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    const auto body = nlohmann::json::parse(res->body);
+    CHECK(body.at("error").at("retry_after_ms") == 5000);
+
+    const auto* pack = find_audit(h.audit_calls, "product_pack.install");
+    REQUIRE(pack != nullptr);
+    CHECK(pack->result == "error");
+    // The refused fragment has its own row, named by the fragment, with the fragment route's token.
+    const auto* frag = find_audit(h.audit_calls, "policy_fragment.create");
+    REQUIRE(frag != nullptr);
+    CHECK(frag->result == "error");
+    CHECK(frag->target_id == "pack-frag");
+    CHECK(frag->detail.find("reason=authorization_unavailable") != std::string::npos);
+    CHECK(frag->detail.find("source=product_pack") != std::string::npos);
+}
+
+TEST_CASE("POST /api/product-packs (WP06 F4, comp-3): each refused fragment is audited by name "
+          "with the denial reason, and an unknown instruction is told apart from a refusal",
+          "[pg][workflow][product_pack][authoring][audit]") {
+    WP06_PACK_FRAGMENT_HARNESS(h, policies);
+    h.authorize_instruction_fn = [](const httplib::Request&, const std::string&) {
+        auto a = pack_authority_refused(403, "instruction pre.existing (os_info.os_name): refused");
+        a.denial_reason = "forbidden";
+        return a;
+    };
+    auto res = h.sink.Post("/api/product-packs", kPackFragmentNamingPreExisting, "text/x-yaml");
+    REQUIRE(res);
+    CHECK(res->status == 403);
+    {
+        const auto* frag = find_audit(h.audit_calls, "policy_fragment.create");
+        REQUIRE(frag != nullptr);
+        CHECK(frag->result == "denied");
+        CHECK(frag->target_id == "pack-frag");
+        CHECK(frag->detail ==
+              "reason=instruction_not_authorized role=check dispatch_reason=forbidden "
+              "source=product_pack");
+        const auto* pack = find_audit(h.audit_calls, "product_pack.install");
+        REQUIRE(pack != nullptr);
+        CHECK(pack->result == "denied");
+    }
+
+    h.audit_calls.clear();
+    h.authorize_instruction_fn = [](const httplib::Request&, const std::string& id) {
+        return pack_authority_refused(400, "unknown instruction: " + id);
+    };
+    auto unknown = h.sink.Post("/api/product-packs", kPackFragmentNamingPreExisting, "text/x-yaml");
+    REQUIRE(unknown);
+    CHECK(unknown->status == 400);
+    const auto* frag = find_audit(h.audit_calls, "policy_fragment.create");
+    REQUIRE(frag != nullptr);
+    CHECK(frag->result == "denied");
+    CHECK(frag->detail == "reason=instruction_unknown role=check source=product_pack");
+}
+
 TEST_CASE("POST /api/product-packs (D5): with no authoriser wired, a fragment that names an "
           "instruction is refused 503, never admitted",
           "[pg][workflow][product_pack][authoring][d5]") {

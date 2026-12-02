@@ -625,8 +625,9 @@ struct RefusalRoutes {
             });
         // The operator of these tests sees every device (an admin with RBAC off); a test of
         // visibility replaces this.
-        routes.set_caller_visible_fn(
-            [](const httplib::Request&) -> authz::VisibleSet { return std::nullopt; });
+        routes.set_caller_visible_fn([](const httplib::Request&) -> CallerVisibility {
+            return CallerVisibility{true, std::nullopt};
+        });
     }
 
     std::string define(const std::string& id, const std::string& plugin, const std::string& action,
@@ -1262,7 +1263,7 @@ TEST_CASE("POST /api/policy-fragments (D5): an unknown instruction is refused 40
     REQUIRE(!h.audit_calls.empty());
     CHECK(h.audit_calls.back().action == "policy_fragment.create");
     CHECK(h.audit_calls.back().result == "denied");
-    CHECK(last_audit_has(h, "reason=instruction_not_authorized"));
+    CHECK(last_audit_has(h, "reason=instruction_unknown")); // told apart from a refusal
     CHECK(last_audit_has(h, "role=check"));
     CHECK(stored_fragment_count(store) == 0);
 }
@@ -1279,6 +1280,7 @@ TEST_CASE("POST /api/policy-fragments (D5): an unwired authoriser refuses 503, n
     auto res = h.sink.Post("/api/policy-fragments", kFragmentYaml, "text/plain");
     REQUIRE(res);
     CHECK(res->status == 503);
+    CHECK(h.audit_calls.back().result == "error"); // an outage, never a denial
     CHECK(last_audit_has(h, "reason=authorize_unwired"));
     CHECK(stored_fragment_count(store) == 0);
 }
@@ -1317,6 +1319,7 @@ TEST_CASE("POST /api/policy-fragments (D8): an answer with no plugin or no actio
     auto no_action = h.sink.Post("/api/policy-fragments", kFragmentYaml, "text/plain");
     REQUIRE(no_action);
     CHECK(no_action->status == 503);
+    CHECK(h.audit_calls.back().result == "error");
     CHECK(last_audit_has(h, "reason=authorize_no_pair"));
 
     h.routes.set_authorize_instruction_fn([](const httplib::Request&, const std::string&) {
@@ -1557,6 +1560,12 @@ TEST_CASE("POST /api/policies/:id/remediate (red, F1): the operator is authorise
     CHECK(res->status == 409);
     CHECK(r.dispatch_calls == 0);
     CHECK(status_row(r, pid, "agentA") == "non_compliant");
+    // A definition edited mid-request is its own reason, not "not authorized".
+    CHECK(nlohmann::json::parse(res->body).at("error").at("reason") == "fix_instruction_changed");
+    const auto* audit = remediate_audit(r);
+    REQUIRE(audit != nullptr);
+    CHECK(audit->result == "denied");
+    CHECK(audit->detail == "reason=fix_instruction_changed");
 }
 
 TEST_CASE("POST /api/policies/:id/remediate (red, F1): an authorised operator is dispatched to, and "
@@ -1565,8 +1574,8 @@ TEST_CASE("POST /api/policies/:id/remediate (red, F1): an authorised operator is
     YUZU_REQUIRE_PG_DB_TPL(db, policy_admin_store_tpl);
     RefusalRoutes r(db.dsn(), &route_full_registry());
     const auto pid = non_compliant_policy(r, "tags", "set");
-    r.routes.set_caller_visible_fn([](const httplib::Request&) -> authz::VisibleSet {
-        return authz::VisibleSet{std::unordered_set<std::string>{"agentA"}};
+    r.routes.set_caller_visible_fn([](const httplib::Request&) -> CallerVisibility {
+        return CallerVisibility{true, authz::VisibleSet{std::unordered_set<std::string>{"agentA"}}};
     });
 
     auto res = r.sink.Post("/api/policies/" + pid + "/remediate", "{}", "application/json");
@@ -1957,4 +1966,140 @@ TEST_CASE("POST /api/policy-fragments/:id/reapprove (red, D4): a fragment naming
     const auto* audit = reapprove_audit(r);
     REQUIRE(audit != nullptr);
     CHECK(audit->result == "denied");
+}
+
+// ── WP06 F4 (C-1, UP-1, UP-2): an outage is never a denial ─────────────────────────────────────
+//
+// When the authoriser or a store it reads cannot answer, every surface answers 503 with a retry
+// hint and audits an `error` with reason `authorization_unavailable`; only a definite answer about
+// the caller or the instruction is `denied`.
+
+TEST_CASE("POST /api/policy-fragments (C-1): an authoriser that cannot answer is an error in the "
+          "audit with a retry hint, and a definite refusal carries the dispatch reason",
+          "[compliance][admin][pg][authoring][outage]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, policy_admin_store_tpl);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    PolicyStore store{pool};
+    REQUIRE(store.is_open());
+    PolicyAdminHarness h{&store};
+
+    h.routes.set_authorize_instruction_fn([](const httplib::Request&, const std::string&) {
+        return authority_refused(503, "authorization could not be checked, try again");
+    });
+    auto outage = h.sink.Post("/api/policy-fragments", kFragmentYaml, "text/plain");
+    REQUIRE(outage);
+    CHECK(outage->status == 503);
+    CHECK(nlohmann::json::parse(outage->body).at("error").at("retry_after_ms") == 5000);
+    CHECK(h.audit_calls.back().result == "error");
+    CHECK(h.audit_calls.back().detail == "reason=authorization_unavailable role=check");
+    CHECK(stored_fragment_count(store) == 0);
+
+    h.routes.set_authorize_instruction_fn([](const httplib::Request&, const std::string&) {
+        auto a = authority_refused(403, "instruction x (p.a): switched off");
+        a.denial_reason = "kill_switched";
+        return a;
+    });
+    auto refused = h.sink.Post("/api/policy-fragments", kFragmentYaml, "text/plain");
+    REQUIRE(refused);
+    CHECK(refused->status == 403);
+    CHECK(nlohmann::json::parse(refused->body).at("error").at("retry_after_ms").is_null());
+    CHECK(h.audit_calls.back().result == "denied");
+    CHECK(h.audit_calls.back().detail ==
+          "reason=instruction_not_authorized role=check dispatch_reason=kill_switched");
+}
+
+TEST_CASE("POST /api/policy-fragments/:id/reapprove (C-1): an authoriser that cannot answer is an "
+          "error in the audit, never a denial",
+          "[pg][policy][admin][snapshot][reapprove][outage]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, policy_admin_store_tpl);
+    RefusalRoutes r(db.dsn(), &route_full_registry());
+    const auto check = r.define("i.status", "echo", "status");
+    const auto [fid, pid] = legacy_fragment_and_policy(r, db.dsn(), check);
+    r.routes.set_authorize_instruction_fn(
+        [](const httplib::Request&, const std::string&) { return refused_authority(503, "degraded"); });
+
+    auto res = r.sink.Post("/api/policy-fragments/" + fid + "/reapprove", "");
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    CHECK(nlohmann::json::parse(res->body).at("error").at("retry_after_ms") == 5000);
+    const auto* audit = reapprove_audit(r);
+    REQUIRE(audit != nullptr);
+    CHECK(audit->result == "error");
+    CHECK(audit->detail == "reason=authorization_unavailable role=check");
+    CHECK(stored_snapshot(r, fid).empty());
+}
+
+TEST_CASE("POST /api/policies/:id/remediate (UP-1): a visible-device read that failed is a 503 "
+          "audited as an error, never \"outside your visible device scope\"",
+          "[pg][policy][admin][snapshot][f1][outage]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, policy_admin_store_tpl);
+    RefusalRoutes r(db.dsn(), &route_full_registry());
+    const auto pid = non_compliant_policy(r, "tags", "set");
+    int asked = 0;
+    r.routes.set_authorize_instruction_fn([&asked](const httplib::Request&, const std::string&) {
+        ++asked;
+        return refused_authority(403, "never reached");
+    });
+    r.routes.set_caller_visible_fn(
+        [](const httplib::Request&) -> CallerVisibility { return CallerVisibility{}; });
+
+    auto res = r.sink.Post("/api/policies/" + pid + "/remediate", "{}", "application/json");
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    const auto err = nlohmann::json::parse(res->body).at("error");
+    CHECK(err.at("reason") == "visibility_unavailable");
+    CHECK(err.at("retry_after_ms") == 5000);
+    CHECK(res->body.find("outside your visible device scope") == std::string::npos);
+    CHECK(asked == 0);           // decided before the evaluator runs
+    CHECK(r.dispatch_calls == 0);
+    CHECK(status_row(r, pid, "agentA") == "non_compliant"); // nothing claimed or written
+    CHECK(status_row(r, pid, "agentB") == "non_compliant");
+    const auto* audit = remediate_audit(r);
+    REQUIRE(audit != nullptr);
+    CHECK(audit->result == "error");
+    CHECK(audit->detail == "reason=visibility_unavailable");
+}
+
+TEST_CASE("POST /api/policies/:id/remediate (C-1): an authoriser outage answers 503 in the A4 "
+          "envelope with a reason and a retry hint",
+          "[pg][policy][admin][snapshot][f1][outage]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, policy_admin_store_tpl);
+    RefusalRoutes r(db.dsn(), &route_full_registry());
+    const auto pid = non_compliant_policy(r, "tags", "set");
+    r.routes.set_authorize_instruction_fn([](const httplib::Request&, const std::string&) {
+        return refused_authority(503, "authorization could not be checked, try again");
+    });
+
+    auto res = r.sink.Post("/api/policies/" + pid + "/remediate", R"({"agent_ids":["agentA"]})",
+                           "application/json");
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    const auto err = nlohmann::json::parse(res->body).at("error");
+    CHECK(err.at("reason") == "fix_instruction_authorization_unavailable");
+    CHECK(err.at("retry_after_ms") == 5000);
+    CHECK(err.contains("correlation_id"));
+    CHECK(status_row(r, pid, "agentA") == "non_compliant");
+}
+
+TEST_CASE("classify_authority_refusal and dispatch_denial_is_outage: one mapping for every surface",
+          "[policy][admin][outage]") {
+    using yuzu::server::classify_authority_refusal;
+    using yuzu::server::dispatch_denial_is_outage;
+    using R = yuzu::server::detail::DispatchDenialReason;
+    CHECK(classify_authority_refusal(503).result == "error");
+    CHECK(classify_authority_refusal(503).reason == "authorization_unavailable");
+    CHECK(classify_authority_refusal(503).retryable);
+    CHECK(classify_authority_refusal(403).result == "denied");
+    CHECK(classify_authority_refusal(403).reason == "instruction_not_authorized");
+    CHECK(classify_authority_refusal(400).reason == "instruction_unknown");
+    CHECK(classify_authority_refusal(401).reason == "unauthenticated");
+    CHECK_FALSE(classify_authority_refusal(401).retryable);
+
+    // Only a reason that rests on a read can be an outage, and only when that read failed.
+    CHECK(dispatch_denial_is_outage(R::Forbidden, true, false));
+    CHECK_FALSE(dispatch_denial_is_outage(R::Forbidden, false, true));
+    CHECK(dispatch_denial_is_outage(R::KillSwitched, false, true));
+    CHECK_FALSE(dispatch_denial_is_outage(R::KillSwitched, true, false));
+    for (const auto reason : {R::Unclassified, R::Ambiguous, R::AnonymousOperator, R::ApprovalRequired})
+        CHECK_FALSE(dispatch_denial_is_outage(reason, true, true));
 }
