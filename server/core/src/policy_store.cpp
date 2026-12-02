@@ -459,6 +459,39 @@ PolicyStore::peek_fragment_instructions(const std::string& yaml_source) {
     return out;
 }
 
+namespace {
+
+/// WP06 F4 (D8): the rule a snapshot must satisfy for a fragment, shared by `create_fragment` and
+/// `reapprove_fragment` so the two cannot disagree. It must cover EVERY instruction the YAML names,
+/// as an object with a NON-EMPTY `plugin` and `action` string each (an empty one records no pair a
+/// dispatch could compare, so it fails closed even if a caller skipped the route's own check). The
+/// named ids are derived HERE from the YAML, never taken from the caller, so no storing path can
+/// persist an instruction nobody was authorised for, and a joined "plugin.action" string
+/// (ambiguous: both parts may contain '.') is refused. A fragment that names no instruction needs
+/// no snapshot. `nullopt` = acceptable.
+std::optional<std::string> snapshot_coverage_error(const std::string& yaml_source,
+                                                   const std::string& instruction_pairs) {
+    const auto named = PolicyStore::peek_fragment_instructions(yaml_source);
+    if (named.empty())
+        return std::nullopt;
+    const auto pairs = nlohmann::json::parse(instruction_pairs, nullptr, false);
+    if (!pairs.is_object())
+        return "fragment instructions were not authorized (no authorization snapshot)";
+    for (const auto& n : named) {
+        const auto it = pairs.find(n.id);
+        const bool two_fields = it != pairs.end() && it->is_object() && it->contains("plugin") &&
+                                it->at("plugin").is_string() && it->contains("action") &&
+                                it->at("action").is_string() &&
+                                !it->at("plugin").get_ref<const std::string&>().empty() &&
+                                !it->at("action").get_ref<const std::string&>().empty();
+        if (!two_fields)
+            return "fragment " + n.role + " instruction '" + n.id + "' was not authorized";
+    }
+    return std::nullopt;
+}
+
+} // namespace
+
 // ── Fragment CRUD ────────────────────────────────────────────────────────────
 
 std::expected<std::string, std::string>
@@ -485,33 +518,10 @@ PolicyStore::create_fragment(const std::string& yaml_source, const std::string& 
             "      compliance: <CEL expression>\n",
             "docs/user-manual/policy-engine.md"));
 
-    // WP06 F4 (D8): the snapshot must cover EVERY instruction the YAML names, as an object with
-    // a NON-EMPTY `plugin` and `action` string each (an empty one records no pair a dispatch could
-    // compare, so it fails closed even if a caller skipped the route's own check). The named ids
-    // are derived HERE from the YAML, never taken from the caller, so no storing path can persist
-    // an instruction nobody was authorised for, and a joined "plugin.action" string (ambiguous:
-    // both parts may contain '.') is refused.
-    // A fragment that names no instruction needs no snapshot.
-    {
-        const auto named = peek_fragment_instructions(yaml_source);
-        if (!named.empty()) {
-            const auto pairs = nlohmann::json::parse(instruction_pairs, nullptr, false);
-            if (!pairs.is_object())
-                return std::unexpected(
-                    "fragment instructions were not authorized (no authorization snapshot)");
-            for (const auto& n : named) {
-                const auto it = pairs.find(n.id);
-                const bool two_fields = it != pairs.end() && it->is_object() &&
-                                        it->contains("plugin") && it->at("plugin").is_string() &&
-                                        it->contains("action") && it->at("action").is_string() &&
-                                        !it->at("plugin").get_ref<const std::string&>().empty() &&
-                                        !it->at("action").get_ref<const std::string&>().empty();
-                if (!two_fields)
-                    return std::unexpected("fragment " + n.role + " instruction '" + n.id +
-                                           "' was not authorized");
-            }
-        }
-    }
+    // WP06 F4 (D8): the snapshot must cover EVERY instruction the YAML names (see
+    // snapshot_coverage_error). A fragment that names no instruction needs no snapshot.
+    if (auto err = snapshot_coverage_error(yaml_source, instruction_pairs))
+        return std::unexpected(*err);
 
     auto id_val = extract_yaml_value(yaml_source, "id");
     if (auto err = explicit_id_error(id_val, "fragment"))
@@ -611,6 +621,68 @@ PolicyStore::create_fragment(const std::string& yaml_source, const std::string& 
 
     spdlog::info("PolicyStore: created fragment '{}' ({})", name, id);
     return id;
+}
+
+std::expected<PolicyStore::ReapproveOutcome, std::string>
+PolicyStore::reapprove_fragment(const std::string& fragment_id, const std::string& expected_pairs,
+                                const std::string& new_pairs) {
+    if (!open_)
+        return std::unexpected(std::string(kPolicyDbErrorPrefix) + "database not open");
+    if (fragment_id.empty())
+        return std::unexpected("fragment id is required");
+
+    auto lease = pool_.try_acquire_for(kAcquireTimeout);
+    if (!lease)
+        return std::unexpected(std::string(kPolicyDbErrorPrefix) +
+                               "database unavailable — try again");
+
+    // Read the fragment's YAML and its CURRENT snapshot. The YAML is write-once, so the ids it names
+    // cannot change under us; the snapshot can, which is what the compare-and-set below is for.
+    pg::PgResult cur = pg::exec_params(
+        lease.get(),
+        "SELECT yaml_source, instruction_pairs FROM policy_store.policy_fragments WHERE id = $1",
+        std::vector<std::string>{fragment_id});
+    if (cur.status() != PGRES_TUPLES_OK) {
+        spdlog::error("PolicyStore: read failed in reapprove_fragment: {}", PQerrorMessage(lease.get()));
+        return std::unexpected(std::string(kPolicyDbErrorPrefix) + "failed to read fragment");
+    }
+    if (PQntuples(cur.get()) == 0)
+        return ReapproveOutcome::NotFound;
+    const std::string yaml_source = PQgetvalue(cur.get(), 0, 0);
+    const std::string stored = PQgetvalue(cur.get(), 0, 1);
+
+    // A fragment that names no instruction has nothing to approve and never holds a snapshot.
+    if (peek_fragment_instructions(yaml_source).empty())
+        return ReapproveOutcome::Unchanged;
+    // The same rule creation applies, so a snapshot can never be stored here that create would refuse.
+    if (auto err = snapshot_coverage_error(yaml_source, new_pairs))
+        return std::unexpected(*err);
+
+    // Equal is a no-op, however the keys are ordered (compared as JSON, not as text).
+    const auto stored_json = nlohmann::json::parse(stored, nullptr, false);
+    const auto new_json = nlohmann::json::parse(new_pairs, nullptr, false);
+    if (!stored_json.is_discarded() && stored_json == new_json)
+        return ReapproveOutcome::Unchanged;
+    // Someone re-approved after the caller read: do not overwrite what they approved.
+    if (stored != expected_pairs)
+        return ReapproveOutcome::Stale;
+
+    // Compare-and-set. Only `instruction_pairs` and `updated_at` change: the YAML and every parsed
+    // column are left exactly as created.
+    pg::PgResult upd = pg::exec_params(
+        lease.get(),
+        "UPDATE policy_store.policy_fragments SET instruction_pairs = $3, updated_at = $4 "
+        "WHERE id = $1 AND instruction_pairs = $2 RETURNING id",
+        std::vector<std::string>{fragment_id, expected_pairs, new_pairs, std::to_string(now_epoch())});
+    if (upd.status() != PGRES_TUPLES_OK) {
+        spdlog::error("PolicyStore: update failed in reapprove_fragment: {}",
+                      PQerrorMessage(lease.get()));
+        return std::unexpected(std::string(kPolicyDbErrorPrefix) + "failed to re-approve fragment");
+    }
+    if (PQntuples(upd.get()) == 0)
+        return ReapproveOutcome::Stale; // changed (or deleted) between the read and the write
+    spdlog::info("PolicyStore: re-approved fragment {}", fragment_id);
+    return ReapproveOutcome::Updated;
 }
 
 std::expected<std::vector<PolicyFragment>, PolicyReadError>

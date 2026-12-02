@@ -25,8 +25,12 @@
 ///
 /// `create_fragment`/`create_policy` write once — there is no update path for
 /// a fragment or a policy's own detail rows (only `enable_policy`/
-/// `disable_policy` and the entire `policy_status` table mutate after
-/// creation). This is why the backfill IDENTITY/LIFECYCLE partition in
+/// `disable_policy`, the entire `policy_status` table, and ONE column of a
+/// fragment, `instruction_pairs`, which `reapprove_fragment` replaces, mutate
+/// after creation). `reapprove_fragment` is the only writer of that column
+/// besides `create_fragment`, runs only from an authorised operator route and
+/// never from the evaluator, and leaves the fragment's YAML and every other
+/// column untouched. This is why the backfill IDENTITY/LIFECYCLE partition in
 /// ADR-0056 is unusually clean: five tables are pure write-once IDENTITY, one
 /// column pair (`policies.enabled`/`updated_at`) is LIFECYCLE, and
 /// `policy_status` is fully LIFECYCLE.
@@ -101,6 +105,31 @@ public:
     /// coverage rule (every named instruction has an entry) arrives with the shape check.
     [[nodiscard]] std::expected<std::string, std::string>
     create_fragment(const std::string& yaml_source, const std::string& instruction_pairs);
+
+    /// What `reapprove_fragment` did.
+    enum class ReapproveOutcome : uint8_t {
+        Updated,   ///< the snapshot was replaced
+        Unchanged, ///< nothing to do: the stored snapshot already equals the new one, or the fragment names no instruction
+        Stale,     ///< the stored snapshot is not the one the caller read: someone else re-approved first
+        NotFound,  ///< no such fragment (never created, or deleted meanwhile)
+    };
+
+    /// WP06 F4 (D4, F7): replace a fragment's authorised-pair snapshot. The ONLY way a snapshot
+    /// changes after creation, and never from a tick or the evaluator: it is called by the
+    /// authorised re-approve route, after the approver was authorised for every instruction the
+    /// fragment names and `new_pairs` was built from what they were told. Nothing here backfills.
+    ///
+    /// `new_pairs` must satisfy exactly the rule `create_fragment` enforces (every named instruction
+    /// covered, two non-empty string fields each, never a joined string): a refusal is `unexpected`
+    /// and writes nothing. It is a compare-and-set against `expected_pairs`, the value the caller
+    /// read before it authorised: a snapshot that changed in between is `Stale` and is NOT
+    /// overwritten, so an approver who read an old state cannot clobber a newer approval. Replacing
+    /// a snapshot with an equal one is `Unchanged` and writes nothing, so a repeated call is a
+    /// no-op. The fragment's YAML and every other column are untouched; `updated_at` moves on an
+    /// `Updated`.
+    [[nodiscard]] std::expected<ReapproveOutcome, std::string>
+    reapprove_fragment(const std::string& fragment_id, const std::string& expected_pairs,
+                       const std::string& new_pairs);
     [[nodiscard]] std::expected<std::vector<PolicyFragment>, PolicyReadError>
     query_fragments(const FragmentQuery& q = {}) const;
     [[nodiscard]] std::expected<std::optional<PolicyFragment>, PolicyReadError>

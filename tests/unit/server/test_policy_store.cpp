@@ -3251,3 +3251,167 @@ TEST_CASE("PolicyStore mark_blocked (red, D7/F4-gauge): a later chunk failing st
     CHECK(part.distinct == 1001);
     CHECK(part.written == 500);
 }
+
+// ============================================================================
+// WP06 F4 (D4, F7): reapprove_fragment, the one writer of a snapshot after creation. RED until the
+// store method lands (it exists as a declaration whose body refuses).
+// ============================================================================
+
+namespace {
+
+// Store a fragment that names three instructions, then blank its snapshot the way a database that
+// predates the snapshot holds it.
+std::string legacy_fragment(PolicyStore& store, const std::string& dsn, const std::string& yaml) {
+    auto id = store.create_fragment(yaml, kFullSnapshot);
+    REQUIRE(id.has_value());
+    PgConn conn{PQconnectdb(dsn.c_str())};
+    REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+    const std::string sql =
+        "UPDATE policy_store.policy_fragments SET instruction_pairs = '' WHERE id = '" + *id + "'";
+    PgResult upd{PQexec(conn.get(), sql.c_str())};
+    REQUIRE(upd.ok());
+    return *id;
+}
+
+std::string snapshot_text(PolicyStore& store, const std::string& id) {
+    auto frag = store.get_fragment(id);
+    REQUIRE(frag.has_value());
+    REQUIRE(frag->has_value());
+    return (*frag)->instruction_pairs;
+}
+
+} // namespace
+
+TEST_CASE("PolicyStore re-approve (red, D4): a legacy fragment's empty snapshot is replaced and "
+          "nothing else about the fragment changes",
+          "[policy_store][pg][reapprove][d4]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, policy_store_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    PolicyStore store{pool};
+    const auto id = legacy_fragment(store, db.dsn(), kSnapshotFragment);
+    auto before = store.get_fragment(id);
+    REQUIRE(before.has_value());
+    REQUIRE(before->has_value());
+    REQUIRE((*before)->instruction_pairs.empty());
+
+    auto r = store.reapprove_fragment(id, "", kFullSnapshot);
+    REQUIRE(r.has_value());
+    CHECK(*r == PolicyStore::ReapproveOutcome::Updated);
+    auto after = store.get_fragment(id);
+    REQUIRE(after.has_value());
+    REQUIRE(after->has_value());
+    CHECK((*after)->instruction_pairs == kFullSnapshot);
+    // The fragment itself is write-once: only the snapshot (and updated_at) moved.
+    CHECK((*after)->yaml_source == (*before)->yaml_source);
+    CHECK((*after)->name == (*before)->name);
+    CHECK((*after)->check_instruction == (*before)->check_instruction);
+    CHECK((*after)->fix_instruction == (*before)->fix_instruction);
+    CHECK((*after)->created_at == (*before)->created_at);
+}
+
+TEST_CASE("PolicyStore re-approve (red, D4): an equal snapshot is a no-op, however its keys are ordered",
+          "[policy_store][pg][reapprove][d4]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, policy_store_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    PolicyStore store{pool};
+    const auto id = legacy_fragment(store, db.dsn(), kSnapshotFragment);
+    REQUIRE(store.reapprove_fragment(id, "", kFullSnapshot).has_value());
+
+    auto again = store.reapprove_fragment(id, kFullSnapshot, kFullSnapshot);
+    REQUIRE(again.has_value());
+    CHECK(*again == PolicyStore::ReapproveOutcome::Unchanged);
+
+    // The same object spelled with its keys in another order is the same snapshot.
+    const std::string reordered =
+        R"({"snap.verify":{"action":"c","plugin":"p"},"snap.fix":{"action":"b","plugin":"p"},)"
+        R"("snap.check":{"action":"a","plugin":"p"}})";
+    auto reorder = store.reapprove_fragment(id, kFullSnapshot, reordered);
+    REQUIRE(reorder.has_value());
+    CHECK(*reorder == PolicyStore::ReapproveOutcome::Unchanged);
+    CHECK(snapshot_text(store, id) == kFullSnapshot); // not rewritten
+}
+
+TEST_CASE("PolicyStore re-approve (red, D4): an approver who read an old snapshot cannot overwrite a "
+          "newer one",
+          "[policy_store][pg][reapprove][d4]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, policy_store_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    PolicyStore store{pool};
+    const auto id = legacy_fragment(store, db.dsn(), kSnapshotFragment);
+    // Approver A read "" and approver B has since re-approved.
+    REQUIRE(store.reapprove_fragment(id, "", kFullSnapshot).has_value());
+    const std::string other =
+        R"({"snap.check":{"plugin":"p","action":"a"},"snap.fix":{"plugin":"p","action":"x"},)"
+        R"("snap.verify":{"plugin":"p","action":"c"}})";
+
+    auto stale = store.reapprove_fragment(id, "", other);
+    REQUIRE(stale.has_value());
+    CHECK(*stale == PolicyStore::ReapproveOutcome::Stale);
+    CHECK(snapshot_text(store, id) == kFullSnapshot); // B's approval stands
+}
+
+TEST_CASE("PolicyStore re-approve (red, D4): a snapshot that does not meet the creation rule is refused "
+          "and nothing is written",
+          "[policy_store][pg][reapprove][d4]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, policy_store_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    PolicyStore store{pool};
+    const auto id = legacy_fragment(store, db.dsn(), kSnapshotFragment);
+
+    const std::vector<std::string> bad{
+        "",                                                                    // no snapshot
+        "not json",                                                            //
+        R"({"snap.check":{"plugin":"p","action":"a"}})",                      // two ids uncovered
+        R"({"snap.check":"p.a","snap.fix":"p.b","snap.verify":"p.c"})",       // joined strings
+        R"({"snap.check":{"plugin":"p","action":"a"},"snap.fix":{"plugin":"p","action":""},)"
+        R"("snap.verify":{"plugin":"p","action":"c"}})",                       // an empty field
+    };
+    for (const auto& b : bad) {
+        INFO("snapshot: " << b);
+        auto r = store.reapprove_fragment(id, "", b);
+        REQUIRE_FALSE(r.has_value());
+        CHECK_FALSE(r.error().empty());
+    }
+    // A snapshot that is an object but leaves an instruction uncovered or empty names it.
+    auto uncovered = store.reapprove_fragment(id, "", bad[2]);
+    REQUIRE_FALSE(uncovered.has_value());
+    CHECK_THAT(uncovered.error(), ContainsSubstring("snap.fix"));
+    CHECK(snapshot_text(store, id).empty());
+}
+
+TEST_CASE("PolicyStore re-approve (red, D4): a missing fragment, and a fragment that names no "
+          "instruction",
+          "[policy_store][pg][reapprove][d4]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, policy_store_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    PolicyStore store{pool};
+
+    auto missing = store.reapprove_fragment("no-such-fragment", "", kFullSnapshot);
+    REQUIRE(missing.has_value());
+    CHECK(*missing == PolicyStore::ReapproveOutcome::NotFound);
+
+    auto none = store.create_fragment(
+        "apiVersion: yuzu.io/v1alpha1\nkind: PolicyFragment\ndisplayName: Names Nothing\n", "");
+    REQUIRE(none.has_value());
+    auto r = store.reapprove_fragment(*none, "", "");
+    REQUIRE(r.has_value());
+    CHECK(*r == PolicyStore::ReapproveOutcome::Unchanged); // nothing to approve, nothing stored
+    CHECK(snapshot_text(store, *none).empty());
+}
+
+TEST_CASE("PolicyStore re-approve (red, D4): only the named fragment changes",
+          "[policy_store][pg][reapprove][d4]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, policy_store_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    PolicyStore store{pool};
+    const auto a = legacy_fragment(store, db.dsn(), kSnapshotFragment);
+    std::string second = kSnapshotFragment;
+    second.replace(second.find("Snapshot Fragment"), 17, "Second Fragment");
+    const auto b = legacy_fragment(store, db.dsn(), second);
+
+    auto r = store.reapprove_fragment(a, "", kFullSnapshot);
+    REQUIRE(r.has_value());
+    CHECK(*r == PolicyStore::ReapproveOutcome::Updated);
+    CHECK(snapshot_text(store, a) == kFullSnapshot);
+    CHECK(snapshot_text(store, b).empty()); // still waiting for its own re-approval
+}

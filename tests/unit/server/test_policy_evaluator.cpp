@@ -3730,3 +3730,58 @@ TEST_CASE("policy snapshot (red, D7): a connection-class retry is counted and do
     CHECK(metrics.counter("yuzu_server_policy_eval_errors_total", {{"phase", "error_verdict_retry"}})
               .value() == 1);
 }
+
+// ---------------------------------------------------------------------------
+// WP06 F4 (D4, F7): re-approve heals a snapshot_missing policy, and nothing in the evaluator writes
+// a snapshot. RED until PolicyStore::reapprove_fragment lands.
+// ---------------------------------------------------------------------------
+TEST_CASE("policy snapshot (red, D4): re-approving a fragment heals its blocked policy at the next "
+          "evaluate, and a tick never writes the snapshot",
+          "[pg][policy][evaluator][snapshot][d4][reapprove]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    h.capability_registry = &full_registry();
+    can_non_compliant(h, "echo");
+    const auto check = define_real_pair(h, "echo", "status");
+    // A real fragment (its YAML names the instruction), whose snapshot is blanked the way a
+    // database that predates the snapshot holds it.
+    const auto pid = author_snapshot(h, check, snapshot_of({{check, "echo", "status"}}));
+    auto pol = h.ps.get_policy(pid);
+    REQUIRE(pol.has_value());
+    REQUIRE(pol->has_value());
+    const std::string fragment_id = (*pol)->fragment_id;
+    {
+        PgConn conn{PQconnectdb(db.dsn().c_str())};
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        PgResult blank{PQexec(conn.get(), ("UPDATE policy_store.policy_fragments SET "
+                                           "instruction_pairs = '' WHERE id = '" + fragment_id + "'")
+                                              .c_str())};
+        REQUIRE(blank.ok());
+    }
+
+    PolicyEvaluator ev(h.deps());
+    ev.evaluate_now(pid);
+    check_blocked(h, pid, "check", "snapshot_missing", "echo", "status");
+
+    // A tick, even a due one, records the refusal again and writes no snapshot.
+    h.fake_now += 4000;
+    ev.tick(true);
+    auto still = h.ps.get_fragment(fragment_id);
+    REQUIRE(still.has_value());
+    REQUIRE(still->has_value());
+    CHECK((*still)->instruction_pairs.empty());
+    CHECK(h.dispatch_calls == 0);
+
+    // The re-approval: the approver was told echo.status for this id.
+    auto r = h.ps.reapprove_fragment(fragment_id, "", snapshot_of({{check, "echo", "status"}}));
+    REQUIRE(r.has_value());
+    CHECK(*r == PolicyStore::ReapproveOutcome::Updated);
+    CHECK(h.status_of(pid, "agentA") == "blocked"); // nothing heals until the next evaluate
+
+    REQUIRE_FALSE(exec_id_of(ev.evaluate_now(pid)).empty());
+    h.fake_now += 20;
+    ev.tick(false);
+    CHECK(h.status_of(pid, "agentA") == "non_compliant"); // the device's own result replaced `blocked`
+    CHECK(h.dispatch_calls == 1);
+}
