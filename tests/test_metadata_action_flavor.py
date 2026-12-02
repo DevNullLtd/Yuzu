@@ -94,9 +94,9 @@ What it pins in those files:
 - each of those jobs has exactly one step whose `run` calls
   `image-publish.sh tag`, its env `TAGS` is `${{ steps.<id>.outputs.tags }}`
   and nothing else (spaces inside the braces optional, ASCII letters in any
-  case, as GitHub resolves them; the `steps['<id>']` index form is refused) for the id of
-  one of the job's own metadata-action steps, and its `run` reads `$TAGS`. A
-  tag list typed by hand into TAGS would skip the flavor pin.
+  case, as GitHub resolves them; the `steps['<id>']` index form is refused)
+  for the id of one of the job's own metadata-action steps, and its `run`
+  reads `$TAGS`. A tag list typed by hand into TAGS would skip the flavor pin.
   tests/test_image_vuln_gate.py separately requires exactly one
   `scripts/ci/image-publish.sh tag` in each of the four publish jobs.
 
