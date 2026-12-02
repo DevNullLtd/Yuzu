@@ -134,6 +134,7 @@
 #include "plugin_absence_confirmation.hpp"
 #include "pg/pg_collation_check.hpp"
 #include "pg/pg_server_encoding.hpp" // boot-time UTF8 database-encoding check (warn-only)
+#include "pg/pg_server_floor.hpp"    // the ONE PostgreSQL version floor (refuses to start below 16)
 #include "pg/pg_pool.hpp"
 #include "pg/pg_raii.hpp"
 #include "pg/secret_codec.hpp"
@@ -268,6 +269,7 @@
 #include "software_curation_routes.hpp"
 #include "home_routes.hpp" // Dashboard summary fragment (readout, attention, estate) over injected seams
 #include "home_ui.hpp"     // sign_in_location: where a signed-out page request goes
+#include "unauthenticated_response.hpp" // respond_unauthenticated: renders the signed-out answer
 #include "home_panels_routes.hpp" // HM-2: Dashboard policies + events fragments
 #include "inventory_ci_join.hpp"
 #include "network_routes.hpp"
@@ -4294,14 +4296,22 @@ public:
                           "counter");
         metrics_.counter("yuzu_exec_outbox_store_degrade_total");
         // HA WS-2a-2 (ADR-2002 §5): events re-published onto this replica's
-        // in-memory bus by the cross-replica delivery poll — i.e. events that
-        // ORIGINATED on another replica and were fanned out to this replica's
-        // live SSE subscribers. Zero on a single-replica deployment.
+        // in-memory bus by the delivery poll — events that ORIGINATED on another
+        // process, plus some of this process's own (completion events and device
+        // results) after a COMMIT reported failed. A single replica also sees an
+        // earlier process's rows after a restart.
         metrics_.describe("yuzu_exec_outbox_poll_published_total",
-                          "Durable event_outbox rows re-published cross-replica onto this "
-                          "replica's in-memory SSE bus by the WS-2a-2 delivery poll",
+                          "Durable event_outbox rows re-published onto this replica's in-memory "
+                          "SSE bus by the delivery poll: other server processes' rows, and own "
+                          "completion events and a device's own result that still stands on an "
+                          "unfinished run, after a commit reported failed",
                           "counter");
         metrics_.counter("yuzu_exec_outbox_poll_published_total");
+        metrics_.describe("yuzu_exec_outbox_poll_horizon_rewind_total",
+                          "Times the delivery poll moved its cursor down because the database's "
+                          "transaction horizon went backwards (a lossy failover or restore)",
+                          "counter");
+        metrics_.counter("yuzu_exec_outbox_poll_horizon_rewind_total");
         // HA WS-4 4.2a governance fold: the reap-decline observability gap.
         // gateway_route_store.hpp's clock-guarded-retention header previously
         // claimed the parts-1/4 carve-out (no would-wipe probe, no fact-set
@@ -6053,10 +6063,21 @@ public:
                 } else {
                     spdlog::info("[PG] PostgreSQL substrate connected (pool size {})",
                                  pg_pool_->size());
-                    pg_probe_ok = true;
+                    // The ONE version floor (pg/pg_server_floor.hpp), checked before the encoding
+                    // and collation checks and before any store is built: a server below it is a
+                    // refusal to start, with one message naming the floor. Here and not in the
+                    // pool, which could only fail each connect with backoff.
+                    const int pg_server_version = PQserverVersion(probe.get());
+                    if (!pg::pg_server_version_supported(pg_server_version)) {
+                        spdlog::error("[PG] Refusing to start: {}",
+                                      pg::pg_server_floor_message(pg_server_version));
+                        startup_failed_ = true;
+                    } else {
+                        pg_probe_ok = true;
+                    }
                     // WARN-ONLY (owner decision pending on refusing to boot): the strict JSON
                     // dumps and PG's own invalid-UTF-8 rejection assume a UTF8 database.
-                    {
+                    if (pg_probe_ok) {
                         std::string enc;
                         const bool utf8 = pg::report_server_encoding(probe.get(), metrics_, &enc);
                         if (!utf8)
@@ -7798,7 +7819,7 @@ public:
                 execution_tracker_->set_event_bus(execution_event_bus_.get());
                 execution_tracker_->set_metrics(&metrics_); // ADR-1007
                 // #3834: describe + pre-seed the _checked readers' read-degrade counter
-                // (5 methods x 3 reasons) so absent-vs-zero is meaningful on a dashboard.
+                // (7 methods x 3 reasons) so absent-vs-zero is meaningful on a dashboard.
                 ExecutionTracker::seed_read_degrade_metrics(metrics_);
                 execution_tracker_->set_forensics_plugin_set(forensics_plugins()); // #4990
                 // ADR-1007: pre-seed to 0 so absent-vs-zero is meaningful —
@@ -14843,6 +14864,10 @@ private:
             // POST /api/instructions/:id/execute path's own role-gated
             // bypass (workflow_routes.cpp).
             .principal_is_admin = auth::effective_role(sess) == auth::Role::admin,
+            // #9162: every session-derived caller carries whether its session is a service-scoped
+            // API token, so a surface that forgets to stamp it cannot lose the ceiling (it only
+            // narrows: the binders add the ITServiceOwner ceiling for a flagged caller).
+            .service_scoped = !sess.token_scope_service.empty(),
         };
     }
 
@@ -15439,9 +15464,30 @@ private:
     /// legacy-open it is refused, never admitted (#6204).
     [[nodiscard]] bool dispatch_has_permission(std::string_view principal,
                                                std::string_view securable,
-                                               yuzu::server::authz::Operation op) const {
-        return yuzu::server::visibility::dispatch_permission(rbac_store_.get(), principal,
-                                                             securable, op);
+                                               yuzu::server::authz::Operation op,
+                                               bool service_scoped) {
+        // #9162: a service-scoped caller (`DispatchCaller::service_scoped`, stamped by the bundle
+        // surfaces) also clears the ITServiceOwner ceiling; every other caller is unchanged.
+        const char* degraded = nullptr;
+        const bool admitted = yuzu::server::visibility::dispatch_permission_for_caller(
+            rbac_store_.get(), principal, securable, op, service_scoped, &degraded);
+        if (degraded != nullptr) {
+            // An unreadable ceiling refuses the step (fail CLOSED) but is an outage, not a policy
+            // answer: count it under the closed degrade label and say so in the log, which the
+            // chokepoint's own `forbidden` line does not.
+            try {
+                metrics_.counter("yuzu_server_rbac_read_degrade_total", {{"reason", degraded}})
+                    .increment();
+            } catch (...) { // NOLINT(bugprone-empty-catch)
+                // observability must never fail the dispatch
+            }
+            spdlog::warn("dispatch ceiling unreadable (reason={}): refusing {}:{} for a "
+                         "service-scoped caller {}",
+                         degraded, yuzu::server::detail::sanitize_detail_value(securable),
+                         yuzu::server::authz::to_string(op),
+                         yuzu::server::detail::sanitize_detail_value(principal));
+        }
+        return admitted;
     }
 
     std::expected<detail::ClassifiedCommand, detail::DispatchDenial> build_classified_command(
@@ -15453,9 +15499,9 @@ private:
         yuzu::server::DispatchRecordLatch* record_latch = nullptr) {
         auto decision = yuzu::server::detail::classify_and_authorize_dispatch(
             capability_registry_, caller, plugin, action,
-            [this](std::string_view principal, std::string_view securable,
-                   yuzu::server::authz::Operation op) {
-                return dispatch_has_permission(principal, securable, op);
+            [this, &caller](std::string_view principal, std::string_view securable,
+                            yuzu::server::authz::Operation op) {
+                return dispatch_has_permission(principal, securable, op, caller.service_scoped);
             },
             &parameters); // sg10: the send path always passes the parameters (param-escalated securable)
 
@@ -18188,23 +18234,8 @@ private:
                 // JSON, an htmx panel gets 401 + HX-Redirect, pages get the sign-in redirect.
                 const auto answer =
                     unauthenticated_answer(req.path, !req.get_header_value("HX-Request").empty());
-                if (answer == UnauthenticatedAnswer::Json401) {
-                    res.status = 401;
-                    res.set_content(
-                        R"({"error":{"code":401,"message":"unauthorized"},"meta":{"api_version":"v1"}})",
-                        "application/json");
-                } else if (answer == UnauthenticatedAnswer::HtmxRedirect401) {
-                    // An htmx panel request: a 302 would be followed silently and the
-                    // whole sign-in page swapped (script tags included) into the panel.
-                    // 401 plus HX-Redirect makes htmx leave the page instead.
-                    res.status = 401;
-                    res.set_header("HX-Redirect", "/home");
-                    res.set_content("", "text/plain");
-                } else {
-                    // The landing page, carrying the requested screen as a
-                    // validated key so it can say "Sign in to open <area>."
-                    res.set_redirect(home_ui::sign_in_location(req.path));
-                }
+                // unauthenticated_response.hpp renders it: an exhaustive switch, no default.
+                respond_unauthenticated(answer, req, res);
                 return httplib::Server::HandlerResponse::Handled;
             }
 
@@ -18679,6 +18710,23 @@ private:
                                      const std::string& type, const std::string& op,
                                      const std::string& agent_id) -> yuzu::server::ScopedGateOutcome {
             return auth_routes_->require_scoped_permission_outcome(req, res, type, op, agent_id);
+        };
+        // The service-token ceiling over the pairs a per-device live read dispatches (REST
+        // POST /api/v1/dex/devices/{id}/live and the MCP get_device_live): the dispatch
+        // chokepoint decides those pairs on the minter's grant and never sees the token's scope,
+        // so the ceiling is read here, through the one AuthRoutes reader, for a service-scoped
+        // session only. The REST route, the MCP tool and the dashboard cards hold the SAME function
+        // (live_service_ceiling.hpp); the dashboard cards decide it once per request (the run route
+        // before dispatch, the result route before any stored row is read) and write no
+        // `requested` row.
+        auto service_ceiling_fn = [this](const httplib::Request& req, httplib::Response& res,
+                                         const yuzu::server::auth::Session& session,
+                                         const std::string& securable, const std::string& op,
+                                         yuzu::server::live::CeilingWrite write)
+            -> yuzu::server::ScopedGateOutcome {
+            return auth_routes_->service_ceiling_pair(
+                req, res, session, securable, op,
+                write == yuzu::server::live::CeilingWrite::kWriteResponse);
         };
         // ADR-0017 admit-then-filter list-read gate (wraps require_list_read).
         // The fleet guaranteed-state status route's SOLE authorization gate, and the MCP
@@ -21382,18 +21430,18 @@ private:
                         // ~tick latency. (A LISTEN/NOTIFY hint to cut that to
                         // near-zero is a deferred optimization; the durable
                         // outbox + horizon poll is the correctness substrate.) A
-                        // degrade does NOT advance the in-memory horizon, so the
-                        // window is re-read next tick (a duplicate, never a gap).
+                        // failed window read does NOT advance the in-memory horizon,
+                        // so the window is re-read next tick (a duplicate, not a gap,
+                        // unless the failures outlast the outbox's 24 h retention). A
+                        // failed late publish does not hold the window back (#3844).
                         if (execution_tracker_ && execution_tracker_->is_open()) {
                             // WS-10 ReplicaSafe — MUST run per-replica (ADR-2002 §5); never leader-gate.
                             YUZU_ASSERT_BACKGROUND_JOB("execution_tracker.poll_event_outbox_once");
-                            if (auto published = execution_tracker_->poll_event_outbox_once()) {
-                                if (*published > 0)
-                                    metrics_.counter("yuzu_exec_outbox_poll_published_total")
-                                        .increment(static_cast<double>(*published));
-                            } else {
+                            // The poll counts what it publishes itself.
+                            if (auto polled = execution_tracker_->poll_event_outbox_once();
+                                !polled) {
                                 spdlog::warn("event_outbox cross-replica poll failed: {}",
-                                             published.error());
+                                             polled.error());
                                 metrics_.counter("yuzu_exec_outbox_store_degrade_total")
                                     .increment();
                             }
@@ -22152,6 +22200,9 @@ private:
             return dex_device_score(guaranteed_state_store_.get(), agent_id, dex_iso_since(7));
         };
         device_routes_ = std::make_unique<DeviceRoutes>();
+        // The "Get live info" cards dispatch as the system, so a service-scoped token is held to the
+        // ITServiceOwner ceiling on the same pairs here too (the SAME function REST and MCP hold).
+        device_routes_->set_service_ceiling_fn(service_ceiling_fn);
         device_routes_->register_routes(
             *web_server_, auth_fn, perm_fn, scoped_perm_fn, device_api, visible_set_fn,
             dex_score_fn,
@@ -22187,8 +22238,12 @@ private:
                 // #4990: this poll reads back a command the route dispatched itself from a
                 // fixed non-Forensics plugin, so the Forensics tier is excluded outright.
                 const auto tier = ResponseTierFilter::for_fixed_plugin_poll(forensics_plugins());
+                // #9164: each row carries the SERVER-recorded plugin (`StoredResponse::plugin`, the
+                // label `resolve_response_provenance` authored at ingest, never the echoed id), so
+                // the result route can require it to equal the kind's plugin instead of trusting the
+                // command-id prefix the caller supplied.
                 for (const auto& r : response_store_->query(command_id, tier, q).value_or(std::vector<StoredResponse>{}))
-                    out.push_back({r.agent_id, r.status, r.output, r.error_detail, /*plugin=*/{}});
+                    out.push_back({r.agent_id, r.status, r.output, r.error_detail, r.plugin});
                 return out;
             },
             audit_fn);
@@ -22430,11 +22485,11 @@ private:
         };
         // The keyset read of the stored CI rows behind GET /api/v1/hardware-ci and the MCP
         // list_hardware_ci_records twin: ONE closure for both, so they page the same table the same
-        // way. An unwired store reads as a degrade (nullopt), never an empty page.
+        // way. An unwired store reads as a degrade (kDegraded), never an empty page.
         auto hw_ci_page_reader =
-            [this](const DeviceCiKeysetQuery& q) -> std::optional<std::vector<DeviceCiRecord>> {
+            [this](const DeviceCiKeysetQuery& q) -> std::expected<std::vector<DeviceCiRecord>, CiReadError> {
             if (!device_inventory_store_)
-                return std::nullopt;
+                return std::unexpected(CiReadError::kDegraded);
             return device_inventory_store_->list_device_ci_after(q);
         };
         // The `changed_since` watermark both bulk-read transports stamp on the FIRST response of a
@@ -22471,6 +22526,15 @@ private:
             if (!device_inventory_store_)
                 return std::nullopt;
             return device_inventory_store_->database_epoch();
+        };
+        // The operator epoch bump (POST /api/v1/inventory/removals/epoch-bump and the MCP tool
+        // bump_device_removals_epoch), through this ONE closure. An unwired store is a closed-store
+        // refusal, never a bump.
+        auto dev_removals_epoch_bump_fn =
+            [this]() -> std::expected<RemovalsEpochBump, EpochBumpError> {
+            if (!device_inventory_store_)
+                return std::unexpected(EpochBumpError::kNotOpen);
+            return device_inventory_store_->bump_removals_epoch();
         };
         // Counts a bulk read refused as busy. The label is chosen here from the closed Surface
         // enum, never from request text.
@@ -22759,6 +22823,25 @@ private:
                              .removals_complete_since_fn = dev_removals_complete_since_fn,
                              .removals_watermark_fn = dev_removals_watermark_fn,
                              .removals_epoch_fn = dev_removals_epoch_fn,
+                             // The operator epoch bump: the durable-administrator gate (kRest, plus the
+                             // regime re-check on a write), INSTEAD OF a securable, and the MFA step-up
+                             // closure the other kRequired routes share.
+                             .removals_epoch_bump_fn = dev_removals_epoch_bump_fn,
+                             .admin_fn =
+                                 [this](const auth::Session& session, bool is_write) {
+                                     return revocation_source::decide_admin(
+                                         session, auth_db_.get(), rbac_store_.get(),
+                                         RbacAdminSurface::kRest, is_write);
+                                 },
+                             .service_scope_denied_fn =
+                                 [this](const std::string& permission) {
+                                     metrics_
+                                         .counter("yuzu_auth_service_scope_default_denied_total",
+                                                  {{"permission", permission},
+                                                   {"path_class", "rest"}})
+                                         .increment();
+                                 },
+                             .step_up_fn = step_up_fn,
                              // Actions lens (generic action runner): the connected
                              // agent's advertised plugins/actions, copied into the
                              // gRPC-free HwPluginActions shape.
@@ -23780,9 +23863,9 @@ private:
                                  yuzu::server::detail::DispatchDenial> {
                 auto decision = yuzu::server::detail::classify_and_authorize_dispatch(
                     capability_registry_, caller, plugin, action,
-                    [this](std::string_view principal, std::string_view securable,
-                           yuzu::server::authz::Operation op) {
-                        return dispatch_has_permission(principal, securable, op);
+                    [this, &caller](std::string_view principal, std::string_view securable,
+                                    yuzu::server::authz::Operation op) {
+                        return dispatch_has_permission(principal, securable, op, caller.service_scoped);
                     });
                 if (!decision)
                     return decision;
@@ -24889,6 +24972,7 @@ private:
         // it leaves the purge on its fail-closed 500 for good); tests/test_echo_security_wiring_lexical.py
         // pins the order.
         rest_api_v1_->set_scoped_gate_fn(scoped_gate_fn);
+        rest_api_v1_->set_service_ceiling_fn(service_ceiling_fn); // BEFORE register_routes(), as above
         // #4983 — `POST /api/v1/result-sets`'s device_ids[] existence check.
         // registry_.all_ids() is presence-merged (HA WS-5), the SAME domain
         // scope_evaluate_fn's ScopePopulation::Fleet path above uses — NOT
@@ -25783,6 +25867,7 @@ private:
             tool_deps.removals_complete_since_fn = dev_removals_complete_since_fn;
             tool_deps.removals_watermark_fn = dev_removals_watermark_fn;
             tool_deps.removals_epoch_fn = dev_removals_epoch_fn;
+            tool_deps.removals_epoch_bump_fn = dev_removals_epoch_bump_fn;
             tool_deps.dex_score_fn = hw_dex_score_fn;
             tool_deps.quarantine_list_fn = hw_quarantine_list_fn;
             // #7624: records an operator ended by force whose device still owes a release, for
@@ -26006,6 +26091,7 @@ private:
             // get_device_live's #7110 re-decision tells a withdrawn permission from an
             // unreadable gate: the SAME typed gate the REST purge and live routes hold.
             mcp_server_->set_scoped_gate_fn(scoped_gate_fn);
+            mcp_server_->set_service_ceiling_fn(service_ceiling_fn);
             // ADR-0031 WS-A4 (ninth family): the SAME Guardian-read API seam
             // instance the REST GET /api/v1/guaranteed-state/* handlers use
             // (constructed unconditionally above), so the 8 seamed MCP Guardian

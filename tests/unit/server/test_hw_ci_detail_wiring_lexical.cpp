@@ -292,14 +292,14 @@ TEST_CASE("hw_ci_page_reader wiring (LEXICAL pin, not behaviour): one closure fe
     // closure runs, after construction order has settled), taking the keyset query.
     REQUIRE(count_occurrences(flat, "autohw_ci_page_reader=") == 1);
     CHECK(count_occurrences(flat, "autohw_ci_page_reader=[this](constDeviceCiKeysetQuery&q)->std::"
-                                  "optional<std::vector<DeviceCiRecord>>{") == 1);
+                                  "expected<std::vector<DeviceCiRecord>,CiReadError>{") == 1);
 
-    // Its body: an unwired store is a degrade (nullopt), then the one store method, called on the
+    // Its body: an unwired store is a degrade (kDegraded), then the one store method, called on the
     // member through `this`, and nothing else.
     const std::string body =
-        lambda_body(src, "hw_ci_page_reader", "std::optional<std::vector<DeviceCiRecord>>");
+        lambda_body(src, "hw_ci_page_reader", "std::expected<std::vector<DeviceCiRecord>, CiReadError>");
     REQUIRE_FALSE(body.empty());
-    const auto unwired = body.find("if(!device_inventory_store_)returnstd::nullopt;");
+    const auto unwired = body.find("if(!device_inventory_store_)returnstd::unexpected(CiReadError::kDegraded);");
     const auto call = body.find("returndevice_inventory_store_->list_device_ci_after(q);");
     REQUIRE(unwired != std::string::npos);
     REQUIRE(call != std::string::npos);

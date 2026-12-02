@@ -62,10 +62,10 @@ class BlockedReaders {
     ~BlockedReaders() { release(); }
 
     hcp::Reader reader() {
-        return [this](const DeviceCiKeysetQuery&) -> std::optional<std::vector<DeviceCiRecord>> {
+        return [this](const DeviceCiKeysetQuery&) -> std::expected<std::vector<DeviceCiRecord>, CiReadError> {
             auto lease = pool_.acquire();
             if (!lease)
-                return std::nullopt;
+                return std::unexpected(CiReadError::kDegraded);
             holding_.fetch_add(1);
             {
                 std::unique_lock lk(mu_);
@@ -286,7 +286,7 @@ AuditLockRun run_with_locked_audit_table(const std::string& dsn, int cap, bool h
     };
     // Declared BEFORE `cleanup`: the thread bodies capture it by reference, so it must outlive the
     // joins on every exit path.
-    const hcp::Reader instant = [](const DeviceCiKeysetQuery&) -> std::optional<std::vector<DeviceCiRecord>> {
+    const hcp::Reader instant = [](const DeviceCiKeysetQuery&) -> std::expected<std::vector<DeviceCiRecord>, CiReadError> {
         return std::vector<DeviceCiRecord>{};
     };
     std::function<void()> unlock_fn = unlock;

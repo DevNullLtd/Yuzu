@@ -603,9 +603,17 @@ TEST_CASE("Registry name-verdict test seams: declared everywhere, default off, a
     CHECK(zero.commit_shelter_constrained == 0);
     CHECK(zero.warns_claimed_shelter_constrained == 0);
     CHECK(zero.notifications_consumed == 0);
+    // #7877 R3 A0-2: the verification lane's controls default off and its counters to zero.
+    CHECK(ctl.verify_lane_cap == 0);
+    CHECK_FALSE(ctl.verify_lane_fail_launch);
+    CHECK(zero.verify_admission_rejected == 0);
+    CHECK(zero.verify_workers_active == 0);
 
     FakeMechanism fake;
     CHECK_FALSE(registry_committed_name_for_test(fake, "any-key").has_value());
+    // #7877 R3 A0-2: the admission observer refuses a non-Registry mechanism the same way, and a
+    // non-Windows build has no Registry mechanism for it to read.
+    CHECK_FALSE(registry_watch_admission_for_test(fake, "any-key").has_value());
     CHECK_FALSE(set_registry_test_controls_for_test(fake, std::move(ctl)));
 #ifndef _WIN32
     // Off Windows there is no Registry mechanism at all, so the observer has nothing to read.
@@ -6875,7 +6883,8 @@ TEST_CASE("Registry mechanism (Windows, direct): a fire, an unwatch and a re-wat
 namespace {
 
 struct ScratchDir {
-    std::filesystem::path dir;
+    std::filesystem::path root; ///< private container, directly under the shared temp directory
+    std::filesystem::path dir;  ///< the watched directory, ONE level below `root`
     std::filesystem::path file;
     // yuzu_test_ prefix (not the original hand-rolled "spark_fileb2_...") so this
     // lands inside the Wee Tam Defender path-exclusion wildcard 'yuzu_*'
@@ -6884,15 +6893,24 @@ struct ScratchDir {
     // yuzu::test::unique_temp_path also adds a monotonic per-process counter on top
     // of process_random_salt() (which alone is constant within one process), so two
     // ScratchDirs sharing a tag can no longer collide either.
+    //
+    // Isolation rule (#7877 F2): no test's watched directory, and no ancestor shelter, may sit
+    // DIRECTLY under a shared directory. The File mechanism watches the PARENT of every
+    // directory it holds, so with `dir` directly under the temp directory that parent would be
+    // the temp directory itself, shared by every concurrent job on the box: another job's
+    // churn there is a legitimate notification overflow, which owes this watch a re-check and
+    // a resync fire, and a case asserting an exact fire or probe count would flake. `root` is
+    // the private level that keeps the parent quiet.
     explicit ScratchDir(const char* tag) {
-        dir = yuzu::test::unique_temp_path("yuzu_test_spark_fileb2_" + std::string(tag) + "_");
+        root = yuzu::test::unique_temp_path("yuzu_test_spark_fileb2_" + std::string(tag) + "_");
+        dir = root / "d";
         std::filesystem::create_directories(dir);
         file = dir / "watched.txt";
         { std::ofstream(file) << "seed"; }
     }
     ~ScratchDir() {
         std::error_code ec;
-        std::filesystem::remove_all(dir, ec);
+        std::filesystem::remove_all(root, ec);
     }
     ScratchDir(const ScratchDir&) = delete;
     ScratchDir& operator=(const ScratchDir&) = delete;
@@ -9107,7 +9125,7 @@ TEST_CASE("File spark (real mechanism): an absent parent dir watches its ancesto
     // declared before the engine so the engine (and its directory handles) is
     // destroyed first.
     yuzu::test::TempDir tmp("yuzu_test_spark_est4340_absent_");
-    const fs::path root = tmp.path;
+    const fs::path root = tmp.path / "r"; // one private level down: see ScratchDir's isolation rule (#7877 F2)
     const fs::path parent = root / "watched";
     const fs::path target = parent / "file.txt";
     fs::create_directories(root); // root exists; `parent` (the target's own dir) does not
@@ -9163,7 +9181,7 @@ TEST_CASE("File spark (real mechanism): an absent parent dir under sibling churn
     constexpr std::uint64_t kLaunchesPerCompletion = 2; // reappearance probe + one owed re-probe
     constexpr std::uint64_t kPaced = static_cast<std::uint64_t>(kPairs) * kEventsPerPair;
     yuzu::test::TempDir tmp("yuzu_test_spark_ch11_absent_");
-    const fs::path root = tmp.path;
+    const fs::path root = tmp.path / "r"; // one private level down: see ScratchDir's isolation rule (#7877 F2)
     const fs::path target = root / "watched" / "file.txt"; // `watched` is never created
     fs::create_directories(root);
 
@@ -14667,10 +14685,12 @@ TEST_CASE("File mechanism (direct): a throw inside create_ancestor_from_probe_lo
     // there would have freed a live OVERLAPPED/buffer out from under the
     // kernel (the #2839 UAF class).
     yuzu::test::TempDir base("yuzu_test_spark_f1anc_");
+    // The shelter, one private level down: see ScratchDir's isolation rule (#7877 F2).
+    const auto shelter = base.path / "r";
     std::error_code ec;
-    std::filesystem::create_directories(base.path, ec);
+    std::filesystem::create_directories(shelter, ec);
     REQUIRE(!ec);
-    const auto absent = base.path / "gone" / "t.txt";
+    const auto absent = shelter / "gone" / "t.txt";
 
     auto mech = make_file_mechanism();
     REQUIRE(mech != nullptr);
@@ -14728,11 +14748,13 @@ TEST_CASE("File mechanism (direct): an ancestor completion consumed then lost mi
     // shelter with no future trigger. Post-fix, dead_pending_invalidate is
     // stamped and swept on the very next (non-noexcept) pass.
     yuzu::test::TempDir base("yuzu_test_spark_f2anc_");
+    // The shelter, one private level down: see ScratchDir's isolation rule (#7877 F2).
+    const auto shelter = base.path / "r";
     std::error_code ec;
-    std::filesystem::create_directories(base.path, ec);
+    std::filesystem::create_directories(shelter, ec);
     REQUIRE(!ec);
-    const auto absent = base.path / "gone" / "t.txt";
-    const std::wstring base_w = base.path.wstring();
+    const auto absent = shelter / "gone" / "t.txt";
+    const std::wstring base_w = shelter.wstring();
 
     auto mech = make_file_mechanism();
     REQUIRE(mech != nullptr);
@@ -14764,7 +14786,7 @@ TEST_CASE("File mechanism (direct): an ancestor completion consumed then lost mi
     std::this_thread::sleep_for(150ms); // let the ancestor's own read settle/arm fully
     completion_throw_armed.store(true, std::memory_order_release);
 
-    { std::ofstream(base.path / "unrelated.txt") << "x"; } // real completion on the
+    { std::ofstream(shelter / "unrelated.txt") << "x"; } // real completion on the
                                                             // ancestor's own read
 
     REQUIRE(eventually(
@@ -16123,8 +16145,12 @@ TEST_CASE("File spark (real mechanism): the factories seed the verification inte
     CHECK(interval_of(make_file_mechanism(nullptr, milliseconds{-1})) == 5000); // negative: default
 }
 
-TEST_CASE("File spark (real mechanism): interval 0 launches no verification, counts nothing and "
-          "leaves the worker idle, and a write still fires (#7877 item 48)",
+// Pinned WITH THE PARENT WATCH FORCED OFF since #7877 F2: where a parent watch is armed, an
+// establishment launches one confirming check even at interval 0 (the armed twin of this case
+// is "with the periodic check off an armed parent watch runs one confirming check"). The
+// unarmed state is a production state (a parent that cannot be watched), not a test-only one.
+TEST_CASE("File spark (real mechanism): interval 0 and no parent watch launches no verification, "
+          "counts nothing and leaves the worker idle, and a write still fires (#7877 item 48)",
           "[spark][mechanism][windows][5719][7877]") {
     DeafWatchTree tree("verify_off");
     Collector got;
@@ -16140,6 +16166,7 @@ TEST_CASE("File spark (real mechanism): interval 0 launches no verification, cou
     auto hook_calls = std::make_shared<std::atomic<std::uint64_t>>(0);
     const auto off_controls = [&] {
         auto ctl = identity_controls(0ms); // 0 leaves the construction-time interval (off)
+        ctl.parent_sentinel_off = true;    // every call: the control is replaced on each one
         ctl.verify_hook = [hook_calls](std::wstring_view) -> unsigned long {
             hook_calls->fetch_add(1, std::memory_order_relaxed);
             return 0; // run the real check if it were ever scheduled
@@ -16211,8 +16238,11 @@ TEST_CASE("File spark (real mechanism): interval 0 launches no verification, cou
     engine.stop();
 }
 
-TEST_CASE("File spark (real mechanism): with interval 0 a renamed parent directory is not "
-          "detected; turning the interval on detects it (#7877 item 48)",
+// Pinned WITH THE PARENT WATCH FORCED OFF since #7877 F2: where a parent watch is armed the
+// rename IS detected at interval 0 (the armed twin is "with the periodic check off a renamed
+// parent directory is detected by the parent watch").
+TEST_CASE("File spark (real mechanism): with interval 0 and no parent watch a renamed parent "
+          "directory is not detected; turning the interval on detects it (#7877 item 48)",
           "[spark][mechanism][windows][5719][7877]") {
     DeafWatchTree tree("verify_off_rename");
     const auto renamed = tree.root / "renamed";
@@ -16225,6 +16255,7 @@ TEST_CASE("File spark (real mechanism): with interval 0 a renamed parent directo
     auto hook_calls = std::make_shared<std::atomic<std::uint64_t>>(0);
     const auto controls = [&](std::chrono::milliseconds verify) {
         auto ctl = identity_controls(verify);
+        ctl.parent_sentinel_off = true; // every call: the control is replaced on each one
         ctl.verify_hook = [hook_calls](std::wstring_view) -> unsigned long {
             hook_calls->fetch_add(1, std::memory_order_relaxed);
             return 0;
@@ -16429,49 +16460,9 @@ TEST_CASE("File spark (real mechanism): a parent directory replaced by a differe
     engine.stop();
 }
 
-TEST_CASE("File spark (real mechanism): a parent directory renamed away and back between "
-          "two verifications is not a fault (#5719 item 5)",
-          "[spark][mechanism][windows][5719]") {
-    DeafWatchTree tree("rename_and_back");
-    const auto renamed = tree.root / "renamed";
-    Collector got;
-    SparkEngine engine;
-    auto mech = make_file_mechanism();
-    ISparkMechanism* raw = mech.get();
-    REQUIRE(engine.register_mechanism(SparkType::File, std::move(mech)).has_value());
-    // Interval held long: no check can run while the directory is away. (This case
-    // deliberately does not claim a watch can never fault across a rename-and-back:
-    // a check that happened to land inside the gap WOULD correctly report it.)
-    REQUIRE(set_file_test_controls_for_test(*raw, identity_controls(60'000ms)));
-    auto c = engine.register_consumer("c", got.handler());
-    REQUIRE(c.has_value());
-    const auto spec = file_spec(tree.file.string());
-    auto sub = engine.arm(*c, spec);
-    REQUIRE(sub.has_value());
-    engine.start();
-    REQUIRE(eventually(
-        [&] { return deaf_coverage(engine, *sub) == SparkCoverage::Notification; }, kDeafBound));
-    REQUIRE(engine.stats().armed_faulted == 0);
-    REQUIRE(verify_counter(*raw, &FileMechanismDebugCounters::verify_same) == 0);
-
-    std::error_code ec;
-    std::filesystem::rename(tree.parent, renamed, ec);
-    REQUIRE_FALSE(ec);
-    std::filesystem::rename(renamed, tree.parent, ec);
-    REQUIRE_FALSE(ec);
-
-    set_verify_interval(*raw, 20ms);
-    REQUIRE(eventually(
-        [&] { return verify_counter(*raw, &FileMechanismDebugCounters::verify_same) >= 2; },
-        kDeafBound));
-    CHECK(verify_counter(*raw, &FileMechanismDebugCounters::verify_lost) == 0);
-    CHECK(engine.stats().armed_faulted == 0);
-    CHECK(deaf_coverage(engine, *sub) == SparkCoverage::Notification);
-    expect_fire_after_repair(*raw, engine, got, *sub, spec, tree.file);
-    engine.disarm(*sub);
-    engine.stop();
-}
-
+// The case that stood here ("a parent directory renamed away and back between two verifications
+// is not a fault", #5719 item 5) pinned behaviour #7877 F2 inverts. Its replacement is "a parent
+// directory renamed away and back is noticed", with the other parent-watch cases below.
 TEST_CASE("File spark (real mechanism): a watched directory reached through a junction faults "
           "when the junction's target is renamed away (#5719 item 5)",
           "[spark][mechanism][windows][5719]") {
@@ -16801,6 +16792,9 @@ TEST_CASE("File spark (real mechanism): one or two undecidable verifications in 
     REQUIRE(engine.register_mechanism(SparkType::File, std::move(mech)).has_value());
     {
         auto ctl = identity_controls(30ms);
+        // The parent watch is forced off (#7877 F2): its confirming check would take one of
+        // the forced results this case counts out for the PERIODIC check.
+        ctl.parent_sentinel_off = true;
         ctl.verify_hook = forced_verify_hook(hook_state);
         REQUIRE(set_file_test_controls_for_test(*raw, std::move(ctl)));
     }
@@ -16852,6 +16846,9 @@ TEST_CASE("File spark (real mechanism): a watch whose verification stays undecid
     REQUIRE(engine.register_mechanism(SparkType::File, std::move(mech)).has_value());
     {
         auto ctl = identity_controls(30ms);
+        // The parent watch is forced off (#7877 F2): its confirming check would take one of the
+        // results this hook hands out, and this case counts them for the PERIODIC check.
+        ctl.parent_sentinel_off = true;
         ctl.verify_hook = forced_verify_hook(hook_state);
         REQUIRE(set_file_test_controls_for_test(*raw, std::move(ctl)));
     }
@@ -16913,6 +16910,9 @@ TEST_CASE("File spark (real mechanism): a network path that stops answering is u
     REQUIRE(engine.register_mechanism(SparkType::File, std::move(mech)).has_value());
     {
         auto ctl = identity_controls(30ms);
+        // The parent watch is forced off (#7877 F2): its confirming check would take one of the
+        // results this hook hands out, and this case counts them for the PERIODIC check.
+        ctl.parent_sentinel_off = true;
         ctl.verify_hook = forced_verify_hook(hook_state);
         REQUIRE(set_file_test_controls_for_test(*raw, std::move(ctl)));
     }
@@ -17594,6 +17594,9 @@ TEST_CASE("File spark (real mechanism): an OK completion already queued on the s
         auto ctl = identity_controls(50ms);
         // Both hooks capture the shared state by value. verify_hook runs on a detached,
         // never-joined worker; pass_fail_hook runs on the owner thread and never throws.
+        // The parent watch is forced off (#7877 F2): its confirming check would take one of the
+        // results this hook hands out, and this case counts them for the PERIODIC check.
+        ctl.parent_sentinel_off = true;
         ctl.verify_hook = [st](std::wstring_view) -> unsigned long {
             if (!st->park_armed.exchange(false, std::memory_order_acq_rel))
                 return 0;
@@ -17765,6 +17768,9 @@ TEST_CASE("File spark (real mechanism): a throw on the OK completion of a lost p
         // All three hooks capture the shared state by value. verify_hook runs on a detached,
         // never-joined worker; pass_fail_hook and completion_hook run on the owner thread under
         // mu_ and touch no mechanism member (filesystem calls and atomics only).
+        // The parent watch is forced off (#7877 F2): its confirming check would take one of the
+        // results this hook hands out, and this case counts them for the PERIODIC check.
+        ctl.parent_sentinel_off = true;
         ctl.verify_hook = [st](std::wstring_view) -> unsigned long {
             if (!st->park_armed.exchange(false, std::memory_order_acq_rel))
                 return 0;
@@ -17913,6 +17919,9 @@ std::chrono::system_clock::time_point nth_event_at(Collector& got, const std::st
 FileMechanismTestControls damping_controls(std::shared_ptr<VerifyHookState> st) {
     auto ctl = identity_controls(50ms);
     ctl.backend_retry_base = 200ms;
+    // The parent watch is forced off (#7877 F2): its confirming check would take one of the
+    // results this hook hands out, and this case counts them for the PERIODIC check.
+    ctl.parent_sentinel_off = true;
     ctl.verify_hook = forced_verify_hook(std::move(st));
     return ctl;
 }
@@ -18088,6 +18097,9 @@ TEST_CASE("File spark (real mechanism): a saturated verification lane serves wat
     REQUIRE(engine.register_mechanism(SparkType::File, std::move(mech)).has_value());
     auto make_ctl = [&](std::chrono::milliseconds interval) {
         auto ctl = identity_controls(interval);
+        // The parent watch is forced off (#7877 F2): its confirming checks use the same four
+        // slots, and this case pins the PERIODIC admission order and its starvation count.
+        ctl.parent_sentinel_off = true;
         ctl.verify_hook = lane_hook(st);
         return ctl;
     };
@@ -18191,6 +18203,2664 @@ TEST_CASE("File spark (real mechanism): a saturated verification lane serves wat
 //    and a replace loop faster than the verify interval: documented in the flip gate as
 //    residuals and Gate 5 scenarios.
 
+// ── #7877 F2: the parent-directory watch (the "sentinel"), Windows ───────────
+//
+// Every case here is tagged [f2sentinel] and NOT [7877]: these cases have a shard of their own
+// (agent shard E). Unless a case says otherwise the mechanism is built with the periodic
+// identity check OFF (factory interval 0), so nothing but the parent watch can explain what it
+// observes. Trees are nested one private level (the isolation rule at ScratchDir).
+namespace {
+
+FileMechanismDebugCounters f2_counters(ISparkMechanism& mech) {
+    const auto d = file_debug_counters_for_test(mech);
+    REQUIRE(d.has_value());
+    return *d;
+}
+
+std::uint64_t f2_unarmed(ISparkMechanism& mech, file_sentinel::UnarmedReason r) {
+    return f2_counters(mech).sentinel_unarmed[static_cast<std::size_t>(r)];
+}
+
+/// base/p/watched/file.txt under a private root, plus a sibling directory beside `watched`.
+/// `p` is the parent the sentinel watches; `base` exists so a test can rename an ANCESTOR of
+/// every directory the mechanism could hold (a leaked handle on `p` or `watched` refuses that).
+struct F2Tree {
+    std::filesystem::path root, base, p, watched, file;
+    explicit F2Tree(const char* tag) {
+        try {
+            root = yuzu::test::unique_temp_path(std::string("yuzu_test_f2_") + tag + "_");
+            base = root / "base";
+            p = base / "p";
+            watched = p / "watched";
+            file = watched / "file.txt";
+            std::filesystem::create_directories(watched);
+            std::ofstream(file) << "seed";
+        } catch (...) {
+            std::error_code ec;
+            std::filesystem::remove_all(root, ec);
+            throw;
+        }
+    }
+    ~F2Tree() {
+        std::error_code ec;
+        std::filesystem::remove_all(root, ec);
+    }
+    F2Tree(const F2Tree&) = delete;
+    F2Tree& operator=(const F2Tree&) = delete;
+};
+
+/// True when the volume holding `dir` accepts the extended directory read the parent watch
+/// asks for (ReadDirectoryChangesExW, information class 2). A volume that refuses it (the CI
+/// runner's volume answered error 1, ERROR_INVALID_FUNCTION, in 73 logged arms) makes every slot read
+/// names only, so a case that injects a resource-class refusal and then expects the REAL
+/// extended read to be issued and accepted cannot be run there: the slot downgrades for a reason
+/// the case did not inject. Such a case skips, saying so, and a companion case that runs ONLY on
+/// such a volume asserts the natural downgrade, so exactly one of each pair runs on any volume.
+/// False means "refused, or the export is missing"; a probe that could not be set up (the
+/// directory or event handle) FAILS the calling case instead, so it never skips for a wrong cause.
+inline bool f2_volume_accepts_extended_read(const std::filesystem::path& dir) {
+    // The type and the cast are the product's own (ReadDirChangesExFn, spark_file.cpp).
+    using Fn = BOOL(WINAPI*)(HANDLE, LPVOID, DWORD, BOOL, DWORD, LPDWORD, LPOVERLAPPED,
+                             LPOVERLAPPED_COMPLETION_ROUTINE, int);
+    const auto fn = reinterpret_cast<Fn>(reinterpret_cast<void*>(
+        ::GetProcAddress(::GetModuleHandleW(L"kernel32.dll"), "ReadDirectoryChangesExW")));
+    if (fn == nullptr)
+        return false;
+    UniqueHandle h(::CreateFileW(dir.c_str(), FILE_LIST_DIRECTORY,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                 OPEN_EXISTING,
+                                 FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, nullptr));
+    REQUIRE(h.valid());
+    UniqueHandle ev(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    REQUIRE(ev.valid());
+    alignas(DWORD) unsigned char buf[4096] = {};
+    OVERLAPPED ov{};
+    ov.hEvent = ev.h;
+    const BOOL r = fn(h.h, buf, static_cast<DWORD>(sizeof buf), FALSE, FILE_NOTIFY_CHANGE_DIR_NAME,
+                      nullptr, &ov, nullptr, 2);
+    const bool accepted = r != 0 || ::GetLastError() == ERROR_IO_PENDING;
+    if (accepted) {
+        // The read must be finished before `buf` and `ov` leave scope, and the handles close
+        // only after that. ERROR_NOT_FOUND means nothing was pending: the event is already
+        // signalled and the wait below returns. Any other failure leaves the kernel owning
+        // `buf`, and no safe path out exists, so stop here rather than unwind past it.
+        if (!::CancelIoEx(h.h, &ov) && ::GetLastError() != ERROR_NOT_FOUND) {
+            std::fprintf(stderr, "f2_volume_accepts_extended_read: CancelIoEx failed (err=%lu)\n",
+                         static_cast<unsigned long>(::GetLastError()));
+            std::abort();
+        }
+        DWORD n = 0;
+        ::GetOverlappedResult(h.h, &ov, &n, TRUE);
+    }
+    return accepted;
+}
+
+/// Short grace, sweep and retry values, the periodic check left as the factory built it, and
+/// the sentinel floor shortened to 300 ms.
+FileMechanismTestControls f2_controls() {
+    auto ctl = identity_controls(0ms);
+    ctl.sentinel_floor = 300ms;
+    return ctl;
+}
+
+/// Parks identity checks on demand. A check that enters the hook while `park` is set waits
+/// until release(); one that enters while it is clear runs at once. The interleavings below are
+/// FORCED with this, never timed, and a release never goes through a control call (a control
+/// call nudges the worker, which would hide a missing wake). Shared with detached workers, so
+/// it is held by shared_ptr and captured by value.
+struct F2Gate {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool open{false};
+    std::atomic<bool> park{false};
+    std::atomic<int> entered{0};
+    std::atomic<int> parked{0};
+    void release() {
+        park.store(false, std::memory_order_release);
+        {
+            std::lock_guard lk(mu);
+            open = true;
+        }
+        cv.notify_all();
+    }
+    void wait_if_parking() {
+        entered.fetch_add(1, std::memory_order_acq_rel);
+        if (!park.load(std::memory_order_acquire))
+            return;
+        parked.fetch_add(1, std::memory_order_acq_rel);
+        std::unique_lock lk(mu);
+        cv.wait(lk, [&] { return open; });
+    }
+};
+/// Never leave a detached worker parked past the test, whatever REQUIRE fails.
+struct F2GateRelease {
+    std::shared_ptr<F2Gate> g;
+    ~F2GateRelease() { g->release(); }
+};
+std::function<unsigned long(std::wstring_view)> f2_gate_hook(std::shared_ptr<F2Gate> g) {
+    return [g](std::wstring_view) -> unsigned long {
+        g->wait_if_parking();
+        return 0; // run the real check
+    };
+}
+
+/// One watched file (tree.file) on the real mechanism, armed and reporting Notification.
+/// Declaration order is the teardown order in reverse: the engine (and its threads) goes
+/// before the collector its handler captures and before the tree.
+struct F2Rig {
+    F2Tree tree;
+    Collector got;
+    SparkEngine engine;
+    ISparkMechanism* raw{nullptr};
+    SparkEngine::ConsumerId consumer{0};
+    SparkSpec spec;
+    SparkEngine::SubscriptionId sub{0};
+    std::string key;
+    /// `wait_established` false skips the wait for the first commit: a case that parks the first
+    /// probe has no Notification coverage yet, by design.
+    F2Rig(const char* tag, FileMechanismTestControls ctl,
+          std::chrono::milliseconds periodic = 0ms, bool wait_established = true)
+        : tree(tag), spec(file_spec(tree.file.string())) {
+        auto mech = make_file_mechanism(nullptr, periodic);
+        raw = mech.get();
+        REQUIRE(engine.register_mechanism(SparkType::File, std::move(mech)).has_value());
+        REQUIRE(set_file_test_controls_for_test(*raw, std::move(ctl)));
+        auto c = engine.register_consumer("c", got.handler());
+        REQUIRE(c.has_value());
+        consumer = *c;
+        auto s = engine.arm(consumer, spec);
+        REQUIRE(s.has_value());
+        sub = *s;
+        key = spark_key(spec);
+        engine.start();
+        if (wait_established)
+            REQUIRE(eventually(
+                [&] { return deaf_coverage(engine, sub) == SparkCoverage::Notification; },
+                kDeafBound));
+    }
+    ~F2Rig() {
+        engine.disarm(sub);
+        engine.stop();
+    }
+    FileMechanismDebugCounters d() { return f2_counters(*raw); }
+    std::size_t fired() { return count_kind(got, key, SparkEventKind::Fired); }
+    std::size_t faulted() { return count_kind(got, key, SparkEventKind::Faulted); }
+    std::uint64_t passes() { return d().sweep_passes; }
+    /// The establishment is over: the sentinel is armed, its confirming check was harvested as
+    /// Same, and every resync fire staged so far has been delivered (an establishment that
+    /// outran the caller's wait budget legitimately owes one). Baselines are taken after this.
+    void settle() {
+        REQUIRE(eventually(
+            [&] {
+                const auto x = d();
+                return x.live_sentinels == 1 && x.sentinel_verify_same >= 1;
+            },
+            kDeafBound));
+        REQUIRE(eventually([&] { return fired() >= d().synthetic_fires; }, kDeafBound));
+    }
+};
+
+/// Rename `x` away and straight back (two legs, four directory-name records in its parent).
+void f2_round_trip(const std::filesystem::path& x) {
+    auto away = x;
+    away += "_away";
+    std::error_code ec;
+    std::filesystem::rename(x, away, ec);
+    REQUIRE_FALSE(ec);
+    std::filesystem::rename(away, x, ec);
+    REQUIRE_FALSE(ec);
+}
+
+} // namespace
+
+TEST_CASE("File spark (real mechanism): an established watch arms one parent-directory watch "
+          "(#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    F2Tree tree("arm");
+    Collector got;
+    SparkEngine engine;
+    auto mech = make_file_mechanism(nullptr, 0ms);
+    ISparkMechanism* raw = mech.get();
+    REQUIRE(engine.register_mechanism(SparkType::File, std::move(mech)).has_value());
+    REQUIRE(set_file_test_controls_for_test(*raw, f2_controls()));
+    auto c = engine.register_consumer("c", got.handler());
+    REQUIRE(c.has_value());
+    const auto spec = file_spec(tree.file.string());
+    auto sub = engine.arm(*c, spec);
+    REQUIRE(sub.has_value());
+    engine.start();
+    REQUIRE(eventually(
+        [&] { return deaf_coverage(engine, *sub) == SparkCoverage::Notification; }, kDeafBound));
+
+    const auto d = f2_counters(*raw);
+    CHECK(d.live_sentinels == 1);
+    CHECK(d.sentinel_armed == 1);
+    CHECK(d.sentinel_members == 1);
+    CHECK(d.sentinel_unarmed_now_target == 0);
+    CHECK(d.sentinel_refcount_mismatch == 0);
+    CHECK(d.sentinel_stray_completion == 0);
+    // Arming is not a failure and not a coverage change.
+    CHECK(d.pass_failed == 0);
+    CHECK_FALSE(raw->stats().inert);
+    CHECK(engine.stats().armed_faulted == 0);
+    // The watch itself still works.
+    expect_fire_after_repair(*raw, engine, got, *sub, spec, tree.file);
+
+    engine.disarm(*sub);
+    // The last member left: the slot is retired and its cancelled read drains.
+    CHECK(eventually(
+        [&] {
+            const auto x = f2_counters(*raw);
+            return x.live_sentinels == 0 && x.sentinel_retiring == 0;
+        },
+        kDeafBound));
+    CHECK(f2_counters(*raw).sentinel_refcount_mismatch == 0);
+    engine.stop();
+}
+
+TEST_CASE("File spark (real mechanism): the parent watch reads directory-name records and "
+          "matches only those that name a member (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    F2Tree tree("records");
+    Collector got;
+    SparkEngine engine;
+    auto mech = make_file_mechanism(nullptr, 0ms);
+    ISparkMechanism* raw = mech.get();
+    REQUIRE(engine.register_mechanism(SparkType::File, std::move(mech)).has_value());
+    REQUIRE(set_file_test_controls_for_test(*raw, f2_controls()));
+    auto c = engine.register_consumer("c", got.handler());
+    REQUIRE(c.has_value());
+    const auto spec = file_spec(tree.file.string());
+    auto sub = engine.arm(*c, spec);
+    REQUIRE(sub.has_value());
+    engine.start();
+    REQUIRE(eventually(
+        [&] { return deaf_coverage(engine, *sub) == SparkCoverage::Notification; }, kDeafBound));
+    REQUIRE(f2_counters(*raw).live_sentinels == 1);
+
+    // Unrelated children of the parent: created, renamed, deleted. A FILE change in the
+    // parent is not a directory-name record and must not be read at all.
+    const auto base0 = f2_counters(*raw);
+    std::error_code ec;
+    for (int i = 0; i < 50; ++i) {
+        const auto a = tree.p / ("sibling_" + std::to_string(i));
+        const auto b = tree.p / ("sibling_moved_" + std::to_string(i));
+        std::filesystem::create_directory(a, ec);
+        REQUIRE_FALSE(ec);
+        std::filesystem::rename(a, b, ec);
+        REQUIRE_FALSE(ec);
+        std::filesystem::remove(b, ec);
+        REQUIRE_FALSE(ec);
+    }
+    { std::ofstream(tree.p / "a_file_in_the_parent.txt") << "x"; }
+    // Not vacuous: records really arrived.
+    REQUIRE(eventually(
+        [&] { return f2_counters(*raw).sentinel_records >= base0.sentinel_records + 50; },
+        kDeafBound));
+    {
+        const auto d = f2_counters(*raw);
+        // Mutation M9: every record matched -> unrelated churn in the parent names the member.
+        CHECK(d.sentinel_records_matched == base0.sentinel_records_matched);
+        CHECK(d.sentinel_stray_completion == 0);
+        CHECK(d.live_sentinels == 1); // every read was reissued
+        CHECK(d.pass_failed == 0);
+    }
+
+    // The member's own name: a rename away and back is four records naming it (old and new
+    // name of each leg; the two legs that carry the other name do not match by name).
+    const auto renamed = tree.p / "watched_away";
+    const auto base1 = f2_counters(*raw);
+    std::filesystem::rename(tree.watched, renamed, ec);
+    REQUIRE_FALSE(ec);
+    std::filesystem::rename(renamed, tree.watched, ec);
+    REQUIRE_FALSE(ec);
+    CHECK(eventually(
+        [&] {
+            return f2_counters(*raw).sentinel_records_matched >= base1.sentinel_records_matched + 2;
+        },
+        kDeafBound));
+    // A differently-cased spelling of the member's name still matches (the fold).
+    const auto base2 = f2_counters(*raw);
+    std::filesystem::rename(tree.watched, tree.p / "WATCHED", ec);
+    REQUIRE_FALSE(ec);
+    // A case-only rename gave three records on NTFS and none on a ReFS Dev Drive (one rig,
+    // author-reported). The Windows CI runner's volume also failed this leg (no record was
+    // counted); that it is ReFS is inferred, not confirmed. When the volume reports no record at
+    // all there is nothing for the fold to match, so this leg is not covered there; the legs
+    // above are.
+    const bool volume_reports_case_rename = eventually(
+        [&] { return f2_counters(*raw).sentinel_records > base2.sentinel_records; }, kDeafBound);
+    if (volume_reports_case_rename) {
+        CHECK(eventually(
+            [&] {
+                return f2_counters(*raw).sentinel_records_matched >=
+                       base2.sentinel_records_matched + 2;
+            },
+            kDeafBound));
+    }
+    if (!volume_reports_case_rename) {
+        // Nothing arrived for the case-only rename: the watch must at least still be intact, so
+        // a stopped read chain is not hidden behind the skip.
+        CHECK(f2_counters(*raw).live_sentinels == 1);
+        CHECK(f2_counters(*raw).sentinel_completion_failed == 0);
+    }
+    engine.disarm(*sub);
+    engine.stop();
+    if (!volume_reports_case_rename) {
+        SKIP("this volume reports no record for a case-only rename (none was seen on a ReFS Dev "
+             "Drive): the case-folded name match is NOT covered by this run");
+    }
+}
+
+TEST_CASE("File spark (real mechanism): watches under one parent share one parent watch, "
+          "refcounted (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    F2Tree tree("dedupe");
+    const auto second = tree.p / "second";
+    const auto second_file = second / "file.txt";
+    std::filesystem::create_directories(second);
+    { std::ofstream(second_file) << "seed"; }
+    Collector got;
+    SparkEngine engine;
+    auto mech = make_file_mechanism(nullptr, 0ms);
+    ISparkMechanism* raw = mech.get();
+    REQUIRE(engine.register_mechanism(SparkType::File, std::move(mech)).has_value());
+    REQUIRE(set_file_test_controls_for_test(*raw, f2_controls()));
+    auto c = engine.register_consumer("c", got.handler());
+    REQUIRE(c.has_value());
+    const auto spec_a = file_spec(tree.file.string());
+    const auto spec_b = file_spec(second_file.string());
+    auto sub_a = engine.arm(*c, spec_a);
+    auto sub_b = engine.arm(*c, spec_b);
+    REQUIRE(sub_a.has_value());
+    REQUIRE(sub_b.has_value());
+    engine.start();
+    REQUIRE(eventually(
+        [&] {
+            return deaf_coverage(engine, *sub_a) == SparkCoverage::Notification &&
+                   deaf_coverage(engine, *sub_b) == SparkCoverage::Notification;
+        },
+        kDeafBound));
+    {
+        const auto d = f2_counters(*raw);
+        CHECK(d.live_sentinels == 1); // ONE slot for the shared parent
+        CHECK(d.sentinel_armed == 1);
+        CHECK(d.sentinel_members == 2);
+        CHECK(d.sentinel_refcount_mismatch == 0);
+    }
+    // One member leaves: the slot stays for the other. Mutation M16: the slot retired at the
+    // first detach -> live_sentinels drops to 0 here.
+    engine.disarm(*sub_a);
+    REQUIRE(eventually([&] { return f2_counters(*raw).sentinel_members == 1; }, kDeafBound));
+    {
+        const auto d = f2_counters(*raw);
+        CHECK(d.live_sentinels == 1);
+        CHECK(d.sentinel_retiring == 0);
+        CHECK(d.sentinel_refcount_mismatch == 0);
+    }
+    // The survivor's slot still reads: a record naming it is matched.
+    const auto base = f2_counters(*raw);
+    std::error_code ec;
+    std::filesystem::rename(second, tree.p / "second_away", ec);
+    REQUIRE_FALSE(ec);
+    std::filesystem::rename(tree.p / "second_away", second, ec);
+    REQUIRE_FALSE(ec);
+    CHECK(eventually(
+        [&] {
+            return f2_counters(*raw).sentinel_records_matched >= base.sentinel_records_matched + 2;
+        },
+        kDeafBound));
+    // Both gone: the slot is retired and drains. Mutation M17: the refcount never decremented
+    // -> live_sentinels never returns to 0.
+    engine.disarm(*sub_b);
+    CHECK(eventually(
+        [&] {
+            const auto x = f2_counters(*raw);
+            return x.live_sentinels == 0 && x.sentinel_retiring == 0 && x.sentinel_members == 0;
+        },
+        kDeafBound));
+    engine.stop();
+}
+
+TEST_CASE("File spark (real mechanism): a parent that cannot be opened leaves the watch working "
+          "and unarmed, with a reason (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    F2Tree tree("denied");
+    Collector got;
+    SparkEngine engine;
+    auto mech = make_file_mechanism(nullptr, 0ms);
+    ISparkMechanism* raw = mech.get();
+    REQUIRE(engine.register_mechanism(SparkType::File, std::move(mech)).has_value());
+    auto opens = std::make_shared<std::atomic<int>>(0);
+    auto ctl = f2_controls();
+    ctl.sentinel_open_hook = [opens](std::wstring_view) -> unsigned long {
+        opens->fetch_add(1, std::memory_order_relaxed);
+        return 5; // ERROR_ACCESS_DENIED
+    };
+    REQUIRE(set_file_test_controls_for_test(*raw, std::move(ctl)));
+    auto c = engine.register_consumer("c", got.handler());
+    REQUIRE(c.has_value());
+    const auto spec = file_spec(tree.file.string());
+    auto sub = engine.arm(*c, spec);
+    REQUIRE(sub.has_value());
+    engine.start();
+    // The watch commits and reports Notification: a sentinel failure is not a coverage change.
+    REQUIRE(eventually(
+        [&] { return deaf_coverage(engine, *sub) == SparkCoverage::Notification; }, kDeafBound));
+    CHECK(opens->load() >= 1); // the hook really stood in for the parent open
+    {
+        const auto d = f2_counters(*raw);
+        CHECK(d.live_sentinels == 0);
+        CHECK(d.sentinel_armed == 0);
+        CHECK(d.sentinel_unarmed_now_target == 1);
+        CHECK(d.sentinel_unarmed[static_cast<std::size_t>(file_sentinel::UnarmedReason::Denied)] == 1);
+        CHECK(d.sentinel_refcount_mismatch == 0);
+        CHECK(d.pass_failed == 0);
+    }
+    CHECK_FALSE(raw->stats().inert);
+    CHECK_FALSE(raw->stats().boot_inert);
+    CHECK(engine.stats().armed_faulted == 0);
+    expect_fire_after_repair(*raw, engine, got, *sub, spec, tree.file);
+    engine.disarm(*sub);
+    engine.stop();
+}
+
+TEST_CASE("File spark (real mechanism): a watched volume root has no parent to watch, and that "
+          "is not a failure (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    // A file directly in a volume root: the watched directory IS the root. The file is never
+    // created (nothing is written to the root); the root itself exists, so the watch commits.
+    const auto root = std::filesystem::temp_directory_path().root_path();
+    const auto file = root / ("yuzu_test_f2_root_" +
+                              std::to_string(yuzu::test::process_random_salt()) + ".txt");
+    Collector got;
+    SparkEngine engine;
+    auto mech = make_file_mechanism(nullptr, 0ms);
+    ISparkMechanism* raw = mech.get();
+    REQUIRE(engine.register_mechanism(SparkType::File, std::move(mech)).has_value());
+    REQUIRE(set_file_test_controls_for_test(*raw, f2_controls()));
+    auto c = engine.register_consumer("c", got.handler());
+    REQUIRE(c.has_value());
+    auto sub = engine.arm(*c, file_spec(file.string()));
+    REQUIRE(sub.has_value());
+    engine.start();
+    REQUIRE(eventually(
+        [&] { return deaf_coverage(engine, *sub) == SparkCoverage::Notification; }, kDeafBound));
+    const auto d = f2_counters(*raw);
+    CHECK(d.live_sentinels == 0);
+    CHECK(d.sentinel_unarmed[static_cast<std::size_t>(file_sentinel::UnarmedReason::Root)] == 1);
+    CHECK(d.sentinel_rearm_failed == 0);
+    CHECK(d.sentinel_completion_failed == 0);
+    CHECK(d.pass_failed == 0);
+    CHECK(engine.stats().armed_faulted == 0);
+    engine.disarm(*sub);
+    engine.stop();
+}
+
+TEST_CASE("File spark (real mechanism): stop() with parent-watch reads outstanding cancels and "
+          "reaps them before anything is freed (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    F2Tree tree("stop");
+    const auto second = tree.base / "p2" / "watched";
+    std::filesystem::create_directories(second);
+    { std::ofstream(second / "file.txt") << "seed"; }
+    auto f3 = std::make_shared<std::atomic<std::size_t>>(0);
+    Collector got;
+    std::uint64_t freed_before = 0;
+    std::uint64_t quarantined_before = 0;
+    {
+        SparkEngine engine;
+        auto mech = make_file_mechanism(f3, 0ms);
+        ISparkMechanism* raw = mech.get();
+        REQUIRE(engine.register_mechanism(SparkType::File, std::move(mech)).has_value());
+        REQUIRE(set_file_test_controls_for_test(*raw, f2_controls()));
+        auto c = engine.register_consumer("c", got.handler());
+        REQUIRE(c.has_value());
+        auto sub_a = engine.arm(*c, file_spec(tree.file.string()));
+        auto sub_b = engine.arm(*c, file_spec((second / "file.txt").string()));
+        REQUIRE(sub_a.has_value());
+        REQUIRE(sub_b.has_value());
+        engine.start();
+        REQUIRE(eventually(
+            [&] {
+                return deaf_coverage(engine, *sub_a) == SparkCoverage::Notification &&
+                       deaf_coverage(engine, *sub_b) == SparkCoverage::Notification;
+            },
+            kDeafBound));
+        // Two distinct parents: two slots, each with a read outstanding. Also retire one slot
+        // (disarm a watch) right before the stop, so a RETIRING slot is in the drain too.
+        REQUIRE(f2_counters(*raw).live_sentinels == 2);
+        freed_before = f2_counters(*raw).sentinel_freed_with_read_outstanding;
+        quarantined_before = raw->stats().quarantined_total;
+        engine.disarm(*sub_b);
+        engine.stop(); // the watches of sub_a are still armed: stop() owns the drain
+        // The real oracle. Mutation M27: stop() does not cancel, or does not reap, the sentinel
+        // reads -> a slot is destroyed with its read outstanding and this counter moves. (A
+        // sanitizer does not see a kernel write, and the handle still closes, so nothing else
+        // distinguishes the two.)
+        const auto d = file_debug_counters_for_test(*raw);
+        REQUIRE(d.has_value());
+        CHECK(d->sentinel_freed_with_read_outstanding == freed_before);
+        CHECK(d->live_sentinels == 0);
+        CHECK(d->sentinel_retiring == 0);
+        CHECK(raw->stats().quarantined_total == quarantined_before);
+    }
+    CHECK(eventually([&] { return f3->load(std::memory_order_acquire) == 0; }, kDeafBound));
+    // No handle is left on `p`, `p2` or either watched directory: a held handle below `base`
+    // refuses a rename of `base` (renaming `p` itself would prove nothing).
+    std::error_code ec;
+    std::filesystem::rename(tree.base, tree.root / "base_renamed", ec);
+    CHECK_FALSE(ec);
+}
+
+TEST_CASE("File spark (real mechanism): arm and disarm churn of two siblings leaves no parent "
+          "watch, no backlog and never refuses a watch (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    F2Tree tree("churn");
+    const auto second = tree.p / "second";
+    std::filesystem::create_directories(second);
+    { std::ofstream(second / "file.txt") << "seed"; }
+    Collector got;
+    SparkEngine engine;
+    auto mech = make_file_mechanism(nullptr, 0ms);
+    ISparkMechanism* raw = mech.get();
+    REQUIRE(engine.register_mechanism(SparkType::File, std::move(mech)).has_value());
+    REQUIRE(set_file_test_controls_for_test(*raw, f2_controls()));
+    auto c = engine.register_consumer("c", got.handler());
+    REQUIRE(c.has_value());
+    engine.start();
+    const auto spec_a = file_spec(tree.file.string());
+    const auto spec_b = file_spec((second / "file.txt").string());
+    std::optional<SparkEngine::SubscriptionId> a, b;
+    for (int cycle = 0; cycle < 200; ++cycle) {
+        if (cycle % 2 == 0) {
+            auto s = engine.arm(*c, spec_a);
+            REQUIRE(s.has_value());
+            if (b) {
+                engine.disarm(*b);
+                b.reset();
+            }
+            a = *s;
+        } else {
+            auto s = engine.arm(*c, spec_b);
+            REQUIRE(s.has_value());
+            if (a) {
+                engine.disarm(*a);
+                a.reset();
+            }
+            b = *s;
+        }
+    }
+    if (a)
+        engine.disarm(*a);
+    if (b)
+        engine.disarm(*b);
+    CHECK(eventually(
+        [&] {
+            const auto x = f2_counters(*raw);
+            return x.live_sentinels == 0 && x.sentinel_retiring == 0 && x.sentinel_members == 0 &&
+                   x.live_dirs == 0;
+        },
+        kDeafBound));
+    const auto d = f2_counters(*raw);
+    // Mutation M18: a detach site removed -> a watch stays a member of a slot it left.
+    CHECK(d.sentinel_refcount_mismatch == 0);
+    CHECK(d.sentinel_stray_completion == 0);
+    CHECK(d.sentinel_armed >= 1); // not vacuous: slots really were armed
+    CHECK(d.pass_failed == 0);
+    // Sentinel churn never refuses a File watch (its retiring list is its own).
+    CHECK(raw->stats().watch_rejected_total == 0);
+    engine.stop();
+    CHECK(f2_counters(*raw).sentinel_freed_with_read_outstanding ==
+          d.sentinel_freed_with_read_outstanding);
+}
+
+TEST_CASE("File spark (real mechanism): a parent watch that fails at any stage never fails a "
+          "worker pass or the watch it guards (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    using Stage = FileSentinelStage;
+    for (const Stage stage : {Stage::Allocate, Stage::Associate, Stage::Issue, Stage::Reissue}) {
+        CAPTURE(static_cast<int>(stage));
+        F2Tree tree("fail");
+        Collector got;
+        SparkEngine engine;
+        auto mech = make_file_mechanism(nullptr, 0ms);
+        ISparkMechanism* raw = mech.get();
+        REQUIRE(engine.register_mechanism(SparkType::File, std::move(mech)).has_value());
+        auto hits = std::make_shared<std::atomic<int>>(0);
+        auto ctl = f2_controls();
+        ctl.sentinel_fail_hook = [hits, stage](Stage st, std::wstring_view) {
+            if (st != stage)
+                return false;
+            hits->fetch_add(1, std::memory_order_relaxed);
+            return true;
+        };
+        REQUIRE(set_file_test_controls_for_test(*raw, std::move(ctl)));
+        auto c = engine.register_consumer("c", got.handler());
+        REQUIRE(c.has_value());
+        const auto spec = file_spec(tree.file.string());
+        auto sub = engine.arm(*c, spec);
+        REQUIRE(sub.has_value());
+        engine.start();
+        REQUIRE(eventually(
+            [&] { return deaf_coverage(engine, *sub) == SparkCoverage::Notification; },
+            kDeafBound));
+        if (stage == Stage::Reissue) {
+            // Armed; the first completion's reissue fails and the slot is killed.
+            REQUIRE(f2_counters(*raw).live_sentinels == 1);
+            std::error_code ec;
+            std::filesystem::create_directory(tree.p / "sibling", ec);
+            REQUIRE_FALSE(ec);
+            REQUIRE(eventually([&] { return f2_counters(*raw).live_sentinels == 0; }, kDeafBound));
+            CHECK(f2_counters(*raw).sentinel_completion_failed == 1);
+            CHECK(f2_unarmed(*raw, file_sentinel::UnarmedReason::ReadFailed) == 1);
+        } else {
+            CHECK(f2_counters(*raw).live_sentinels == 0);
+            CHECK(f2_unarmed(*raw, file_sentinel::UnarmedReason::Error) == 1);
+            CHECK(f2_counters(*raw).sentinel_rearm_failed == 1);
+        }
+        CHECK(hits->load() >= 1); // the stage really was failed by the hook
+        const auto d = f2_counters(*raw);
+        CHECK(d.sentinel_unarmed_now_target == 1);
+        CHECK(d.sentinel_refcount_mismatch == 0);
+        // Mutation M23: an attach failure escaping as a throw -> a failed pass (or, on the
+        // caller thread, a failed arm).
+        CHECK(d.pass_failed == 0);
+        CHECK(d.pass_failures_consecutive == 0);
+        CHECK_FALSE(raw->stats().inert);
+        CHECK_FALSE(raw->stats().boot_inert);
+        CHECK(engine.stats().armed_faulted == 0);
+        CHECK(deaf_coverage(engine, *sub) == SparkCoverage::Notification);
+        expect_fire_after_repair(*raw, engine, got, *sub, spec, tree.file);
+        engine.disarm(*sub);
+        engine.stop();
+    }
+}
+
+// INVERTED by #7877 F2. This case used to pin that a rename away and back between two periodic
+// checks went unnoticed. With the parent watch armed it is noticed: the parent's records owe
+// the directory a check, the check finds the same directory back at the path, and ONE resync
+// fire tells the consumer to re-read it (its contents may have changed while the name pointed
+// elsewhere). The "not a fault" claim is kept only for the interleaving forced here: the check
+// is parked until both legs are done, so it cannot land inside the gap. (A check that lands in
+// the gap correctly reports a loss.)
+TEST_CASE("File spark (real mechanism): a parent directory renamed away and back is noticed: the "
+          "path is re-read and a resync fire reaches the engine (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    auto gate = std::make_shared<F2Gate>();
+    F2GateRelease release_at_exit{gate};
+    auto ctl = f2_controls();
+    ctl.verify_hook = f2_gate_hook(gate);
+    F2Rig rig("rename_and_back", std::move(ctl));
+    rig.settle();
+    const auto fired0 = rig.fired();
+    const auto d0 = rig.d();
+    const auto renamed = rig.tree.p / "renamed";
+
+    gate->park.store(true, std::memory_order_release);
+    std::error_code ec;
+    std::filesystem::rename(rig.tree.watched, renamed, ec);
+    REQUIRE_FALSE(ec);
+    // The first record staged a check, and it is parked before it opens the path.
+    REQUIRE(eventually([&] { return gate->parked.load() >= 1; }, kDeafBound));
+    std::filesystem::rename(renamed, rig.tree.watched, ec);
+    REQUIRE_FALSE(ec);
+    gate->release();
+
+    // Mutation M1: records create no debt -> the hook is never entered. Mutation M2: a Same
+    // stages no resync -> no Fired (the directory's own read saw nothing; the file is untouched).
+    CHECK(eventually([&] { return rig.fired() >= fired0 + 1; }, kDeafBound));
+    const auto d = rig.d();
+    CHECK(d.sentinel_same_resync >= d0.sentinel_same_resync + 1);
+    CHECK(d.sentinel_verify_lost == 0);
+    CHECK(d.verify_lost == 0);
+    CHECK(rig.faulted() == 0);
+    CHECK(rig.engine.stats().armed_faulted == 0);
+    CHECK(deaf_coverage(rig.engine, rig.sub) == SparkCoverage::Notification);
+    CHECK(d.pass_failed == 0);
+}
+
+
+TEST_CASE("File spark (real mechanism): the confirming check after an arm stages no resync, and "
+          "a periodic check with nothing owed never fires (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    F2Rig rig("confirm", f2_controls());
+    rig.settle();
+    const auto fired0 = rig.fired();
+    {
+        const auto d = rig.d();
+        // Mutation M13: no Establish debt -> no confirming check, sentinel_verify_same stays 0
+        // and settle() above never returns.
+        CHECK(d.sentinel_verify_launched == 1);
+        CHECK(d.sentinel_verify_same == 1);
+        CHECK(d.verify_launched == 0); // the periodic counters keep meaning "periodic"
+        CHECK(d.verify_same == 0);
+        // Mutation M14: the Establish debt treated as resync-worthy -> every establishment
+        // fires. (Not synthetic_fires: an establishment that outran the caller budget owes one.)
+        CHECK(d.sentinel_same_resync == 0);
+        CHECK(d.sentinel_stale_slot == 0);
+    }
+    // Turn the periodic check on at 20 ms: five Same results with nothing in their snapshots.
+    auto ctl = f2_controls();
+    ctl.path_verify_interval = 20ms;
+    REQUIRE(set_file_test_controls_for_test(*rig.raw, std::move(ctl)));
+    REQUIRE(eventually([&] { return rig.d().verify_same >= 5; }, kDeafBound));
+    const auto d = rig.d();
+    CHECK(d.sentinel_same_resync == 0);
+    CHECK(rig.fired() == fired0); // no change from the settled baseline
+    CHECK(d.sentinel_verify_launched == 1);
+    CHECK(rig.faulted() == 0);
+}
+
+TEST_CASE("File spark (real mechanism): with the periodic check off an armed parent watch runs "
+          "one confirming check and then leaves the worker idle (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    F2Rig rig("idle", f2_controls());
+    rig.settle(); // not vacuous: live_sentinels == 1 and the confirming check was harvested
+    // Quiescence: the sweep count unchanged across two 200 ms samples.
+    std::uint64_t last = rig.passes();
+    REQUIRE(eventually(
+        [&] {
+            std::this_thread::sleep_for(200ms);
+            const auto now = rig.passes();
+            const bool same = now == last;
+            last = now;
+            return same;
+        },
+        kDeafBound));
+    const auto p0 = rig.passes();
+    std::this_thread::sleep_for(1500ms);
+    const auto idle = rig.passes() - p0;
+    INFO("sweep passes in 1500 ms, periodic check off, sentinel armed: " << idle);
+    // Mutation M24: the sentinel wake clause not gated on debt being owed -> a zero timeout
+    // every pass (thousands), or a cadence poll (about 75).
+    CHECK(idle <= 10);
+    const auto d = rig.d();
+    CHECK(d.sentinel_verify_launched == 1);
+    CHECK(d.verify_launched == 0);
+    CHECK(d.path_verify_ms == 0);
+    CHECK(d.pass_failed == 0);
+}
+
+TEST_CASE("File spark (real mechanism): with the periodic check off a finished confirming check "
+          "is still harvested (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    auto gate = std::make_shared<F2Gate>();
+    F2GateRelease release_at_exit{gate};
+    gate->park.store(true, std::memory_order_release); // the confirming check itself parks
+    auto ctl = f2_controls();
+    ctl.verify_hook = f2_gate_hook(gate);
+    F2Rig rig("harvest_poll", std::move(ctl));
+    REQUIRE(eventually([&] { return gate->parked.load() >= 1; }, kDeafBound));
+    std::this_thread::sleep_for(500ms);
+    REQUIRE(rig.d().sentinel_verify_same == 0);
+    gate->release(); // through the gate: no control call, no nudge, no completion
+    // Mutation M25: the harvest poll left inside the periodic guard -> with the periodic check
+    // off nothing wakes the worker (a check worker posts nothing) and this never arrives.
+    CHECK(eventually([&] { return rig.d().sentinel_verify_same == 1; }, kDeafBound));
+}
+
+TEST_CASE("File spark (real mechanism): with the periodic check off a renamed parent directory "
+          "is detected by the parent watch (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    F2Rig rig("rename_off", f2_controls());
+    rig.settle();
+    std::error_code ec;
+    std::filesystem::rename(rig.tree.watched, rig.tree.p / "renamed", ec);
+    REQUIRE_FALSE(ec);
+    // One way: the check finds nothing at the path. Latched on the Faulted event.
+    const bool faulted = eventually([&] { return rig.faulted() >= 1; }, kDeafBound);
+    INFO("coverage after the rename: " << deaf_coverage_text(rig.engine, rig.sub));
+    CHECK(faulted);
+    const auto d = rig.d();
+    CHECK(d.sentinel_verify_lost == 1);
+    CHECK(d.verify_launched == 0); // the periodic check really is off
+    CHECK(d.verify_lost == 0);
+    // Repaired: the retry re-establishes and a change fires.
+    std::filesystem::create_directories(rig.tree.watched, ec);
+    { std::ofstream(rig.tree.file) << "recreated"; }
+    expect_fire_after_repair(*rig.raw, rig.engine, rig.got, rig.sub, rig.spec, rig.tree.file);
+}
+
+TEST_CASE("File spark (real mechanism): a record that lands while a check is in flight is not "
+          "settled by it, and the fire it owes is not deferred (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    auto gate = std::make_shared<F2Gate>();
+    F2GateRelease release_at_exit{gate};
+    auto ctl = f2_controls();
+    ctl.sentinel_floor = 5000ms; // held long: the trailing check must wait a full floor
+    ctl.verify_hook = f2_gate_hook(gate);
+    F2Rig rig("trailing", std::move(ctl));
+    rig.settle();
+    // Every count below is relative to this settled baseline.
+    const auto d0 = rig.d();
+    const auto fired0 = rig.fired();
+    const auto renamed = rig.tree.p / "renamed";
+
+    gate->park.store(true, std::memory_order_release);
+    std::error_code ec;
+    std::filesystem::rename(rig.tree.watched, renamed, ec);
+    REQUIRE_FALSE(ec);
+    REQUIRE(eventually([&] { return gate->parked.load() >= 1; }, kDeafBound));
+    const auto launched_at = std::chrono::steady_clock::now(); // just after the launch
+    const auto matched_at_park = rig.d().sentinel_records_matched;
+    // The "back" leg lands AFTER staging and BEFORE the harvest: the hook is released only
+    // once its records have been dequeued.
+    std::filesystem::rename(renamed, rig.tree.watched, ec);
+    REQUIRE_FALSE(ec);
+    REQUIRE(eventually(
+        [&] { return rig.d().sentinel_records_matched > matched_at_park; }, kDeafBound));
+    gate->release();
+
+    // The FIRST Same fires, although a later record sits above its snapshot. Mutation M34: the
+    // fire keyed on the highest worthy generation -> nothing staged until the trailing check.
+    CHECK(eventually([&] { return rig.fired() >= fired0 + 1; }, 3000ms));
+    {
+        const auto d = rig.d();
+        CHECK(d.sentinel_verify_launched == d0.sentinel_verify_launched + 1); // one ADDITIONAL launch
+        CHECK(d.sentinel_verify_same == d0.sentinel_verify_same + 1);
+    }
+    // The record that landed in flight forces a second check. Mutation M3: settled = gen at a
+    // Same -> exactly one check, this never arrives.
+    REQUIRE(eventually(
+        [&] { return rig.d().sentinel_verify_launched >= d0.sentinel_verify_launched + 2; },
+        kDeafBound));
+    // ... at least one floor after the first. Mutation M4: the trailing check due at once.
+    const auto gap = std::chrono::steady_clock::now() - launched_at;
+    INFO("gap between the two launches, ms (floor 5000): "
+         << std::chrono::duration_cast<std::chrono::milliseconds>(gap).count());
+    CHECK(gap >= 4500ms);
+    CHECK(rig.faulted() == 0);
+}
+
+TEST_CASE("File spark (real mechanism): a decoy placed at the path and removed again inside one "
+          "poll interval is noticed by the parent watch alone (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    for (const bool armed : {true, false}) {
+        CAPTURE(armed);
+        auto gate = std::make_shared<F2Gate>();
+        F2GateRelease release_at_exit{gate};
+        auto ctl = f2_controls();
+        ctl.parent_sentinel_off = !armed;
+        ctl.verify_hook = f2_gate_hook(gate);
+        F2Rig rig("decoy", std::move(ctl));
+        if (armed)
+            rig.settle();
+        else
+            REQUIRE(rig.d().live_sentinels == 0);
+        REQUIRE(eventually([&] { return rig.fired() >= rig.d().synthetic_fires; }, kDeafBound));
+        const auto fired0 = rig.fired();
+        const auto away = rig.tree.p / "watched_real";
+
+        gate->park.store(true, std::memory_order_release);
+        std::error_code ec;
+        std::filesystem::rename(rig.tree.watched, away, ec);
+        REQUIRE_FALSE(ec);
+        if (armed)
+            REQUIRE(eventually([&] { return gate->parked.load() >= 1; }, kDeafBound));
+        std::filesystem::create_directory(rig.tree.watched, ec); // the decoy
+        REQUIRE_FALSE(ec);
+        { std::ofstream(rig.tree.watched / "file.txt") << "decoy"; }
+        std::filesystem::remove_all(rig.tree.watched, ec);
+        REQUIRE_FALSE(ec);
+        std::filesystem::rename(away, rig.tree.watched, ec);
+        REQUIRE_FALSE(ec);
+        gate->release();
+
+        if (armed) {
+            CHECK(eventually([&] { return rig.fired() >= fired0 + 1; }, kDeafBound));
+            CHECK(rig.d().sentinel_same_resync >= 1);
+        } else {
+            // The fallback, documented: with no parent watch and the periodic check off,
+            // nothing looks. Two sweep passes fenced by control calls, then a negative window.
+            for (int i = 0; i < 2; ++i) {
+                const auto before = rig.passes();
+                auto again = f2_controls();
+                again.parent_sentinel_off = true;
+                again.verify_hook = f2_gate_hook(gate);
+                REQUIRE(set_file_test_controls_for_test(*rig.raw, std::move(again)));
+                REQUIRE(eventually([&] { return rig.passes() > before; }, kDeafBound));
+            }
+            std::this_thread::sleep_for(500ms);
+            CHECK(rig.fired() == fired0);
+            CHECK(gate->entered.load() == 0);
+        }
+        CHECK(rig.faulted() == 0);
+    }
+}
+
+TEST_CASE("File spark (real mechanism): a parent-watch overflow owes every member a check and a "
+          "resync fire (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    F2Tree tree("overflow");
+    const auto second = tree.p / "second";
+    const auto second_file = second / "file.txt";
+    std::filesystem::create_directories(second);
+    { std::ofstream(second_file) << "seed"; }
+    // The worker is parked at the top of a pass (under its lock) while the siblings are made,
+    // so no read is outstanding and the kernel's 512-byte buffer must overflow.
+    auto park = std::make_shared<F2Gate>();
+    Collector got;
+    SparkEngine engine;
+    // Declared AFTER the engine so it is destroyed BEFORE it: the parked worker is the File
+    // mechanism's own pass worker, which ~SparkEngine's stop() joins, so a failed REQUIRE while
+    // it is parked would otherwise hang the case until the test timeout instead of failing.
+    F2GateRelease release_at_exit{park};
+    auto mech = make_file_mechanism(nullptr, 0ms);
+    ISparkMechanism* raw = mech.get();
+    REQUIRE(engine.register_mechanism(SparkType::File, std::move(mech)).has_value());
+    const auto controls = [&] {
+        auto ctl = f2_controls();
+        ctl.sentinel_buffer_bytes = 512;
+        ctl.pass_fail_hook = [park] { park->wait_if_parking(); };
+        return ctl;
+    };
+    REQUIRE(set_file_test_controls_for_test(*raw, controls()));
+    auto c = engine.register_consumer("c", got.handler());
+    REQUIRE(c.has_value());
+    const auto spec_a = file_spec(tree.file.string());
+    const auto spec_b = file_spec(second_file.string());
+    auto sub_a = engine.arm(*c, spec_a);
+    auto sub_b = engine.arm(*c, spec_b);
+    REQUIRE(sub_a.has_value());
+    REQUIRE(sub_b.has_value());
+    engine.start();
+    REQUIRE(eventually(
+        [&] {
+            const auto d = f2_counters(*raw);
+            return d.live_sentinels == 1 && d.sentinel_members == 2 && d.sentinel_verify_same >= 2;
+        },
+        kDeafBound));
+    const auto key_a = spark_key(spec_a), key_b = spark_key(spec_b);
+    REQUIRE(eventually(
+        [&] {
+            return count_kind(got, key_a, SparkEventKind::Fired) +
+                       count_kind(got, key_b, SparkEventKind::Fired) >=
+                   f2_counters(*raw).synthetic_fires;
+        },
+        kDeafBound));
+    const auto d0 = f2_counters(*raw);
+    const auto fa0 = count_kind(got, key_a, SparkEventKind::Fired);
+    const auto fb0 = count_kind(got, key_b, SparkEventKind::Fired);
+
+    // Park the worker: the control call nudges it into a pass, whose hook parks. From here
+    // until the release the test makes NO call into the mechanism (it would block on the lock).
+    park->park.store(true, std::memory_order_release);
+    REQUIRE(set_file_test_controls_for_test(*raw, controls()));
+    REQUIRE(eventually([&] { return park->parked.load() >= 1; }, kDeafBound));
+    std::error_code ec;
+    for (int i = 0; i < 200; ++i) {
+        std::filesystem::create_directory(
+            tree.p / ("sibling_with_a_reasonably_long_name_" + std::to_string(i)), ec);
+        REQUIRE_FALSE(ec);
+    }
+    park->release();
+
+    // Mutation M8: an overflow creates no debt -> no check, no fire.
+    REQUIRE(eventually(
+        [&] { return f2_counters(*raw).sentinel_overflows >= d0.sentinel_overflows + 1; },
+        kDeafBound));
+    CHECK(eventually(
+        [&] {
+            return count_kind(got, key_a, SparkEventKind::Fired) >= fa0 + 1 &&
+                   count_kind(got, key_b, SparkEventKind::Fired) >= fb0 + 1;
+        },
+        kDeafBound)); // BOTH members of the slot, although no record named either
+    const auto d = f2_counters(*raw);
+    CHECK(d.sentinel_verify_launched >= d0.sentinel_verify_launched + 2);
+    CHECK(d.live_sentinels == 1); // the read was reissued after the overflow
+    CHECK(d.pass_failed == 0);
+    engine.disarm(*sub_a);
+    engine.disarm(*sub_b);
+    engine.stop();
+}
+
+TEST_CASE("File spark (real mechanism): debt survives a refused launch and a thrown pass "
+          "(#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    SECTION("a check refused by a full lane is retried and its fire still arrives") {
+        auto gate = std::make_shared<F2Gate>();
+        F2GateRelease release_at_exit{gate};
+        auto ctl = f2_controls();
+        ctl.verify_lane_cap = 1; // the lane's own cap, below what the sweep believes is free
+        ctl.verify_hook = f2_gate_hook(gate);
+        F2Rig rig("refused", std::move(ctl));
+        rig.settle();
+        const auto fired0 = rig.fired();
+        const auto d0 = rig.d();
+        // Occupy the one slot: a parked check for this very watch, then a second record.
+        gate->park.store(true, std::memory_order_release);
+        f2_round_trip(rig.tree.watched);
+        REQUIRE(eventually([&] { return gate->parked.load() >= 1; }, kDeafBound));
+        // A second watch under another parent gets its confirming check refused while the one
+        // slot is held: arm it now.
+        F2Tree other("refused_other");
+        const auto other_spec = file_spec(other.file.string());
+        auto other_sub = rig.engine.arm(rig.consumer, other_spec);
+        REQUIRE(other_sub.has_value());
+        REQUIRE(eventually(
+            [&] { return rig.d().verify_refused >= d0.verify_refused + 1; }, kDeafBound));
+        // Mutation M6: debt cleared on a refused launch -> after the release nothing is owed
+        // for the second watch, so its check never runs.
+        const auto same_before = rig.d().sentinel_verify_same;
+        gate->release();
+        CHECK(eventually([&] { return rig.fired() >= fired0 + 1; }, kDeafBound));
+        CHECK(eventually(
+            [&] { return rig.d().sentinel_verify_same >= same_before + 2; }, kDeafBound));
+        rig.engine.disarm(*other_sub);
+    }
+    SECTION("a pass that throws right after the record keeps the debt") {
+        auto throw_once = std::make_shared<std::atomic<bool>>(false);
+        const auto controls = [&] {
+            auto ctl = f2_controls();
+            ctl.pass_fail_hook = [throw_once] {
+                if (throw_once->exchange(false, std::memory_order_acq_rel))
+                    throw std::runtime_error("f2: injected pass failure");
+            };
+            return ctl;
+        };
+        F2Rig rig("thrown", controls());
+        rig.settle();
+        const auto fired0 = rig.fired();
+        REQUIRE(rig.d().pass_failed == 0);
+        throw_once->store(true, std::memory_order_release);
+        f2_round_trip(rig.tree.watched);
+        // The sentinel completion was handled BEFORE the pass (there is nothing for the unwind
+        // to recover); the pass that would have staged the check threw; the retry pass stages it.
+        REQUIRE(eventually([&] { return rig.d().pass_failed == 1; }, kDeafBound));
+        CHECK(eventually([&] { return rig.fired() >= fired0 + 1; }, kDeafBound));
+        CHECK(rig.d().pass_failed == 1);
+        CHECK_FALSE(rig.raw->stats().inert);
+    }
+}
+
+TEST_CASE("File spark (real mechanism): a parent replaced under a directory that was moved out "
+          "and back is found stale behind a Same (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    auto gate = std::make_shared<F2Gate>();
+    F2GateRelease release_at_exit{gate};
+    auto ctl = f2_controls();
+    ctl.verify_hook = f2_gate_hook(gate);
+    F2Rig rig("stale_slot", std::move(ctl));
+    rig.settle();
+    const auto fired0 = rig.fired();
+    const auto outside = rig.tree.base / "watched_outside";
+    const auto p_old = rig.tree.base / "p_old";
+
+    gate->park.store(true, std::memory_order_release);
+    std::error_code ec;
+    std::filesystem::rename(rig.tree.watched, outside, ec); // out of the parent
+    REQUIRE_FALSE(ec);
+    REQUIRE(eventually([&] { return gate->parked.load() >= 1; }, kDeafBound));
+    std::filesystem::rename(rig.tree.p, p_old, ec); // nothing below it is held now
+    REQUIRE_FALSE(ec);
+    std::filesystem::create_directory(rig.tree.p, ec); // a NEW parent at the same path
+    REQUIRE_FALSE(ec);
+    std::filesystem::rename(outside, rig.tree.watched, ec); // back in, under the new parent
+    REQUIRE_FALSE(ec);
+    gate->release();
+
+    // The same directory is back at the path: Same, and the fire the event owed.
+    CHECK(eventually([&] { return rig.fired() >= fired0 + 1; }, kDeafBound));
+    // Mutation M31: no parent revalidation at a sentinel-driven Same -> the slot stays on the
+    // OLD parent, armed and deaf, and this stays 0.
+    CHECK(eventually([&] { return rig.d().sentinel_stale_slot == 1; }, kDeafBound));
+    {
+        const auto d = rig.d();
+        CHECK(d.sentinel_unarmed[static_cast<std::size_t>(file_sentinel::UnarmedReason::Stale)] == 1);
+        CHECK(d.sentinel_refcount_mismatch == 0);
+        CHECK(rig.faulted() == 0);
+        CHECK(d.pass_failed == 0);
+    }
+    // The stale member is re-armed at once, on a FRESH slot for the new parent, without the
+    // directory itself being probed again.
+    const auto probes = rig.d().probe_launched;
+    REQUIRE(eventually(
+        [&] {
+            const auto x = rig.d();
+            return x.sentinel_armed == 2 && x.live_sentinels == 1 && x.sentinel_members == 1;
+        },
+        kDeafBound));
+    CHECK(rig.d().probe_launched == probes);
+    CHECK(rig.d().sentinel_rearm_launched >= 1);
+    // ... and the new slot hears the directory: let the re-arm's own check and fire finish,
+    // then a round trip under the NEW parent fires again.
+    std::size_t last = rig.fired();
+    REQUIRE(eventually(
+        [&] {
+            std::this_thread::sleep_for(700ms); // more than two floors
+            const auto now = rig.fired();
+            const bool same = now == last;
+            last = now;
+            return same;
+        },
+        kDeafBound));
+    const auto fired1 = rig.fired();
+    f2_round_trip(rig.tree.watched);
+    CHECK(eventually([&] { return rig.fired() >= fired1 + 1; }, kDeafBound));
+    CHECK(rig.d().sentinel_stale_slot == 1);
+    CHECK(rig.d().sentinel_refcount_mismatch == 0);
+}
+
+TEST_CASE("File spark (real mechanism): a parent that stays refused after an arm makes one stale "
+          "episode, not one per floor (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    auto deny = std::make_shared<std::atomic<bool>>(false);
+    const auto controls = [&] {
+        auto ctl = f2_controls();
+        ctl.sentinel_floor = 400ms;
+        ctl.backend_retry_base = 60'000ms; // no timed re-arm inside this case
+        ctl.sentinel_open_hook = [deny](std::wstring_view) -> unsigned long {
+            return deny->load(std::memory_order_acquire) ? 5 : 0; // ERROR_ACCESS_DENIED
+        };
+        return ctl;
+    };
+    F2Rig rig("stale_denied", controls());
+    rig.settle();
+    REQUIRE(rig.d().live_sentinels == 1); // armed first
+    deny->store(true, std::memory_order_release);
+    f2_round_trip(rig.tree.watched);
+    REQUIRE(eventually([&] { return rig.d().sentinel_stale_slot == 1; }, kDeafBound));
+    // Let the episode finish: the round trip may owe a trailing check and its fire.
+    std::size_t last = rig.fired();
+    REQUIRE(eventually(
+        [&] {
+            std::this_thread::sleep_for(900ms); // more than two floors
+            const auto now = rig.fired();
+            const bool same = now == last;
+            last = now;
+            return same;
+        },
+        kDeafBound));
+    const auto fired_settled = rig.fired();
+    const auto launched_settled = rig.d().sentinel_verify_launched;
+    std::this_thread::sleep_for(1300ms); // three more floors
+    const auto d = rig.d();
+    // Mutation M43: revalidation on a detached member, or debt at the stale detach -> a new
+    // episode, a new check and a new fire every floor.
+    CHECK(d.sentinel_stale_slot == 1);
+    CHECK(rig.fired() == fired_settled);
+    CHECK(d.sentinel_verify_launched == launched_settled);
+    CHECK(d.sentinel_unarmed_now_target == 1);
+    // One immediate re-arm for the stale transition; it is refused, and the refused retry is
+    // the flat 10 x 60 s here, so no second one runs inside this case.
+    CHECK(d.sentinel_rearm_launched == 1);
+    CHECK(rig.faulted() == 0);
+}
+
+TEST_CASE("File spark (real mechanism): with the periodic check off an overflow storm launches "
+          "at most one check per floor (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    auto ctl = f2_controls();
+    ctl.sentinel_floor = 500ms;
+    ctl.sentinel_buffer_bytes = 512;
+    F2Rig rig("storm", std::move(ctl));
+    rig.settle();
+    const auto d0 = rig.d();
+    std::atomic<bool> stop{false};
+    std::thread storm([&] {
+        // A rename between two 125-character names: its two records (old name, new name) are
+        // 528 bytes together and cannot fit the 512-byte buffer, so EVERY rename overflows.
+        const auto a = rig.tree.p / (std::string(124, 's') + "a");
+        const auto b = rig.tree.p / (std::string(124, 's') + "b");
+        std::error_code ec;
+        std::filesystem::create_directory(a, ec);
+        while (!stop.load(std::memory_order_acquire)) {
+            std::filesystem::rename(a, b, ec);
+            std::filesystem::rename(b, a, ec);
+            std::this_thread::sleep_for(2ms);
+        }
+    });
+    std::this_thread::sleep_for(3000ms);
+    stop.store(true, std::memory_order_release);
+    storm.join();
+    const auto d = rig.d();
+    INFO("overflows " << d.sentinel_overflows - d0.sentinel_overflows << ", checks launched "
+                      << d.sentinel_verify_launched - d0.sentinel_verify_launched);
+    REQUIRE(d.sentinel_overflows >= d0.sentinel_overflows + 10); // debt really was created
+    // 3 s at a 500 ms floor: six, plus the edges. Mutation M5: the floor read from the
+    // periodic interval (0 here) -> every overflow launches a check.
+    CHECK(d.sentinel_verify_launched - d0.sentinel_verify_launched <= 8);
+    CHECK(d.sentinel_verify_launched - d0.sentinel_verify_launched >= 1);
+    CHECK(d.pass_failed == 0);
+    CHECK(rig.faulted() == 0);
+}
+
+TEST_CASE("File spark (real mechanism): debt that is due while every check slot is taken does "
+          "not spin the worker (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    F2Tree tree("lane_full");
+    std::vector<std::filesystem::path> files;
+    for (int i = 0; i < 5; ++i) {
+        const auto dir = tree.p / ("w" + std::to_string(i));
+        std::filesystem::create_directories(dir);
+        files.push_back(dir / "file.txt");
+        std::ofstream(files.back()) << "seed";
+    }
+    auto gate = std::make_shared<F2Gate>();
+    F2GateRelease release_at_exit{gate};
+    gate->park.store(true, std::memory_order_release); // every confirming check parks
+    Collector got;
+    SparkEngine engine;
+    auto mech = make_file_mechanism(nullptr, 0ms);
+    ISparkMechanism* raw = mech.get();
+    REQUIRE(engine.register_mechanism(SparkType::File, std::move(mech)).has_value());
+    auto ctl = f2_controls();
+    ctl.verify_hook = f2_gate_hook(gate);
+    REQUIRE(set_file_test_controls_for_test(*raw, std::move(ctl)));
+    auto c = engine.register_consumer("c", got.handler());
+    REQUIRE(c.has_value());
+    std::vector<SparkEngine::SubscriptionId> subs;
+    for (const auto& f : files) {
+        auto s = engine.arm(*c, file_spec(f.string()));
+        REQUIRE(s.has_value());
+        subs.push_back(*s);
+    }
+    engine.start();
+    // Preconditions, asserted first: four checks hold the four slots and a fifth watch is owed.
+    REQUIRE(eventually([&] { return gate->parked.load() == 4; }, kDeafBound));
+    REQUIRE(eventually([&] { return f2_counters(*raw).sentinel_debt_created >= 5; }, kDeafBound));
+    REQUIRE(f2_counters(*raw).sentinel_verify_launched == 4);
+    const auto p0 = f2_counters(*raw).sweep_passes;
+    std::this_thread::sleep_for(1500ms);
+    const auto passes = f2_counters(*raw).sweep_passes - p0;
+    INFO("sweep passes in 1500 ms with the lane full and one watch owed (cadence 20 ms): " << passes);
+    // Mutation M26: no lane-full substitution on the sentinel wake -> a zero timeout, thousands.
+    CHECK(passes <= 200);
+    CHECK(gate->parked.load() == 4); // the fifth was never launched into a full lane
+    gate->release();
+    CHECK(eventually([&] { return f2_counters(*raw).sentinel_verify_same >= 5; }, kDeafBound));
+    for (const auto s : subs)
+        engine.disarm(s);
+    engine.stop();
+}
+
+TEST_CASE("File spark (real mechanism): unrelated churn in the parent cannot keep a finished "
+          "check from being harvested (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    auto gate = std::make_shared<F2Gate>();
+    F2GateRelease release_at_exit{gate};
+    auto ctl = f2_controls();
+    ctl.verify_hook = f2_gate_hook(gate);
+    F2Rig rig("noise", std::move(ctl));
+    rig.settle();
+    const auto fired0 = rig.fired();
+    const auto d0 = rig.d();
+    gate->park.store(true, std::memory_order_release);
+    f2_round_trip(rig.tree.watched);
+    REQUIRE(eventually([&] { return gate->parked.load() >= 1; }, kDeafBound));
+
+    std::atomic<bool> stop{false};
+    const auto churn = [&](const char* stem) {
+        std::error_code ec;
+        for (unsigned i = 0; !stop.load(std::memory_order_acquire); ++i) {
+            const auto a = rig.tree.p / (stem + std::to_string(i % 20));
+            std::filesystem::create_directory(a, ec);
+            std::filesystem::remove(a, ec);
+        }
+    };
+    std::thread noise([&] { churn("noise_a_"); });
+    std::thread noise2([&] { churn("noise_b_"); });
+    struct Join {
+        std::atomic<bool>& stop;
+        std::thread& t;
+        std::thread& u;
+        ~Join() {
+            stop.store(true, std::memory_order_release);
+            if (t.joinable())
+                t.join();
+            if (u.joinable())
+                u.join();
+        }
+    } join{stop, noise, noise2};
+    // The noise really is faster than one sweep cadence (20 ms): at least 20 records per
+    // 100 ms, none naming the member. Without this the case would prove nothing.
+    const auto r0 = rig.d();
+    std::this_thread::sleep_for(100ms);
+    const auto r1 = rig.d();
+    REQUIRE(r1.sentinel_records >= r0.sentinel_records + 20);
+    REQUIRE(r1.sentinel_records_matched == r0.sentinel_records_matched);
+
+    gate->release(); // WHILE the noise runs
+    // Mutation M40: a skipped completion recomputes the wake -> the deadline moves forward
+    // with every completion and the finished check is not harvested until the noise stops.
+    const bool harvested = eventually(
+        [&] {
+            return rig.d().sentinel_verify_same >= d0.sentinel_verify_same + 1 &&
+                   rig.fired() >= fired0 + 1;
+        },
+        kDeafBound);
+    CHECK(harvested);
+    // The noise is still producing records after the harvest, so the harvest above happened
+    // under it and not after it stopped (a vacuous flag check could not tell the two apart).
+    const auto h0 = rig.d().sentinel_records;
+    std::this_thread::sleep_for(100ms);
+    CHECK(rig.d().sentinel_records >= h0 + 20);
+    // sentinel_maintenance_forced counts a completion that ran the pass because the deadline
+    // had passed. It is reported, not required: the truncated wait just before the deadline can
+    // expire first, in which case an ordinary timeout pass harvests and the count stays 0.
+    INFO("maintenance passes forced by a completion: " << rig.d().sentinel_maintenance_forced);
+    CHECK(rig.d().pass_failed == 0);
+}
+
+TEST_CASE("File spark (real mechanism): a record naming a lost directory pulls its retry "
+          "forward (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    SECTION("the record arrives after the lost read has drained") {
+        auto ctl = f2_controls();
+        ctl.backend_retry_base = 60'000ms; // the ordinary retry is far beyond the bound
+        F2Rig rig("pull", std::move(ctl));
+        rig.settle();
+        const auto d0 = rig.d();
+        const auto fired0 = rig.fired();
+        const auto away = rig.tree.p / "away";
+        std::error_code ec;
+        std::filesystem::rename(rig.tree.watched, away, ec);
+        REQUIRE_FALSE(ec);
+        REQUIRE(eventually([&] { return rig.faulted() >= 1; }, kDeafBound));
+        // Fence: the cancelled read has drained and the 60 s retry is scheduled, so the record
+        // below cannot take the pending route (that is the other section).
+        REQUIRE(eventually(
+            [&] { return rig.d().probe_backend_failed >= d0.probe_backend_failed + 1; },
+            kDeafBound));
+        std::filesystem::rename(away, rig.tree.watched, ec);
+        REQUIRE_FALSE(ec);
+        // Mutation M10: no pull at a deferred retry -> nothing re-establishes inside the bound.
+        CHECK(eventually(
+            [&] {
+                return deaf_coverage(rig.engine, rig.sub) == SparkCoverage::Notification &&
+                       rig.fired() >= fired0 + 1;
+            },
+            kDeafBound));
+        CHECK(rig.d().sentinel_retry_pulled >= 1);
+        CHECK(rig.d().pass_failed == 0);
+    }
+    SECTION("the record arrives before the lost read has drained") {
+        auto hold = std::make_shared<std::atomic<bool>>(false);
+        auto swallowed = std::make_shared<std::atomic<int>>(0);
+        std::wstring watched_dir;
+        const auto controls = [&](bool release) {
+            auto ctl = f2_controls();
+            ctl.backend_retry_base = 60'000ms;
+            ctl.completion_suppress_hook = [hold, swallowed, watched_dir](std::wstring_view d, bool,
+                                                                         unsigned long) {
+                if (!hold->load(std::memory_order_acquire) || d != watched_dir)
+                    return false;
+                swallowed->fetch_add(1, std::memory_order_relaxed);
+                return true;
+            };
+            ctl.release_suppressed_completions = release;
+            return ctl;
+        };
+        F2Rig rig("pull_pending", f2_controls());
+        watched_dir = rig.tree.watched.wstring();
+        REQUIRE(set_file_test_controls_for_test(*rig.raw, controls(false)));
+        rig.settle();
+        const auto d0 = rig.d();
+        const auto fired0 = rig.fired();
+        const auto away = rig.tree.p / "away";
+        hold->store(true, std::memory_order_release);
+        std::error_code ec;
+        std::filesystem::rename(rig.tree.watched, away, ec);
+        REQUIRE_FALSE(ec);
+        REQUIRE(eventually([&] { return rig.faulted() >= 1; }, kDeafBound));
+        // The cancelled read's completion is held back: the watch is lost and NOT yet deferred.
+        REQUIRE(eventually([&] { return swallowed->load() >= 1; }, kDeafBound));
+        REQUIRE(rig.d().probe_backend_failed == d0.probe_backend_failed);
+        const auto matched = rig.d().sentinel_records_matched;
+        std::filesystem::rename(away, rig.tree.watched, ec);
+        REQUIRE_FALSE(ec);
+        REQUIRE(eventually([&] { return rig.d().sentinel_records_matched > matched; }, kDeafBound));
+        REQUIRE(rig.d().sentinel_retry_pulled == d0.sentinel_retry_pulled); // nothing to pull yet
+        hold->store(false, std::memory_order_release);
+        REQUIRE(set_file_test_controls_for_test(*rig.raw, controls(true))); // hand it back
+        // Mutation M11: the pending pull ignored at the drain -> the retry stays at 60 s.
+        CHECK(eventually(
+            [&] {
+                return deaf_coverage(rig.engine, rig.sub) == SparkCoverage::Notification &&
+                       rig.fired() >= fired0 + 1;
+            },
+            kDeafBound));
+        CHECK(rig.d().sentinel_retry_pulled >= d0.sentinel_retry_pulled + 1);
+    }
+}
+
+TEST_CASE("File spark (real mechanism): pulled retries are bounded by the floor however many "
+          "records name the lost directory (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    auto fail_probes = std::make_shared<std::atomic<bool>>(false);
+    const auto controls = [&] {
+        auto ctl = f2_controls();
+        ctl.sentinel_floor = 500ms;
+        ctl.backend_retry_base = 60'000ms;
+        ctl.probe_hook = [fail_probes](std::wstring_view) {
+            if (fail_probes->load(std::memory_order_acquire))
+                throw std::runtime_error("f2: injected probe failure");
+        };
+        return ctl;
+    };
+    F2Rig rig("pull_bound", controls());
+    rig.settle();
+    const auto d0 = rig.d();
+    const auto away = rig.tree.p / "away";
+    std::error_code ec;
+    fail_probes->store(true, std::memory_order_release); // every re-establishment fails from here
+    std::filesystem::rename(rig.tree.watched, away, ec);
+    REQUIRE_FALSE(ec);
+    REQUIRE(eventually([&] { return rig.faulted() >= 1; }, kDeafBound));
+    REQUIRE(eventually(
+        [&] { return rig.d().probe_backend_failed >= d0.probe_backend_failed + 1; }, kDeafBound));
+
+    // A stream of records naming the lost directory: a decoy created and removed at its name,
+    // every 20 ms for a little over four floors. Each pulled retry fails (the hook), which
+    // re-defers the watch for 60 s, so every later record is another chance to pull.
+    const auto d1 = rig.d();
+    const auto t0 = std::chrono::steady_clock::now();
+    while (std::chrono::steady_clock::now() - t0 < 2200ms) {
+        std::filesystem::create_directory(rig.tree.watched, ec);
+        std::filesystem::remove(rig.tree.watched, ec);
+        std::this_thread::sleep_for(20ms);
+    }
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0);
+    const auto d = rig.d();
+    const auto pulls = d.sentinel_retry_pulled - d1.sentinel_retry_pulled;
+    const auto probes = d.probe_launched - d1.probe_launched;
+    INFO("pulls " << pulls << ", probes " << probes << " in " << elapsed.count() << " ms (floor 500)");
+    REQUIRE(d.sentinel_records_matched >= d1.sentinel_records_matched + 20); // records really named it
+    CHECK(pulls >= 2); // not vacuous: the pull does repeat
+    // Mutation M12: the pull not floor-bounded -> one retry per record, dozens.
+    const auto bound = static_cast<std::uint64_t>(elapsed.count() / 500 + 2);
+    CHECK(pulls <= bound);
+    CHECK(probes <= bound);
+    CHECK(d.pass_failed == 0);
+    fail_probes->store(false, std::memory_order_release);
+    std::filesystem::rename(away, rig.tree.watched, ec);
+}
+
+TEST_CASE("File spark (real mechanism): the confirming check after a re-establishment does not "
+          "end a flap run (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    auto ctl = f2_controls();
+    ctl.backend_retry_base = 60'000ms;
+    F2Rig rig("flap", std::move(ctl));
+    rig.settle();
+    const auto away = rig.tree.p / "away";
+    std::error_code ec;
+    // First loss: not a flap.
+    const auto d0 = rig.d();
+    std::filesystem::rename(rig.tree.watched, away, ec);
+    REQUIRE_FALSE(ec);
+    REQUIRE(eventually([&] { return rig.faulted() >= 1; }, kDeafBound));
+    REQUIRE(eventually(
+        [&] { return rig.d().probe_backend_failed >= d0.probe_backend_failed + 1; }, kDeafBound));
+    REQUIRE(rig.d().path_lost_flaps == 0);
+    // Back: the pulled retry re-establishes, and its confirming check comes back Same.
+    const auto same0 = rig.d().sentinel_verify_same;
+    std::filesystem::rename(away, rig.tree.watched, ec);
+    REQUIRE_FALSE(ec);
+    REQUIRE(eventually(
+        [&] {
+            return deaf_coverage(rig.engine, rig.sub) == SparkCoverage::Notification &&
+                   rig.d().sentinel_verify_same >= same0 + 1;
+        },
+        kDeafBound));
+    REQUIRE(rig.d().verify_same == 0); // no periodic check ran: only the confirming one
+    // Second loss, with nothing but that confirming Same since the re-establishment: a flap.
+    // Mutation M33: the confirming check's Same ends the run -> path_lost_flaps stays 0 and the
+    // retry damping is defeated at every re-establishment.
+    std::filesystem::rename(rig.tree.watched, away, ec);
+    REQUIRE_FALSE(ec);
+    REQUIRE(eventually([&] { return rig.faulted() >= 2; }, kDeafBound));
+    CHECK(rig.d().path_lost_flaps == 1);
+    std::filesystem::rename(away, rig.tree.watched, ec);
+}
+
+TEST_CASE("File spark (real mechanism): a parent watch that could not be armed is re-armed on a "
+          "timer, without the watched directory being probed again (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    auto deny = std::make_shared<std::atomic<bool>>(true);
+    const auto controls = [&] {
+        auto ctl = f2_controls();
+        ctl.backend_retry_base = 100ms; // so the refused-open retry (ten times the base) is 1 s
+        ctl.sentinel_open_hook = [deny](std::wstring_view) -> unsigned long {
+            return deny->load(std::memory_order_acquire) ? 5 : 0; // ERROR_ACCESS_DENIED
+        };
+        return ctl;
+    };
+    F2Rig rig("rearm", controls());
+    REQUIRE(rig.d().live_sentinels == 0);
+    REQUIRE(f2_unarmed(*rig.raw, file_sentinel::UnarmedReason::Denied) >= 1);
+    REQUIRE(eventually([&] { return rig.fired() >= rig.d().synthetic_fires; }, kDeafBound));
+    const auto fired0 = rig.fired();
+    const auto probes0 = rig.d().probe_launched;
+
+    deny->store(false, std::memory_order_release); // the access-control fix
+    // Mutation M22: no timed re-arm -> the watch stays unarmed until its next establishment.
+    REQUIRE(eventually([&] { return rig.d().live_sentinels == 1; }, kDeafBound));
+    {
+        const auto d = rig.d();
+        CHECK(d.sentinel_armed == 1);
+        CHECK(d.sentinel_rearm_launched >= 1);
+        CHECK(d.probe_launched == probes0); // the directory itself was never re-probed
+        CHECK(d.sentinel_unarmed_now_target == 0);
+        CHECK(d.sentinel_refcount_mismatch == 0);
+    }
+    // The directory went unwatched from above for a while: the re-arm's check stages a resync.
+    CHECK(eventually([&] { return rig.fired() >= fired0 + 1; }, kDeafBound));
+    CHECK(rig.d().sentinel_same_resync >= 1);
+    CHECK(rig.d().sentinel_rearm_workers == 0);
+    CHECK(rig.d().pass_failed == 0);
+    CHECK(rig.faulted() == 0);
+}
+
+TEST_CASE("File spark (real mechanism): stop() does not wait for a re-arm job parked in its "
+          "parent open (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    F2Tree tree("rearm_stop");
+    auto f3 = std::make_shared<std::atomic<std::size_t>>(0);
+    auto gate = std::make_shared<F2Gate>();
+    auto first = std::make_shared<std::atomic<bool>>(true);
+    Collector got;
+    {
+        F2GateRelease release_at_exit{gate};
+        SparkEngine engine;
+        auto mech = make_file_mechanism(f3, 0ms);
+        ISparkMechanism* raw = mech.get();
+        REQUIRE(engine.register_mechanism(SparkType::File, std::move(mech)).has_value());
+        auto ctl = f2_controls();
+        ctl.backend_retry_base = 100ms;
+        ctl.sentinel_open_hook = [gate, first](std::wstring_view) -> unsigned long {
+            if (first->exchange(false, std::memory_order_acq_rel))
+                return 5; // the in-commit open is refused: the watch starts unarmed
+            gate->wait_if_parking(); // the re-arm job's open parks
+            return 0;
+        };
+        REQUIRE(set_file_test_controls_for_test(*raw, std::move(ctl)));
+        gate->park.store(true, std::memory_order_release);
+        auto c = engine.register_consumer("c", got.handler());
+        REQUIRE(c.has_value());
+        auto sub = engine.arm(*c, file_spec(tree.file.string()));
+        REQUIRE(sub.has_value());
+        engine.start();
+        REQUIRE(eventually(
+            [&] { return deaf_coverage(engine, *sub) == SparkCoverage::Notification; }, kDeafBound));
+        REQUIRE(eventually([&] { return gate->parked.load() >= 1; }, kDeafBound));
+        REQUIRE(f2_counters(*raw).sentinel_rearm_workers == 1);
+        const auto t0 = std::chrono::steady_clock::now();
+        engine.stop();
+        const auto took = std::chrono::steady_clock::now() - t0;
+        INFO("stop() took " << std::chrono::duration_cast<std::chrono::milliseconds>(took).count()
+                            << " ms with one re-arm job parked");
+        CHECK(took < 3000ms);
+        CHECK(f3->load(std::memory_order_acquire) >= 1); // the parked worker is still counted
+    }
+    // Released (the scope guard): the worker finishes, closes its handle and is uncounted.
+    CHECK(eventually([&] { return f3->load(std::memory_order_acquire) == 0; }, kDeafBound));
+    std::error_code ec;
+    std::filesystem::rename(tree.base, tree.root / "base_renamed", ec);
+    CHECK_FALSE(ec); // no handle left below `base`
+}
+
+TEST_CASE("File spark (real mechanism): a fifth re-arm waits behind four parked ones without "
+          "spinning, and abandoned re-arm workers still count (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    std::vector<std::unique_ptr<F2Tree>> trees;
+    for (int i = 0; i < 6; ++i)
+        trees.push_back(std::make_unique<F2Tree>(("rearm_gate_" + std::to_string(i)).c_str()));
+    auto gate = std::make_shared<F2Gate>();
+    F2GateRelease release_at_exit{gate};
+    // Phase 1: every parent open is refused. Phase 2: the first FOUR opens park; any later one
+    // is refused at once (so a re-established watch stays unarmed without parking a probe).
+    auto phase2 = std::make_shared<std::atomic<bool>>(false);
+    auto parks_left = std::make_shared<std::atomic<int>>(4);
+    Collector got;
+    SparkEngine engine;
+    auto mech = make_file_mechanism(nullptr, 0ms);
+    ISparkMechanism* raw = mech.get();
+    REQUIRE(engine.register_mechanism(SparkType::File, std::move(mech)).has_value());
+    auto ctl = f2_controls();
+    ctl.backend_retry_base = 100ms; // refused-open retry: 1 s
+    ctl.sentinel_open_hook = [gate, phase2, parks_left](std::wstring_view) -> unsigned long {
+        if (!phase2->load(std::memory_order_acquire))
+            return 5;
+        if (parks_left->fetch_sub(1, std::memory_order_acq_rel) > 0) {
+            gate->wait_if_parking();
+            return 0;
+        }
+        return 5;
+    };
+    REQUIRE(set_file_test_controls_for_test(*raw, std::move(ctl)));
+    auto c = engine.register_consumer("c", got.handler());
+    REQUIRE(c.has_value());
+    std::vector<SparkSpec> specs;
+    std::vector<SparkEngine::SubscriptionId> subs;
+    for (int i = 0; i < 5; ++i) {
+        specs.push_back(file_spec(trees[i]->file.string()));
+        auto s = engine.arm(*c, specs.back());
+        REQUIRE(s.has_value());
+        subs.push_back(*s);
+    }
+    engine.start();
+    REQUIRE(eventually(
+        [&] {
+            for (const auto s : subs)
+                if (deaf_coverage(engine, s) != SparkCoverage::Notification)
+                    return false;
+            return f2_counters(*raw).sentinel_unarmed_now_target == 5;
+        },
+        kDeafBound));
+    gate->park.store(true, std::memory_order_release);
+    phase2->store(true, std::memory_order_release);
+    // Preconditions first: four re-arm workers parked, and the fifth watch refused by the gate.
+    REQUIRE(eventually([&] { return gate->parked.load() == 4; }, kDeafBound));
+    REQUIRE(eventually([&] { return f2_counters(*raw).sentinel_gate_deferred >= 2; }, kDeafBound));
+    REQUIRE(f2_counters(*raw).sentinel_rearm_workers == 4);
+    const auto p0 = f2_counters(*raw).sweep_passes;
+    std::this_thread::sleep_for(1500ms);
+    const auto passes = f2_counters(*raw).sweep_passes - p0;
+    INFO("sweep passes in 1500 ms with four re-arm jobs parked and a fifth due: " << passes);
+    // Mutation M35: a due re-arm the gate refused is not restamped -> a zero timeout, thousands.
+    CHECK(passes <= 200);
+
+    // Abandon the four parked jobs: disarm and re-arm their watches a few times. The workers
+    // are still parked in their opens, so they still hold the lane (the physical count), and
+    // the re-established watches (refused at once by the hook) stay behind the gate.
+    for (int round = 0; round < 5; ++round) {
+        for (int i = 0; i < 5; ++i) {
+            engine.disarm(subs[i]);
+            auto s = engine.arm(*c, specs[i]);
+            REQUIRE(s.has_value());
+            subs[i] = *s;
+        }
+        const auto d = f2_counters(*raw);
+        CHECK(d.sentinel_rearm_workers == 4); // never above four, and not freed by the unwatch
+    }
+    // The re-armed watches come due once their refused-open retry (1 s) has run. The four
+    // abandoned workers are still parked, so the GATE refuses each of them and counts it. The
+    // lane would also refuse a fifth worker, but that is not the gate's count: a gate that
+    // counted attached calls (all four were dropped by the unwatch) would admit them, let the
+    // lane turn them away, and never count one. Mutation M42b: admission counts attached calls
+    // instead of the lane's live workers.
+    {
+        const auto deferred0 = f2_counters(*raw).sentinel_gate_deferred;
+        CHECK(eventually(
+            [&] { return f2_counters(*raw).sentinel_gate_deferred >= deferred0 + 3; }, kDeafBound));
+        CHECK(f2_counters(*raw).sentinel_rearm_workers == 4);
+    }
+    // Discovery is not affected by the parked re-arm workers: a FRESH watch still establishes.
+    // Mutation M42 (the lane half): re-arm jobs on the discovery lane -> they hold its slots.
+    // File watch() may return success with its discovery probe still running past the caller's
+    // 50 ms budget, so the worker count is fenced, not sampled.
+    CHECK(eventually([&] { return f2_counters(*raw).probe_workers_active == 0; }, kDeafBound));
+    auto fresh = engine.arm(*c, file_spec(trees[5]->file.string()));
+    REQUIRE(fresh.has_value());
+    CHECK(eventually(
+        [&] { return deaf_coverage(engine, *fresh) == SparkCoverage::Notification; }, kDeafBound));
+    CHECK(gate->parked.load() == 4);
+
+    phase2->store(false, std::memory_order_release); // later opens: refused again, never parked
+    gate->release();
+    CHECK(eventually([&] { return f2_counters(*raw).sentinel_rearm_workers == 0; }, kDeafBound));
+    const auto d = f2_counters(*raw);
+    CHECK(d.pass_failed == 0);
+    CHECK(d.sentinel_refcount_mismatch == 0);
+    CHECK(raw->stats().watch_rejected_total == 0);
+    engine.disarm(*fresh);
+    for (const auto s : subs)
+        engine.disarm(s);
+    engine.stop();
+}
+
+TEST_CASE("File spark (real mechanism): a rename made through the directory's short name is "
+          "matched by file id (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    // A watched directory with a long name, so the volume gives it a distinct 8.3 alias.
+    F2Tree tree("alias");
+    const auto watched = tree.p / "yuzu long watched directory name";
+    const auto file = watched / "file.txt";
+    std::filesystem::create_directories(watched);
+    { std::ofstream(file) << "seed"; }
+    std::wstring short_path(1024, L'\0');
+    const DWORD n = ::GetShortPathNameW(watched.c_str(), short_path.data(),
+                                        static_cast<DWORD>(short_path.size()));
+    REQUIRE(n < short_path.size());
+    short_path.resize(n);
+    const std::filesystem::path alias(short_path);
+    if (n == 0 || alias.filename() == watched.filename()) {
+        SKIP("this volume gives the directory no 8.3 short name: the alias rename cannot be made "
+             "here, and matching by file id is NOT covered by this run");
+    }
+    Collector got;
+    SparkEngine engine;
+    auto mech = make_file_mechanism(nullptr, 0ms); // nothing but the parent watch can see this
+    ISparkMechanism* raw = mech.get();
+    REQUIRE(engine.register_mechanism(SparkType::File, std::move(mech)).has_value());
+    REQUIRE(set_file_test_controls_for_test(*raw, f2_controls()));
+    auto c = engine.register_consumer("c", got.handler());
+    REQUIRE(c.has_value());
+    const auto spec = file_spec(file.string());
+    const std::string key = spark_key(spec);
+    auto sub = engine.arm(*c, spec);
+    REQUIRE(sub.has_value());
+    engine.start();
+    REQUIRE(eventually(
+        [&] {
+            const auto d = f2_counters(*raw);
+            return deaf_coverage(engine, *sub) == SparkCoverage::Notification &&
+                   d.live_sentinels == 1 && d.sentinel_verify_same >= 1;
+        },
+        kDeafBound));
+    if (f2_counters(*raw).sentinel_name_only != 0) {
+        SKIP("the slot matches by name only (the extended directory read was refused or is not "
+             "available on this volume): matching by file id is NOT covered by this run");
+    }
+    const auto d0 = f2_counters(*raw);
+    // One way, THROUGH THE ALIAS: the parent's record for the old name carries the alias only
+    // (measured on this build), so the name matches nothing. Only the file id names the member.
+    const auto away = tree.p / "away";
+    REQUIRE(::MoveFileExW(alias.c_str(), away.c_str(), 0) != 0);
+    // Mutation M29: the file-id match removed -> no member is named, no check runs, no fault.
+    const bool faulted = eventually(
+        [&] { return count_kind(got, key, SparkEventKind::Faulted) >= 1; }, kDeafBound);
+    INFO("alias used: " << alias.filename().string());
+    CHECK(faulted);
+    const auto d = f2_counters(*raw);
+    // The attribution: this is what makes the fault above evidence about the id match, and
+    // what a mutation run must have seen at 1 or more to be conclusive.
+    CHECK(d.sentinel_records_matched_id_only >= d0.sentinel_records_matched_id_only + 1);
+    CHECK(d.sentinel_verify_lost >= d0.sentinel_verify_lost + 1);
+    CHECK(d.pass_failed == 0);
+    engine.disarm(*sub);
+    engine.stop();
+}
+
+TEST_CASE("File spark (real mechanism): a shelter replaced at the same path is not mistaken for "
+          "the one already held (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    // base/p is the shelter A; base/p/watched (the target's directory X) does not exist yet.
+    // The parent watch is forced off: this case is the identity guard on the shelter slot alone.
+    F2Tree tree("shelter_identity");
+    std::error_code ec;
+    std::filesystem::remove_all(tree.watched, ec);
+    REQUIRE_FALSE(ec);
+    Collector got;
+    SparkEngine engine;
+    auto mech = make_file_mechanism(nullptr, 0ms);
+    ISparkMechanism* raw = mech.get();
+    REQUIRE(engine.register_mechanism(SparkType::File, std::move(mech)).has_value());
+    auto ctl = f2_controls();
+    ctl.parent_sentinel_off = true;
+    REQUIRE(set_file_test_controls_for_test(*raw, std::move(ctl)));
+    auto c = engine.register_consumer("c", got.handler());
+    REQUIRE(c.has_value());
+    const auto spec = file_spec(tree.file.string());
+    const std::string key = spark_key(spec);
+    auto sub = engine.arm(*c, spec);
+    REQUIRE(sub.has_value());
+    engine.start();
+    REQUIRE(eventually([&] { return f2_counters(*raw).live_ancestors == 1; }, kDeafBound));
+    REQUIRE(deaf_coverage(engine, *sub) == SparkCoverage::None);
+    // Let the one owed shelter confirmation land, so nothing else is about to re-probe.
+    std::uint64_t last = f2_counters(*raw).probe_launched;
+    REQUIRE(eventually(
+        [&] {
+            std::this_thread::sleep_for(200ms);
+            const auto now = f2_counters(*raw).probe_launched;
+            const bool same = now == last;
+            last = now;
+            return same;
+        },
+        kDeafBound));
+
+    // Replace the shelter at its path: the held handle follows the OLD directory.
+    const auto p_old = tree.base / "p_old";
+    std::filesystem::rename(tree.p, p_old, ec);
+    REQUIRE_FALSE(ec);
+    std::filesystem::create_directory(tree.p, ec);
+    REQUIRE_FALSE(ec);
+    // A change inside the MOVED directory makes the stale slot fire and re-probe its
+    // dependent. The probe walks the ORIGINAL path and lands on the new directory at the same
+    // path string.
+    const auto teardowns = f2_counters(*raw).sentinel_shelter_live_teardowns;
+    std::filesystem::create_directory(p_old / "poke", ec);
+    REQUIRE_FALSE(ec);
+    // Mutation M20: the identity guard removed -> the fresh handle is discarded as a duplicate
+    // and the slot stays on the old directory: no teardown, and nothing below ever arrives.
+    REQUIRE(eventually(
+        [&] { return f2_counters(*raw).sentinel_shelter_live_teardowns == teardowns + 1; },
+        kDeafBound));
+    REQUIRE(eventually(
+        [&] {
+            const auto d = f2_counters(*raw);
+            return d.live_ancestors == 1 && d.retiring == 0;
+        },
+        kDeafBound));
+    // The target appears under the NEW directory: the fresh slot hears it.
+    std::filesystem::create_directories(tree.watched, ec);
+    REQUIRE_FALSE(ec);
+    { std::ofstream(tree.file) << "appeared"; }
+    CHECK(eventually(
+        [&] { return deaf_coverage(engine, *sub) == SparkCoverage::Notification; }, kDeafBound));
+    CHECK(eventually([&] { return count_kind(got, key, SparkEventKind::Fired) >= 1; }, kDeafBound));
+    CHECK(f2_counters(*raw).pass_failed == 0);
+    engine.disarm(*sub);
+    engine.stop();
+    std::filesystem::rename(tree.base, tree.root / "base_renamed", ec);
+    CHECK_FALSE(ec); // the torn-down slot's handle on the old directory is closed too
+}
+
+namespace {
+/// One file whose directory (base/p/watched) does NOT exist: the watch is sheltered by base/p,
+/// whose parent is base. Armed and settled: the shelter exists, coverage is None, and the one
+/// owed shelter confirmation has landed, so nothing is about to re-probe by itself.
+struct F2ShelterRig {
+    F2Tree tree;
+    Collector got;
+    SparkEngine engine;
+    ISparkMechanism* raw{nullptr};
+    SparkEngine::ConsumerId consumer{0};
+    SparkSpec spec;
+    SparkEngine::SubscriptionId sub{0};
+    std::vector<SparkEngine::SubscriptionId> extra_subs; ///< further dependents of the same shelter
+    std::string key;
+    /// `extra_dependents` more files, each in a directory of its own under base/p that does not
+    /// exist either, are armed before the engine starts: they share the shelter base/p.
+    F2ShelterRig(const char* tag, FileMechanismTestControls ctl, unsigned extra_dependents = 0)
+        : tree(tag) {
+        std::error_code ec;
+        std::filesystem::remove_all(tree.watched, ec);
+        REQUIRE_FALSE(ec);
+        spec = file_spec(tree.file.string());
+        auto mech = make_file_mechanism(nullptr, 0ms);
+        raw = mech.get();
+        REQUIRE(engine.register_mechanism(SparkType::File, std::move(mech)).has_value());
+        REQUIRE(set_file_test_controls_for_test(*raw, std::move(ctl)));
+        auto c = engine.register_consumer("c", got.handler());
+        REQUIRE(c.has_value());
+        consumer = *c;
+        auto s = engine.arm(consumer, spec);
+        REQUIRE(s.has_value());
+        sub = *s;
+        key = spark_key(spec);
+        for (unsigned i = 0; i < extra_dependents; ++i) {
+            auto e = engine.arm(
+                consumer,
+                file_spec((tree.p / ("dep" + std::to_string(i + 2)) / "file.txt").string()));
+            REQUIRE(e.has_value());
+            extra_subs.push_back(*e);
+        }
+        engine.start();
+        REQUIRE(eventually([&] { return d().live_ancestors == 1; }, kDeafBound));
+        quiesce_probes();
+    }
+    ~F2ShelterRig() {
+        for (const auto id : extra_subs)
+            engine.disarm(id);
+        engine.disarm(sub);
+        engine.stop();
+    }
+    FileMechanismDebugCounters d() { return f2_counters(*raw); }
+    std::size_t fired() { return count_kind(got, key, SparkEventKind::Fired); }
+    /// No probe launched across two 200 ms samples.
+    void quiesce_probes() {
+        std::uint64_t last = d().probe_launched;
+        REQUIRE(eventually(
+            [&] {
+                std::this_thread::sleep_for(200ms);
+                const auto now = d().probe_launched;
+                const bool same = now == last;
+                last = now;
+                return same;
+            },
+            kDeafBound));
+    }
+    /// Create the target's directory and file at the ORIGINAL path.
+    void create_target() {
+        std::error_code ec;
+        std::filesystem::create_directories(tree.watched, ec);
+        REQUIRE_FALSE(ec);
+        std::ofstream(tree.file) << "appeared";
+    }
+};
+} // namespace
+
+TEST_CASE("File spark (real mechanism): a shelter renamed away is noticed through the watch on "
+          "ITS parent, and the target is found under its replacement (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    for (const bool armed : {true, false}) {
+        CAPTURE(armed);
+        auto ctl = f2_controls();
+        ctl.parent_sentinel_off = !armed;
+        F2ShelterRig rig("shelter_rename", std::move(ctl));
+        if (armed) {
+            REQUIRE(rig.d().live_sentinels == 1); // the sentinel on base, for the shelter base/p
+            REQUIRE(rig.d().sentinel_unarmed_now_shelter == 0);
+        } else {
+            REQUIRE(rig.d().live_sentinels == 0);
+        }
+        // The shelter itself is renamed away and LEFT ALONE: nothing changes inside it, so its
+        // own read never completes. A new directory takes its path and the target appears there.
+        std::error_code ec;
+        std::filesystem::rename(rig.tree.p, rig.tree.base / "p_old", ec);
+        REQUIRE_FALSE(ec);
+        std::filesystem::create_directory(rig.tree.p, ec);
+        REQUIRE_FALSE(ec);
+        rig.create_target();
+        if (armed) {
+            // Mutation M19: a shelter record takes no action -> identical to the control below.
+            CHECK(eventually(
+                [&] { return deaf_coverage(rig.engine, rig.sub) == SparkCoverage::Notification; },
+                kDeafBound));
+            CHECK(eventually([&] { return rig.fired() >= 1; }, kDeafBound));
+            CHECK(rig.d().sentinel_shelter_invalidations >= 1);
+        } else {
+            // The control documents the state before this change (and of a shelter whose
+            // parent cannot be watched, until its slow re-confirmation): deaf.
+            std::this_thread::sleep_for(1500ms);
+            CHECK(deaf_coverage(rig.engine, rig.sub) == SparkCoverage::None);
+            CHECK(rig.fired() == 0);
+        }
+        CHECK(rig.d().pass_failed == 0);
+        CHECK(rig.d().sentinel_refcount_mismatch == 0);
+    }
+}
+
+TEST_CASE("File spark (real mechanism): a shelter invalidated by its sentinel is torn down with "
+          "its read still live, and nothing leaks (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    for (const bool retire_throws : {false, true}) {
+        CAPTURE(retire_throws);
+        {
+            F2ShelterRig rig("shelter_teardown", f2_controls());
+            REQUIRE(rig.d().live_sentinels == 1);
+            const auto teardowns = rig.d().sentinel_shelter_live_teardowns;
+            if (retire_throws) {
+                // The retire of the live slot throws once: it must stay whole, cancelled, and
+                // be reclaimed when its completion drains.
+                REQUIRE(set_file_retire_fault_hook_for_test(
+                    *rig.raw, [] { throw std::bad_alloc(); }));
+            }
+            std::error_code ec;
+            std::filesystem::rename(rig.tree.p, rig.tree.base / "p_old", ec);
+            REQUIRE_FALSE(ec);
+            // Fenced on the counter, not on a transient reading of the retiring gauge.
+            // Mutation M32: the invalidation erases a live slot without cancel-and-retire ->
+            // this counter does not move (and the kernel would write into freed memory).
+            REQUIRE(eventually(
+                [&] { return rig.d().sentinel_shelter_live_teardowns == teardowns + 1; },
+                kDeafBound));
+            // The dependent re-shelters (now under base, the nearest directory that exists).
+            CHECK(eventually(
+                [&] {
+                    const auto d = rig.d();
+                    return d.live_ancestors == 1 && d.retiring == 0;
+                },
+                kDeafBound));
+            CHECK(rig.d().pass_failed == 0);
+            CHECK(rig.d().sentinel_refcount_mismatch == 0);
+            CHECK(rig.raw->stats().quarantined_total == 0);
+            // Move it out of the way so the rename oracle below has only `base` to consider.
+            std::filesystem::rename(rig.tree.base / "p_old", rig.tree.root / "p_old", ec);
+            REQUIRE_FALSE(ec);
+            rig.engine.disarm(rig.sub);
+            rig.engine.stop();
+            // The leak oracle. A handle held on a directory does NOT refuse that directory's own
+            // rename (the handle follows it; rig probe P2), so renaming `base` itself proves
+            // nothing. Windows refuses the rename of any ANCESTOR of a held directory, so the
+            // rename of the private root, the parent of `base` and of `p_old`, fails (error 5)
+            // while a handle is still held on either. Not covered: a handle leaked on `root`
+            // itself (its own rename is allowed; its parent is the shared temp directory).
+            auto moved = rig.tree.root;
+            moved += "_moved";
+            std::filesystem::rename(rig.tree.root, moved, ec);
+            CHECK_FALSE(ec); // no handle left on `base` or on the moved-aside `p_old`
+            if (!ec) {
+                std::filesystem::rename(moved, rig.tree.root, ec);
+                CHECK_FALSE(ec);
+            }
+        }
+    }
+}
+
+TEST_CASE("File spark (real mechanism): sentinel-driven shelter invalidation is bounded by the "
+          "floor (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    auto ctl = f2_controls();
+    ctl.sentinel_floor = 2000ms;
+    F2ShelterRig rig("shelter_floor", std::move(ctl));
+    REQUIRE(rig.d().live_sentinels == 1);
+    const auto d0 = rig.d();
+    const auto away = rig.tree.base / "p_away";
+    const auto t0 = std::chrono::steady_clock::now();
+    std::error_code ec;
+    int cycles = 0;
+    for (; cycles < 10 && std::chrono::steady_clock::now() - t0 < 6000ms; ++cycles) {
+        std::filesystem::rename(rig.tree.p, away, ec);
+        REQUIRE_FALSE(ec);
+        std::filesystem::rename(away, rig.tree.p, ec);
+        REQUIRE_FALSE(ec);
+        std::this_thread::sleep_for(250ms);
+    }
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0);
+    const auto d = rig.d();
+    const auto invalidations = d.sentinel_shelter_invalidations - d0.sentinel_shelter_invalidations;
+    INFO(cycles << " rename cycles in " << elapsed.count() << " ms: " << invalidations
+                << " invalidations (floor 2000 ms)");
+    CHECK(invalidations >= 1); // not vacuous
+    // Mutation M21: no shelter floor -> one invalidation (a teardown, a probe and a resync per
+    // dependent) per cycle.
+    CHECK(invalidations <= static_cast<std::uint64_t>(elapsed.count() / 2000 + 1));
+    CHECK(d.retiring <= 2);
+    CHECK(d.pass_failed == 0);
+    CHECK(rig.raw->stats().watch_rejected_total == 0);
+}
+
+TEST_CASE("File spark (real mechanism): a shelter invalidation the retiring gate holds back, or "
+          "that keeps failing, never spins the worker and is not lost (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    SECTION("held behind the half-cap gate") {
+        const auto controls = [&](std::size_t bias) {
+            auto ctl = f2_controls();
+            ctl.shelter_gate_retiring_bias = bias; // counts toward the gate only
+            return ctl;
+        };
+        F2ShelterRig rig("shelter_gate", controls(1'000));
+        REQUIRE(rig.d().live_sentinels == 1);
+        const auto d0 = rig.d();
+        std::error_code ec;
+        std::filesystem::rename(rig.tree.p, rig.tree.base / "p_old", ec);
+        REQUIRE_FALSE(ec);
+        // The precondition FIRST: the invalidation is due and is being refused.
+        REQUIRE(eventually(
+            [&] { return rig.d().sentinel_gate_deferred >= d0.sentinel_gate_deferred + 2; },
+            kDeafBound));
+        // The hold is said once, on the shelter, and not again for as long as it lasts.
+        // Mutation M47: no latched warning -> the counter stays 0; an unlatched one -> it
+        // counts every restamp (dozens).
+        CHECK(rig.d().sentinel_shelter_gate_warned == 1);
+        const auto p0 = rig.d().sweep_passes;
+        std::this_thread::sleep_for(1500ms);
+        const auto passes = rig.d().sweep_passes - p0;
+        INFO("sweep passes in 1500 ms with a shelter invalidation held by the gate: " << passes);
+        // Mutation M35: a gated due item not restamped -> a zero timeout every pass, thousands.
+        CHECK(passes <= 200);
+        CHECK(rig.d().sentinel_shelter_gate_warned == 1);
+        CHECK(rig.d().sentinel_shelter_invalidations == d0.sentinel_shelter_invalidations);
+        CHECK(rig.d().live_ancestors == 1); // the debt is kept, the shelter untouched
+        // The gate opens: the invalidation runs.
+        REQUIRE(set_file_test_controls_for_test(*rig.raw, controls(0)));
+        CHECK(eventually(
+            [&] {
+                return rig.d().sentinel_shelter_invalidations ==
+                       d0.sentinel_shelter_invalidations + 1;
+            },
+            kDeafBound));
+        CHECK(rig.d().pass_failed == 0);
+        CHECK(rig.raw->stats().watch_rejected_total == 0); // the bias never reaches watch()
+    }
+    SECTION("failing every time it is tried") {
+        auto fail = std::make_shared<std::atomic<bool>>(true);
+        const auto controls = [&] {
+            auto ctl = f2_controls();
+            ctl.ancestor_invalidate_fail_hook = [fail](std::wstring_view) {
+                if (fail->load(std::memory_order_acquire))
+                    throw std::bad_alloc();
+            };
+            return ctl;
+        };
+        F2ShelterRig rig("shelter_inval_fail", controls());
+        REQUIRE(rig.d().live_sentinels == 1);
+        const auto d0 = rig.d();
+        std::error_code ec;
+        std::filesystem::rename(rig.tree.p, rig.tree.base / "p_old", ec);
+        REQUIRE_FALSE(ec);
+        REQUIRE(eventually(
+            [&] { return rig.d().sentinel_local_failures >= d0.sentinel_local_failures + 2; },
+            kDeafBound));
+        const auto p0 = rig.d().sweep_passes;
+        std::this_thread::sleep_for(1500ms);
+        const auto passes = rig.d().sweep_passes - p0;
+        INFO("sweep passes in 1500 ms with the invalidation failing every time: " << passes);
+        // Mutation M41: a caught invalidation failure not restamped -> the pass succeeds, no
+        // backoff engages, and the expired due time is a zero timeout: thousands.
+        CHECK(passes <= 200);
+        CHECK(rig.d().pass_failed == 0); // caught locally: never a failed pass
+        CHECK(rig.d().live_ancestors == 1); // the debt is kept
+        CHECK(rig.d().sentinel_shelter_invalidations == d0.sentinel_shelter_invalidations);
+        fail->store(false, std::memory_order_release);
+        CHECK(eventually(
+            [&] {
+                return rig.d().sentinel_shelter_invalidations ==
+                       d0.sentinel_shelter_invalidations + 1;
+            },
+            60'000ms)); // the capped backoff (30 s at most) must elapse once
+    }
+}
+
+TEST_CASE("File spark (real mechanism): a shelter whose parent cannot be watched is re-confirmed "
+          "slowly, and only while it is unarmed (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    auto deny = std::make_shared<std::atomic<bool>>(true);
+    const auto controls = [&] {
+        auto ctl = f2_controls();
+        ctl.backend_retry_base = 100ms; // re-confirmation period: ten times this, 1 s
+        ctl.sentinel_open_hook = [deny](std::wstring_view) -> unsigned long {
+            return deny->load(std::memory_order_acquire) ? 5 : 0;
+        };
+        return ctl;
+    };
+    F2ShelterRig rig("shelter_unarmed", controls());
+    {
+        const auto d = rig.d();
+        REQUIRE(d.live_sentinels == 0);
+        // The gauges are split by member kind: this is a shelter resting on the slow
+        // re-confirmation only, not a watched directory resting on the periodic check.
+        CHECK(d.sentinel_unarmed_now_shelter == 1);
+        CHECK(d.sentinel_unarmed_now_target == 0);
+    }
+    // (ii) Nothing changes for three periods: about one probe per period, and no fire.
+    const auto d0 = rig.d();
+    std::this_thread::sleep_for(3300ms);
+    {
+        const auto d = rig.d();
+        const auto probes = d.probe_launched - d0.probe_launched;
+        INFO("probes in 3300 ms, period 1000 ms: " << probes);
+        CHECK(probes >= 2);
+        CHECK(probes <= 5);
+        CHECK(d.sentinel_shelter_reconfirms >= d0.sentinel_shelter_reconfirms + 2);
+        CHECK(rig.fired() == 0);
+        CHECK(deaf_coverage(rig.engine, rig.sub) == SparkCoverage::None);
+    }
+    // (i) The shelter is replaced at the same path and the target created under the new one:
+    // the next re-confirmation commits Target mode, WITH a fire. Mutation M36: the
+    // re-confirmation without the reappearance latch -> a silent Target commit.
+    std::error_code ec;
+    std::filesystem::rename(rig.tree.p, rig.tree.base / "p_old", ec);
+    REQUIRE_FALSE(ec);
+    std::filesystem::create_directory(rig.tree.p, ec);
+    REQUIRE_FALSE(ec);
+    rig.create_target();
+    CHECK(eventually(
+        [&] { return deaf_coverage(rig.engine, rig.sub) == SparkCoverage::Notification; },
+        kDeafBound));
+    CHECK(eventually([&] { return rig.fired() >= 1; }, kDeafBound));
+    CHECK(rig.d().pass_failed == 0);
+}
+
+TEST_CASE("File spark (real mechanism): once a shelter's parent can be watched the sentinel is "
+          "armed by the next re-confirmation, which then stops (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    auto deny = std::make_shared<std::atomic<bool>>(true);
+    const auto controls = [&] {
+        auto ctl = f2_controls();
+        ctl.backend_retry_base = 100ms;
+        ctl.sentinel_open_hook = [deny](std::wstring_view) -> unsigned long {
+            return deny->load(std::memory_order_acquire) ? 5 : 0;
+        };
+        return ctl;
+    };
+    F2ShelterRig rig("shelter_rearm", controls());
+    REQUIRE(rig.d().live_sentinels == 0);
+    deny->store(false, std::memory_order_release);
+    REQUIRE(eventually([&] { return rig.d().live_sentinels == 1; }, kDeafBound));
+    CHECK(rig.d().sentinel_unarmed_now_shelter == 0);
+    // The arm owes exactly one more probe (the shelter could have been renamed between the
+    // probe's opens and the arm), and then nothing: armed means no more re-confirmation.
+    // Mutation M37: the re-confirmation runs while armed -> probes keep coming every period.
+    rig.quiesce_probes();
+    const auto probes = rig.d().probe_launched;
+    const auto reconfirms = rig.d().sentinel_shelter_reconfirms;
+    std::this_thread::sleep_for(2500ms); // two and a half periods
+    CHECK(rig.d().probe_launched == probes);
+    CHECK(rig.d().sentinel_shelter_reconfirms == reconfirms);
+    CHECK(rig.fired() == 0);
+    // And the armed sentinel works: the shelter renamed away, the target under its replacement.
+    std::error_code ec;
+    std::filesystem::rename(rig.tree.p, rig.tree.base / "p_old", ec);
+    REQUIRE_FALSE(ec);
+    std::filesystem::create_directory(rig.tree.p, ec);
+    REQUIRE_FALSE(ec);
+    rig.create_target();
+    CHECK(eventually(
+        [&] { return deaf_coverage(rig.engine, rig.sub) == SparkCoverage::Notification; },
+        kDeafBound));
+}
+
+TEST_CASE("File spark (real mechanism): a shelter replaced between the probe's opens and the arm "
+          "of its sentinel is still found (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    // The arm gap on an UNCHANGED shelter. The re-confirmation probe opens the shelter's parent
+    // and the shelter, and is parked there. The shelter is then renamed away and a new one,
+    // with the target, created at its path. The commit arms the sentinel AFTER both changes;
+    // the fresh handle and the slot both identify the OLD shelter, so path and identity agree.
+    auto deny = std::make_shared<std::atomic<bool>>(true);
+    auto gate = std::make_shared<F2Gate>();
+    F2GateRelease release_at_exit{gate};
+    const auto controls = [&] {
+        auto ctl = f2_controls();
+        ctl.backend_retry_base = 100ms;
+        ctl.sentinel_open_hook = [deny](std::wstring_view) -> unsigned long {
+            return deny->load(std::memory_order_acquire) ? 5 : 0;
+        };
+        ctl.probe_post_open_hook = [gate](std::wstring_view) { gate->wait_if_parking(); };
+        return ctl;
+    };
+    F2ShelterRig rig("shelter_arm_gap", controls());
+    REQUIRE(rig.d().live_sentinels == 0);
+    const auto parked0 = gate->parked.load();
+    gate->park.store(true, std::memory_order_release);
+    deny->store(false, std::memory_order_release);
+    // The next re-confirmation probe has opened the parent and the shelter, and waits.
+    REQUIRE(eventually([&] { return gate->parked.load() >= parked0 + 1; }, kDeafBound));
+    std::error_code ec;
+    std::filesystem::rename(rig.tree.p, rig.tree.base / "p_old", ec);
+    REQUIRE_FALSE(ec);
+    std::filesystem::create_directory(rig.tree.p, ec);
+    REQUIRE_FALSE(ec);
+    rig.create_target();
+    const auto probes = rig.d().probe_launched;
+    gate->release();
+    REQUIRE(eventually([&] { return rig.d().live_sentinels == 1; }, kDeafBound));
+    // Mutation M39: an arm transition on a reused shelter owes no confirmation -> no further
+    // probe (the slow re-confirmation has stopped: the sentinel is armed), and the watch stays
+    // sheltered by a directory that is no longer at its path, for good.
+    CHECK(eventually([&] { return rig.d().probe_launched >= probes + 1; }, kDeafBound));
+    CHECK(eventually(
+        [&] { return deaf_coverage(rig.engine, rig.sub) == SparkCoverage::Notification; },
+        kDeafBound));
+    CHECK(eventually([&] { return rig.fired() >= 1; }, kDeafBound));
+    CHECK(rig.d().pass_failed == 0);
+}
+
+TEST_CASE("File spark (real mechanism): a recovery commit whose health edge throws still owes "
+          "its confirming check (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    // UP-1. The establishment after a grace fault is a recovery commit: it clears the fault and
+    // stages the recovered edge, which allocates and can throw. The confirming check's debt must
+    // be noted BEFORE that call, or a throw leaves a committed, armed directory with nothing
+    // owed. The rename lands between the probe's opens and the commit's arm, so it is on no
+    // record and ONLY the confirming check can find it. No sentinel exists before the commit
+    // (the first probe is parked), so no earlier record can owe a check on its own.
+    const auto periodic = GENERATE(0ms, 3000ms);
+    INFO("periodic interval ms: " << periodic.count());
+    auto gate = std::make_shared<F2Gate>();
+    F2GateRelease release_at_exit{gate};
+    auto throw_armed = std::make_shared<std::atomic<bool>>(false);
+    auto thrown = std::make_shared<std::atomic<int>>(0);
+    auto ctl = f2_controls();
+    ctl.caller_wait_budget = 100ms;
+    ctl.probe_post_open_hook = [gate](std::wstring_view) { gate->wait_if_parking(); };
+    ctl.health_edge_fail_hook = [throw_armed, thrown](std::wstring_view) {
+        if (throw_armed->exchange(false, std::memory_order_acq_rel)) {
+            thrown->fetch_add(1, std::memory_order_acq_rel);
+            throw std::bad_alloc();
+        }
+    };
+    if (periodic > 0ms)
+        ctl.path_verify_interval = periodic;
+    gate->park.store(true, std::memory_order_release);
+    F2Rig rig("health_edge_throw", std::move(ctl), 0ms, /*wait_established=*/false);
+    REQUIRE(eventually([&] { return gate->parked.load() >= 1; }, kDeafBound));
+    // The health grace passes with the probe parked: the fault is reported.
+    REQUIRE(eventually([&] { return rig.faulted() >= 1; }, kDeafBound));
+    REQUIRE(rig.d().live_sentinels == 0);
+    const auto d0 = rig.d();
+    throw_armed->store(true, std::memory_order_release);
+    std::error_code ec;
+    std::filesystem::rename(rig.tree.watched, rig.tree.p / "renamed", ec);
+    REQUIRE_FALSE(ec);
+    gate->release();
+    REQUIRE(eventually([&] { return thrown->load() == 1; }, kDeafBound));
+    // Mutation M44: the Establish debt noted after the health edge -> the throw skips it, no
+    // check is ever launched by the parent watch, and none of the three below happens (with the
+    // periodic check on, its own counter moves instead: sentinel_verify_launched stays 0).
+    CHECK(eventually(
+        [&] { return rig.d().sentinel_debt_created > d0.sentinel_debt_created; }, kDeafBound));
+    CHECK(eventually([&] { return rig.d().sentinel_verify_launched >= 1; }, kDeafBound));
+    CHECK(eventually([&] { return rig.d().sentinel_verify_lost >= 1; }, kDeafBound));
+    CHECK(rig.d().pass_failed >= 1);
+}
+
+TEST_CASE("File spark (real mechanism): a periodic check that covers owed debt revalidates the "
+          "parent, so a replaced parent is found stale (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    // SG-6. Debt that is owed but not yet due (the floor holds it back) is covered by a
+    // PERIODIC check whose snapshot includes it; that check's Same settles the debt. It must
+    // also revalidate the parent, or the slot stays armed on a parent that was replaced while
+    // the directory was moved out and back, and nothing is left to find that out.
+    auto gate = std::make_shared<F2Gate>();
+    F2GateRelease release_at_exit{gate};
+    auto ctl = f2_controls();
+    ctl.sentinel_floor = 30'000ms; // the record's own check is held far out of the case
+    ctl.verify_hook = f2_gate_hook(gate);
+    F2Rig rig("periodic_stale", std::move(ctl));
+    rig.settle();
+    const auto d0 = rig.d();
+    const auto fired0 = rig.fired();
+    const auto outside = rig.tree.base / "watched_outside";
+    const auto p_old = rig.tree.base / "p_old";
+
+    gate->park.store(true, std::memory_order_release); // any check that starts waits
+    std::error_code ec;
+    std::filesystem::rename(rig.tree.watched, outside, ec); // out of the parent
+    REQUIRE_FALSE(ec);
+    REQUIRE(eventually(
+        [&] { return rig.d().sentinel_records_matched > d0.sentinel_records_matched; }, kDeafBound));
+    // Only now turn the periodic check on (the periodic check is off until this point, so
+    // nothing before the record could have staged one): its first check starts after the
+    // record was dequeued, so its snapshot covers the debt, and it parks.
+    {
+        auto on = f2_controls();
+        on.sentinel_floor = 30'000ms;
+        on.path_verify_interval = 300ms;
+        on.verify_hook = f2_gate_hook(gate);
+        REQUIRE(set_file_test_controls_for_test(*rig.raw, std::move(on)));
+    }
+    REQUIRE(eventually([&] { return gate->parked.load() >= 1; }, kDeafBound));
+    std::filesystem::rename(rig.tree.p, p_old, ec); // nothing below it is held now
+    REQUIRE_FALSE(ec);
+    std::filesystem::create_directory(rig.tree.p, ec); // a NEW parent at the same path
+    REQUIRE_FALSE(ec);
+    std::filesystem::rename(outside, rig.tree.watched, ec); // back in, under the new parent
+    REQUIRE_FALSE(ec);
+    gate->release();
+
+    // The same directory is back at the path: the periodic check's Same, and the fire owed.
+    CHECK(eventually([&] { return rig.fired() >= fired0 + 1; }, kDeafBound));
+    // Mutation M45: a periodic check never revalidates the parent -> the slot stays on the OLD
+    // parent, armed and deaf, and this stays 0.
+    CHECK(eventually([&] { return rig.d().sentinel_stale_slot == 1; }, kDeafBound));
+    const auto d = rig.d();
+    // It was the periodic check, not the parent watch's own: the sentinel counters did not move.
+    CHECK(d.verify_same >= 1);
+    CHECK(d.sentinel_verify_same == d0.sentinel_verify_same);
+    CHECK(d.sentinel_verify_launched == d0.sentinel_verify_launched);
+    CHECK(d.sentinel_unarmed[static_cast<std::size_t>(file_sentinel::UnarmedReason::Stale)] == 1);
+    CHECK(rig.faulted() == 0);
+    // The stale member is re-armed at once on a fresh slot for the new parent.
+    CHECK(eventually(
+        [&] {
+            const auto x = rig.d();
+            return x.sentinel_armed == 2 && x.live_sentinels == 1 && x.sentinel_members == 1;
+        },
+        kDeafBound));
+    CHECK(rig.d().sentinel_refcount_mismatch == 0);
+    CHECK(rig.d().pass_failed == 0);
+}
+
+TEST_CASE("File spark (real mechanism): a resource-class refusal of the extended read is retried "
+          "and never downgrades the slot to names only (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    // UP-8. The first extended read is refused with ERROR_NO_SYSTEM_RESOURCES (1450). A plain
+    // slot cannot see a rename made through a directory's 8.3 short name for its whole life, so
+    // this must be an ordinary failed arm: the member is unarmed with that error, and the timed
+    // retry asks for the extended read again and gets it.
+    if (!f2_volume_accepts_extended_read(F2Tree("ext_probe").p)) {
+        SKIP("this volume (or this Windows) does not accept the extended directory read: the slot "
+             "downgrades "
+             "to names only for that reason, so the injected refusal cannot be told apart and the "
+             "retry to an accepted extended read is NOT covered by this run (the companion case "
+             "asserts the natural downgrade here)");
+    }
+    auto ctl = f2_controls();
+    ctl.backend_retry_base = 100ms;
+    ctl.sentinel_extended_read_fail = 1450;
+    F2Rig rig("ext_transient", std::move(ctl));
+    // Mutation M46: the resource-class branch removed -> the slot arms at once, name-only, and
+    // the counters below read the other way.
+    REQUIRE(eventually(
+        [&] {
+            const auto x = rig.d();
+            return x.live_sentinels == 1 && x.sentinel_armed == 1;
+        },
+        kDeafBound));
+    {
+        const auto d = rig.d();
+        CHECK(d.sentinel_extended_transient == 1);
+        CHECK(d.sentinel_unarmed[static_cast<std::size_t>(file_sentinel::UnarmedReason::Error)] == 1);
+        CHECK(d.sentinel_extended_downgraded == 0);
+        CHECK(d.sentinel_name_only == 0);
+        CHECK(d.sentinel_rearm_launched >= 1); // armed by the timed re-arm, not in the commit
+        CHECK(d.pass_failed == 0);
+    }
+    // The re-armed slot hears the directory.
+    rig.settle();
+    const auto fired0 = rig.fired();
+    f2_round_trip(rig.tree.watched);
+    CHECK(eventually([&] { return rig.fired() >= fired0 + 1; }, kDeafBound));
+}
+
+TEST_CASE("File spark (real mechanism): another refusal of the extended read downgrades the slot "
+          "to names only, once, with a counted warning (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    // UP-8, the other direction: an error that is not resource-class (50, ERROR_NOT_SUPPORTED)
+    // is what a filesystem without the extended record answers with, so the slot downgrades as
+    // before, and now says so.
+    auto ctl = f2_controls();
+    ctl.sentinel_extended_read_fail = 50;
+    F2Rig rig("ext_downgrade", std::move(ctl));
+    rig.settle();
+    {
+        const auto d = rig.d();
+        CHECK(d.sentinel_extended_downgraded == 1);
+        CHECK(d.sentinel_name_only == 1);
+        CHECK(d.sentinel_extended_transient == 0);
+        CHECK(d.sentinel_unarmed[static_cast<std::size_t>(file_sentinel::UnarmedReason::Error)] == 0);
+        CHECK(d.sentinel_armed == 1);
+        CHECK(d.live_sentinels == 1);
+    }
+    // Name matching still hears a rename of the directory itself.
+    const auto fired0 = rig.fired();
+    f2_round_trip(rig.tree.watched);
+    CHECK(eventually([&] { return rig.fired() >= fired0 + 1; }, kDeafBound));
+    CHECK(rig.d().sentinel_extended_downgraded == 1); // once per slot, not per record
+}
+
+TEST_CASE("File spark (real mechanism): on a volume that does not accept the extended read the "
+          "slot downgrades to names only by itself, and a rename is still heard by name "
+          "(#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    // The companion of the cases that SKIP on such a volume (the injected resource-class
+    // refusal, then an accepted extended read): it runs ONLY where the volume itself does not
+    // accept the extended read (ReFS and the Windows CI runner's volume answered error 1), and
+    // asserts the downgrade with nothing injected. Exactly one of each pair runs on any volume,
+    // so a leg on such a volume still asserts the natural downgrade, and a probe that wrongly
+    // says "not accepted" on NTFS fails here instead of silently skipping the injected cases.
+    if (f2_volume_accepts_extended_read(F2Tree("ext_probe").p)) {
+        SKIP("this volume accepts the extended directory read: the natural downgrade cannot be "
+             "observed here (the injected downgrade cases cover the engine's handling)");
+    }
+    F2Rig rig("ext_natural", f2_controls());
+    rig.settle();
+    {
+        const auto d = rig.d();
+        CHECK(d.sentinel_extended_downgraded == 1);
+        CHECK(d.sentinel_name_only == 1);
+        CHECK(d.sentinel_extended_transient == 0);
+        CHECK(d.sentinel_unarmed[static_cast<std::size_t>(file_sentinel::UnarmedReason::Error)] == 0);
+        CHECK(d.sentinel_armed == 1);
+        CHECK(d.live_sentinels == 1);
+        CHECK(d.pass_failed == 0);
+    }
+    // Name matching still hears a rename of the directory itself.
+    const auto fired0 = rig.fired();
+    f2_round_trip(rig.tree.watched);
+    CHECK(eventually([&] { return rig.fired() >= fired0 + 1; }, kDeafBound));
+    CHECK(rig.d().sentinel_extended_downgraded == 1); // once per slot, not per record
+}
+
+TEST_CASE("File spark (real mechanism): a persistent resource-class refusal of the extended read "
+          "is retried three times, then the slot downgrades to names only, once (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    // SG-G8-3. A filesystem that answers the FIRST extended issue with a resource-class error
+    // where the plain read would succeed must not leave the member unarmed for good: after
+    // kSentinelExtendedTransientStrikes consecutive refusals the next one downgrades.
+    auto ctl = f2_controls();
+    ctl.backend_retry_base = 100ms;
+    ctl.sentinel_extended_read_fail = 1450;
+    ctl.sentinel_extended_read_fail_count = 100; // every extended first issue is refused
+    F2Rig rig("ext_strikes", std::move(ctl));
+    // Mutation M50: the strike bound removed (the predicate ignores the count) -> the member is
+    // retried for ever, never arms, and this never becomes true.
+    REQUIRE(eventually(
+        [&] {
+            const auto x = rig.d();
+            return x.live_sentinels == 1 && x.sentinel_armed == 1;
+        },
+        kDeafBound));
+    rig.settle();
+    {
+        const auto d = rig.d();
+        CHECK(d.sentinel_extended_transient == file_sentinel::kSentinelExtendedTransientStrikes);
+        CHECK(d.sentinel_unarmed[static_cast<std::size_t>(file_sentinel::UnarmedReason::Error)] ==
+              file_sentinel::kSentinelExtendedTransientStrikes);
+        CHECK(d.sentinel_extended_downgraded == 1);
+        CHECK(d.sentinel_name_only == 1);
+        CHECK(d.live_sentinels == 1);
+        CHECK(d.pass_failed == 0);
+    }
+    // The name-only slot hears a rename of the directory itself.
+    const auto fired0 = rig.fired();
+    f2_round_trip(rig.tree.watched);
+    CHECK(eventually([&] { return rig.fired() >= fired0 + 1; }, kDeafBound));
+}
+
+TEST_CASE("File spark (real mechanism): three resource-class refusals then success arm the "
+          "extended read, with no downgrade (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    // SG-G8-3, the boundary: exactly the bound's worth of refusals, then the real extended read
+    // is issued and accepted, so the slot is NOT downgraded.
+    if (!f2_volume_accepts_extended_read(F2Tree("ext_probe").p)) {
+        SKIP("this volume (or this Windows) does not accept the extended directory read: the slot "
+             "downgrades "
+             "to names only for that reason, so the boundary of the strike bound cannot be observed "
+             "and the accepted extended read after it is NOT covered by this run (the companion "
+             "case asserts the natural downgrade here)");
+    }
+    auto ctl = f2_controls();
+    ctl.backend_retry_base = 100ms;
+    ctl.sentinel_extended_read_fail = 1450;
+    ctl.sentinel_extended_read_fail_count = file_sentinel::kSentinelExtendedTransientStrikes;
+    F2Rig rig("ext_strikes_ok", std::move(ctl));
+    REQUIRE(eventually(
+        [&] {
+            const auto x = rig.d();
+            return x.live_sentinels == 1 && x.sentinel_armed == 1;
+        },
+        kDeafBound));
+    rig.settle();
+    const auto d = rig.d();
+    CHECK(d.sentinel_extended_transient == file_sentinel::kSentinelExtendedTransientStrikes);
+    CHECK(d.sentinel_extended_downgraded == 0);
+    CHECK(d.sentinel_name_only == 0);
+    CHECK(d.pass_failed == 0);
+}
+
+TEST_CASE("File spark (real mechanism): a resource-class refusal of the extended read on a SHELTER "
+          "arms it by name at once, with no retry and no strike (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    // UP-G8C-1/2. The retry of a resource-class refusal belongs to a watched directory, which
+    // has a timed re-arm. A shelter has none of its own (only the slow re-confirmation, which
+    // runs while a dependent is idle), and its strikes live on the shared shelter and are burned
+    // by each dependent's commit with no schedule between attempts: so a shelter downgrades at
+    // once, as before the retry existed, and still hears a rename of itself by name.
+    auto ctl = f2_controls();
+    ctl.sentinel_extended_read_fail = 1450;
+    ctl.sentinel_extended_read_fail_count = 100; // every extended first issue is refused
+    F2ShelterRig rig("shelter_ext_refusal", std::move(ctl), 3); // four dependents, one shelter
+    // Mutation M51: the retry branch applies to a shelter too -> the shelter is struck out
+    // instead (transient != 0), and is unarmed until the strikes run out.
+    REQUIRE(eventually(
+        [&] {
+            const auto x = rig.d();
+            return x.live_sentinels == 1 && x.sentinel_armed == 1;
+        },
+        kDeafBound));
+    {
+        const auto d = rig.d();
+        CHECK(d.sentinel_extended_transient == 0);
+        CHECK(d.sentinel_extended_downgraded == 1);
+        CHECK(d.sentinel_name_only == 1);
+        CHECK(d.sentinel_unarmed_now_shelter == 0);
+        CHECK(d.sentinel_unarmed[static_cast<std::size_t>(file_sentinel::UnarmedReason::Error)] == 0);
+        CHECK(d.pass_failed == 0);
+    }
+    // The name-only slot hears the shelter renamed away: a new directory takes its path and the
+    // first dependent's target appears there.
+    std::error_code ec;
+    std::filesystem::rename(rig.tree.p, rig.tree.base / "p_old", ec);
+    REQUIRE_FALSE(ec);
+    std::filesystem::create_directory(rig.tree.p, ec);
+    REQUIRE_FALSE(ec);
+    rig.create_target();
+    CHECK(eventually([&] { return rig.fired() >= 1; }, kDeafBound));
+    CHECK(rig.d().sentinel_shelter_invalidations >= 1);
+    // (sentinel_extended_transient is not asserted again here: once the target directory exists
+    // it is a watched directory, which IS retried, and the seam still refuses every first read.)
+    CHECK(rig.d().pass_failed == 0);
+}
+
+TEST_CASE("File spark (real mechanism): a check that stays in flight for three floors is reported "
+          "once, on the member that is hung (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    // UP-4. The starved-debt warning needs NO check outstanding, so the member whose own check is
+    // hung never said so. The confirming check after the arm is parked; three floors (900 ms)
+    // later the member warns, once for the episode, and the decided Same that follows ends it.
+    auto gate = std::make_shared<F2Gate>();
+    F2GateRelease release_at_exit{gate};
+    gate->park.store(true, std::memory_order_release);
+    auto ctl = f2_controls();
+    ctl.verify_hook = f2_gate_hook(gate);
+    F2Rig rig("hung_check", std::move(ctl));
+    REQUIRE(eventually([&] { return gate->parked.load() >= 1; }, kDeafBound));
+    // Mutation M48: no warning for an outstanding check -> this stays 0.
+    CHECK(eventually([&] { return rig.d().sentinel_verify_hung_warned == 1; }, kDeafBound));
+    std::this_thread::sleep_for(1500ms); // five more floors: still one for the episode
+    CHECK(rig.d().sentinel_verify_hung_warned == 1);
+    CHECK(rig.d().sentinel_debt_starved == 0); // not the starved-debt episode: a check IS running
+    gate->release();
+    CHECK(eventually([&] { return rig.d().sentinel_verify_same == 1; }, kDeafBound));
+    CHECK(rig.d().sentinel_verify_hung_warned == 1);
+    CHECK(rig.d().pass_failed == 0);
+}
+
+TEST_CASE("File spark (real mechanism): records for a member that is already owed a check do not "
+          "each run a sweep pass (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    // PF-1(a), SG-4. The first record makes the debt owed and moves the wake, so it runs a pass.
+    // A member already owed, with its check held a floor away, gets nothing new from a further
+    // record: the completion goes back to the wait. Anyone with create or rename rights in the
+    // parent can send those records, so a pass per record is a cost they control.
+    auto ctl = f2_controls();
+    ctl.sentinel_floor = 30'000ms; // the owed check stays far out of the case
+    F2Rig rig("owed_records", std::move(ctl));
+    rig.settle();
+    const auto d0 = rig.d();
+    f2_round_trip(rig.tree.watched); // the first records: the debt becomes owed
+    REQUIRE(eventually(
+        [&] { return rig.d().sentinel_records_matched >= d0.sentinel_records_matched + 2; },
+        kDeafBound));
+    REQUIRE(eventually([&] { return rig.d().sentinel_debt_created > d0.sentinel_debt_created; },
+                       kDeafBound));
+    std::this_thread::sleep_for(300ms); // let the pass that served the first records finish
+    const auto d1 = rig.d();
+    for (int i = 0; i < 20; ++i)
+        f2_round_trip(rig.tree.watched); // many more records for a member that is already owed
+    REQUIRE(eventually(
+        [&] { return rig.d().sentinel_records_matched >= d1.sentinel_records_matched + 40; },
+        kDeafBound));
+    std::this_thread::sleep_for(300ms);
+    const auto d2 = rig.d();
+    INFO("sweep passes for the further records: " << (d2.sweep_passes - d1.sweep_passes));
+    // Mutation M49: every matching record returns changed -> a pass per completion (a dozen or
+    // more); the bound leaves room for the one wake the maintenance deadline may still owe.
+    CHECK(d2.sweep_passes - d1.sweep_passes <= 4);
+    CHECK(d2.sentinel_verify_launched == d0.sentinel_verify_launched); // held by the floor
+    CHECK(d2.pass_failed == 0);
+}
+
 TEST_CASE("File spark (real mechanism): a failed ancestor re-arm plus a failing re-probe faults "
           "the watch inside the bound and recovers (#5719 item 5)",
           "[spark][mechanism][windows][5719]") {
@@ -18202,9 +20872,14 @@ TEST_CASE("File spark (real mechanism): a failed ancestor re-arm plus a failing 
     // the existing "dead ancestor strips shelter" case), so the failing
     // re-probe is what makes this scenario a deaf one.
     DeafWatchTree tree("ancestor_rearm");
-    const auto missing_file = tree.root / "absent_dir" / "file.txt";
+    // The shelter is one private level below the tree's root: a shelter directly under the shared
+    // temp directory would have that directory as its parent, and the parent watch would take
+    // another job's churn there as a legitimate overflow (the isolation rule at ScratchDir).
+    const auto shelter = tree.root / "shelter";
+    std::filesystem::create_directories(shelter);
+    const auto missing_file = shelter / "absent_dir" / "file.txt";
     auto an = std::make_shared<AncestorRearmState>();
-    an->root_w = tree.root.wstring();
+    an->root_w = shelter.wstring();
     Collector got;
     SparkEngine engine;
     auto mech = make_file_mechanism();
@@ -18241,11 +20916,30 @@ TEST_CASE("File spark (real mechanism): a failed ancestor re-arm plus a failing 
             return d.has_value() && d->live_ancestors >= 1;
         },
         kDeafBound));
+    // Let the establishment settle before the injections go in. The first probe's commit makes
+    // the ancestor live and queues one confirming probe (a new or changed shelter queues it, and
+    // #7877 F2 also queues it when that commit arms the shelter's sentinel). If the injections
+    // land after that probe's worker has finished but before the engine commits its result (a
+    // gap of about a millisecond on the rig), the forced re-arm failure removes the ancestor
+    // first, the commit then creates a new one, and the oracle below reads 1. Measured on one
+    // rig (author-reported, not CI): the case failed about 40 of 40 runs started through
+    // PowerShell Start-Process, whose test thread is slower, and passed from cmd, bash or a
+    // direct call; with this 150 ms quiet wait it passed 15 of 15 (10 Start-Process, 5 direct).
+    // NOT measured: a runner that stalls the engine or a probe worker for more than 150 ms
+    // between that probe's launch and its commit, which would let the injections through again
+    // and make the case flaky (a red, never a false green). The wait is a time bound, not a
+    // commit signal.
+    REQUIRE(stable_for(
+        [&] {
+            const auto d = file_debug_counters_for_test(*raw);
+            return d.has_value() ? d->probe_launched : ~std::uint64_t{0};
+        },
+        150ms, 5000ms));
     REQUIRE(engine.stats().armed_faulted == 0); // precondition: sheltered and healthy
 
     an->fail_rearm.store(true, std::memory_order_release);
     an->fail_probes.store(true, std::memory_order_release);
-    { std::ofstream(tree.root / "unrelated.txt") << "x"; } // a real completion on the ancestor
+    { std::ofstream(shelter / "unrelated.txt") << "x"; } // a real completion on the ancestor
     REQUIRE(eventually([&] { return an->rearm_hits.load(std::memory_order_acquire) >= 1; },
                        kDeafBound)); // the forced re-arm failure really ran
 
@@ -19815,9 +22509,9 @@ TEST_CASE("Registry spark (real mechanism): a fire while a verification is outst
     h.engine.stop();
 }
 
-TEST_CASE("Registry spark (real mechanism): a refused verification launch does not demote a "
-          "healthy watch (#5719 item 5)",
-          "[spark][mechanism][windows][5719]") {
+TEST_CASE("Registry spark (real mechanism): a verification launch refused by the verify lane "
+          "does not demote a healthy watch (#5719 item 5, #7877 R3 A0-2)",
+          "[spark][mechanism][windows][5719][7877]") {
     RegRenameRig rig("deaf5719_lanecap");
     REQUIRE(rig.ok);
     ScratchRegKey other("deaf5719_lanecap_b");
@@ -19825,25 +22519,28 @@ TEST_CASE("Registry spark (real mechanism): a refused verification launch does n
     other.close();
     ProbeGate gate; // parks only the first key's probes; before the harness (see above)
     gate.open = true;
+    // A0-2: a periodic verification runs on its OWN lane, so the cap that makes the refusal is
+    // the verify lane's; the probe lane (arms, re-arms) is not involved and keeps its default.
     auto ctl = [&](std::chrono::milliseconds verify) {
         auto c = rename_controls(verify);
-        c.probe_lane_cap = 1;
+        c.verify_lane_cap = 1;
         c.admission_backoff_seed = 20ms;
         c.probe_hook = gate.hook_for(rig.child);
         return c;
     };
     RegVerifyHarness h({rig.child, other.sub}, ctl(60s));
     const auto parked0 = gate.parked.load();
-    const auto rejected0 = h.counters().probe_admission_rejected;
+    const auto rejected0 = h.counters().verify_admission_rejected;
+    const auto probe_rejected0 = h.counters().probe_admission_rejected;
     {
         std::lock_guard lk(gate.mu);
         gate.open = false;
     }
-    h.apply(ctl(50ms)); // both keys are now due; the one lane holds the parked probe
+    h.apply(ctl(50ms)); // both keys are now due; the one verify slot holds the parked probe
     REQUIRE(eventually(
         [&] {
             return gate.parked.load() > parked0 &&
-                   h.counters().probe_admission_rejected > rejected0;
+                   h.counters().verify_admission_rejected > rejected0;
         },
         kDeafBound));
 
@@ -19855,6 +22552,8 @@ TEST_CASE("Registry spark (real mechanism): a refused verification launch does n
         std::this_thread::sleep_for(5ms);
     }
     CHECK(steady); // a refusal is not a loss of coverage: both notifies are still live
+    // The refusal is counted as a verification refusal only (A0-2), never as a refusal of an arm.
+    CHECK(h.counters().probe_admission_rejected == probe_rejected0);
     h.apply(ctl(60s));
     gate.release();
     CHECK(eventually([&] { return h.all_notification() && h.engine.stats().armed_faulted == 0; },
@@ -20397,7 +23096,7 @@ TEST_CASE("Registry spark (real mechanism): a verification worker parked while h
     h.apply(ctl(50ms));
     REQUIRE(eventually([&] { return gate.parked.load() > parked0; }, kDeafBound));
     CHECK(f3->load() >= 1);
-    CHECK(h.counters().probe_workers_active >= 1);
+    CHECK(h.counters().verify_workers_active >= 1); // the parked worker is a VERIFICATION (A0-2)
 
     SECTION("the watch is disarmed while the worker is parked") {
         const auto discarded0 = h.counters().probe_discarded;
@@ -20407,7 +23106,7 @@ TEST_CASE("Registry spark (real mechanism): a verification worker parked while h
         gate.release();
         CHECK(eventually([&] { return names->held_calls.load() >= 1; }, kDeafBound));
         CHECK(eventually([&] { return f3->load() == 0; }, kDeafBound));
-        CHECK(eventually([&] { return h.counters().probe_workers_active == 0; }, kDeafBound));
+        CHECK(eventually([&] { return h.counters().verify_workers_active == 0; }, kDeafBound));
         CHECK(eventually(
             [&] {
                 const auto d = h.counters();
@@ -20423,13 +23122,14 @@ TEST_CASE("Registry spark (real mechanism): a verification worker parked while h
         gate.release();
         CHECK(eventually([&] { return names->held_calls.load() >= 1; }, kDeafBound));
         CHECK(eventually([&] { return f3->load() == 0; }, kDeafBound));
-        CHECK(eventually([&] { return h.counters().probe_workers_active == 0; }, kDeafBound));
+        CHECK(eventually([&] { return h.counters().verify_workers_active == 0; }, kDeafBound));
     }
 }
 
-// A verification refused by the probe lane hands its job back to the sweeper, which drops it
+// A verification refused by the verify lane hands its job back to the sweeper, which drops it
 // (and the duplicate it carries) off-lock; the retry re-enters with a fresh duplicate. Proved
-// end to end for the RETRY: while key A's verification parks in the only lane slot, key B's
+// end to end for the RETRY: while key A's verification parks in the only verify-lane slot (the
+// verification lane has its own cap since #7877 R3 A0-2), key B's
 // verifications are refused repeatedly; B's world is then changed; once the lane frees, B's
 // retried verification (with a NEW duplicate, shown by the held-name hook being reached)
 // catches the rename-plus-recreate. A stays healthy throughout. That the refused job's own
@@ -20437,8 +23137,9 @@ TEST_CASE("Registry spark (real mechanism): a verification worker parked while h
 // of one per refusal would show only in the process-handle-count case. The truly
 // never-OFFERED path (a throw between staging and the launch loop,
 // reconcile_probe_launches_locked) has no seam and is not reachable deterministically: review.
-TEST_CASE("Registry spark (real mechanism): a verification refused by the probe lane is retried "
-          "and the retried one still compares names through a fresh duplicate (#7877 item 31)",
+TEST_CASE("Registry spark (real mechanism): a verification refused by the verify lane is retried "
+          "and the retried one still compares names through a fresh duplicate (#7877 item 31, "
+          "R3 A0-2)",
           "[spark][mechanism][windows][5719][7877]") {
     RegRenameRig rig("name_lane_a");
     RegRenameRig other("name_lane_b");
@@ -20449,7 +23150,7 @@ TEST_CASE("Registry spark (real mechanism): a verification refused by the probe 
     auto names = std::make_shared<KeyedNameCount>(); // pass-through; counts queries per key
     auto ctl = [&](std::chrono::milliseconds verify) {
         auto c = rename_controls(verify);
-        c.probe_lane_cap = 1;
+        c.verify_lane_cap = 1;
         c.admission_backoff_seed = 20ms;
         c.probe_hook = gate.hook_for(rig.child);
         c.name_hook = keyed_count_hook(names);
@@ -20457,7 +23158,7 @@ TEST_CASE("Registry spark (real mechanism): a verification refused by the probe 
     };
     RegVerifyHarness h({rig.child, other.child}, ctl(60s));
     const auto parked0 = gate.parked.load();
-    const auto rejected0 = h.counters().probe_admission_rejected;
+    const auto rejected0 = h.counters().verify_admission_rejected;
     {
         std::lock_guard lk(gate.mu);
         gate.open = false;
@@ -20466,7 +23167,7 @@ TEST_CASE("Registry spark (real mechanism): a verification refused by the probe 
     REQUIRE(eventually(
         [&] {
             return gate.parked.load() > parked0 &&
-                   h.counters().probe_admission_rejected > rejected0;
+                   h.counters().verify_admission_rejected > rejected0;
         },
         kDeafBound));
 
@@ -20801,7 +23502,12 @@ struct DeepKeyRig : SaltedHkcuTree {
 /// had two cadences to close what a finished pass left behind (a dead SweepWork closes its
 /// handles one pass after the result is taken).
 [[nodiscard]] bool quiesced(RegVerifyHarness& h) {
-    if (!eventually([&] { return h.counters().probe_workers_active == 0; }, kDeafBound))
+    if (!eventually(
+            [&] {
+                const auto c = h.counters();
+                return c.probe_workers_active == 0 && c.verify_workers_active == 0;
+            },
+            kDeafBound))
         return false;
     std::this_thread::sleep_for(150ms);
     return true;
@@ -20837,7 +23543,12 @@ void parked_worker_stop_cycle() {
     gate.release();
     REQUIRE(eventually([&] { return names->held_calls.load() >= 1; }, kDeafBound));
     REQUIRE(eventually([&] { return f3->load() == 0; }, kDeafBound));
-    REQUIRE(eventually([&] { return h.counters().probe_workers_active == 0; }, kDeafBound));
+    REQUIRE(eventually(
+        [&] {
+            const auto c = h.counters();
+            return c.probe_workers_active == 0 && c.verify_workers_active == 0;
+        },
+        kDeafBound)); // the parked worker is a verification: its gauge is the verify lane's
 }
 } // namespace
 
@@ -22506,7 +25217,8 @@ void establish_root_sheltered(RegVerifyHarness& h, std::size_t n) {
     CHECK(eventually(
         [&] {
             const auto c = h.counters();
-            return c.live_watches == n && c.probe_workers_active == 0;
+            return c.live_watches == n && c.probe_workers_active == 0 &&
+                   c.verify_workers_active == 0;
         },
         kDeafBound));
     for (std::size_t i = 0; i < n; ++i) {
@@ -24625,20 +27337,28 @@ TEST_CASE("Registry spark (real mechanism): a change made inside the Deferred wi
     h.engine.stop();
 }
 
-// CH-2: unwatch and stop() while verification probes are parked in the shared probe lane, one
-// of them the walk of an ANCESTOR-mode watch (no other case stops the mechanism with an Ancestor
-// walk parked: the Ancestor cases above always release first). The lane holds two slots and
+// CH-2: unwatch and stop() while verification probes are parked in the VERIFY lane, one of them
+// the walk of an ANCESTOR-mode watch (no other case stops the mechanism with an Ancestor walk
+// parked: the Ancestor cases above always release first). The verify lane holds two slots and
 // both are taken by parked verification workers, one per watch. The lane's slot is held until
-// the worker RETURNS, however its watch went (the documented #8188 item 35 residual), so:
+// the worker RETURNS, however its watch went (the hung-verification residual of #8188 item 35,
+// which since #7877 R3 A0-2 is confined to the verify lane), so:
 //   unwatch  the Ancestor watch is unwatched: its worker stays counted and its slot stays
-//            taken, so a NEW watch armed now is refused by admission (counted as an admission
-//            refusal, never a backend failure), deferred rather than lost or faulted, and
-//            establishes, with the gap it owes delivered, once the gate opens. Both workers
-//            then run to the end and are gone (F3 counter 0).
+//            taken, and a NEW watch armed now is NOT refused: arms and re-arms use the probe
+//            lane, which no verification occupies, so its arm is admitted at once (never
+//            deferred) and it reaches Notification while both verifications stay parked. This
+//            section used to pin the OLD
+//            residual (a full shared lane refused the new watch, deferred it and counted an
+//            admission refusal); A0-2 removed that residual, and by the case's own earlier
+//            comment it was then to be rewritten, not relaxed. The new watch's own verification
+//            (the interval is 50 ms here) finds the verify lane full and is refused, which
+//            must neither demote its healthy watch nor count as a refusal of an arm. Both
+//            parked workers then run to the end and are gone (F3 counter 0).
 //   stop     the engine stops with both parked: stop() returns (bounded, it does not wait for
 //            a probe worker), each live watch's undone probe is counted as one orphan, and the
 //            F3 counter, which a process-wide teardown reads, still counts exactly those two
-//            physical workers; after the gate opens they dispose of themselves and it is 0.
+//            physical workers (the verify lane is built over the live counter, W27); after the
+//            gate opens they dispose of themselves and it is 0.
 // Memory safety is not observable here; what runs under the sanitizer legs is that nothing
 // touches a freed watch when the parked workers return after the unwatch or the stop. The gate
 // is a ProbeGate (OpenGateOnExit takes a ParkGate), whose destructor opens it and waits for
@@ -24646,8 +27366,8 @@ TEST_CASE("Registry spark (real mechanism): a change made inside the Deferred wi
 // the harness first (a stop with workers parked, which is what the case shows is bounded) and
 // the gate opens after.
 TEST_CASE("Registry spark (real mechanism): unwatch and stop while verification probes are "
-          "parked in the probe lane, one of them an Ancestor walk, stay bounded and the new "
-          "watch is deferred, not lost (compound CH-2, #7877 item 35)",
+          "parked in the verify lane, one of them an Ancestor walk, stay bounded and a new "
+          "watch still arms on the free probe lane (compound CH-2, #7877 item 35, R3 A0-2)",
           "[spark][mechanism][windows][5719][7877]") {
     RegRenameRig target("ch2_target");
     RegShelterRig anc("ch2_anc", 0);
@@ -24661,7 +27381,7 @@ TEST_CASE("Registry spark (real mechanism): unwatch and stop while verification 
     gate.open = true; // pass-through until the verifications are to be parked
     auto ctl = [&](std::chrono::milliseconds verify) {
         auto c = strike_controls(verify);
-        c.probe_lane_cap = 2;
+        c.verify_lane_cap = 2;
         c.admission_backoff_seed = 20ms;
         c.health_grace = 60000ms; // a watch deferred by admission past the grace would fault
         // One probe_hook slot, two keys: each closure parks only its own key and returns at once
@@ -24681,7 +27401,12 @@ TEST_CASE("Registry spark (real mechanism): unwatch and stop while verification 
         [&] { return deaf_coverage(h.engine, h.subs[0]) == SparkCoverage::Notification; },
         kDeafBound));
     REQUIRE(await_shelter(h, 1, anc.b));
-    REQUIRE(eventually([&] { return h.counters().probe_workers_active == 0; }, kDeafBound));
+    REQUIRE(eventually(
+        [&] {
+            const auto c = h.counters();
+            return c.probe_workers_active == 0 && c.verify_workers_active == 0;
+        },
+        kDeafBound));
 
     const auto parked0 = gate.parked.load();
     {
@@ -24691,15 +27416,16 @@ TEST_CASE("Registry spark (real mechanism): unwatch and stop while verification 
     h.apply(ctl(50ms)); // both watches are due: one verification each, both parked
     REQUIRE(eventually([&] { return gate.parked.load() >= parked0 + 2; }, kDeafBound));
     REQUIRE(eventually(
-        [&] { return h.counters().probe_workers_active == 2 && f3->load() == 2; }, kDeafBound));
+        [&] { return h.counters().verify_workers_active == 2 && f3->load() == 2; }, kDeafBound));
     CHECK(gate.parked.load() == parked0 + 2);
     CHECK(h.counters().verify_launched >= 2);
+    CHECK(h.counters().probe_workers_active == 0); // the parked workers are on the VERIFY lane
 
-    SECTION("an Ancestor watch is unwatched and a new watch is deferred by admission, not lost") {
-        // Pins the documented #8188 item 35 residual: the lane slot stays held until the parked
-        // worker returns. A fix that frees the slot at unwatch turns the admission-rejected
-        // REQUIRE below red, and the case is then to be rewritten, not relaxed.
+    SECTION("an Ancestor watch is unwatched and a new watch still arms, on the free probe lane") {
+        // The verify lane's slot stays held until the parked worker returns (the residual,
+        // confined to that lane); the new watch's arm does not need it.
         const auto rejected0 = h.counters().probe_admission_rejected;
+        const auto failed0 = h.counters().probe_launch_failed;
         const auto backend0 = h.counters().probe_backend_failed;
         const auto discarded0 = h.counters().probe_discarded;
         h.engine.disarm(h.subs[1]); // unwatch the Ancestor watch under its parked walk
@@ -24718,35 +27444,42 @@ TEST_CASE("Registry spark (real mechanism): unwatch and stop while verification 
         const auto spec = registry_spec("HKCU", late.sub);
         const std::string key = spark_key(spec);
         auto sub = h.engine.arm(*consumer, spec);
-        REQUIRE(sub.has_value()); // a refusal by the lane cap defers the watch, it is no error
-        REQUIRE(eventually([&] { return h.counters().probe_admission_rejected > rejected0; },
-                           kDeafBound));
+        REQUIRE(sub.has_value());
+        // It ARMS while both verifications stay parked: coverage Notification, no fault.
+        REQUIRE(eventually(
+            [&] { return deaf_coverage(h.engine, *sub) == SparkCoverage::Notification; },
+            kDeafBound));
         bool steady = true;
         const auto until = std::chrono::steady_clock::now() + 300ms;
         while (std::chrono::steady_clock::now() < until) {
-            if (h.counters().probe_workers_active != 2 || f3->load() != 2 ||
+            const auto c = h.counters();
+            if (c.verify_workers_active != 2 || f3->load() != 2 ||
                 h.engine.stats().armed_faulted != 0 ||
-                deaf_coverage(h.engine, *sub) == SparkCoverage::Notification)
+                deaf_coverage(h.engine, *sub) != SparkCoverage::Notification)
                 steady = false;
             std::this_thread::sleep_for(5ms);
         }
-        CHECK(steady); // the slot is held, the new watch is neither established nor faulted
+        CHECK(steady); // the slot is held, the new watch stays established and unfaulted
         CHECK(h.counters().live_watches == 2);
-        CHECK(h.counters().probe_backend_failed == backend0); // admission, never a backend failure
+        // No arm was refused: the probe lane was never full. (The new watch's own verification
+        // is refused by the full verify lane, which counts in verify_admission_rejected only.)
+        CHECK(h.counters().probe_admission_rejected == rejected0);
+        CHECK(h.counters().probe_launch_failed == failed0);
+        CHECK(h.counters().probe_backend_failed == backend0); // never a backend failure either
+        CHECK(h.counters().probe_workers_active == 0);
         CHECK(count_kind(h.got, key, SparkEventKind::Faulted) == 0);
 
         gate.release();
         h.apply(ctl(60s)); // no further verification while the case settles
         CHECK(eventually(
-            [&] { return deaf_coverage(h.engine, *sub) == SparkCoverage::Notification; },
-            kDeafBound));
-        // Deferred at arm, so the gap since arm is owed and delivered at the commit.
-        CHECK(eventually([&] { return count_kind(h.got, key, SparkEventKind::Fired) >= 1; },
-                         kDeafBound));
-        CHECK(eventually(
-            [&] { return f3->load() == 0 && h.counters().probe_workers_active == 0; },
+            [&] {
+                const auto c = h.counters();
+                return f3->load() == 0 && c.probe_workers_active == 0 &&
+                       c.verify_workers_active == 0;
+            },
             kDeafBound));
         CHECK(eventually([&] { return h.engine.stats().armed_faulted == 0; }, kDeafBound));
+        CHECK(deaf_coverage(h.engine, *sub) == SparkCoverage::Notification);
         CHECK(count_kind(h.got, key, SparkEventKind::Faulted) == 0);
         h.engine.stop();
     }
@@ -24763,12 +27496,1550 @@ TEST_CASE("Registry spark (real mechanism): unwatch and stop while verification 
         const auto orphans = h.raw->stats().quarantined_total - quarantined0;
         CHECK(orphans == 2);
         CHECK(f3->load() == 2); // the physical workers, which a process teardown must wait for
-        CHECK(h.counters().probe_workers_active == 2);
+        CHECK(h.counters().verify_workers_active == 2);
 
+        gate.release();
+        CHECK(eventually([&] { return f3->load() == 0; }, kDeafBound));
+        CHECK(eventually(
+            [&] {
+                const auto c = h.counters();
+                return c.probe_workers_active == 0 && c.verify_workers_active == 0;
+            },
+            kDeafBound));
+    }
+}
+
+// ── #7877 R3 commit A0-1 (W37): the Emit outcome walk of a failed sweeper pass ────────────────
+//
+// What A0-1 fixes. commit_locked stages a resync Emit and CLEARS the watch's needs_resync debt
+// at staging ("submitted below; restored only if the submit throws"). A pass that throws AFTER
+// run_off_lock was entered (`dispatched == true`) used to skip the restore in
+// unwind_pass_locked altogether, so an Emit that the throw kept from ever being attempted was
+// lost for good: nothing re-staged it and the consumer never saw the resync. The walk now
+// reads each Action's own outcome (Unattempted, Submitted, Failed) instead of the pass-wide
+// flag, and restores the debt of an Emit that was not attempted.
+//
+// Section 1 (and its positive control) drives that through the real mechanism behind an engine
+// (RegVerifyHarness) on the RF-12 recipe: a one-slot probe lane held by a parked probe makes
+// siblings admission-refused and Deferred, so their retries are launches the sweeper stages on
+// a backoff, and emit_bookkeeping_hook (which runs only on a pass that staged a launch) parks
+// the sweeper off-lock on the first such pass and throws on a later one. Three Target watches:
+//   A (specs[0])  carries the Emit: its re-arm probe parks in probe_hook and holds the one slot;
+//   B (specs[1])  its refused retry is the launch that makes the first pass call the hook;
+//   C (specs[2])  its refused retry (made due during the park) is the launch that makes the
+//                 NEXT pass call the hook too, after that pass has harvested A.
+// Why a third watch: whether B is due again after the park rests on a 2 ms deadline against an
+// immediate wake, and a pass that harvests A with no launch staged never calls the hook and
+// delivers the Emit normally. C is certainly due (its deadline passed during the park).
+//
+// Three details keep it honest (each is a place the plain recipe could go wrong):
+//  * The hook is flag-driven and installed in the harness's one controls call. The sweeper
+//    copies the hook at the start of a pass, before any park, so a hook installed later would
+//    not be the one a parked pass holds. It is INERT until `hook_live`, set after the harness
+//    is established and idle, because with a one-slot lane the establishment launches of B and
+//    C can be refused too and a park inside the harness constructor would hang it.
+//  * A's park is waited for (gate.parked) BEFORE B is written. Otherwise B could take the one
+//    lane slot and the sequence would invert (A refused, B parked).
+//  * The sweeper's visit budget (kSweepTimeBudget, 5 ms) can end a pass before it reaches A, so
+//    the throwing call is not necessarily the pass that staged the Emit. The hook therefore
+//    reads synthetic_fires itself and throws only when it grew past its value taken during the
+//    park (a commit staged the Emit) AND the Emit has not been delivered (fired(0) stays at
+//    f0 + 1 for a settle window). A hook that never throws fails `threw` rather than passing:
+//    the case cannot go green on the unfixed code by throwing in a pass with no Emit staged.
+//    (counters() and fired() are safe in the hook: it runs off mu_, and counters() would
+//    deadlock only against a thread parked UNDER mu_, which this case never does.)
+//
+// Inconclusive attempts. The hook only runs on a pass that staged a launch, and the visit budget
+// above can make the pass that harvests A stage none, so the Emit is then delivered without ever
+// being held by a throwing pass. Such an attempt asserts nothing about the code under test and is
+// retried (3 attempts, fresh harness each); three inconclusive attempts FAIL the case, so a loaded
+// runner can cost a retry or a red but can never produce a green without the walk exercised.
+// The `synthetic_fires` growth the hook keys on counts B's and C's re-arm Emits as well as A's,
+// so a throw can land in a pass holding B's or C's Emit rather than A's; resync_retries (any
+// watch's restored Emit) is the discriminating observable and the walk under test is the same.
+//
+// Mutation pinned (M53 in the plan): the pre-A0-1 shape, the restore skipped whenever dispatch
+// had begun (`if (!dispatched)` around the whole restore): resync_retries stays 0 and
+// fired(0) stays at f0 + 1 for the whole bound (the immediate emit of on_fire arrived, the
+// resync never does); resync_retries is the discriminating observable, fired(0) the confirming
+// one. A restore that also restores Submitted Emits (a double delivery) has no executable red
+// case here: nothing with a seam throws after the actions loop inside the same pass, so that
+// part is a review item.
+namespace {
+
+/// Destroyed BEFORE the harness (declared after it): opens the sweeper's park, opens the probe
+/// gate and stops the engine while every object the hooks read is still alive.
+struct W37StopOnExit {
+    ProbeGate& gate;
+    ParkGate& park;
+    RegVerifyHarness& h;
+    std::atomic<bool>& live;
+    W37StopOnExit(ProbeGate& g, ParkGate& p, RegVerifyHarness& hh, std::atomic<bool>& l)
+        : gate(g), park(p), h(hh), live(l) {}
+    ~W37StopOnExit() {
+        live.store(false, std::memory_order_release);
+        park.release();
+        gate.release();
+        h.engine.stop();
+    }
+    W37StopOnExit(const W37StopOnExit&) = delete;
+    W37StopOnExit& operator=(const W37StopOnExit&) = delete;
+};
+
+/// The W37 section 1 choreography. `inject_throw` true is the case; false is its positive
+/// control (the same choreography, the hook never throws, the Emit is delivered in the pass
+/// that staged it). Returns false when the choreography was INCONCLUSIVE (the sweeper's visit
+/// budget or a loaded runner made the pass that harvested A stage no launch, so the hook was
+/// never the one holding a staged Emit); nothing about the code under test was asserted in
+/// that attempt. A conclusive attempt asserts everything and returns true.
+[[nodiscard]] bool w37_resync_emit_after_dispatch(bool inject_throw) {
+    ScratchRegKey a("w37_a"), b("w37_b"), c("w37_c");
+    REQUIRE(a.h != nullptr);
+    REQUIRE(b.h != nullptr);
+    REQUIRE(c.h != nullptr);
+    // Everything a hook captures is declared BEFORE the harness (a failed REQUIRE destroys the
+    // harness, which joins the sweeper, before any of this is destroyed).
+    ProbeGate gate; // parks only A's probes; open through the establishment
+    gate.open = true;
+    ParkGate hook_park;
+    std::atomic<bool> hook_live{false};
+    std::atomic<bool> arm_throw{false};
+    std::atomic<bool> threw{false};
+    std::atomic<bool> already_delivered{false};
+    std::atomic<int> hook_calls{0};
+    std::atomic<std::size_t> f0_seen{0};
+    std::atomic<std::size_t> fired_at_throw{0};
+    std::atomic<std::uint64_t> synth_at_park{0};
+    std::atomic<std::uint64_t> synth_at_throw{0};
+    std::atomic<std::uint64_t> synth_last_seen{0};
+    std::atomic<RegVerifyHarness*> hp{nullptr};
+
+    RegistryMechanismTestControls ctl;
+    ctl.probe_lane_cap = 1;
+    ctl.admission_backoff_seed = 1ms;
+    ctl.sweep_cadence = 10ms;
+    // A watch deferred past the grace would fault, and a grace deadline inside the park would
+    // wake the sweeper early.
+    ctl.health_grace = 60s;
+    ctl.caller_wait_budget = 5000ms; // establishment commits inside its own watch() call
+    ctl.path_verify_interval = 86400s;
+    ctl.probe_hook = gate.hook_for(a.sub);
+    ctl.emit_bookkeeping_hook = [&] {
+        if (!hook_live.load(std::memory_order_acquire))
+            return; // establishment and idle time: inert
+        const int n = hook_calls.fetch_add(1, std::memory_order_acq_rel) + 1;
+        if (n == 1) {
+            hook_park.park(); // the first pass that staged a launch (B's refused retry)
+            return;
+        }
+        if (!arm_throw.load(std::memory_order_acquire) || threw.load(std::memory_order_acquire))
+            return;
+        RegVerifyHarness* const p = hp.load(std::memory_order_acquire);
+        if (p == nullptr)
+            return;
+        const auto synth = p->counters().synthetic_fires;
+        synth_last_seen.store(synth, std::memory_order_release);
+        if (synth <= synth_at_park.load(std::memory_order_acquire))
+            return; // this pass staged no resync Emit (A not harvested yet): wait for a later one
+        // An Emit staged in an EARLIER pass would already be delivered; give the engine's
+        // queued delivery a short window to show it. Only an Emit still undelivered is the one
+        // this pass holds.
+        const auto until = std::chrono::steady_clock::now() + 100ms;
+        while (std::chrono::steady_clock::now() < until) {
+            if (p->fired(0) >= f0_seen.load(std::memory_order_acquire) + 2) {
+                already_delivered.store(true, std::memory_order_release);
+                return;
+            }
+            std::this_thread::sleep_for(2ms);
+        }
+        fired_at_throw.store(p->fired(0), std::memory_order_release);
+        synth_at_throw.store(synth, std::memory_order_release);
+        threw.store(true, std::memory_order_release);
+        throw std::runtime_error("injected failure after dispatch began, with a resync Emit staged");
+    };
+
+    RegVerifyHarness h({a.sub, b.sub, c.sub}, std::move(ctl));
+    W37StopOnExit stop_on_exit{gate, hook_park, h, hook_live}; // after `h`: unwinds first
+    hp.store(&h, std::memory_order_release);
+    // Establishment is complete; wait for the lane to be idle so no establishment launch can
+    // still be in flight when the hook goes live.
+    REQUIRE(eventually([&] { return h.counters().probe_workers_active == 0; }, kDeafBound));
+    const auto f0 = h.fired(0);
+    f0_seen.store(f0, std::memory_order_release);
+    const auto base = h.counters();
+    const auto parked0 = gate.parked.load();
+    {
+        std::lock_guard lk(gate.mu);
+        gate.open = false; // A's next probe (its re-arm) parks and holds the one lane slot
+    }
+    hook_live.store(true, std::memory_order_release);
+
+    // A fires: on_fire emits at once (fired(0) == f0 + 1 before any resync exists), sets
+    // needs_resync and launches the re-arm, which parks. WAIT for that park before B is written.
+    a.write(1);
+    REQUIRE(eventually([&] { return gate.parked.load() > parked0 && h.fired(0) >= f0 + 1; },
+                       kDeafBound));
+    CHECK(h.fired(0) == f0 + 1);
+
+    // B fires: its re-arm is refused (the one slot is held) and Deferred. The sweeper stages its
+    // retry on the 1 ms backoff and the hook's first call parks it off-lock.
+    b.write(1);
+    REQUIRE(hook_park.wait_entered(kDeafBound));
+    const auto rej_b = h.counters().probe_admission_rejected; // sweeper parked off mu_: readable
+    REQUIRE(rej_b > base.probe_admission_rejected);
+
+    // During the park: C fires and is refused too (A still holds the slot). Then A's worker is
+    // released and finishes, and a lower-bound sleep outlasts C's 1 ms deadline.
+    c.write(1);
+    REQUIRE(eventually([&] { return h.counters().probe_admission_rejected > rej_b; }, kDeafBound));
+    gate.release();
+    REQUIRE(eventually([&] { return h.counters().probe_workers_active == 0; }, kDeafBound));
+    std::this_thread::sleep_for(100ms); // a LOWER bound only: nothing can visit C while parked
+    synth_at_park.store(h.counters().synthetic_fires, std::memory_order_release);
+    arm_throw.store(inject_throw, std::memory_order_release);
+    hook_park.release();
+
+    if (inject_throw) {
+        INFO("hook_calls=" << hook_calls.load() << " synth_at_park=" << synth_at_park.load()
+                           << " synth_last_seen=" << synth_last_seen.load()
+                           << " already_delivered=" << already_delivered.load());
+        // The throw landed in a pass whose Emit was staged and undelivered (the hook enforces
+        // both; see the section comment), after dispatch had begun. If the hook instead saw the
+        // Emit already delivered, or never got a pass to throw in, this attempt is inconclusive:
+        // report it to the caller, which retries and fails loudly if no attempt is conclusive.
+        // The code under test is never asserted on an inconclusive attempt, so this cannot turn
+        // a red into a green: on the unfixed code a conclusive attempt still reaches `restored`.
+        (void)eventually(
+            [&] {
+                return threw.load(std::memory_order_acquire) ||
+                       already_delivered.load(std::memory_order_acquire);
+            },
+            kDeafBound);
+        if (!threw.load(std::memory_order_acquire))
+            return false;
+        CHECK(synth_at_throw.load() > synth_at_park.load());
+        CHECK(fired_at_throw.load() == f0 + 1);
+        // Exactly one pass failed; the Emit was never attempted, so emit_failed is unchanged.
+        REQUIRE(eventually(
+            [&] { return h.counters().sweep_pass_failed == base.sweep_pass_failed + 1; },
+            kDeafBound));
+        // The restored debt is re-staged (resync_retries) and delivered: the immediate emit plus
+        // the resync. On the unfixed code neither happens, for the whole bound.
+        const bool restored = eventually(
+            [&] { return h.counters().resync_retries >= 1 && h.fired(0) >= f0 + 2; }, kDeafBound);
+        INFO("resync_retries=" << h.counters().resync_retries << " fired(0)=" << h.fired(0)
+                               << " f0=" << f0);
+        REQUIRE(restored);
+    } else {
+        REQUIRE(eventually([&] { return h.fired(0) >= f0 + 2; }, kDeafBound));
+        if (hook_calls.load() < 2)
+            return false; // the choreography did not reach a second hooked pass: inconclusive
+        CHECK_FALSE(threw.load());
+    }
+
+    REQUIRE(eventually([&] { return h.all_notification(); }, kDeafBound));
+    CHECK(h.engine.stats().armed_faulted == 0);
+    // One debt, one delivery: settle, then nothing more arrives for A.
+    std::this_thread::sleep_for(300ms);
+    CHECK(h.fired(0) == f0 + 2);
+    const auto fin = h.counters();
+    CHECK(fin.probe_admission_rejected > base.probe_admission_rejected); // a refusal really happened
+    CHECK(fin.emit_failed == base.emit_failed); // the Emit was never attempted, never failed
+    if (inject_throw) {
+        CHECK(fin.sweep_pass_failed == base.sweep_pass_failed + 1);
+    } else {
+        CHECK(fin.sweep_pass_failed == base.sweep_pass_failed);
+        CHECK(fin.resync_retries == base.resync_retries); // delivered where it was staged
+    }
+    h.engine.stop();
+    return true;
+}
+
+/// Runs the choreography up to kAttempts times; each attempt uses fresh keys and a fresh
+/// harness. A conclusive attempt decides (and asserts) the case. All attempts inconclusive is a
+/// FAILURE, never a pass: the test must not go green without having exercised the walk.
+void w37_run_conclusive(bool inject_throw) {
+    constexpr int kAttempts = 3;
+    for (int i = 0; i < kAttempts; ++i) {
+        if (w37_resync_emit_after_dispatch(inject_throw))
+            return;
+    }
+    FAIL("W37: " << kAttempts << " attempts were inconclusive (the sweeper never held a staged "
+                    "resync Emit at the injected throw); the walk was not exercised");
+}
+
+} // namespace
+
+TEST_CASE("Registry mechanism (Windows): a pass that throws AFTER dispatch began restores a "
+          "resync Emit it never attempted, and the Failed path is kept (#7877 R3 A0-1, W37)",
+          "[spark][mechanism][windows][5719][7877]") {
+    SECTION("1: a throw after dispatch on the pass that carries the Emit restores and retries "
+            "it") {
+        w37_run_conclusive(/*inject_throw=*/true);
+    }
+    SECTION("1 control: the same choreography with no throw delivers the Emit in the pass that "
+            "staged it") {
+        w37_run_conclusive(/*inject_throw=*/false);
+    }
+    SECTION("2: a sink that throws on the resync submission keeps the Failed path: one debt, "
+            "one delivery") {
+        // Mechanism-direct (the case supplies the SparkEmitFn; the engine harness cannot make
+        // the sink throw), in the shape of the existing emit-throw case. One watch, a sink that
+        // throws on exactly the SECOND counted submission and delivers every other. The first is
+        // on_fire's immediate emit; the second is the re-arm commit's synthetic resync, the
+        // sweeper's own emit, which the walk records as Failed. A probe gate holds the re-arm
+        // until the immediate emit has been counted, so the order of the two submissions is
+        // fixed rather than raced. Submissions made while establishing are not counted.
+        ScratchRegKey a("w37_failed");
+        REQUIRE(a.h != nullptr);
+        ProbeGate gate; // declared before `mech`: it outlives the detached probe workers
+        gate.open = true;
+        std::atomic<bool> counting{false};
+        std::atomic<int> submits{0};
+        std::atomic<int> delivered{0};
+        auto mech = make_registry_mechanism();
+        REQUIRE(mech != nullptr);
+        {
+            RegistryMechanismTestControls ctl;
+            ctl.admission_backoff_seed = 50ms; // the resync retry schedule's seed
+            ctl.health_grace = 60s;            // a deferred-past-grace fault edge must not intrude
+            ctl.caller_wait_budget = 5000ms;   // establishment commits inside its own watch()
+            ctl.probe_hook = gate.hook_for(a.sub);
+            REQUIRE(set_registry_test_controls_for_test(*mech, std::move(ctl)));
+        }
+        mech->start(
+            [&](const std::string&, SparkData) {
+                if (!counting.load(std::memory_order_acquire))
+                    return;
+                if (submits.fetch_add(1, std::memory_order_acq_rel) + 1 == 2)
+                    throw std::runtime_error("injected failure on the resync submission");
+                delivered.fetch_add(1, std::memory_order_acq_rel);
+            },
+            [](const std::string&, bool, std::string_view) {});
+        const auto spec = registry_spec("HKCU", a.sub);
+        REQUIRE(mech->watch(spark_key(spec), spec.params).has_value());
+        REQUIRE(eventually(
+            [&] { return registry_debug_counters_for_test(*mech)->probe_workers_active == 0; },
+            kDeafBound));
+        std::this_thread::sleep_for(150ms); // let the notify arm and any establishment emit land
+        const auto base = registry_debug_counters_for_test(*mech);
+        REQUIRE(base.has_value());
+        const auto parked0 = gate.parked.load();
+        {
+            std::lock_guard lk(gate.mu);
+            gate.open = false; // the re-arm probe parks until the immediate emit is counted
+        }
+        counting.store(true, std::memory_order_release);
+
+        a.write(1);
+        REQUIRE(eventually([&] { return gate.parked.load() > parked0 && submits.load() >= 1; },
+                           kDeafBound));
+        CHECK(submits.load() == 1); // on_fire's immediate emit, delivered
+        gate.release();
+        // The commit's synthetic resync is submission 2 (throws, recorded Failed); the debt is
+        // restored on the doubling schedule and re-staged after about one seed (submission 3).
+        REQUIRE(eventually([&] { return delivered.load(std::memory_order_acquire) >= 2; },
+                           kDeafBound));
+        {
+            const auto d = registry_debug_counters_for_test(*mech);
+            REQUIRE(d.has_value());
+            INFO("submits=" << submits.load() << " delivered=" << delivered.load()
+                            << " emit_failed=" << d->emit_failed
+                            << " resync_retries=" << d->resync_retries);
+            CHECK(d->emit_failed == base->emit_failed + 1); // the sweeper's emit, not on_fire's
+            CHECK(d->resync_retries >= 1);                  // the Failed arm restored the debt
+        }
+        std::this_thread::sleep_for(300ms);
+        CHECK(delivered.load(std::memory_order_acquire) == 2); // one debt, one delivery of it
+        CHECK(submits.load(std::memory_order_acquire) == 3);
+        mech->stop();
+        CHECK(eventually(
+            [&] { return registry_debug_counters_for_test(*mech)->probe_workers_active == 0; },
+            kDeafBound));
+    }
+    // Section 3, stated and not tested: the second allocation failure (the key copy inside the
+    // per-action catch) cannot be forced. With A0-1 there is no allocating statement in that
+    // catch or in either walk; that is pinned by the type of Action::outcome and by review.
+}
+
+// ── #7877 R3 commit A0-2 (W25, W26, W27): the verification lane and the admission reset ───────
+//
+// What A0-2 changes. A periodic path verification no longer shares the 16-slot probe lane with
+// arms and re-arms: it runs on its own lane (kRegVerifyLaneCap, 4 slots), built over the same F3
+// counter, so a hung verification costs one of FOUR verification slots and never an arm. A
+// refused verification launch ratchets its own counter (`verify_admission_attempts`, backoff and
+// all), not `admission_attempts`, and is counted in `verify_admission_rejected` instead of the two
+// ordinary refusal counters. And a verification that has NOT launched when its target fires is
+// converted into the re-arm at once, at the two places such a verification can meet a fire (site
+// 1, on_fire's Deferred arm; site 2, reconcile_probe_launches_locked after the staged launch was
+// refused), rather than waiting for a stored verification deadline.
+//
+// Rules the three cases keep: every park names its thread (W25's parks are on the
+// detached probe WORKERS; W26 B parks the SWEEPER off-lock, in emit_bookkeeping_hook, which runs
+// in run_off_lock and holds no lock), and no counter is read and no control changed while a
+// thread the case parked holds mu_ (none of these parks is under mu_, so every read below is
+// safe, including registry_watch_admission_for_test, which takes mu_). Every hook the case needs
+// is supplied in EVERY controls call it makes (a re-apply clears each hook not passed again), and
+// `verify_lane_fail_launch` is assigned, not latched, by every call, so a call that wants the
+// refusal passes it again.
+
+namespace {
+
+/// The admission observer for watch `i` of `h` (nullopt: no such watch, or not the Registry
+/// mechanism). Takes the mechanism's lock: never call it while a thread the case parked holds it.
+[[nodiscard]] std::optional<RegistryWatchAdmission> admission_of(RegVerifyHarness& h,
+                                                                 std::size_t i) {
+    return registry_watch_admission_for_test(*h.raw, spark_key(h.specs.at(i)));
+}
+
+/// The controls W26 starts from: every VERIFICATION launch is refused (LaunchFailed), the
+/// admission backoff seed is 500 ms (so refusals are due after 0.5, 1 and 2 s: the third refusal
+/// is about 1.5 s after the first and the stored retry about 3.5 s after it; at the default seed
+/// they are 50, 100 and 200 ms), and the health grace is long enough that no deadline of a
+/// Deferred watch intrudes.
+[[nodiscard]] RegistryMechanismTestControls w26_controls(std::chrono::milliseconds verify,
+                                                         bool refuse_verifications) {
+    RegistryMechanismTestControls c;
+    c.verify_lane_fail_launch = refuse_verifications;
+    c.admission_backoff_seed = 500ms;
+    c.health_grace = 60s;
+    c.sweep_cadence = 20ms;
+    c.caller_wait_budget = 5000ms; // establishment commits inside its own watch()
+    c.path_verify_interval = verify;
+    return c;
+}
+
+} // namespace
+
+// W25. Mutation pinned (M25 in the plan): the lane selector always picks the probe lane, so the
+// sixteen verifications run on the 16-slot probe lane: `verify_workers_active` stays 0 (and
+// `probe_workers_active` reaches 16, and the new watch's establishment is refused by the full
+// probe lane), so the first REQUIRE is red. The case sets NO `verify_lane_cap` control (zero
+// leaves the production cap in place), so it counts against the production kRegVerifyLaneCap;
+// `kVerifyCap` below is only the number the case expects that constant to be (a change of the
+// constant is a red here, on purpose; the lexical gate, pin 7 of
+// tests/test_registry_root_guard_lexical.py, pins the literal 4 as well). Positive control
+// inside the case: the new watch, whose key is not parked, arms while the four verification
+// slots are taken, and `probe_workers_active` is 0 throughout.
+TEST_CASE("Registry mechanism (Windows): verifications run on their own lane: 16 offered, 4 run, "
+          "12 stay Deferred, and a new watch still arms on the free probe lane "
+          "(#7877 R3 A0-2, W25)",
+          "[spark][mechanism][windows][5719][7877]") {
+    constexpr std::size_t kWatches = 16;
+    constexpr std::size_t kVerifyCap = 4; // the expected production kRegVerifyLaneCap (not applied)
+    std::deque<ScratchRegKey> keys;       // built in place: ScratchRegKey is neither copy nor move
+    ScratchRegKey late("w25_late");
+    REQUIRE(late.h != nullptr);
+    late.close(); // the mechanism's watch is the only handle open on it
+    std::vector<std::string> subs;
+    for (std::size_t i = 0; i < kWatches; ++i) {
+        keys.emplace_back("w25");
+        REQUIRE(keys.back().h != nullptr);
+        subs.push_back(keys.back().sub);
+        keys.back().close();
+    }
+    ProbeGate gate; // before the harness: it must outlive the engine's detached workers
+    gate.open = true; // pass-through until the verifications are to be parked
+    // ProbeGate parks one subkey per hook, and the controls hold ONE probe_hook, so the hook is
+    // the sixteen per-key hooks in a row. They share the gate's state: one release opens all.
+    std::vector<std::function<void(std::string_view)>> park_hooks;
+    for (const auto& sub : subs)
+        park_hooks.push_back(gate.hook_for(sub));
+    auto ctl = [&](std::chrono::milliseconds verify) {
+        RegistryMechanismTestControls c; // verify_lane_cap left 0: the production cap applies
+        c.admission_backoff_seed = 2000ms; // a refused watch stays Deferred long enough to observe
+        c.health_grace = 60s;
+        c.sweep_cadence = 20ms;
+        c.caller_wait_budget = 5000ms; // establishments commit inside their own watch() calls
+        c.path_verify_interval = verify;
+        c.probe_hook = [hooks = park_hooks](std::string_view sub) {
+            for (const auto& hook : hooks)
+                hook(sub);
+        };
+        return c;
+    };
+    RegVerifyHarness h(subs, ctl(86400s)); // no verification is due while the gate is closed below
+    const auto base = h.counters();
+    const auto parked0 = gate.parked.load();
+    {
+        std::lock_guard lk(gate.mu);
+        gate.open = false; // the next probe of any of the sixteen keys parks on its worker
+    }
+    h.apply(ctl(1s)); // all sixteen are now due at once
+
+    REQUIRE(eventually([&] { return h.counters().verify_workers_active == kVerifyCap; },
+                       kDeafBound));
+    REQUIRE(eventually([&] { return gate.parked.load() >= parked0 + static_cast<int>(kVerifyCap); },
+                       kDeafBound));
+    bool steady = true;
+    const auto until = std::chrono::steady_clock::now() + 500ms;
+    while (std::chrono::steady_clock::now() < until) {
+        const auto c = h.counters();
+        // The cap holds (never more than four), and no verification sits on the probe lane.
+        if (c.verify_workers_active != kVerifyCap || c.probe_workers_active != 0)
+            steady = false;
+        std::this_thread::sleep_for(5ms);
+    }
+    CHECK(steady);
+    CHECK(gate.parked.load() == parked0 + static_cast<int>(kVerifyCap)); // only four ever ran
+
+    // Sixteen offered, four run (Pending, parked), twelve refused and Deferred on the
+    // VERIFICATION schedule: their own counter ratcheted, the ordinary one untouched.
+    std::vector<RegistryWatchAdmission> snaps;
+    const auto census = [&] {
+        snaps.clear();
+        std::size_t pending = 0;
+        std::size_t deferred = 0;
+        for (std::size_t i = 0; i < kWatches; ++i) {
+            const auto a = admission_of(h, i);
+            if (!a || !a->verify_probe)
+                return false;
+            snaps.push_back(*a);
+            if (a->probe == RegistryWatchAdmission::Probe::Pending)
+                ++pending;
+            else if (a->probe == RegistryWatchAdmission::Probe::Deferred)
+                ++deferred;
+        }
+        return pending == kVerifyCap && deferred == kWatches - kVerifyCap;
+    };
+    REQUIRE(eventually(census, kDeafBound));
+    for (const auto& a : snaps) {
+        if (a.probe != RegistryWatchAdmission::Probe::Deferred)
+            continue;
+        CHECK(a.armed); // a refused verification does not demote a healthy watch
+        CHECK(a.verify_admission_attempts >= 1);
+        CHECK(a.admission_attempts == 0);
+    }
+    {
+        const auto c = h.counters();
+        CHECK(c.verify_admission_rejected >= kWatches - kVerifyCap);
+        CHECK(c.probe_admission_rejected == base.probe_admission_rejected);
+        CHECK(c.probe_launch_failed == base.probe_launch_failed);
+    }
+
+    // The probe lane is free, so a new watch arms while the four verification slots stay taken.
+    auto consumer = h.engine.register_consumer("w25_late", h.got.handler());
+    REQUIRE(consumer.has_value());
+    const auto late_spec = registry_spec("HKCU", late.sub);
+    auto late_sub = h.engine.arm(*consumer, late_spec);
+    REQUIRE(late_sub.has_value());
+    REQUIRE(eventually(
+        [&] { return deaf_coverage(h.engine, *late_sub) == SparkCoverage::Notification; },
+        kDeafBound));
+    {
+        const auto c = h.counters();
+        CHECK(c.verify_workers_active == kVerifyCap); // the four are still parked
+        CHECK(c.probe_admission_rejected == base.probe_admission_rejected); // the arm was admitted
+        CHECK(c.probe_launch_failed == base.probe_launch_failed);
+    }
+    CHECK(eventually([&] { return h.counters().probe_workers_active == 0; }, kDeafBound));
+    CHECK(h.engine.stats().armed_faulted == 0);
+    CHECK(eventually(census, kDeafBound)); // still four running and twelve Deferred
+
+    gate.release();
+    h.apply(ctl(86400s)); // no further verification is staged while the case winds down
+    CHECK(eventually([&] { return gate.inside.load() == 0; }, kDeafBound));
+    h.engine.stop();
+}
+
+// W26. Item 36 complete, in two sections, both with every VERIFICATION launch refused
+// (`verify_lane_fail_launch`) and the admission backoff seed at 500 ms.
+//
+// Section A (site 1, on_fire's Deferred arm). Four watches at a 1 s interval; each watch's
+// verification is refused three times and then waits for its stored retry. Observer snapshots
+// show the verification schedule (probe Deferred, verify_probe true, verify_admission_attempts 3,
+// next_retry_in about 2 s) and the ordinary counter untouched (admission_attempts 0). Firing one
+// target converts its still-Deferred verification into the re-arm AT ONCE: verify_probe false,
+// verify_admission_attempts 0, next_retry_in not positive, the re-arm launches on the probe lane
+// BEFORE the stored retry would have been due, and coverage returns. The other three watches are
+// the control: still verifications on their schedule. Second half: the refusal is lifted and the
+// three untouched watches' stored retries run, resolve, and reset their verification counter.
+//   M26 (plan id; admission_attempts still ratcheted by a verification refusal): admission_attempts
+//       is 3 in the snapshot, not 0.
+//   M27 (plan id; verify_admission_attempts never reset, i.e. the reset at the TOP of
+//       finish_verify_locked and the one in commit_locked removed): the three untouched watches
+//       keep their counter after their verifications resolve in the second half. (The
+//       commit_locked reset is shadowed here by site 1's own explicit zero; this case does not
+//       discriminate it alone.)
+//   M33a (plan id; the conversion at site 1 removed): the Deferred verification keeps its stored
+//       deadline (about 2 s out). It is NOT stuck for good: when that deadline passes, the launch
+//       is staged on the verification lane, refused, and site 2 (refuse_launch_locked) converts it
+//       there, so verify_probe does clear and coverage does return, only late. The reds are
+//       therefore (1) the wall-clock CHECK that the re-arm launched before the stored retry would
+//       have been due, and (2) a refusal-count assertion read in the poll that first sees
+//       `probe_launched` grow: site 1 converts without any launch being refused, whereas site 2's
+//       route counts the refusal that precedes its conversion in `verify_admission_rejected`, so
+//       without site 1 the global count has grown by watch 0's own refusal by the time the
+//       re-arm launches. The assertion is one-sided (global growth <= the three siblings' own
+//       ratchet growth) because equality is not provable: a sibling refusal landing between the
+//       two readings can only enlarge the right side. It is therefore red under M33a except in
+//       the microseconds when such a refusal lands between the readings.
+//   M45 (plan id; a verification refusal counted in probe_admission_rejected or
+//       probe_launch_failed): the two ordinary counters move from their baseline.
+//
+// Section B (site 2, reconcile_probe_launches_locked, the staged-Pending window). The sweeper
+// stages the verification launch (the watch is Pending with no call), the launch loop has already
+// had it refused, and emit_bookkeeping_hook PARKS the sweeper off-lock (it runs after the launch
+// loop on a pass that staged a launch, so the refused launch has already happened). The target
+// fires inside that window (armed false, verify_probe still true, Pending: shown by a snapshot
+// taken while parked, so the case cannot pass without having landed in the window). On release,
+// reconcile finds `!armed && verify_probe` and converts: verify_probe false, the verification
+// counter untouched, the deadline not in the future, the re-arm launches on the probe lane and
+// coverage returns; the refusal is counted in verify_admission_rejected, never in the ordinary
+// counters, and the converted launch is not counted in verify_launched.
+//   M33b (plan id; the conversion at site 2 removed): the refused launch takes the verification
+//       backoff, verify_probe stays true and the retry is refused again for as long as the lane
+//       refuses.
+//   The never-launched branch of site 2 (pl.job still populated) has no seam between staging and
+//   reconcile and is review-pinned only.
+TEST_CASE("Registry mechanism (Windows): a fire converts a verification that has not launched "
+          "into the re-arm, at both sites, and a refused verification keeps its own backoff "
+          "(#7877 R3 A0-2, W26)",
+          "[spark][mechanism][windows][5719][7877]") {
+    SECTION("A: a fire converts a Deferred verification into the re-arm at once (site 1)") {
+        ScratchRegKey k0("w26a0"), k1("w26a1"), k2("w26a2"), k3("w26a3");
+        REQUIRE(k0.h != nullptr);
+        REQUIRE(k1.h != nullptr);
+        REQUIRE(k2.h != nullptr);
+        REQUIRE(k3.h != nullptr);
+        RegVerifyHarness h({k0.sub, k1.sub, k2.sub, k3.sub}, w26_controls(86400s, true));
+        const auto base = h.counters();
+        h.apply(w26_controls(1s, true)); // all four are due about a second after their commits
+
+        // Three refusals each: a verification-schedule snapshot, the ordinary counter untouched.
+        std::vector<RegistryWatchAdmission> snaps;
+        std::chrono::steady_clock::time_point t_snap{};
+        REQUIRE(eventually(
+            [&] {
+                t_snap = std::chrono::steady_clock::now(); // before the reads: a conservative stamp
+                snaps.clear();
+                for (std::size_t i = 0; i < 4; ++i) {
+                    const auto a = admission_of(h, i);
+                    if (!a || a->verify_admission_attempts != 3)
+                        return false;
+                    snaps.push_back(*a);
+                }
+                return true;
+            },
+            kDeafBound));
+        for (std::size_t i = 0; i < snaps.size(); ++i) {
+            INFO("watch " << i);
+            CHECK(snaps[i].probe == RegistryWatchAdmission::Probe::Deferred);
+            CHECK(snaps[i].verify_probe);
+            CHECK(snaps[i].armed);
+            CHECK(snaps[i].admission_attempts == 0); // the ordinary counter is not ratcheted (M26)
+            CHECK(snaps[i].next_retry_in >= 1500ms); // the third refusal's 2 s, less the reads' lag
+            CHECK(snaps[i].next_retry_in <= 2500ms);
+        }
+        {
+            const auto c = h.counters();
+            CHECK(c.verify_admission_rejected >= 12); // 4 watches x 3 refusals
+            CHECK(c.probe_launch_failed == base.probe_launch_failed);           // (M45)
+            CHECK(c.probe_admission_rejected == base.probe_admission_rejected); // (M45)
+            CHECK(c.verify_launched == 0); // a refused launch is not a launch
+        }
+
+        // Fire watch 0's target. Its verification is Deferred, so site 1 converts it.
+        const auto f0 = h.fired(0);
+        const auto rsyn0 = h.counters().synthetic_fires;
+        const auto launched0 = h.counters().probe_launched;
+        const auto stored_retry_at = t_snap + snaps[0].next_retry_in; // when it would have launched
+        // The refusal ledger just before the fire: the global verification-refusal count and the
+        // sum of the three UNTOUCHED watches' own ratchets. Each refusal of one of those three
+        // raises both by one, so the difference of the two growths is what watch 0 added.
+        const auto others_attempts = [&]() -> std::optional<unsigned> {
+            unsigned sum = 0;
+            for (std::size_t i = 1; i < 4; ++i) {
+                const auto a = admission_of(h, i);
+                if (!a)
+                    return std::nullopt;
+                sum += a->verify_admission_attempts;
+            }
+            return sum;
+        };
+        const auto others_pre = others_attempts();
+        REQUIRE(others_pre.has_value());
+        const auto rejected_pre = h.counters().verify_admission_rejected;
+        k0.write(1);
+        RegistryWatchAdmission after{};
+        REQUIRE(eventually(
+            [&] {
+                const auto a = admission_of(h, 0);
+                if (!a)
+                    return false;
+                after = *a;
+                return !a->verify_probe; // without the site 1 conversion: clears only after the stored retry
+            },
+            kDeafBound));
+        CHECK(after.verify_admission_attempts == 0);
+        CHECK(after.next_retry_in <= 0ms);
+        CHECK(after.admission_attempts == 0);
+        {
+            // Control: a watch nobody fired is still a verification on its own schedule.
+            const auto other = admission_of(h, 1);
+            REQUIRE(other.has_value());
+            CHECK(other->verify_probe);
+            CHECK(other->verify_admission_attempts >= 3);
+        }
+        // The re-arm launches on the probe lane promptly: before the stored retry was due. Both
+        // refusal readings come from the ONE poll that first sees the launch (the global count
+        // first, the siblings' own ratchets second), so nothing but a sibling's refusal can
+        // separate them.
+        std::uint64_t rejected_at_launch = 0;
+        std::optional<unsigned> others_at_launch;
+        REQUIRE(eventually(
+            [&] {
+                const auto c = h.counters();
+                if (c.probe_launched <= launched0)
+                    return false;
+                rejected_at_launch = c.verify_admission_rejected;
+                others_at_launch = others_attempts();
+                return true;
+            },
+            kDeafBound));
+        CHECK(std::chrono::steady_clock::now() < stored_retry_at);
+        REQUIRE(others_at_launch.has_value());
+        {
+            // Site 1 converts without any launch being refused, so by the time the re-arm has
+            // launched the global verification-refusal count has grown only by refusals of the
+            // other three watches, and each of those also raised that watch's own ratchet (their
+            // attempts only rise in this window: no launch of theirs resolves while the lane
+            // refuses, none is fired, none commits, so the unsigned subtraction is safe). Hence
+            // `global growth <= siblings' growth`. It is one-sided because equality is not
+            // provable: a sibling refusal landing between the two readings above can only
+            // enlarge the right side, never produce a false red. Without site 1 the re-arm
+            // launches only after the stored retry was refused and converted at site 2, which
+            // counts watch 0's own refusal first, so the left side is one larger than the
+            // siblings account for and the CHECK is red (unless a sibling's refusal lands in the
+            // microseconds between the two readings, in which case the mutation is caught by the
+            // wall-clock CHECK above instead).
+            const std::uint64_t rejected_delta = rejected_at_launch - rejected_pre;
+            const std::uint64_t others_delta = *others_at_launch - *others_pre;
+            INFO("rejected_delta=" << rejected_delta << " others_delta=" << others_delta);
+            CHECK(rejected_delta <= others_delta);
+        }
+        // And coverage returns, the observation gap delivered (the immediate emit plus the
+        // commit's synthetic one).
+        REQUIRE(eventually([&] { return h.settled(f0, rsyn0); }, kDeafBound));
+        CHECK(h.fired(0) >= f0 + 2);
+        CHECK(h.counters().verify_launched == 0); // the converted verification is no longer counted
+        CHECK(h.counters().probe_launch_failed == base.probe_launch_failed);
+
+        // Second half: lift the refusal. The three untouched watches' stored retries launch on
+        // the verify lane, resolve, and each resolution resets its verification counter (plan M27).
+        const auto launched1 = h.counters().verify_launched;
+        h.apply(w26_controls(1s, false));
+        REQUIRE(eventually([&] { return h.counters().verify_launched >= launched1 + 3; },
+                           kDeafBound));
+        REQUIRE(eventually(
+            [&] {
+                for (std::size_t i = 1; i < 4; ++i) {
+                    const auto a = admission_of(h, i);
+                    if (!a || a->verify_admission_attempts != 0)
+                        return false;
+                }
+                return true;
+            },
+            kDeafBound));
+        CHECK(h.engine.stats().armed_faulted == 0);
+        h.engine.stop();
+    }
+    SECTION("B: a fire inside the staged-Pending window converts the refused launch (site 2)") {
+        ScratchRegKey k("w26b");
+        REQUIRE(k.h != nullptr);
+        // Declared before the harness (the sweeper's hook reads them) and the park opened by a
+        // guard declared AFTER it, so a failed REQUIRE unparks the sweeper before the harness
+        // joins it.
+        ParkGate hook_park;
+        std::atomic<bool> hook_live{false};
+        std::atomic<int> hook_calls{0};
+        const auto with_hook = [&](std::chrono::milliseconds verify) {
+            auto c = w26_controls(verify, true);
+            c.emit_bookkeeping_hook = [&] {
+                if (!hook_live.load(std::memory_order_acquire))
+                    return; // establishment and idle time: inert
+                if (hook_calls.fetch_add(1, std::memory_order_acq_rel) == 0)
+                    hook_park.park(); // the FIRST pass that staged a launch: the verification's
+            };
+            return c;
+        };
+        RegVerifyHarness h({k.sub}, with_hook(86400s));
+        OpenGateOnExit open_park{hook_park};
+        const auto base = h.counters();
+        const auto f0 = h.fired(0);
+        const auto rsyn0 = base.synthetic_fires;
+        hook_live.store(true, std::memory_order_release);
+        h.apply(with_hook(1s)); // the verification is due about a second after the commit
+
+        // The sweeper has staged the launch, had it refused, and is parked off-lock.
+        REQUIRE(hook_park.wait_entered(kDeafBound));
+        {
+            // Off-lock park: mu_ is free, so the observer and the counters are readable. The
+            // snapshot proves the watch is in the window: Pending, a verification, still armed,
+            // nothing reconciled yet.
+            const auto during = admission_of(h, 0);
+            REQUIRE(during.has_value());
+            CHECK(during->probe == RegistryWatchAdmission::Probe::Pending);
+            CHECK(during->verify_probe);
+            CHECK(during->armed);
+            CHECK(during->verify_admission_attempts == 0);
+        }
+        const auto rejected_parked = h.counters().verify_admission_rejected;
+        const auto consumed0 = h.counters().notifications_consumed;
+        const auto launched0 = h.counters().probe_launched;
+        k.write(1); // the target fires INSIDE the staged-Pending window
+        REQUIRE(eventually([&] { return h.counters().notifications_consumed > consumed0; },
+                           kDeafBound));
+        {
+            const auto fired_in = admission_of(h, 0);
+            REQUIRE(fired_in.has_value());
+            CHECK(fired_in->probe == RegistryWatchAdmission::Probe::Pending);
+            CHECK(fired_in->verify_probe);
+            CHECK_FALSE(fired_in->armed); // the window really was hit
+        }
+        hook_park.release();
+
+        // Reconcile finds !armed && verify_probe and converts.
+        RegistryWatchAdmission after{};
+        REQUIRE(eventually(
+            [&] {
+                const auto a = admission_of(h, 0);
+                if (!a)
+                    return false;
+                after = *a;
+                return !a->verify_probe; // without the site 2 conversion it stays true (M33b)
+            },
+            kDeafBound));
+        CHECK(after.verify_admission_attempts == 0);
+        CHECK(after.admission_attempts == 0);
+        CHECK(after.next_retry_in <= 0ms); // not a verification deadline
+        REQUIRE(eventually([&] { return h.counters().probe_launched > launched0; }, kDeafBound));
+        REQUIRE(eventually([&] { return h.settled(f0, rsyn0); }, kDeafBound));
+        const auto c = h.counters();
+        CHECK(c.verify_admission_rejected > rejected_parked); // the refusal is counted first
+        CHECK(c.probe_launch_failed == base.probe_launch_failed);           // (M45)
+        CHECK(c.probe_admission_rejected == base.probe_admission_rejected); // (M45)
+        CHECK(c.verify_launched == 0); // the converted launch is an ordinary re-arm
+        h.engine.stop();
+    }
+}
+
+// W27. Mutation pinned (M34 in the plan): the verification lane declared after the drain lane, so
+// it would copy the F3 counter AFTER it was moved into the drain lane, and its workers would
+// never be counted.
+// Section 1: a verification worker still parked when the engine stops is counted on the shared F3
+// counter, and uncounted once it exits; the mutation is expected to leave the counter at 0 at the
+// check that follows the park (the one commented below). That mutation was reasoned from the
+// declaration order, not run on Windows; the lexical gate pins the order. Section 2
+// is the positive control: a PROBE-lane worker (a re-arm) parked at stop is counted the same way,
+// so section 1's expectation is the established behaviour, not an artefact of the harness. The
+// lexical gate (pin 7 of tests/test_registry_root_guard_lexical.py) is the cross-platform second
+// net for the declaration order.
+TEST_CASE("Registry mechanism (Windows): a verification worker parked at stop is counted on the "
+          "shared F3 counter exactly as a probe worker is (#7877 R3 A0-2, W27)",
+          "[spark][mechanism][windows][5719][7877]") {
+    SECTION("1: a parked VERIFICATION worker") {
+        ScratchRegKey k("w27_verify");
+        REQUIRE(k.h != nullptr);
+        auto f3 = std::make_shared<std::atomic<std::size_t>>(0);
+        ProbeGate gate; // before the harness: it must outlive the engine's detached workers
+        gate.open = true;
+        auto ctl = [&](std::chrono::milliseconds verify) {
+            RegistryMechanismTestControls c;
+            c.health_grace = 60s;
+            c.sweep_cadence = 20ms;
+            c.caller_wait_budget = 5000ms;
+            c.path_verify_interval = verify;
+            c.probe_hook = gate.hook_for(k.sub);
+            return c;
+        };
+        RegVerifyHarness h({k.sub}, ctl(86400s), [&] { return make_registry_mechanism(f3); });
+        // The establishment worker is gone: its count guard dies AFTER the result is published, so
+        // the decrement can trail the harness constructor by a moment.
+        REQUIRE(eventually([&] { return f3->load() == 0; }, kDeafBound));
+        const auto parked0 = gate.parked.load();
+        {
+            std::lock_guard lk(gate.mu);
+            gate.open = false; // the next probe of the key parks on its worker
+        }
+        h.apply(ctl(1s));
+        REQUIRE(eventually([&] { return gate.parked.load() > parked0; }, kDeafBound));
+        REQUIRE(eventually([&] { return h.counters().verify_workers_active == 1; }, kDeafBound));
+        CHECK(h.counters().probe_workers_active == 0);
+        CHECK(f3->load() == 1); // under the declaration-order mutation: 0
+
+        h.engine.stop();
+        CHECK(h.raw->stats().quarantined_total >= 1); // leaked-and-counted: stop() did not wait
+        CHECK(f3->load() == 1); // still parked at stop, still counted
+        gate.release();
+        CHECK(eventually([&] { return f3->load() == 0; }, kDeafBound));
+        CHECK(eventually([&] { return h.counters().verify_workers_active == 0; }, kDeafBound));
+    }
+    SECTION("2 control: a parked PROBE worker (a re-arm) is counted the same way") {
+        ScratchRegKey k("w27_probe");
+        REQUIRE(k.h != nullptr);
+        auto f3 = std::make_shared<std::atomic<std::size_t>>(0);
+        ProbeGate gate;
+        gate.open = true;
+        RegistryMechanismTestControls c;
+        c.health_grace = 60s;
+        c.sweep_cadence = 20ms;
+        c.caller_wait_budget = 5000ms;
+        c.path_verify_interval = 86400s; // no verification: the parked worker is the re-arm
+        c.probe_hook = gate.hook_for(k.sub);
+        RegVerifyHarness h({k.sub}, std::move(c), [&] { return make_registry_mechanism(f3); });
+        // The establishment worker's count guard dies after its result is published: wait for it.
+        REQUIRE(eventually([&] { return f3->load() == 0; }, kDeafBound));
+        const auto parked0 = gate.parked.load();
+        {
+            std::lock_guard lk(gate.mu);
+            gate.open = false; // the next probe parks: the re-arm of the fire below
+        }
+        k.write(1);
+        REQUIRE(eventually([&] { return gate.parked.load() > parked0; }, kDeafBound));
+        REQUIRE(eventually([&] { return h.counters().probe_workers_active == 1; }, kDeafBound));
+        CHECK(h.counters().verify_workers_active == 0);
+        CHECK(f3->load() == 1);
+
+        h.engine.stop();
+        CHECK(f3->load() == 1);
         gate.release();
         CHECK(eventually([&] { return f3->load() == 0; }, kDeafBound));
         CHECK(eventually([&] { return h.counters().probe_workers_active == 0; }, kDeafBound));
     }
+}
+
+
+// ── Qualification cases for the survivors of the phase A mutation run (#7877 F2) ─────────────────
+// Each case names the mutation it was written to kill. They add to the cases above and replace
+// none of them.
+
+TEST_CASE("File spark (real mechanism): a check in flight with the periodic check off is polled "
+          "on the sweep cadence, neither left unwatched nor spun on (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    auto gate = std::make_shared<F2Gate>();
+    F2GateRelease release_at_exit{gate};
+    gate->park.store(true, std::memory_order_release); // the confirming check itself parks
+    auto ctl = f2_controls();
+    ctl.verify_hook = f2_gate_hook(gate);
+    F2Rig rig("poll_cadence", std::move(ctl));
+    REQUIRE(eventually([&] { return gate->parked.load() >= 1; }, kDeafBound));
+    REQUIRE(eventually([&] { return rig.d().sentinel_verify_launched == 1; }, kDeafBound));
+    REQUIRE(rig.d().path_verify_ms == 0); // the periodic check really is off
+    // Let the pass that staged the check finish before the window opens.
+    std::this_thread::sleep_for(400ms);
+    const auto p0 = rig.passes();
+    std::this_thread::sleep_for(1500ms);
+    const auto passes = rig.passes() - p0;
+    INFO("sweep passes in 1500 ms with one check in flight, periodic check off: " << passes);
+    // The poll is one pass per sweep cadence (20 ms here): about 75. Mutation M25a/M25b: the poll
+    // inside the periodic guard, or gone while the debt branch still wakes at its past due time
+    // -> a zero timeout, hundreds of thousands of passes (288,236 in 1.5 s when measured).
+    // Mutation M25c: nothing wakes the worker -> none.
+    CHECK(passes >= 20);
+    CHECK(passes <= 300);
+    gate->release();
+    CHECK(eventually([&] { return rig.d().sentinel_verify_same == 1; }, kDeafBound));
+}
+
+TEST_CASE("File spark (real mechanism): a slot that died while a check was in flight is not "
+          "found stale by that check's Same (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    auto gate = std::make_shared<F2Gate>();
+    F2GateRelease release_at_exit{gate};
+    auto fail_reissue = std::make_shared<std::atomic<bool>>(false);
+    gate->park.store(true, std::memory_order_release); // the confirming check parks
+    auto ctl = f2_controls();
+    ctl.backend_retry_base = 60'000ms; // no timed re-arm inside this case
+    ctl.verify_hook = f2_gate_hook(gate);
+    ctl.sentinel_fail_hook = [fail_reissue](FileSentinelStage stage, std::wstring_view) {
+        return stage == FileSentinelStage::Reissue && fail_reissue->load(std::memory_order_acquire);
+    };
+    F2Rig rig("died_in_flight", std::move(ctl));
+    REQUIRE(eventually([&] { return gate->parked.load() >= 1; }, kDeafBound));
+    REQUIRE(rig.d().live_sentinels == 1);
+    // The slot's read completes (a sibling is created beside the member) and its reissue is
+    // failed: the slot is killed and its member orphaned, while the check is still in flight.
+    fail_reissue->store(true, std::memory_order_release);
+    std::error_code ec;
+    std::filesystem::create_directory(rig.tree.p / "sibling", ec);
+    REQUIRE_FALSE(ec);
+    REQUIRE(eventually([&] { return rig.d().live_sentinels == 0; }, kDeafBound));
+    REQUIRE(rig.d().sentinel_completion_failed == 1);
+    REQUIRE(f2_unarmed(*rig.raw, file_sentinel::UnarmedReason::ReadFailed) == 1);
+    gate->release();
+    REQUIRE(eventually([&] { return rig.d().sentinel_verify_same >= 1; }, kDeafBound));
+    // That check was staged for a slot the member no longer belongs to, so it revalidates nothing.
+    // Mutation M43a: revalidation also for a detached member -> the orphan is relabelled stale
+    // (its ReadFailed reason overwritten, and a stale episode counted for a slot that is gone).
+    const auto d = rig.d();
+    CHECK(d.sentinel_stale_slot == 0);
+    CHECK(d.sentinel_unarmed[static_cast<std::size_t>(file_sentinel::UnarmedReason::Stale)] == 0);
+    CHECK(d.sentinel_unarmed[static_cast<std::size_t>(file_sentinel::UnarmedReason::ReadFailed)] ==
+          1);
+    CHECK(d.pass_failed == 0);
+    CHECK(rig.faulted() == 0);
+}
+
+TEST_CASE("File spark (real mechanism): a slot found stale behind a Same owes nothing more, so "
+          "the stale episode is one check and one fire (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    auto deny = std::make_shared<std::atomic<bool>>(false);
+    auto ctl = f2_controls();
+    ctl.sentinel_floor = 1500ms;       // long: both records of the round trip precede the check
+    ctl.backend_retry_base = 60'000ms; // no timed re-arm inside this case
+    ctl.sentinel_open_hook = [deny](std::wstring_view) -> unsigned long {
+        return deny->load(std::memory_order_acquire) ? 5 : 0; // ERROR_ACCESS_DENIED
+    };
+    F2Rig rig("stale_one_check", std::move(ctl));
+    rig.settle();
+    const auto fired0 = rig.fired();
+    const auto launched0 = rig.d().sentinel_verify_launched;
+    deny->store(true, std::memory_order_release); // the check cannot re-open the parent
+    f2_round_trip(rig.tree.watched);
+    // The check waits out one floor from the confirming check, then finds the directory Same
+    // and its slot stale: one fire (the resync the records owed).
+    REQUIRE(eventually([&] { return rig.d().sentinel_stale_slot == 1; }, kDeafBound));
+    REQUIRE(eventually([&] { return rig.fired() >= fired0 + 1; }, kDeafBound));
+    const auto launched_settled = rig.d().sentinel_verify_launched;
+    const auto fired_settled = rig.fired();
+    CHECK(launched_settled == launched0 + 1);
+    CHECK(fired_settled == fired0 + 1);
+    std::this_thread::sleep_for(2500ms); // more than one floor after the stale detach
+    // Mutation M43b: debt noted at the stale detach -> one more check a floor later, and its
+    // Same stages one more resync fire.
+    const auto d = rig.d();
+    CHECK(d.sentinel_verify_launched == launched_settled);
+    CHECK(rig.fired() == fired_settled);
+    CHECK(d.sentinel_stale_slot == 1);
+    CHECK(d.sentinel_unarmed_now_target == 1);
+    CHECK(d.pass_failed == 0);
+}
+
+TEST_CASE("File spark (real mechanism): a shelter whose parent watch is refused on a re-check is "
+          "re-confirmed one full period later, not at once (#7877 F2)",
+          "[spark][mechanism][windows][5719][f2sentinel]") {
+    auto deny = std::make_shared<std::atomic<bool>>(false);
+    auto ctl = f2_controls();
+    ctl.backend_retry_base = 200ms; // re-confirmation period: ten times this, 2 s
+    ctl.sentinel_open_hook = [deny](std::wstring_view) -> unsigned long {
+        return deny->load(std::memory_order_acquire) ? 5 : 0; // ERROR_ACCESS_DENIED
+    };
+    F2ShelterRig rig("shelter_recheck", std::move(ctl));
+    REQUIRE(eventually([&] { return rig.d().live_sentinels == 1; }, kDeafBound));
+    REQUIRE(rig.d().sentinel_unarmed_now_shelter == 0);
+    rig.quiesce_probes();
+    // Armed for more than one period: a re-confirmation clock that was started at the arm, and
+    // not cleared by it, is now past due.
+    std::this_thread::sleep_for(2300ms);
+    const auto r0 = rig.d().sentinel_shelter_reconfirms;
+    // A second dependent of the same shelter is probed; its fresh parent handle is refused, which
+    // re-checks the shelter's slot and leaves the shelter unarmed.
+    deny->store(true, std::memory_order_release);
+    auto late = rig.engine.arm(rig.consumer,
+                               file_spec((rig.tree.p / "late" / "file.txt").string()));
+    REQUIRE(late.has_value());
+    REQUIRE(eventually([&] { return rig.d().sentinel_unarmed_now_shelter == 1; }, kDeafBound));
+    REQUIRE(rig.d().live_sentinels == 0);
+    // Its clock starts now: nothing is due for a full period. Mutation M37 (guard 1): the clock
+    // is stamped while armed -> it is long past due the moment the shelter loses its watch.
+    std::this_thread::sleep_for(1200ms);
+    CHECK(rig.d().sentinel_shelter_reconfirms == r0);
+    CHECK(rig.d().pass_failed == 0);
+    rig.engine.disarm(*late);
+}
+
+// ── #7877 R3 commit A0-1 (CH-4): a stale resync Emit must not be restored onto a new incarnation ──
+//
+// What it pins. unwind_pass_locked restores the resync debt of an Emit that a failed pass never
+// attempted, but only when the Action's epoch is still the watch's `resync_epoch`
+// (`if (w.resync_epoch != a.epoch) continue;` at the top of its Emit arm): the staged Emit belongs
+// to ONE obligation of ONE incarnation, and a key that was unwatched and watched again in between
+// is a new RegWatch (resync_epoch 0, needs_resync false, no debt) that the stale action must not
+// touch.
+//
+// Mutation pinned: that epoch compare removed from unwind_pass_locked's Emit arm. Trace of why the
+// case goes RED under it. The pass holding A's staged Emit throws in emit_bookkeeping_hook, before
+// the actions loop, so A's Action stays Unattempted. The key is looked up by NAME, which now finds
+// the NEW incarnation; with the compare gone the Unattempted arm sets `needs_resync = true` on it
+// (the new watch is armed and Idle, its `resync_retry_at` is the epoch of the clock, so it is due):
+// the sweeper's Idle arm (`w.armed && w.needs_resync && now >= w.resync_retry_at`) stages a resync
+// Emit for A, the sink receives a SECOND submission for A's key (the old incarnation's immediate
+// emit is the first; the new incarnation was never fired, so nothing else can owe one), and the
+// final `a_emits == 1` CHECK is red. With the compare in place the stale action's epoch (>= 1: on_fire bumped it) differs from
+// the new watch's 0, the restore is skipped, and A receives nothing. The case counts per KEY at
+// the sink, not `resync_retries`: the same throwing pass can also hold B's or C's Emit, whose
+// legitimate restore moves `resync_retries` and `sweep_pass_failed` alike, so a counter that mixes
+// the watches could neither fail nor pass this case for the right reason.
+//
+// Not pinned here (a review item, say so rather than imply it): the Fault arm of the same walk
+// (`it->second.get() == a.watch && w.serial == a.serial`), whose serial half no seam in this
+// file can distinguish from the pointer half for an unwind (staged_fault_serial_skew staged-edge
+// cases cover fault_action_still_current, #8849, not this arm).
+//
+// Choreography (mechanism-direct: the case needs a sink that counts per key and calls to
+// unwatch/watch, which the engine harness cannot give; the recipe is W37's, RF-12 of #4340): a
+// one-slot probe lane held by a parked probe of A makes B's and C's re-arms refused, so their
+// retries are launches the sweeper stages and emit_bookkeeping_hook (which runs only on a pass
+// that staged a launch) is called. The hook parks the sweeper OFF-LOCK twice: first on B's refused
+// retry (park1, so the sequence is fixed: A's probe is released only after it), then on the pass
+// that holds A's staged Emit (park2). Parking rules (the sweeper holds no lock while parked, in
+// run_off_lock): watch(), unwatch(), the counters and the admission observer all take mu_ and are
+// safe while it is parked; no probe worker is parked while they run (the one gated probe was
+// released earlier, and the case waits for `probe_workers_active == 0`). The pass holds A's
+// Emit exactly when A is armed and Idle (its re-arm was harvested and committed in THIS pass:
+// commit_locked staged the Emit and cleared needs_resync) while the sink has seen only A's
+// immediate emit; if A's Emit was already delivered when the hook next ran, no pass held it and the
+// attempt is inconclusive (nothing is asserted about the code under test; three attempts, then the
+// case fails rather than passes).
+namespace {
+
+/// Destroyed BEFORE the mechanism (declared after it): opens both parks, opens the probe gate and
+/// stops the mechanism while every object the hooks read is still alive.
+struct Ch4StopOnExit {
+    ProbeGate& gate;
+    ParkGate& park1;
+    ParkGate& park2;
+    ISparkMechanism& mech;
+    std::atomic<bool>& live;
+    Ch4StopOnExit(ProbeGate& g, ParkGate& p1, ParkGate& p2, ISparkMechanism& m,
+                  std::atomic<bool>& l)
+        : gate(g), park1(p1), park2(p2), mech(m), live(l) {}
+    ~Ch4StopOnExit() {
+        live.store(false, std::memory_order_release);
+        park1.release();
+        park2.release();
+        gate.release();
+        mech.stop();
+    }
+    Ch4StopOnExit(const Ch4StopOnExit&) = delete;
+    Ch4StopOnExit& operator=(const Ch4StopOnExit&) = delete;
+};
+
+/// One attempt of the CH-4 choreography. Returns false when INCONCLUSIVE (no pass held A's staged
+/// Emit when the hook ran, or the new incarnation was not established inline); nothing about the
+/// code under test is asserted then. A conclusive attempt asserts everything and returns true.
+[[nodiscard]] bool ch4_stale_emit_attempt() {
+    ScratchRegKey a("ch4_a"), b("ch4_b"), c("ch4_c");
+    REQUIRE(a.h != nullptr);
+    REQUIRE(b.h != nullptr);
+    REQUIRE(c.h != nullptr);
+    const auto spec_a = registry_spec("HKCU", a.sub);
+    const auto spec_b = registry_spec("HKCU", b.sub);
+    const auto spec_c = registry_spec("HKCU", c.sub);
+    const std::string key_a = spark_key(spec_a);
+    const std::string key_b = spark_key(spec_b);
+    const std::string key_c = spark_key(spec_c);
+    // Everything a hook or the sink reads is declared BEFORE the mechanism, so it outlives the
+    // sweeper and the detached probe workers (the guard below stops the mechanism first).
+    ProbeGate gate; // parks only A's probes; open through the establishment
+    gate.open = true;
+    ParkGate park1;
+    ParkGate park2;
+    std::atomic<bool> counting{false};
+    std::atomic<bool> hook_live{false};
+    std::atomic<bool> a_held{false};
+    std::atomic<bool> throw_after_park{false};
+    std::atomic<bool> threw{false};
+    std::atomic<int> hook_calls{0};
+    std::atomic<int> a_emits{0};
+    std::atomic<int> b_emits{0};
+    std::atomic<int> c_emits{0};
+
+    auto mech = make_registry_mechanism();
+    REQUIRE(mech != nullptr);
+    {
+        RegistryMechanismTestControls ctl;
+        ctl.probe_lane_cap = 1;
+        ctl.admission_backoff_seed = 1ms;
+        ctl.sweep_cadence = 10ms;
+        ctl.health_grace = 60s;          // a deferred-past-grace fault edge must not intrude
+        ctl.caller_wait_budget = 5000ms; // establishment commits inside its own watch() call
+        ctl.path_verify_interval = 86400s;
+        ctl.probe_hook = gate.hook_for(a.sub);
+        ctl.emit_bookkeeping_hook = [&] {
+            // Runs on the sweeper thread, off mu_, after the pass's launch loop. No Catch
+            // assertion is made here.
+            if (!hook_live.load(std::memory_order_acquire))
+                return; // establishment and idle time: inert
+            const int n = hook_calls.fetch_add(1, std::memory_order_acq_rel) + 1;
+            if (n == 1) {
+                park1.park(); // the first pass that staged a launch (B's refused retry)
+                return;
+            }
+            if (a_held.load(std::memory_order_acquire))
+                return; // one park, one throw: later passes are untouched
+            if (a_emits.load(std::memory_order_acquire) != 1)
+                return; // A's resync Emit already delivered (inconclusive) or A not fired yet
+            const auto adm = registry_watch_admission_for_test(*mech, key_a); // takes mu_: free
+            if (!adm || !adm->armed || adm->probe != RegistryWatchAdmission::Probe::Idle)
+                return; // A's re-arm is not harvested yet: this pass holds no Emit of A's
+            // A is committed and its resync Emit was staged by a pass that has not delivered it:
+            // this pass. Park, let the case unwatch and watch the key again, then throw.
+            a_held.store(true, std::memory_order_release);
+            park2.park();
+            if (!throw_after_park.load(std::memory_order_acquire))
+                return;
+            threw.store(true, std::memory_order_release);
+            throw std::runtime_error("injected failure after dispatch began, A's resync Emit staged");
+        };
+        REQUIRE(set_registry_test_controls_for_test(*mech, std::move(ctl)));
+    }
+    mech->start(
+        [&](const std::string& key, SparkData) {
+            if (!counting.load(std::memory_order_acquire))
+                return;
+            if (key == key_a)
+                a_emits.fetch_add(1, std::memory_order_acq_rel);
+            else if (key == key_b)
+                b_emits.fetch_add(1, std::memory_order_acq_rel);
+            else if (key == key_c)
+                c_emits.fetch_add(1, std::memory_order_acq_rel);
+        },
+        [](const std::string&, bool, std::string_view) {});
+    Ch4StopOnExit stop_on_exit{gate, park1, park2, *mech, hook_live}; // after `mech`: unwinds first
+    const auto counters = [&] {
+        return registry_debug_counters_for_test(*mech).value_or(RegistryMechanismDebugCounters{});
+    };
+
+    REQUIRE(mech->watch(key_a, spec_a.params).has_value());
+    REQUIRE(mech->watch(key_b, spec_b.params).has_value());
+    REQUIRE(mech->watch(key_c, spec_c.params).has_value());
+    REQUIRE(eventually([&] { return counters().probe_workers_active == 0; }, kDeafBound));
+    std::this_thread::sleep_for(150ms); // let the notifications arm and any establishment emit land
+    const auto base = counters();
+    const auto parked0 = gate.parked.load();
+    {
+        std::lock_guard lk(gate.mu);
+        gate.open = false; // A's next probe (its re-arm) parks and holds the one lane slot
+    }
+    counting.store(true, std::memory_order_release);
+    hook_live.store(true, std::memory_order_release);
+
+    // A fires: on_fire emits at once (A's first counted submission), sets needs_resync with a fresh
+    // epoch and launches the re-arm, which parks. WAIT for that park before B is written.
+    a.write(1);
+    REQUIRE(eventually([&] { return gate.parked.load() > parked0 && a_emits.load() >= 1; },
+                       kDeafBound));
+    CHECK(a_emits.load() == 1);
+
+    // B fires: its re-arm is refused (the one slot is held) and Deferred; the sweeper stages its
+    // retry on the 1 ms backoff and the hook's first call parks it off-lock.
+    b.write(1);
+    REQUIRE(park1.wait_entered(kDeafBound));
+    const auto rej_b = counters().probe_admission_rejected; // sweeper parked off mu_: readable
+    REQUIRE(rej_b > base.probe_admission_rejected);
+
+    // During the park C fires and is refused too, then A's worker is released and finishes, and a
+    // lower-bound sleep outlasts C's 1 ms deadline.
+    c.write(1);
+    REQUIRE(eventually([&] { return counters().probe_admission_rejected > rej_b; }, kDeafBound));
+    gate.release();
+    REQUIRE(eventually([&] { return counters().probe_workers_active == 0; }, kDeafBound));
+    std::this_thread::sleep_for(100ms); // a LOWER bound only: nothing can visit C while parked
+    park1.release();
+
+    // The next hooked pass that harvests A's re-arm holds its staged resync Emit; the hook parks
+    // there. Or no pass does (the Emit was delivered where it was staged): inconclusive.
+    (void)eventually(
+        [&] { return a_held.load(std::memory_order_acquire) || a_emits.load() >= 2; }, kDeafBound);
+    if (!a_held.load(std::memory_order_acquire))
+        return false;
+    REQUIRE(park2.wait_entered(kDeafBound));
+    CHECK(a_emits.load() == 1); // the staged resync is held, not delivered: the sink has no second
+
+    // The sweeper is parked off-lock holding A's staged Emit. Unwatch A and watch it again: a NEW
+    // incarnation at the same key. The probe lane is free (the case waits for it), so the new
+    // watch establishes and commits inside its own watch() call, with no resync debt.
+    REQUIRE(eventually([&] { return counters().probe_workers_active == 0; }, kDeafBound));
+    mech->unwatch(key_a);
+    REQUIRE(mech->watch(key_a, spec_a.params).has_value());
+    const auto fresh = registry_watch_admission_for_test(*mech, key_a);
+    REQUIRE(fresh.has_value());
+    if (!fresh->armed || fresh->probe != RegistryWatchAdmission::Probe::Idle)
+        return false; // establishment was deferred: it would owe a LEGITIMATE resync; inconclusive
+    CHECK(a_emits.load() == 1); // establishing a watch submits nothing
+
+    // Release the park; the hook throws, after dispatch had begun, with A's Emit still unattempted.
+    const auto failed0 = counters().sweep_pass_failed;
+    throw_after_park.store(true, std::memory_order_release);
+    park2.release();
+    REQUIRE(eventually([&] { return threw.load(std::memory_order_acquire); }, kDeafBound));
+    REQUIRE(eventually([&] { return counters().sweep_pass_failed == failed0 + 1; }, kDeafBound));
+    // The sweeper recovered: the restored (and later) resyncs of B and C, whichever pass held
+    // them, are delivered after the failed pass.
+    REQUIRE(eventually([&] { return b_emits.load() >= 2 && c_emits.load() >= 2; }, kDeafBound));
+    std::this_thread::sleep_for(300ms); // outlast the recovery backoff and a restored-debt stage
+    INFO("a_emits=" << a_emits.load() << " b_emits=" << b_emits.load()
+                    << " c_emits=" << c_emits.load());
+    CHECK(a_emits.load() == 1); // the stale Emit was not restored onto the new incarnation
+    CHECK(counters().sweep_pass_failed == failed0 + 1); // exactly one failed pass, no repeat
+    CHECK(counters().emit_failed == base.emit_failed);  // no Emit was attempted and failed
+
+    // Positive control: the new incarnation is a live watch, so the absence above is not a dead one.
+    const auto a_before = a_emits.load();
+    a.write(2);
+    REQUIRE(eventually([&] { return a_emits.load() > a_before; }, kDeafBound));
+
+    mech->stop();
+    CHECK(eventually([&] { return counters().probe_workers_active == 0; }, kDeafBound));
+    return true;
+}
+
+} // namespace
+
+TEST_CASE("Registry mechanism (Windows): a throw after dispatch began must not restore a resync "
+          "Emit onto a key that was unwatched and re-watched (#7877 R3 A0-1, CH-4)",
+          "[spark][mechanism][windows][5719][7877]") {
+    constexpr int kAttempts = 3;
+    for (int i = 0; i < kAttempts; ++i) {
+        if (ch4_stale_emit_attempt())
+            return;
+    }
+    FAIL("CH-4: " << kAttempts << " attempts were inconclusive (no pass held A's staged resync "
+                     "Emit when the hook ran, or the new incarnation was not established inline); "
+                     "the epoch guard was not exercised");
+}
+
+// ── #7877 R3 commit A0-1 (UP-11): a fault edge whose submission throws is re-sent ────────────────
+//
+// What it pins. sweep_locked() marks a staged Fault edge reported (`faulted_reported =
+// faulted_now`) at staging, BEFORE run_off_lock() submits it. If fault_() then throws, the edge was
+// counted (`fault_failed`) but, on the code before this fix, never re-sent: the mark stayed set, so
+// the consumer's view of the watch's health stayed wrong until the next state change. Now
+// publish_locked()'s outcome walk un-marks a Failed Fault edge (`faulted_reported = !faulted_now`,
+// pointer and serial checked), so the very next sweeper pass re-stages and re-submits it. The
+// engine dedups a repeated edge, so a re-send is harmless.
+//
+// Mutation pinned (RED under it): delete the `faulted_reported = !faulted_now` restore for a
+// Failed outcome in publish_locked() (the `a.outcome == Failed` arm of the non-Emit branch).
+// Then the first submission throws and is counted, `faulted_reported` stays true, and no later
+// pass stages the edge again while the watch stays faulted (the probe is parked): the sink never
+// receives a second submission, so the `fault_true_calls >= 2` wait below times out and the case
+// fails. With the restore in place the next pass (10 ms cadence) re-stages it and the second
+// submission succeeds.
+//
+// Recipe (the proven RF-11 one, mechanism-direct): the watch's initial probe is parked in a
+// ProbeGate off-lock, so watch() returns success-with-pending; a short health_grace then trips
+// grace_check_locked(), whose faulted_now flip stages a Fault edge (faulted=true). The sink records
+// every submission and throws on the FIRST one only. Parking rules: the probe worker is parked
+// off mu_, so reading the debug counters is safe; the gate is released by an RAII guard declared
+// AFTER the mechanism (a failed REQUIRE opens it before stop() has to join the worker); no Catch
+// assertion runs inside the sink or on a worker thread (atomics only).
+TEST_CASE("Registry mechanism (Windows): a fault edge whose submission throws is re-sent on the "
+          "next pass, not only counted (#7877 R3 A0-1, UP-11)",
+          "[spark][mechanism][windows][5719][7877]") {
+    ScratchRegKey a("a01_fault_resend");
+    REQUIRE(a.h != nullptr);
+    const auto spec = registry_spec("HKCU", a.sub);
+    const std::string key = spark_key(spec);
+    // Everything the hook and the sinks capture is declared BEFORE the mechanism, so it outlives
+    // the sweeper and the probe worker (the guard below opens the gate first).
+    ProbeGate gate; // parks A's initial probe; closed until the recovery step
+    std::atomic<int> fault_calls{0};       // every fault_() call, the throwing one included
+    std::atomic<int> fault_true_calls{0};  // calls carrying faulted == true
+    std::atomic<int> fault_false_calls{0}; // calls carrying faulted == false
+    std::atomic<int> foreign_key_calls{0}; // a call for any other key: a defect of the case
+
+    auto mech = make_registry_mechanism();
+    REQUIRE(mech != nullptr);
+    yuzu::test::ScopeExit open_gate{[&gate] { gate.release(); }}; // after `mech`: unwinds first
+    {
+        RegistryMechanismTestControls ctl;
+        ctl.probe_hook = gate.hook_for(a.sub);
+        ctl.caller_wait_budget = 40ms; // watch() returns pending while the probe is parked
+        ctl.health_grace = 100ms;      // short: the parked probe WILL cross grace -> Faulted
+        ctl.sweep_cadence = 10ms;
+        ctl.path_verify_interval = 86400s;
+        REQUIRE(set_registry_test_controls_for_test(*mech, std::move(ctl)));
+    }
+    mech->start(
+        [](const std::string&, SparkData) {},
+        [&](const std::string& k, bool faulted, std::string_view) {
+            if (k != key) {
+                foreign_key_calls.fetch_add(1, std::memory_order_acq_rel);
+                return;
+            }
+            const int n = fault_calls.fetch_add(1, std::memory_order_acq_rel) + 1;
+            (faulted ? fault_true_calls : fault_false_calls).fetch_add(1, std::memory_order_acq_rel);
+            if (n == 1)
+                throw std::runtime_error("injected fault-submission failure (first call only)");
+        });
+    const auto counters = [&] {
+        return registry_debug_counters_for_test(*mech).value_or(RegistryMechanismDebugCounters{});
+    };
+    const auto base_failed = counters().fault_failed;
+
+    REQUIRE(mech->watch(key, spec.params).has_value()); // success-with-pending
+    REQUIRE(eventually([&] { return gate.parked.load() == 1; }, 2000ms));
+
+    // (1) The grace fault edge is submitted and the first submission throws: it is counted.
+    REQUIRE(eventually([&] { return fault_calls.load(std::memory_order_acquire) >= 1; },
+                       kDeafBound));
+    REQUIRE(eventually([&] { return counters().fault_failed == base_failed + 1; }, kDeafBound));
+
+    // (2) The same edge (faulted == true) arrives AGAIN, with no state change in between: the
+    // probe is still parked. This is the wait that times out on the unfixed code.
+    REQUIRE(eventually([&] { return fault_true_calls.load(std::memory_order_acquire) >= 2; },
+                       kDeafBound));
+    CHECK(fault_false_calls.load() == 0); // the re-send is the same edge, not a recovery
+
+    // (3) No unbounded re-send: the successful second submission stands. (Precisely two is
+    // expected; one extra is tolerated, a count that keeps climbing is the defect.)
+    std::this_thread::sleep_for(300ms);
+    CHECK(fault_true_calls.load() >= 2);
+    CHECK(fault_true_calls.load() <= 3);
+    CHECK(stable_for([&] { return fault_calls.load(std::memory_order_acquire); }, 300ms,
+                     kDeafBound));
+    CHECK(counters().fault_failed == base_failed + 1); // only the injected throw was counted
+
+    // Recovery: release the probe; the watch establishes and the recovery edge (faulted == false)
+    // is delivered normally.
+    gate.release();
+    REQUIRE(eventually([&] { return fault_false_calls.load(std::memory_order_acquire) >= 1; },
+                       kDeafBound));
+    CHECK(foreign_key_calls.load() == 0);
+    CHECK(counters().fault_failed == base_failed + 1);
+
+    mech->stop();
+    CHECK(eventually([&] { return counters().probe_workers_active == 0; }, kDeafBound));
+}
+
+// ── #7877 R3 commit A0-1 (UP-11, idle): the owed edge of an IDLE watch wakes the sweeper ─────────
+//
+// What it pins. The sibling case above covers a PENDING watch, which the sweeper revisits every
+// cadence anyway. Here the edge whose submission throws is the RECOVERY edge (faulted == false) of a
+// watch that has meanwhile committed: it is Idle and armed. publish_locked() un-marks the Failed
+// edge (`faulted_reported = !faulted_now`), so an edge is owed again, but only a later PASS re-stages
+// it, and a pass runs only when the sweeper is woken. next_wake_locked()'s Idle arm contributes no
+// wake of its own (it `continue`s: restored resync debt and the periodic path verification are its
+// only terms), so the sweeper would sleep to the 1 h ceiling and the consumer would keep believing
+// the watch is faulted.
+//
+// Mutation pinned (RED under it): delete the `faulted_now != faulted_reported` wake clause in
+// next_wake_locked() (the `wake = std::min(wake, now + cadence)` before the `switch (w->probe)`).
+//
+// Why TWO throws. The commit that makes the watch Idle also calls mark_coverage_locked(), which sets
+// `coverage_report_due` AFTER that visit's drain of it. So when the first recovery submission throws,
+// a coverage report is still due, next_wake_locked() returns `now` for it, and the very next pass
+// runs at once and re-stages the restored edge: the coverage wake, not the owed-edge clause,
+// delivers the second submission. That pass drains the coverage flag. If its re-send throws too,
+// nothing else is due (path_verify_interval is 86400 s, so its wake is a day away; no resync debt; no
+// drain; no other watch), so only the owed-edge clause can wake the sweeper for the THIRD
+// submission. Without the clause the next wake is the 1 h ceiling and the `fault_false_calls >= 3`
+// wait times out; with it the next wake is one sweep cadence (10 ms) away and the third submission
+// succeeds. (An earlier version of this case threw once and so could not tell the two wakes apart.)
+//
+// Recipe (mechanism-direct, as the sibling): the initial probe is parked in a ProbeGate off-lock, so
+// watch() returns success-with-pending; the short health_grace trips grace_check_locked() and the
+// faulted == true edge is DELIVERED NORMALLY (the sink does not throw for it). Only then is the gate
+// released: the probe commits, the watch becomes Idle and armed, `faulted_now` flips false, and the
+// recovery edge is staged; the sink throws on the FIRST TWO faulted == false calls. Parking rules: the
+// probe worker is parked off mu_, so the counters may be read while it is parked; the gate is released
+// by an RAII guard declared AFTER the mechanism; no Catch assertion runs inside the sink or on a
+// worker thread (atomics only).
+//
+// Idle is asserted, not assumed: once the throw is observed the probe worker is no longer parked, so
+// registry_watch_admission_for_test() (which takes mu_) is safe, and it must report probe == Idle and
+// armed == true. That observation is not racy: the commit that makes the watch Idle and armed
+// precedes the staging of the recovery edge whose submission threw, and nothing later changes either
+// (no verification is due, nothing writes the scratch key). It is taken after the SECOND throw, once
+// the coverage report has been drained, so the watch is Idle with an owed edge and no other wake.
+TEST_CASE("Registry mechanism (Windows): a recovery edge whose submission throws on an Idle watch "
+          "is re-sent, the sweeper is woken for it (#7877 R3 A0-1, UP-11 idle)",
+          "[spark][mechanism][windows][5719][7877]") {
+    ScratchRegKey a("a01_fault_resend_idle");
+    REQUIRE(a.h != nullptr);
+    const auto spec = registry_spec("HKCU", a.sub);
+    const std::string key = spark_key(spec);
+    // Everything the hook and the sinks capture is declared BEFORE the mechanism, so it outlives
+    // the sweeper and the probe worker (the guard below opens the gate first).
+    ProbeGate gate; // parks A's initial probe; closed until the recovery step
+    std::atomic<int> fault_true_calls{0};  // calls carrying faulted == true (never throw)
+    std::atomic<int> fault_false_calls{0}; // calls with faulted == false, throwing ones included
+    std::atomic<bool> false_threw{false};  // the first faulted == false call is about to throw
+    std::atomic<int> foreign_key_calls{0}; // a call for any other key: a defect of the case
+
+    auto mech = make_registry_mechanism();
+    REQUIRE(mech != nullptr);
+    yuzu::test::ScopeExit open_gate{[&gate] { gate.release(); }}; // after `mech`: unwinds first
+    {
+        RegistryMechanismTestControls ctl;
+        ctl.probe_hook = gate.hook_for(a.sub);
+        ctl.caller_wait_budget = 40ms; // watch() returns pending while the probe is parked
+        ctl.health_grace = 100ms;      // short: the parked probe WILL cross grace -> Faulted
+        ctl.sweep_cadence = 10ms;
+        ctl.path_verify_interval = 86400s; // the verify wake is a day away: not a wake source here
+        REQUIRE(set_registry_test_controls_for_test(*mech, std::move(ctl)));
+    }
+    mech->start(
+        [](const std::string&, SparkData) {},
+        [&](const std::string& k, bool faulted, std::string_view) {
+            if (k != key) {
+                foreign_key_calls.fetch_add(1, std::memory_order_acq_rel);
+                return;
+            }
+            if (faulted) {
+                fault_true_calls.fetch_add(1, std::memory_order_acq_rel);
+                return;
+            }
+            const int n = fault_false_calls.fetch_add(1, std::memory_order_acq_rel) + 1;
+            if (n <= 2) { // call 1: coverage wake rescues it; call 2: only the owed-edge clause
+                false_threw.store(true, std::memory_order_release);
+                throw std::runtime_error("injected fault-submission failure (recovery call 1 or 2)");
+            }
+        });
+    const auto counters = [&] {
+        return registry_debug_counters_for_test(*mech).value_or(RegistryMechanismDebugCounters{});
+    };
+    const auto base_failed = counters().fault_failed;
+
+    REQUIRE(mech->watch(key, spec.params).has_value()); // success-with-pending
+    REQUIRE(eventually([&] { return gate.parked.load() == 1; }, 2000ms));
+
+    // (1) The grace fault edge (faulted == true) is delivered normally: no throw, nothing counted
+    // as failed, and no recovery edge yet (the probe is still parked, so the watch is Pending).
+    REQUIRE(eventually([&] { return fault_true_calls.load(std::memory_order_acquire) >= 1; },
+                       kDeafBound));
+    CHECK(fault_false_calls.load() == 0);
+    CHECK_FALSE(false_threw.load());
+    CHECK(counters().fault_failed == base_failed);
+
+    // (2) Release the probe: the watch commits (Idle, armed), `faulted_now` flips false, and the
+    // recovery edge's first submission throws and is counted. The coverage-woken next pass re-sends
+    // it and that second submission throws and is counted too.
+    gate.release();
+    REQUIRE(eventually([&] { return false_threw.load(std::memory_order_acquire); }, kDeafBound));
+    REQUIRE(eventually([&] { return counters().fault_failed == base_failed + 2; }, kDeafBound));
+
+    // (3) The watch really is Idle and armed when the edge is owed again (see the header).
+    {
+        const auto adm = registry_watch_admission_for_test(*mech, key); // takes mu_: the probe
+                                                                         // worker is not parked
+        REQUIRE(adm.has_value());
+        CHECK(adm->probe == RegistryWatchAdmission::Probe::Idle);
+        CHECK(adm->armed);
+    }
+
+    // (4) The recovery edge arrives a THIRD time, with no other event in between: the coverage flag
+    // is drained, so only the owed-edge wake can run the pass that re-stages it. This is the wait
+    // that times out without that wake.
+    REQUIRE(eventually([&] { return fault_false_calls.load(std::memory_order_acquire) >= 3; },
+                       kDeafBound));
+
+    // (5) No unbounded re-send: the successful third submission stands. (Precisely three is
+    // expected; one extra is tolerated, a count that keeps climbing is the defect.)
+    std::this_thread::sleep_for(300ms);
+    CHECK(fault_false_calls.load() >= 3);
+    CHECK(fault_false_calls.load() <= 4);
+    CHECK(stable_for([&] { return fault_false_calls.load(std::memory_order_acquire); }, 300ms,
+                     kDeafBound));
+    CHECK(fault_true_calls.load() == 1); // the faulted edge was neither re-sent nor re-raised
+    CHECK(foreign_key_calls.load() == 0);
+    CHECK(counters().fault_failed == base_failed + 2); // only the two injected throws were counted
+
+    mech->stop();
+    CHECK(eventually([&] { return counters().probe_workers_active == 0; }, kDeafBound));
 }
 
 #endif // _WIN32

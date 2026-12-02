@@ -232,14 +232,16 @@ TEST_CASE("mcp step-up policy: the pinned baseline list is sorted, unique and mo
 TEST_CASE("mcp step-up policy: every post-baseline (second-list) tool is pending with a kRequired "
           "REST twin and is not in the baseline",
           "[stepup][mcp][policy]") {
-    REQUIRE(kMcpPendingBecauseRestTwinRequired.size() == 6);
-    CHECK(kMcpPendingBecauseRestTwinRequired[0] == "raise_guardian_policy_generation");
+    REQUIRE(kMcpPendingBecauseRestTwinRequired.size() == 7);
+    // The removals feed epoch bump, sorted first.
+    CHECK(kMcpPendingBecauseRestTwinRequired[0] == "bump_device_removals_epoch");
+    CHECK(kMcpPendingBecauseRestTwinRequired[1] == "raise_guardian_policy_generation");
     // ADR-0070 R1 (slice 2b-1a): the four revocation-source mutations.
-    CHECK(kMcpPendingBecauseRestTwinRequired[1] == "register_revocation_source");
-    CHECK(kMcpPendingBecauseRestTwinRequired[2] == "remove_revocation_source");
-    CHECK(kMcpPendingBecauseRestTwinRequired[3] == "reset_revocation_source_high_water");
-    CHECK(kMcpPendingBecauseRestTwinRequired[4] == "set_runtime_config");
-    CHECK(kMcpPendingBecauseRestTwinRequired[5] == "update_revocation_source");
+    CHECK(kMcpPendingBecauseRestTwinRequired[2] == "register_revocation_source");
+    CHECK(kMcpPendingBecauseRestTwinRequired[3] == "remove_revocation_source");
+    CHECK(kMcpPendingBecauseRestTwinRequired[4] == "reset_revocation_source_high_water");
+    CHECK(kMcpPendingBecauseRestTwinRequired[5] == "set_runtime_config");
+    CHECK(kMcpPendingBecauseRestTwinRequired[6] == "update_revocation_source");
     std::set<std::string_view> baseline(std::begin(kBaselineMcpPending),
                                         std::end(kBaselineMcpPending));
     std::set<std::string_view> seen;
@@ -268,21 +270,22 @@ TEST_CASE("mcp step-up policy: the pending rows are the baseline plus the post-b
     // Many baseline tools ALSO have a kRequired twin (they are pending because no MCP consumer
     // enforces kRequired yet), so the second list is not the only such group. What is checked here
     // is the count identity; the second-list case above checks each entry's twin.
-    // 50 pending rows = 44 baseline + 6 second-list.
+    // 51 pending rows = 44 baseline + 7 second-list.
     CHECK(pending_rows() == kMcpPendingBaselineMax + kMcpPendingBecauseRestTwinRequired.size());
-    CHECK(pending_rows() == 50);
+    CHECK(pending_rows() == 51);
     CHECK(baseline_pending_rows() + second_list_pending_rows() == pending_rows());
     CHECK(second_list_pending_rows() == kMcpPendingBecauseRestTwinRequired.size());
-    // The MCP table shape: 88 rows, 38 exempt, 50 pending (#6087 added the two DEX score policy
+    // The MCP table shape: 89 rows, 38 exempt, 51 pending (#6087 added the two DEX score policy
     // write twins, both exempt kOperationalData; #2146 batch B added the two
     // execution twins, both exempt: cancel_execution kCancelsRecord, record_execution_rerun
     // kCreatesRerunRecord; and execute_instruction_definition and execute_workflow, both exempt
-    // kExecutionDispatch; ADR-0070 R1 added the four revocation-source mutations, all pending;
+    // kExecutionDispatch; ADR-0070 R1 added the four revocation-source mutations, all pending; the removals epoch bump
+    // added bump_device_removals_epoch, pending;
     // #2146 batch C added the seven instruction-definition / instruction-set authoring writes,
     // all exempt kContentAuthoring; SAM-35 added set_software_collection_settings, exempt
     // kCollectionSettings; SAM-29 added the five lifecycle-rule and curation writes, all exempt, each
     // with its REST twin's reason).
-    CHECK(std::size(kMcpStepUpPolicy) == 88);
+    CHECK(std::size(kMcpStepUpPolicy) == 89);
     std::size_t exempt = 0;
     for (const auto& e : kMcpStepUpPolicy)
         exempt += (e.cls == StepUpClass::kExempt) ? 1 : 0;

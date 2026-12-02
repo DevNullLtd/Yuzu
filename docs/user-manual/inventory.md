@@ -2443,11 +2443,12 @@ sync, defeating the hash-skip protocol.
   reverted file-system or virtual-machine snapshot of a stopped primary, a base backup restored without a
   recovery signal file, a data-only restore into the same table, two promotions that land on the same
   timeline number from the same base backup, or `TRUNCATE ... RESTART IDENTITY` on the removal table: the
-  operator closes those by running the documented epoch bump statement after the restore (one SQL
-  statement that stores a fresh random nonce, which becomes part of the epoch, so every consumer that sends
-  `epoch` is refused on its next pull; see [Device removals feed: operator epoch bump after a
+  an administrator closes those by calling the epoch bump after the restore (`POST
+  /api/v1/inventory/removals/epoch-bump`, MCP `bump_device_removals_epoch`: it stores a fresh random nonce,
+  which becomes part of the epoch, so every consumer that sends `epoch` is refused on its next pull; see
+  [Device removals feed: operator epoch bump after a
   restore](server-admin.md#device-removals-feed-operator-epoch-bump-after-a-restore)). The bump is manual and
-  helps only if it is run; if it was not, the operator must tell every consumer to repeat the start
+  helps only if it is called; if it was not, the administrator must tell every consumer to repeat the start
   sequence (the periodic full walk is the only other cover). A consumer that sends no `epoch` is not protected
   against a restore at all (its cursors still are). Yuzu gives no per-consumer acknowledgement; a consumer past the 90
   day horizon keeps its copy until its own full walk, and erasing the CMDB copy is the consumer's duty
