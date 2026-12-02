@@ -532,10 +532,16 @@ ExecMutationMcpError exec_mutation_mcp_error(ExecutionMutation what,
     case S::kAlreadyFinished:
         return {kInvalidParams, "execution already finished (nothing was changed)", {}, -1};
     case S::kStoreFailed:
+        // Not confirmed: the write is stored if only the COMMIT acknowledgement was lost.
         return {kInternalError,
-                cancel ? "cancel failed; execution store degraded"
-                       : "rerun record could not be created; execution store degraded",
-                "retry once the server reports ready", mcp::kMcpStoreFaultRetryMs};
+                cancel ? "cancel could not be confirmed; execution store degraded"
+                       : "rerun record could not be confirmed; execution store degraded",
+                cancel ? "once the server reports ready, call get_execution_status before "
+                         "retrying: the cancel may have been stored"
+                       : "once the server reports ready, call get_execution_children on the "
+                         "original before retrying: a record may have been stored, and another "
+                         "call creates a second one",
+                mcp::kMcpStoreFaultRetryMs};
     case S::kEffectThrew:
         // The effect threw: whether it landed is unknown, so no retry hint on the wire and none
         // in the prose (a blind retry could repeat a write that already happened).
@@ -544,8 +550,10 @@ ExecMutationMcpError exec_mutation_mcp_error(ExecutionMutation what,
                          "cancelled"
                        : "rerun failed unexpectedly; a rerun record may or may not have been "
                          "created",
-                "read the execution to see its current state before issuing another call", -1,
-                /*envelope=*/true};
+                cancel ? "read the execution to see its current state before issuing another call"
+                       : "call get_execution_children on the original to see whether a record was "
+                         "created before issuing another call",
+                -1, /*envelope=*/true};
     case S::kDone:
         break;
     }
@@ -2248,10 +2256,15 @@ static const ToolDef kTools[] = {
      "audited: an 'attempted' row is written before the change and the outcome row after it. If "
      "the outcome row cannot be stored after the bump took effect, the result carries "
      "audit_persisted false. Failures: a -32603 with retry_after_ms 5000 means nothing changed "
-     "(the current epoch could not be read, the database was unavailable, or the bump was rolled "
-     "back) and the call may be repeated after the delay; a -32603 with NO retry_after_ms means the "
+     "by this call (the current epoch could not be read, the database was unavailable, the bump was "
+     "rolled back, or it waited more than 5 seconds behind another bump, which may itself have "
+     "taken effect, so read the epoch from a list_device_removals page first) and the call may be "
+     "repeated after the delay with a fresh approval ticket; a -32603 with NO retry_after_ms means the "
      "commit did not confirm and the outcome is unconfirmed, so read the epoch from a "
-     "list_device_removals page before repeating.",
+     "list_device_removals page before repeating; a -32603 with NO retry_after_ms whose message says "
+     "the removals store is closed changed nothing and needs a server restart. The result's "
+     "previous_epoch is read inside the bump's own transaction under a lock that serialises bumps, so it "
+     "is exact even when two administrators bump at once.",
      R"j({"type":"object","properties":{)j"
      R"j("acknowledge_consumers_rebaseline":{"type":"boolean","enum":[true],"description":"Must be true: confirms every removals consumer holding the current epoch, or a cursor issued under it, is refused and re-baselines with a full walk"},)j"
      R"j("approval_id":{"type":"string","maxLength":128,"description":"Approval ticket id from a prior kApprovalRequired response; supply after administrator approval to execute"})j"
@@ -3071,6 +3084,8 @@ static const ToolDef kTools[] = {
      "SCOPE: a caller whose Execution:Read is limited to a management group (or absent, or "
      "unresolvable) receives no progress notifications and a final result without "
      "agents_success/agents_failure; poll get_execution_status for the counts it may see. "
+     "A final result that follows a database write reported failed but committed also carries "
+     "neither count, whoever the caller is; read them with get_execution_status. "
      "FALLBACK when not streaming: poll query_responses with the "
      "returned execution_id - an EMPTY result means the run is still in flight, so wait ~2-5s "
      "and retry a few times (or call get_execution_status to confirm a terminal state), or "

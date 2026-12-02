@@ -31,6 +31,8 @@
 
 #include <libpq-fe.h>
 
+#include <chrono>
+#include <cstdlib>
 #include <expected>
 #include <functional>
 #include <map>
@@ -173,6 +175,34 @@ bool has_denied_detail(const BumpHarness& h, const std::string& prefix) {
     return false;
 }
 
+// Follows previous_epoch -> epoch from `base` through `results` and returns how many bumps the chain
+// visits, or -1 when two bumps claim to have replaced the same epoch. `last` is where the chain ends.
+int chain_steps(const std::string& base, const std::vector<RemovalsEpochBump>& results,
+                std::string& last) {
+    std::map<std::string, std::string> next; // previous_epoch -> epoch
+    for (const auto& r : results)
+        if (!next.emplace(r.previous_epoch, r.epoch).second)
+            return -1;
+    std::string cursor = base;
+    int steps = 0;
+    for (auto it = next.find(cursor); it != next.end() && steps <= static_cast<int>(results.size());
+         it = next.find(cursor)) {
+        cursor = it->second;
+        ++steps;
+    }
+    last = cursor;
+    return steps;
+}
+
+// The bump's advisory lock as pg_locks shows it: a granted holder or an ungranted waiter. pg_locks is
+// cluster-wide, so the rows are scoped to THIS test's database (a concurrent test on another clone takes
+// the same key).
+constexpr const char* kBumpLockRowsSql =
+    "SELECT count(*) FROM pg_locks l WHERE l.locktype = 'advisory' AND l.objsubid = 1 AND "
+    "l.database = (SELECT oid FROM pg_database WHERE datname = current_database()) AND "
+    "((l.classid::bigint << 32) | l.objid::bigint) = hashtextextended('device_removals_epoch_bump', 0) "
+    "AND l.granted = $1::boolean";
+
 } // namespace
 
 // -- the pure helpers ---------------------------------------------------------------------
@@ -229,6 +259,13 @@ TEST_CASE("epoch bump failures: ONE retry classifier, shared by REST and MCP",
     CHECK(eb::retry_after_ms(EpochBumpError::kRolledBack) == 5000);
     CHECK(eb::retry_after_ms(EpochBumpError::kFailed) == -1);
     CHECK(eb::retry_after_ms(EpochBumpError::kNotOpen) == -1);
+    // The texts: a closed store does not claim a retryable outage, and only a rollback or a closed
+    // store say the epoch was not changed in their own words.
+    CHECK(eb::failure_message(EpochBumpError::kNotOpen).find("store is closed") != std::string::npos);
+    CHECK(eb::failure_message(EpochBumpError::kNotOpen).find("unavailable") == std::string::npos);
+    CHECK(eb::failure_message(EpochBumpError::kPoolTimeout).find("database is unavailable") !=
+          std::string::npos);
+    CHECK(eb::failure_message(EpochBumpError::kFailed).find("unconfirmed") != std::string::npos);
     // A closed store lasts until a restart: the remediation does not promise it will come back.
     const std::string closed = eb::failure_remediation(EpochBumpError::kNotOpen);
     CHECK(closed.find("restart") != std::string::npos);
@@ -293,7 +330,8 @@ TEST_CASE("bump_removals_epoch: concurrent bumps form one chain, each previous_e
     std::map<std::string, std::string> next; // previous_epoch -> epoch
     for (const auto& r : results) {
         CHECK(r.epoch != r.previous_epoch);
-        CHECK(next.emplace(r.previous_epoch, r.epoch).second); // no two bumps replaced the same epoch
+        const bool first_to_replace = next.emplace(r.previous_epoch, r.epoch).second;
+        CHECK(first_to_replace); // no two bumps replaced the same epoch
     }
     std::string cursor = base;
     std::size_t steps = 0;
@@ -327,16 +365,40 @@ TEST_CASE("bump_removals_epoch: a bump whose statement fails changes neither the
     CHECK(h.store.database_epoch() == good->epoch);
 }
 
-TEST_CASE("bump_removals_epoch: a bump that cannot name its new epoch is rolled back",
+TEST_CASE("bump_removals_epoch: a bump that cannot read the epoch it replaces writes nothing",
           "[pg][removals][epoch-bump][store]") {
     BumpHarness h;
     // No removal table: the epoch is NULL (a standby's WAL function raising reads the same way), so
-    // the nonce this transaction wrote must not survive it.
+    // the previous-epoch read fails before the nonce is written.
     h.run_sql("DROP TABLE device_inventory_store.device_removal");
     const auto failed = h.store.bump_removals_epoch();
     REQUIRE_FALSE(failed.has_value());
     CHECK(failed.error() == EpochBumpError::kRolledBack);
     CHECK_FALSE(h.nonce().has_value());
+}
+
+TEST_CASE("bump_removals_epoch: a bump that cannot name its NEW epoch rolls the nonce back",
+          "[pg][removals][epoch-bump][store]") {
+    BumpHarness h;
+    const auto good = h.store.bump_removals_epoch();
+    REQUIRE(good.has_value());
+    const auto nonce_before = h.nonce();
+    REQUIRE(nonce_before.has_value());
+    // The previous-epoch read succeeds; a trigger on the nonce upsert then drops the removal table
+    // (DDL is transactional), so the NEW epoch reads NULL and the whole transaction, nonce included,
+    // must roll back, table drop included.
+    h.run_sql("CREATE FUNCTION device_inventory_store.yuzu_test_drop_removal() RETURNS trigger "
+              "LANGUAGE plpgsql AS $$ BEGIN DROP TABLE device_inventory_store.device_removal; "
+              "RETURN NEW; END $$");
+    h.run_sql("CREATE TRIGGER yuzu_test_drop_removal AFTER INSERT OR UPDATE ON "
+              "device_inventory_store.retention_meta FOR EACH ROW EXECUTE FUNCTION "
+              "device_inventory_store.yuzu_test_drop_removal()");
+    const auto failed = h.store.bump_removals_epoch();
+    REQUIRE_FALSE(failed.has_value());
+    CHECK(failed.error() == EpochBumpError::kRolledBack);
+    h.run_sql("DROP TRIGGER yuzu_test_drop_removal ON device_inventory_store.retention_meta");
+    CHECK(h.nonce() == nonce_before);
+    CHECK(h.store.database_epoch() == good->epoch); // the table is back and the epoch is unchanged
 }
 
 TEST_CASE("bump_removals_epoch: the production statement text is the one the method runs",
@@ -349,6 +411,165 @@ TEST_CASE("bump_removals_epoch: the production statement text is the one the met
     const std::string before = h.epoch();
     h.run_sql(DeviceInventoryStore::removals_epoch_bump_sql());
     CHECK(h.epoch() != before);
+}
+
+// -- chaos scenarios (Gate 5) -------------------------------------------------------------
+
+TEST_CASE("chaos CH-1: killing the lock holder with waiters queued drains them as one exact chain",
+          "[pg][removals][epoch-bump][store][chaos]") {
+    BumpHarness h;
+    const std::string base = h.epoch();
+    constexpr int kWaiters = 6;
+    // A pool big enough for every waiter plus the monitor, on the same database.
+    pg::PgPool pool(pg::PgPool::Options{.conninfo = h.auth_db.dsn(), .size = kWaiters + 4});
+    REQUIRE(pool.valid());
+    DeviceInventoryStore store(pool);
+    REQUIRE(store.is_open());
+
+    // The holder: a raw connection that takes the bump lock and never commits.
+    pg::PgConn holder{PQconnectdb(h.auth_db.dsn().c_str())};
+    REQUIRE(PQstatus(holder.get()) == CONNECTION_OK);
+    {
+        pg::PgResult b = pg::exec_params(holder.get(), "BEGIN", std::vector<std::string>{});
+        REQUIRE(b.status() == PGRES_COMMAND_OK);
+        pg::PgResult l = pg::exec_params(
+            holder.get(), "SELECT pg_advisory_xact_lock(hashtextextended('device_removals_epoch_bump', 0))",
+            std::vector<std::string>{});
+        REQUIRE(l.status() == PGRES_TUPLES_OK);
+    }
+    const int holder_pid = PQbackendPID(holder.get());
+
+    const auto lock_rows = [&](bool granted) -> int {
+        auto lease = h.auth_db.pool().acquire();
+        if (!lease)
+            return -1;
+        pg::PgResult r = pg::exec_params(lease.get(), kBumpLockRowsSql,
+                                         std::vector<std::string>{granted ? "true" : "false"});
+        if (r.status() != PGRES_TUPLES_OK || PQntuples(r.get()) != 1)
+            return -1;
+        return std::atoi(PQgetvalue(r.get(), 0, 0));
+    };
+    CHECK(lock_rows(true) == 1); // the holder
+
+    std::vector<RemovalsEpochBump> results(kWaiters);
+    std::vector<char> ok(kWaiters, 0);
+    std::vector<std::thread> workers;
+    for (int i = 0; i < kWaiters; ++i) {
+        workers.emplace_back([&, i] {
+            const auto r = store.bump_removals_epoch();
+            if (r) {
+                results[i] = *r;
+                ok[i] = 1;
+            }
+        });
+    }
+    // Wait (no assertion, so the workers are always joined) until every waiter is queued behind the
+    // holder, well inside the 5 s statement timeout.
+    bool all_queued = false;
+    for (int i = 0; i < 200 && !all_queued; ++i) {
+        all_queued = lock_rows(false) == kWaiters;
+        if (!all_queued)
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+    // Kill the holder from another connection: its transaction ends and the lock goes to the queue.
+    bool killed = false;
+    {
+        auto lease = h.auth_db.pool().acquire();
+        if (lease) {
+            pg::PgResult k = pg::exec_params(lease.get(), "SELECT pg_terminate_backend($1::int)",
+                                             std::vector<std::string>{std::to_string(holder_pid)});
+            killed = k.status() == PGRES_TUPLES_OK && PQntuples(k.get()) == 1 &&
+                     std::string(PQgetvalue(k.get(), 0, 0)) == "t";
+        }
+    }
+    for (auto& w : workers)
+        w.join();
+
+    INFO("queued waiters seen before the kill: " << (all_queued ? "all six" : "fewer than six"));
+    CHECK(killed);
+    CHECK(all_queued);
+    for (char c : ok)
+        CHECK(c == 1);
+    std::string last;
+    CHECK(chain_steps(base, results, last) == kWaiters);
+    CHECK(last == h.epoch());
+    CHECK(pool.in_use() == 0);
+    CHECK(lock_rows(true) == 0);
+    CHECK(lock_rows(false) == 0);
+    const auto nonce = h.nonce();
+    REQUIRE(nonce.has_value());
+    CHECK(nonce->size() == 36);
+}
+
+TEST_CASE("chaos CH-5: under a repeatable read default a concurrent bump fails loud and never reports a "
+          "stale previous_epoch",
+          "[pg][removals][epoch-bump][store][chaos]") {
+    BumpHarness h;
+    const std::string base = h.epoch();
+    // New connections of this database default to REPEATABLE READ; a fresh pool picks that up.
+    h.run_sql("DO $$ BEGIN EXECUTE format('ALTER DATABASE %I SET default_transaction_isolation = "
+              "''repeatable read''', current_database()); END $$");
+    pg::PgPool pool(pg::PgPool::Options{.conninfo = h.auth_db.dsn(), .size = 8});
+    REQUIRE(pool.valid());
+    DeviceInventoryStore store(pool);
+    REQUIRE(store.is_open());
+    {
+        // The premise: a connection of this pool really runs under REPEATABLE READ. Without it the test
+        // below would be a copy of the read-committed chain test and could pass vacuously.
+        auto lease = pool.acquire();
+        REQUIRE(lease);
+        pg::PgResult iso =
+            pg::exec_params(lease.get(), "SHOW default_transaction_isolation", std::vector<std::string>{});
+        REQUIRE(iso.status() == PGRES_TUPLES_OK);
+        REQUIRE(PQntuples(iso.get()) == 1);
+        REQUIRE(std::string(PQgetvalue(iso.get(), 0, 0)) == "repeatable read");
+    }
+
+    constexpr int kThreads = 4;
+    constexpr int kPerThread = 3;
+    constexpr int kTotal = kThreads * kPerThread;
+    std::vector<RemovalsEpochBump> results(kTotal);
+    std::vector<char> state(kTotal, 0); // 1 = ok, 2 = failed
+    std::vector<EpochBumpError> errors(kTotal, EpochBumpError::kFailed);
+    std::vector<std::thread> workers;
+    for (int t = 0; t < kThreads; ++t) {
+        workers.emplace_back([&, t] {
+            for (int i = 0; i < kPerThread; ++i) {
+                const int slot = t * kPerThread + i;
+                const auto r = store.bump_removals_epoch();
+                if (r) {
+                    results[slot] = *r;
+                    state[slot] = 1;
+                } else {
+                    errors[slot] = r.error();
+                    state[slot] = 2;
+                }
+            }
+        });
+    }
+    for (auto& w : workers)
+        w.join();
+
+    std::vector<RemovalsEpochBump> succeeded;
+    int failed = 0;
+    for (int i = 0; i < kTotal; ++i) {
+        REQUIRE(state[i] != 0);
+        if (state[i] == 1) {
+            succeeded.push_back(results[i]);
+        } else {
+            ++failed;
+            // Loud and clean: a serialization failure rolls back, it is never an unconfirmed commit.
+            CHECK(errors[i] == EpochBumpError::kRolledBack);
+        }
+    }
+    INFO("succeeded=" << succeeded.size() << " failed=" << failed);
+    CHECK_FALSE(succeeded.empty());
+    // Whatever succeeded is one exact chain: no stale previous_epoch is ever reported. This pins the
+    // loud-failure classification under REPEATABLE READ (first-updater-wins gives 40001, a rollback);
+    // it is not coverage of the advisory lock, which a read-committed run (CH-1 and the chain test) pins.
+    std::string last;
+    CHECK(chain_steps(base, succeeded, last) == static_cast<int>(succeeded.size()));
+    CHECK(last == h.epoch());
 }
 
 // -- the REST route -----------------------------------------------------------------------
@@ -405,18 +626,25 @@ TEST_CASE("epoch bump REST: the response and the outcome row name the epoch the 
     h.admin();
     const std::string before = h.epoch();
     // Another bump lands between the pre-read and this bump: the pre-read goes stale.
+    bool fired = false;
+    std::string interloper_epoch;
     h.epoch_override = [&]() -> std::optional<std::string> {
         const auto e = h.store.database_epoch();
         REQUIRE(e.has_value());
-        h.epoch_override = nullptr;
-        const auto interloper = h.store.bump_removals_epoch();
-        REQUIRE(interloper.has_value());
+        if (!fired) {
+            fired = true;
+            const auto interloper = h.store.bump_removals_epoch();
+            REQUIRE(interloper.has_value());
+            interloper_epoch = interloper->epoch;
+        }
         return e;
     };
     const auto res = h.bump_rest();
     REQUIRE(res);
     CHECK(res->status == 200);
     const auto data = json::parse(res->body)["data"];
+    CHECK(fired);
+    CHECK(data["previous_epoch"] == interloper_epoch); // the epoch this bump replaced, not the pre-read
     CHECK(data["previous_epoch"] != before);
     CHECK(data["epoch"] == h.epoch());
     const auto rows = h.bump_rows();
@@ -725,6 +953,42 @@ TEST_CASE("MCP bump_device_removals_epoch: an administrator with an approved tic
     CHECK(rows[1].result == "success");
     CHECK(rows[1].detail == eb::success_detail(before, sc["epoch"].get<std::string>()));
     CHECK(h.bump_calls == 1);
+}
+
+TEST_CASE("MCP bump_device_removals_epoch: the result and the success row name the epoch the bump "
+          "replaced, not the pre-read",
+          "[pg][removals][epoch-bump][mcp]") {
+    BumpHarness h;
+    h.admin();
+    const std::string before = h.epoch();
+    // Another bump lands between the pre-read and this bump: the pre-read goes stale.
+    bool fired = false;
+    std::string interloper_epoch;
+    h.epoch_override = [&]() -> std::optional<std::string> {
+        const auto e = h.store.database_epoch();
+        REQUIRE(e.has_value());
+        if (!fired) {
+            fired = true;
+            const auto interloper = h.store.bump_removals_epoch();
+            REQUIRE(interloper.has_value());
+            interloper_epoch = interloper->epoch;
+        }
+        return e;
+    };
+    const auto res = h.mcp_call_tool_approved(kTool, ack_body());
+    REQUIRE(res);
+    const auto body = json::parse(res->body);
+    REQUIRE_FALSE(body.contains("error"));
+    const auto sc = body["result"]["structuredContent"];
+    CHECK(fired);
+    CHECK(sc["previous_epoch"] == interloper_epoch);
+    CHECK(sc["previous_epoch"] != before);
+    CHECK(sc["epoch"] == h.epoch());
+    const auto rows = h.bump_rows();
+    REQUIRE(rows.size() == 2);
+    CHECK(rows[0].detail == eb::attempted_detail(before));
+    CHECK(rows[1].detail ==
+          eb::success_detail(sc["previous_epoch"].get<std::string>(), sc["epoch"].get<std::string>()));
 }
 
 TEST_CASE("MCP bump_device_removals_epoch: a non-administrator, an engine session, a service-scoped "

@@ -129,6 +129,13 @@ jobs:
           node --version
           YUZU_REQUIRE_NODE=1 python3 tests/test_swagger_page_behaviour.py
 
+      # The executions drawer's live-update functions run under node against a fake DOM. The
+      # meson entry skips without node, so run it here too and fail rather than skip.
+      - name: Executions drawer script behaviour
+        run: |
+          node --version
+          YUZU_REQUIRE_NODE=1 python3 tests/test_exec_drawer_behaviour.py
+
       # OpenAPI authoring: a dev-side author adding an operation to rest_api_v1.cpp meets the C++
       # completeness tests one kind of mistake per full Linux build (no operationId, then the
       # checksum pin, then an untyped success response outside kUntyped). This lexical twin reports
