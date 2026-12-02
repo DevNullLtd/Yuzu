@@ -220,8 +220,8 @@ REQUIRED: list[tuple[str, str, str]] = [
      r"resolve_forensics_visible\(\{[^}]*?(?P<k>\.metrics=&metrics_)\}",
      "the resolver needs the metrics registry (the withheld-read counter)"),
     ("materializer",
-     r"(?P<k>result_set_members\(\*response_store_," + _FP + r",p\))",
-     "the result-set materializer must read through result_set_members with the plugin set"),
+     r"(?P<k>fill_pending_result_set\(\*result_set_store_,response_store_\.get\(\)," + _FP + r",p,agents_unanswered\))",
+     "the maintenance tick must pass its derived plugin set to the result-set materializer"),
 ]
 
 # Lifetime orderings. Each row's key statement must appear BEFORE its anchor in the file; the
@@ -457,6 +457,11 @@ def read_src_tree() -> dict[str, str]:
 # cannot see a classification reached through a differently-spelt parse of the id (the first row
 # bans the spellings this file has used); the unit tests assert the behavior on both ingest paths.
 PROVENANCE_EXACT: dict[str, list[tuple[str, str, int, str]]] = {
+    "result_set_members.hpp": [
+        ("materializer-forwards-plugin-set",
+         r"auto found=result_set_members\(\*responses,plugins,pending\);", 1,
+         "the fill must pass the plugin set from the maintenance tick to the response read"),
+    ],
     "agent_service_impl.cpp": [
         ("prov-no-extract-plugin", r"\bextract_plugin\(", 0,
          "the stored plugin must not be parsed from the command id the agent echoes"),

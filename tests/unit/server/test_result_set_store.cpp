@@ -15,6 +15,7 @@
  */
 
 #include "result_set_store.hpp"
+#include "test_principal_lock_gate.hpp"
 
 #include "pg/pg_exec.hpp"
 #include "pg/pg_pool.hpp"
@@ -23,6 +24,7 @@
 #include "../test_helpers.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <libpq-fe.h>
 #include <nlohmann/json.hpp>
@@ -601,7 +603,11 @@ TEST_CASE("ResultSetStore: concurrent bulk fills publish just the winning produc
     const auto left_result = first.get();
     REQUIRE(left_result.has_value() != right_result.has_value());
     const auto& loser = left_result ? right_result : left_result;
-    CHECK(loser.error() == ResultSetError::NotFound);
+    // The race can meet the live lock (retryable) or the committed winner (terminal).
+    CHECK((loser.error() == ResultSetError::DbError || loser.error() == ResultSetError::NotFound));
+    const auto retry = store.materialize(pending->id, left_result ? right : left);
+    REQUIRE_FALSE(retry.has_value());
+    CHECK(retry.error() == ResultSetError::NotFound);
     const auto& winners = left_result ? left : right;
     CHECK(member_set_owned_ok(store, pending->id, "alice") ==
           std::unordered_set<std::string>(winners.begin(), winners.end()));
@@ -982,9 +988,101 @@ TEST_CASE("ResultSetStore: per-set member cap is enforced", "[pg][result_set][ca
     for (int i = 0; i <= ResultSetStore::kMaxMembersPerSet; ++i)
         members.push_back("dev-" + std::to_string(i));
 
-    auto rs = store.create_materialized(req("alice", "toobig"), members);
+    auto request = req("alice", "toobig");
+    SECTION("operator list") { request.source_kind = std::string(source_kind::kManualCurate); }
+    SECTION("caller-supplied source label") { request.source_kind = "criteria_run"; }
+    auto rs = store.create_materialized(request, members);
     REQUIRE_FALSE(rs.has_value());
     CHECK(rs.error() == ResultSetError::TooManyMembers);
+}
+
+TEST_CASE("ResultSetStore: only the locked pending row can admit a fill",
+          "[pg][result_set][async][member_cap]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    std::string dsn = db.dsn();
+    if (GENERATE(false, true))
+        dsn += " options='-c lock_timeout=0 -c statement_timeout=0 -c idle_in_transaction_session_timeout=0'";
+    PgPool pool{{.conninfo = dsn, .size = 1}};
+    ResultSetStore store(pool);
+    const auto pending = store.create_pending(req("alice", "race"), "exec");
+    REQUIRE(pending.has_value());
+    SECTION("both writers leave a locked row available for retry") {
+        PgConn winner{PQconnectdb(db.dsn().c_str())};
+        REQUIRE(PQstatus(winner.get()) == CONNECTION_OK);
+        // Bound the fixture even if NOWAIT regresses. All calls below must return
+        // before the winner releases its lock; success on ROLLBACK proves it still held it.
+        REQUIRE(PgResult{PQexec(winner.get(), "BEGIN; SET LOCAL idle_in_transaction_session_timeout='6s'")}.ok());
+        REQUIRE(pg::exec_params(winner.get(),
+                                "SELECT id FROM result_set_store.result_sets WHERE id=$1 FOR UPDATE",
+                                std::vector<std::string>{pending->id}).ok());
+        std::vector<std::string> members;
+        for (int i = 0; i <= ResultSetStore::kMaxMembersPerSet; ++i)
+            members.push_back("dev-" + std::to_string(i));
+        const auto start = std::chrono::steady_clock::now();
+        const auto busy = store.materialize(pending->id, members);
+        REQUIRE_FALSE(busy.has_value());
+        CHECK(busy.error() == ResultSetError::DbError);
+        store.mark_failed(pending->id, "retry");
+        CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(2));
+        REQUIRE(PgResult{PQexec(winner.get(), "ROLLBACK")}.ok());
+        auto row = get_ok(store, pending->id);
+        REQUIRE(row.has_value());
+        CHECK(row->status == ResultSetStatus::Pending);
+        REQUIRE_FALSE(contains_ok(store, pending->id, "dev-0"));
+        const auto retry = store.materialize(pending->id, members);
+        REQUIRE_FALSE(retry.has_value());
+        CHECK(retry.error() == ResultSetError::TooManyMembers);
+        row = get_ok(store, pending->id);
+        REQUIRE(row.has_value());
+        CHECK(row->status == ResultSetStatus::Failed);
+        CHECK(row->device_count == 0);
+        CHECK(nlohmann::json::parse(row->source_payload)["failure"] == "RESULT_SET_TOO_MANY_MEMBERS");
+    }
+    SECTION("both transitions install transaction-local database limits") {
+        // A single pooled connection makes a leaked session setting observable after commit.
+        auto settings = [&] {
+            auto lease = pool.try_acquire_for(std::chrono::seconds(1));
+            REQUIRE(lease);
+            PgResult result{PQexec(lease.get(), "SELECT current_setting('lock_timeout'), "
+                                               "current_setting('statement_timeout'), "
+                                               "current_setting('idle_in_transaction_session_timeout')")};
+            REQUIRE(result.status() == PGRES_TUPLES_OK);
+            return std::vector<std::string>{PQgetvalue(result.get(), 0, 0),
+                                            PQgetvalue(result.get(), 0, 1),
+                                            PQgetvalue(result.get(), 0, 2)};
+        };
+        const auto before = settings();
+        exec_sql(db.dsn(),
+                 "CREATE FUNCTION check_limits() RETURNS trigger LANGUAGE plpgsql AS $$ "
+                 "BEGIN IF EXISTS (SELECT 1 FROM pg_settings WHERE name IN "
+                 "('lock_timeout','statement_timeout','idle_in_transaction_session_timeout') "
+                 "AND (setting::bigint <= 0 OR setting::bigint > CASE name "
+                 "WHEN 'lock_timeout' THEN 250 ELSE 30000 END)) THEN "
+                 "RAISE EXCEPTION 'missing transaction-local bound'; END IF; RETURN NEW; END $$;"
+                 "CREATE TRIGGER check_transition BEFORE UPDATE ON result_set_store.result_sets "
+                 "FOR EACH ROW EXECUTE FUNCTION check_limits()");
+        REQUIRE(store.materialize(pending->id, {}).has_value());
+        CHECK(settings() == before);
+        const auto other = store.create_pending(req("alice", "failure"), "exec-other");
+        REQUIRE(other.has_value());
+        store.mark_failed(other->id, "reason");
+        const auto failed = get_ok(store, other->id);
+        REQUIRE(failed.has_value());
+        CHECK(failed->status == ResultSetStatus::Failed);
+        CHECK(settings() == before);
+    }
+    SECTION("a materialized, failed, or absent row admits no new fill") {
+        auto ready = store.create_materialized(req("alice", "ready"), {"kept"});
+        REQUIRE(ready.has_value());
+        store.mark_failed(pending->id, "previous failure");
+        for (const auto& id : {ready->id, pending->id, std::string{"rs_absent"}}) {
+            auto filled = store.materialize(id, {"late"});
+            REQUIRE_FALSE(filled.has_value());
+            CHECK(filled.error() == ResultSetError::NotFound);
+            CHECK_FALSE(contains_ok(store, id, "late"));
+        }
+        CHECK(contains_ok(store, ready->id, "kept"));
+    }
 }
 
 TEST_CASE("ResultSetStore: device_count reflects distinct members", "[pg][result_set][dedup]") {

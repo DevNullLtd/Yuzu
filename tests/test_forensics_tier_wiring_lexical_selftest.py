@@ -272,6 +272,11 @@ def main() -> int:
     psources = {n: open(os.path.join(g.REPO_ROOT, g.SRC_DIR, n), encoding="utf-8").read()
                 for n in g.PROVENANCE_EXACT if n != "agent_service_impl.cpp"}
     expect(g.provenance_problems(asrc, psources) == [], "the real tree must satisfy the provenance pins")
+    wrong_set = dict(psources)
+    wrong_set["result_set_members.hpp"] = wrong_set["result_set_members.hpp"].replace(
+        "result_set_members(*responses, plugins, pending)", "result_set_members(*responses, nullptr, pending)")
+    expect("materializer-forwards-plugin-set" in ids(g.provenance_problems(asrc, wrong_set)),
+           "materializer lost its Forensics plugin set without detection")
     spell = {
         "prov-no-extract-plugin": ("agent_service_impl.cpp", "auto p = extract_plugin(resp.command_id());"),
         "prov-no-id-parse": ("agent_service_impl.cpp", "auto d = command_id.find('-');"),
