@@ -2,11 +2,11 @@
 
 /// @file kv_store_quarantine.hpp
 /// Filesystem half of the KvStore recovery for a `kv_store.db` the agent must not open (Windows,
-/// kv_store.cpp): move it aside UNREAD to `kv_store.db.planted-<epoch>[-n]`, sidecars with it, and
-/// keep only the newest few aside files. The shared primitive
+/// kv_store.cpp): move it aside UNREAD to `kv_store.db.planted-<epoch>[-n]`, sidecars with it. An
+/// aside store is never removed by the agent: each can hold a whole store, and the operator
+/// deletes it once it is no longer needed. The shared primitive
 /// (agents/shared/sqlite_quarantine.hpp) owns the no-overwrite, sidecar and name-grammar contract;
-/// this header only fixes the suffix and the bound, as command_dedup_quarantine.hpp does for the
-/// dedup store.
+/// this header only fixes the suffix, as command_dedup_quarantine.hpp does for the dedup store.
 ///
 /// Header-only, platform-neutral and with NO sqlite, windows.h or logging dependency, so the
 /// branches are unit-tested without Windows (tests/unit/test_kv_store.cpp).
@@ -17,9 +17,8 @@
 ///    file the account has no entry on (kv_store.cpp).
 ///  - `dest` nullopt means the caller must refuse the open; the notes say why. The file was then
 ///    NOT moved, except where the undo of a stopped move could not finish: the notes then name each
-///    file still under an aside name. The file just moved is never pruned.
-///  - The bound covers the new aside set and the ones whose names order below it. A name ordered
-///    above it is neither counted nor removed (prune_old_quarantines, `ignore_newer`).
+///    file still under an aside name.
+///  - Nothing is pruned: every aside set already in the directory is left exactly as it is.
 ///  - Sidecars go with the main file or nothing moves: one that is not empty and cannot be moved
 ///    undoes the move (the primitive's rule for a rename claim, FsOps::claim).
 ///  - Crash semantics: the main file moves by ONE rename, so a crash leaves it under exactly one
@@ -32,11 +31,9 @@
 
 #include <sqlite_quarantine.hpp>
 
-#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <format>
-#include <iterator>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -50,13 +47,8 @@ namespace yuzu::agent::kv_quarantine {
 /// the primitive's grammar; never `.corrupt-`, which echo and command-dedup prune on their own).
 inline constexpr std::string_view kRefusedSuffix = ".planted-";
 
-/// Aside stores kept (the same bound as echo_db.cpp and command_dedup_quarantine.hpp): each can
-/// hold a whole store, and a start that finds a foreign file every time would leave one per start.
-inline constexpr std::size_t kKeepRefused = 3;
-
 struct MovedAside {
     std::optional<std::filesystem::path> dest; ///< the aside main file; nullopt = refuse the open
-    std::vector<std::filesystem::path> pruned; ///< old aside files removed to keep the newest few
     std::vector<std::string> notes;            ///< for the caller to log
 };
 
@@ -200,23 +192,13 @@ sidecar_left_by_a_move(const std::filesystem::path& db, KindOf kind_of = kind_no
                        sidecar_shown);
 }
 
-/// Move `db` (and its non-empty sidecars) aside and prune the old aside sets.
+/// Move `db` (and its non-empty sidecars) aside. No aside set is ever removed.
 [[nodiscard]] inline MovedAside
 move_refused_store_aside(const std::filesystem::path& db, std::int64_t epoch_seconds,
                          const yuzu::shared::sqlite_quarantine::FsOps& ops) {
     namespace sq = yuzu::shared::sqlite_quarantine;
-    MovedAside out;
     auto moved = sq::quarantine_corrupt_db(db, epoch_seconds, ops, std::nullopt, kRefusedSuffix);
-    out.dest = std::move(moved.dest);
-    out.notes = std::move(moved.notes);
-    if (!out.dest)
-        return out;
-    auto pruned = sq::prune_old_quarantines(db, *out.dest, kKeepRefused, kRefusedSuffix,
-                                            ops.remove, /*ignore_newer=*/true);
-    out.pruned = std::move(pruned.removed);
-    out.notes.insert(out.notes.end(), std::make_move_iterator(pruned.notes.begin()),
-                     std::make_move_iterator(pruned.notes.end()));
-    return out;
+    return {std::move(moved.dest), std::move(moved.notes)};
 }
 
 } // namespace yuzu::agent::kv_quarantine

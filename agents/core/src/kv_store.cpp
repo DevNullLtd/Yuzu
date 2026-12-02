@@ -453,13 +453,9 @@ KvSecured secure_or_recover_kv_db_files(const std::filesystem::path& db,
                   "ordering epoch, the held policy generation, undelivered journal records and the "
                   "lost-event ledger, daily-sync state and settings, and plugin storage (the "
                   "firewall quarantine record, the saved firewall policy and the disabled-rules "
-                  "list included). Of the aside stores named no later than this one, the newest {} "
-                  "are kept",
-                  name, why, yuzu::win::from_wide(moved.dest->c_str()),
-                  kv_quarantine::kKeepRefused);
-    for (const auto& pruned : moved.pruned)
-        spdlog::warn("KvStore: removed old aside store {} (keeping the newest {})",
-                     yuzu::win::from_wide(pruned.c_str()), kv_quarantine::kKeepRefused);
+                  "list included). The agent never removes an aside store: delete it once it is "
+                  "no longer needed",
+                  name, why, yuzu::win::from_wide(moved.dest->c_str()));
     // The pass judged no sidecar of the moved store, and a moved sidecar that passes the owner and
     // link tests may still carry an inherited ACL: protect it now.
     for (const auto& note :

@@ -1636,7 +1636,6 @@ TEST_CASE("KvStore quarantine: a refused store is moved aside unread and the sto
     CHECK(c.claims == 1);   // the main file
     CHECK(c.moves == 1);    // the non-empty -wal
     CHECK(c.removes == 1);  // the empty -journal
-    CHECK(moved.pruned.empty());
 
     auto reopened = KvStore::open(db);
     REQUIRE(reopened.has_value());
@@ -1647,70 +1646,28 @@ TEST_CASE("KvStore quarantine: a refused store is moved aside unread and the sto
     CHECK(slurp_file(*moved.dest) == main_bytes);
 }
 
-TEST_CASE("KvStore quarantine: only the newest kKeepRefused aside stores are kept",
-          "[kv_store][quarantine]") {
+TEST_CASE("KvStore quarantine: no aside store is ever removed", "[kv_store][quarantine]") {
     yuzu::test::TempDir dir{"yuzu_test_kvq_"};
     fs::create_directories(dir.path);
     const fs::path db = dir.path / "kv_store.db";
+    // Names ranked below and above the moves, a sidecar among them: none may go.
+    const std::vector<std::string> existing = {
+        "kv_store.db.planted-50", "kv_store.db.planted-50-wal", "kv_store.db.planted-60",
+        "kv_store.db.planted-101", "kv_store.db.planted-9999999999"};
+    for (const auto& n : existing)
+        put_file(dir.path / n, n);
     CountingOps c;
-    std::vector<fs::path> pruned_all;
-    for (int epoch = 100; epoch <= 104; ++epoch) {
+    for (int epoch = 100; epoch <= 106; ++epoch) {
         put_file(db, "main-" + std::to_string(epoch));
-        if (epoch <= 101) // two of the groups carry a sidecar
+        if (epoch <= 101)
             put_file(fs::path{db.string() + "-wal"}, "wal-" + std::to_string(epoch));
         const auto moved = kvq::move_refused_store_aside(db, epoch, c.ops);
         REQUIRE(moved.dest.has_value());
-        CHECK(fs::exists(*moved.dest)); // the file just moved is never pruned
-        pruned_all.insert(pruned_all.end(), moved.pruned.begin(), moved.pruned.end());
     }
-    const auto kept = aside_main_names(dir.path);
-    REQUIRE(kept.size() == kvq::kKeepRefused);
-    CHECK(kept[0] == "kv_store.db.planted-102");
-    CHECK(kept[1] == "kv_store.db.planted-103");
-    CHECK(kept[2] == "kv_store.db.planted-104");
-    for (const char* gone : {"kv_store.db.planted-100", "kv_store.db.planted-100-wal",
-                             "kv_store.db.planted-101", "kv_store.db.planted-101-wal"})
-        CHECK_FALSE(fs::exists(dir.path / gone));
-    CHECK(pruned_all.size() == 4); // the two groups, sidecars included
-    CHECK(c.removes == 4);         // every prune removal went through the remove op
-}
-
-TEST_CASE("KvStore quarantine: aside names ranked above the one just made are neither counted "
-          "nor removed",
-          "[kv_store][quarantine]") {
-    yuzu::test::TempDir dir{"yuzu_test_kvq_"};
-    fs::create_directories(dir.path);
-    const fs::path db = dir.path / "kv_store.db";
-    // Two older stores, and four names that rank above a move at 100: more than the bound.
-    const std::vector<std::string> older = {"kv_store.db.planted-50", "kv_store.db.planted-50-wal",
-                                            "kv_store.db.planted-60"};
-    const std::vector<std::string> above = {"kv_store.db.planted-100-5", "kv_store.db.planted-101",
-                                            "kv_store.db.planted-102",
-                                            "kv_store.db.planted-9999999999"};
-    for (const auto& n : older)
-        put_file(dir.path / n, n);
-    for (const auto& n : above)
-        put_file(dir.path / n, n);
-
-    CountingOps c;
-    put_file(db, "first");
-    const auto first = kvq::move_refused_store_aside(db, 100, c.ops);
-    REQUIRE(first.dest.has_value());
-    CHECK(first.pruned.empty()); // 50, 60 and the new one fill the bound
-    for (const auto& n : older)
+    for (const auto& n : existing)
         CHECK(slurp_file(dir.path / n) == n);
-
-    put_file(db, "second");
-    const auto second = kvq::move_refused_store_aside(db, 100, c.ops);
-    REQUIRE(second.dest.has_value());
-    CHECK(second.dest->filename().string() == "kv_store.db.planted-100-1");
-    CHECK(second.pruned.size() == 2); // the oldest set, its -wal included
-    CHECK_FALSE(fs::exists(dir.path / "kv_store.db.planted-50"));
-    CHECK_FALSE(fs::exists(dir.path / "kv_store.db.planted-50-wal"));
-    CHECK(fs::exists(dir.path / "kv_store.db.planted-60"));
-    CHECK(fs::exists(*first.dest));
-    for (const auto& n : above)
-        CHECK(slurp_file(dir.path / n) == n);
+    CHECK(aside_main_names(dir.path).size() == 4 + 7); // four existing main names + seven moves
+    CHECK(c.removes == 0);
 }
 
 TEST_CASE("KvStore quarantine: look-alike names are left alone and a taken name is never "
@@ -1719,8 +1676,7 @@ TEST_CASE("KvStore quarantine: look-alike names are left alone and a taken name 
     yuzu::test::TempDir dir{"yuzu_test_kvq_"};
     fs::create_directories(dir.path);
     const fs::path db = dir.path / "kv_store.db";
-    // Four genuine groups: the prune returns early at or under kKeepRefused groups, so fewer would
-    // prove nothing.
+    // Genuine groups beside look-alikes: none of them is touched.
     put_file(dir.path / "kv_store.db.planted-10", "g10");
     put_file(dir.path / "kv_store.db.planted-11", "g11");
     put_file(dir.path / "kv_store.db.planted-11-wal", "g11w");
@@ -1735,11 +1691,10 @@ TEST_CASE("KvStore quarantine: look-alike names are left alone and a taken name 
     const auto first = kvq::move_refused_store_aside(db, 100, c.ops);
     REQUIRE(first.dest.has_value());
     CHECK(first.dest->filename().string() == "kv_store.db.planted-100");
-    // 10 and 11 (the -wal included) are pruned; 12, 13 and the new one stay.
-    CHECK(first.pruned.size() == 3);
-    CHECK_FALSE(fs::exists(dir.path / "kv_store.db.planted-10"));
-    CHECK_FALSE(fs::exists(dir.path / "kv_store.db.planted-11"));
-    CHECK_FALSE(fs::exists(dir.path / "kv_store.db.planted-11-wal"));
+    for (const char* n : {"kv_store.db.planted-10", "kv_store.db.planted-11",
+                          "kv_store.db.planted-11-wal", "kv_store.db.planted-12",
+                          "kv_store.db.planted-13"})
+        CHECK(fs::exists(dir.path / n));
     CHECK(slurp_file(dir.path / "kv_store.db.corrupt-5") == "c5");
     CHECK(slurp_file(dir.path / "kv_store.db.planted-x") == "px");
     CHECK(slurp_file(dir.path / "other.db.planted-1") == "o1");
@@ -1751,42 +1706,6 @@ TEST_CASE("KvStore quarantine: look-alike names are left alone and a taken name 
     CHECK(second.dest->filename().string() == "kv_store.db.planted-100-1");
     CHECK(slurp_file(dir.path / "kv_store.db.planted-100") == "first");
     CHECK(slurp_file(dir.path / "kv_store.db.planted-100-1") == "second");
-}
-
-TEST_CASE("KvStore quarantine: an entry with a name outside ASCII does not stop the prune",
-          "[kv_store][quarantine]") {
-    // On macOS and Linux a name needs no conversion, so this passes with or without the prune's
-    // skip. On Windows a name is converted through the code page, and the case shows the skip at
-    // work only where that conversion fails for this name: the premise below checks that, and
-    // SKIPs where the code page can hold the name.
-    yuzu::test::TempDir dir{"yuzu_test_kvq_"};
-    fs::create_directories(dir.path);
-    const fs::path db = dir.path / "kv_store.db";
-    for (const char* name : {"kv_store.db.planted-10", "kv_store.db.planted-11",
-                             "kv_store.db.planted-12", "kv_store.db.planted-13"})
-        put_file(dir.path / name, name);
-    const fs::path odd = dir.path / fs::path{u8"kv_store.db.planted-中"};
-    put_file(odd, "odd");
-    put_file(db, "main");
-#ifdef _WIN32
-    // Premise: narrowing this name throws here, as it would in the prune without its skip.
-    bool narrows = true;
-    try {
-        (void)odd.filename().string();
-    } catch (...) {
-        narrows = false;
-    }
-    if (narrows)
-        SKIP("this host's code page can hold the name: the case would pass without the skip");
-#endif
-
-    CountingOps c;
-    const auto moved = kvq::move_refused_store_aside(db, 100, c.ops);
-    REQUIRE(moved.dest.has_value());
-    CHECK(moved.notes.empty());
-    CHECK(moved.pruned.size() == 2); // five sets with the new one: the two oldest go
-    CHECK_FALSE(fs::exists(dir.path / "kv_store.db.planted-10"));
-    CHECK(slurp_file(odd) == "odd");
 }
 
 TEST_CASE("KvStore quarantine: with nothing to move nothing is claimed", "[kv_store][quarantine]") {
@@ -1828,7 +1747,6 @@ TEST_CASE("KvStore quarantine: a claim that fails changes nothing", "[kv_store][
     CHECK(slurp_file(db) == "main");
     CHECK(slurp_file(wal) == "wal");
     CHECK(aside_main_names(dir.path).empty());
-    CHECK(moved.pruned.empty());
     CHECK(c.moves == 0);
     CHECK(c.removes == 0);
 }
@@ -1850,7 +1768,6 @@ TEST_CASE("KvStore quarantine: a sidecar that cannot be moved stops the whole mo
     };
     const auto check_nothing_moved = [&](const kvq::MovedAside& moved) {
         CHECK_FALSE(moved.dest.has_value());
-        CHECK(moved.pruned.empty());
         CHECK(std::ranges::any_of(moved.notes, [](const std::string& n) {
             return n.find("could not move") != std::string::npos;
         }));
