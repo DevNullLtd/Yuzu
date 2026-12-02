@@ -402,7 +402,13 @@ What this means in use:
   `retry_after_ms` 5000. The `policy_fragment.create` audit row records a refusal as `denied`
   (`instruction_unknown`, `unauthenticated` or `instruction_not_authorized`, with the dispatch
   check's own reason as `dispatch_reason`) and an unanswerable check as `error`
-  (`authorization_unavailable`), never as `denied`. A product pack's fragments are stored the
+  (`authorization_unavailable`), never as `denied`. One limit applies to every check that uses
+  the dispatch check (fragment create, re-approve, pack install and the fix check of a manual
+  remediation): the outage is decided by reading the RBAC grant, or the plugin's kill switch,
+  again after the dispatch check refused. A read that failed during the dispatch check and
+  succeeds on that second read is reported as the refusal (`403`, audited `denied`) rather than
+  as `503`. Nothing is stored or sent either way, and the same request answered after the store
+  recovers gets the correct answer. A product pack's fragments are stored the
   same way, by the person installing the pack (see the [REST API](rest-api.md) product-packs
   section): pack documents install by kind, definitions first, so a pack's fragment can name a
   definition the same pack carries.

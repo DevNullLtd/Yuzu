@@ -14888,7 +14888,10 @@ private:
 
     /// WP06 F4: whether a `forbidden` dispatch dry run for `principal` rests on an RBAC read that
     /// could not be answered: the RBAC store is missing or closed, or the checked read of the
-    /// securable the denial names failed.
+    /// securable the denial names failed. Residual (stated in policy-engine.md): this is a SECOND
+    /// read, after `dispatch_permission` collapsed its own failed read to `false`; a failure of
+    /// that first read which has cleared by this one is reported as a refusal (fail closed). The
+    /// single typed admit/deny/degraded read from the dispatch seam is tracked as a follow-up.
     [[nodiscard]] bool rbac_read_unavailable(const std::string& principal,
                                              const std::string& securable,
                                              yuzu::server::authz::Operation op) const {
