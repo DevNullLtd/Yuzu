@@ -525,7 +525,7 @@ VERBS = ("Get", "Post", "Put", "Delete", "Patch", "Options")
 # 196 -> 195 (per-device live read serves all 22 kinds, ADR-1005 2026-11-30 entry): get.fragments-device-live-run
 # is twinned (POST /api/v1/dex/devices/{param}/live and get_device_live).
 # 195 -> 196 (policy fragment re-approve, WP06 F4): POST /api/policy-fragments/{param}/reapprove is a
-# `planned:#8695` row. It matches fragment create, which has no v1 or MCP twin either.
+# `planned:#4334` row (the policy route family's v1/MCP twins). It matches fragment create, which has no v1 or MCP twin either.
 BASELINE_UNTWINNED = 196
 
 # The generic "planned:#2146" placeholder means "tracked by nobody in particular". It may only

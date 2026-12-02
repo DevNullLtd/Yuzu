@@ -140,7 +140,7 @@
     "capability_id": "post.api-policy-fragments-param-reapprove",
     "rest_v1_twin": null,
     "mcp_twin": null,
-    "status": "planned:#8695"
+    "status": "planned:#4334"
   },
   {
     "method": "GET",
