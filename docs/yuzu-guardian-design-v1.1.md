@@ -3136,7 +3136,7 @@ ages out of retention. A local gRPC `Write()` returning true is never delivery
 confirmation. **Retention eviction and quarantine are the only deletion paths, and
 every removal is counted.** (Two Windows exceptions: the Windows move-aside of `kv_store.db`
 takes the whole namespace out of the live store without counting it; the records stay
-only in the aside file, until that is pruned; or its removal, unread, of a `-wal` or
+only in the aside file, until the operator deletes it; or its removal, unread, of a `-wal` or
 `-journal` that is not the agent's own from beside the agent's own `kv_store.db`, which loses
 whatever was not yet in the main file, uncounted and with no copy kept.) Storage: `kv_store.db`, namespace `__guardian_journal__`
 (`guardian_journal_format.hpp`), distinct from `__guardian__` so a `full_sync`'s
