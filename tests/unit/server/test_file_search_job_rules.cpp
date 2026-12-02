@@ -16,7 +16,7 @@ using namespace yuzu::server::file_search_job;
 
 namespace {
 
-const std::string kMatch = "match|/home/a/x.txt|file|-|1|2|user";
+const std::string kMatch = "match|/data/x.txt|file|-|1|2|user";
 
 std::string trailer(std::string_view status, std::string_view reason = "none") {
     return "search|" + std::string(status) + "|" + std::string(reason) +
