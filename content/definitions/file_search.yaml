@@ -259,6 +259,7 @@ spec:
           list_changed, checking no file, when its digest differs: start again at offset 0.
           Refused as bad_list unless it is 16 hex digits, and as missing_list when an offset
           above 0 comes without it.
+        # No pattern on purpose (the agent answers bad_list): tests/test_file_search_definition.py.
         validation:
           maxLength: 16
 
