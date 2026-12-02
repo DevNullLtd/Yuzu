@@ -9,6 +9,7 @@
 #include "dispatch_target_shape.hpp" // check_targeting_shape (#2500)
 #include "policy_evaluator.hpp"
 #include "rest_a4_envelope_http.hpp" // detail::a4_error (the refusal 409)
+#include "rest_audit.hpp"              // detail::emit_behavioral_audit (comp-1)
 #include "store_errors.hpp"
 #include "web_utils.hpp" // audit_token
 
@@ -421,6 +422,24 @@ void PolicyAdminRoutes::register_routes(HttpRouteSink& sink,
                 const auto j = nlohmann::json::parse(s, nullptr, false);
                 return j.is_discarded() ? std::string(s.empty() ? "none" : "unreadable") : j.dump();
             };
+            // comp-1 (ADR-0033 section 9, "no audit row, no mutation"): an `attempted` row naming
+            // the approval is stored BEFORE the snapshot changes, and a row that cannot be stored
+            // refuses the approval. The outcome row follows.
+            if (!detail::emit_behavioral_audit(audit_fn_, req, res, "policy_fragment.reapprove",
+                                               "attempted", "policy_fragment", id,
+                                               "old=" + compact(f.instruction_pairs) +
+                                                   " new=" + compact(instruction_pairs))) {
+                res.status = 503;
+                detail::A4ErrorOpts opts;
+                opts.retry_after_ms = kAuthorizationRetryAfterMs;
+                opts.reason = "audit_unavailable";
+                opts.remediation = "The approval was not stored. Retry the request.";
+                res.set_content(
+                    detail::a4_error(res, "audit log unavailable; the fragment was not re-approved",
+                                     opts),
+                    "application/json");
+                return;
+            }
             // Compare-and-set against the snapshot this request read, so an approver cannot
             // overwrite a newer approval that landed while they were being authorised.
             auto outcome = policy_store_->reapprove_fragment(id, f.instruction_pairs, instruction_pairs);
@@ -438,18 +457,23 @@ void PolicyAdminRoutes::register_routes(HttpRouteSink& sink,
                 case PolicyStore::ReapproveOutcome::Unchanged: {
                     const bool changed = *outcome == PolicyStore::ReapproveOutcome::Updated;
                     // Both the pair the fragment held and the pair now authorised are recorded: the
-                    // approval is evidence of who blessed what, and what it replaced.
-                    audit_fn_(req, "policy_fragment.reapprove", "success", "policy_fragment", id,
-                              std::string("changed=") + (changed ? "true" : "false") +
-                                  " old=" + compact(f.instruction_pairs) +
-                                  " new=" + compact(instruction_pairs));
+                    // approval is evidence of who blessed what, and what it replaced. The attempted
+                    // row already exists, so a lost outcome row does not undo the approval; it is
+                    // surfaced (Sec-Audit-Failed, `audit_persisted: false`).
+                    const bool persisted = detail::emit_behavioral_audit(
+                        audit_fn_, req, res, "policy_fragment.reapprove", "success",
+                        "policy_fragment", id,
+                        std::string("changed=") + (changed ? "true" : "false") +
+                            " old=" + compact(f.instruction_pairs) +
+                            " new=" + compact(instruction_pairs));
                     if (changed)
                         emit_event_fn_("policy_fragment.reapproved", req, {}, {{"fragment_id", id}});
                     res.status = 200;
-                    res.set_content(nlohmann::json({{"id", id},
-                                                    {"status", changed ? "reapproved" : "unchanged"}})
-                                        .dump(),
-                                    "application/json");
+                    nlohmann::json body{{"id", id},
+                                        {"status", changed ? "reapproved" : "unchanged"}};
+                    if (!persisted)
+                        body["audit_persisted"] = false;
+                    res.set_content(body.dump(), "application/json");
                     return;
                 }
                 case PolicyStore::ReapproveOutcome::Stale:

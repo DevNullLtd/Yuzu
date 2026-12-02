@@ -539,6 +539,8 @@ struct RefusalRoutes {
     // itself, as the production one does.
     std::vector<std::string> perm_asked;
     bool perm_allows{true};
+    /// An audit row with this `result` reports that it was not stored (empty: every row is).
+    std::string audit_fail_result;
 
     RefusalRoutes(const std::string& dsn, const CommandCapabilityRegistry* registry)
         : pool({.conninfo = dsn, .size = 4}), ps(pool), is(pool) {
@@ -595,7 +597,7 @@ struct RefusalRoutes {
                                const std::string& result, const std::string& target_type,
                                const std::string& target_id, const std::string& detail) -> bool {
             audit_calls.push_back({action, result, target_type, target_id, detail});
-            return true;
+            return audit_fail_result.empty() || result != audit_fail_result;
         };
         auto emit_fn = [](const std::string&, const httplib::Request&, const nlohmann::json&,
                           const nlohmann::json&) {};
@@ -2102,4 +2104,57 @@ TEST_CASE("classify_authority_refusal and dispatch_denial_is_outage: one mapping
     CHECK_FALSE(dispatch_denial_is_outage(R::KillSwitched, true, false));
     for (const auto reason : {R::Unclassified, R::Ambiguous, R::AnonymousOperator, R::ApprovalRequired})
         CHECK_FALSE(dispatch_denial_is_outage(reason, true, true));
+}
+
+// ── WP06 F4 (comp-1): re-approval writes nothing it cannot audit ───────────────────────────────
+
+TEST_CASE("POST /api/policy-fragments/:id/reapprove (comp-1): an attempted row is written before the "
+          "snapshot changes, and when it cannot be stored nothing changes",
+          "[pg][policy][admin][snapshot][reapprove][audit]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, policy_admin_store_tpl);
+    RefusalRoutes r(db.dsn(), &route_full_registry());
+    const auto check = r.define("i.status", "echo", "status");
+    const auto [fid, pid] = legacy_fragment_and_policy(r, db.dsn(), check);
+
+    r.audit_fail_result = "attempted";
+    auto refused = r.sink.Post("/api/policy-fragments/" + fid + "/reapprove", "");
+    REQUIRE(refused);
+    CHECK(refused->status == 503);
+    CHECK(refused->get_header_value("Sec-Audit-Failed") == "true");
+    const auto err = nlohmann::json::parse(refused->body).at("error");
+    CHECK(err.at("retry_after_ms") == 5000);
+    CHECK(err.at("reason") == "audit_unavailable");
+    CHECK(stored_snapshot(r, fid).empty()); // nothing stored
+    for (const auto& c : r.audit_calls)
+        CHECK_FALSE((c.action == "policy_fragment.reapprove" && c.result == "success"));
+
+    // With the audit store back, the attempted row precedes the outcome row.
+    r.audit_fail_result.clear();
+    r.audit_calls.clear();
+    auto ok = r.sink.Post("/api/policy-fragments/" + fid + "/reapprove", "");
+    REQUIRE(ok);
+    CHECK(ok->status == 200);
+    std::vector<std::string> results;
+    for (const auto& c : r.audit_calls)
+        if (c.action == "policy_fragment.reapprove")
+            results.push_back(c.result);
+    CHECK(results == std::vector<std::string>{"attempted", "success"});
+    CHECK_FALSE(stored_snapshot(r, fid).empty());
+}
+
+TEST_CASE("POST /api/policy-fragments/:id/reapprove (comp-1): a lost outcome row does not undo the "
+          "approval, and the caller is told",
+          "[pg][policy][admin][snapshot][reapprove][audit]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, policy_admin_store_tpl);
+    RefusalRoutes r(db.dsn(), &route_full_registry());
+    const auto check = r.define("i.status", "echo", "status");
+    const auto [fid, pid] = legacy_fragment_and_policy(r, db.dsn(), check);
+
+    r.audit_fail_result = "success";
+    auto res = r.sink.Post("/api/policy-fragments/" + fid + "/reapprove", "");
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
+    CHECK(nlohmann::json::parse(res->body).at("audit_persisted") == false);
+    CHECK_FALSE(stored_snapshot(r, fid).empty());
 }
