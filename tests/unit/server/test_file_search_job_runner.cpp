@@ -598,6 +598,7 @@ TEST_CASE("FileSearchJobRunner: should_stop starts no new dispatch", "[pg][file_
     RunnerPg fx;
     auto runner = fx.make_runner();
     const auto job = fx.create(runner, agents(3));
+    fx.resolver_asked.clear(); // create() asked the resolver; only the tick is under test
 
     fx.stop = true;
     runner.tick();
