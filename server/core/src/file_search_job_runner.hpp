@@ -111,7 +111,8 @@ public:
     /// The job id, or a refusal token: `empty_targets`,
     /// `forensics_read_required`, `confirmation_required`, or `unavailable` (the
     /// only retryable one). A refusal stores nothing and dispatches nothing.
-    /// `confirm` is the caller's explicit choice and is never inferred.
+    /// `confirm` is the caller's explicit choice and is never inferred. `create` does not check
+    /// that the creator is an administrator: `tick` ends the job of a creator who is not one.
     [[nodiscard]] std::expected<std::string, std::string>
     create(const JobSpec& spec, std::vector<std::string> targets, bool confirm,
            const std::string& creator);

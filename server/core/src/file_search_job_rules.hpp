@@ -411,7 +411,9 @@ struct CanaryVerdict {
     return {};
 }
 
-/// True when every device of the job is terminal. No views is not done.
+/// True when every device of the job is terminal (`done`, `capped`, `failed` or `unknown`). The job
+/// then ends `complete`, which says every device is settled and not that every device answered: a
+/// reader must gate on the device states. No views is not done.
 [[nodiscard]] inline bool job_done(std::span<const DeviceView> views) noexcept {
     return !views.empty() &&
            std::ranges::all_of(views, [](const DeviceView& v) { return is_terminal(v.state); });
