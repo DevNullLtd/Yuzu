@@ -25,9 +25,10 @@
 ///
 /// `create_fragment`/`create_policy` write once — there is no update path for
 /// a fragment or a policy's own detail rows (only `enable_policy`/
-/// `disable_policy`, the entire `policy_status` table, and ONE column of a
-/// fragment, `instruction_pairs`, which `reapprove_fragment` replaces, mutate
-/// after creation). `reapprove_fragment` is the only writer of that column
+/// `disable_policy`, the entire `policy_status` table, and three columns of a
+/// fragment, `instruction_pairs` with its `approved_by`/`approved_at`, which
+/// `reapprove_fragment` replaces, mutate after creation). `reapprove_fragment`
+/// is the only writer of those columns
 /// besides `create_fragment`, runs only from an authorised operator route and
 /// never from the evaluator, and leaves the fragment's YAML and every other
 /// column untouched. This is why the backfill IDENTITY/LIFECYCLE partition in
