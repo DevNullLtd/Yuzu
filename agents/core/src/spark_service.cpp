@@ -409,6 +409,16 @@ public:
                 .backend_down = down};
     }
 
+    // ── test seam (spark_mechanism.hpp's set_service_test_controls_for_test forwards here) ──
+    // Only the fields this mechanism honours are applied; the free function refuses a control
+    // that carries a Windows-only field before it gets here. Zero leaves a value unchanged.
+    void apply_test_controls(const ServiceMechanismTestControls& c) {
+        if (c.stall_deadline.count() > 0)
+            stall_deadline_ns_.store(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(c.stall_deadline).count(),
+                std::memory_order_relaxed);
+    }
+
 private:
     struct Cmd {
         enum Op { Add, Remove } op;
@@ -653,6 +663,12 @@ private:
     }
 
     void run() try {
+        // The pulse interval opens here, as the FIRST statement of the try body (#8985), so the
+        // entry stamp exists by construction and every exit closes it: the loop end, each
+        // `break`, and an exception (the Scope is destroyed during unwinding, BEFORE a catch
+        // handler below runs). A dead worker therefore never reads stalled. The loop closes the
+        // interval around its one deliberate wait, poll().
+        const SparkWorkerPulse::Scope pulse_scope(pulse_);
         auto* bus = static_cast<sd_bus*>(bus_);
         bus_ok_ = true;
         std::vector<PendingEmit> emits;
@@ -881,9 +897,36 @@ private:
                 wake_idx = 0;
                 nfds = 1;
             }
+            // No mechanism lock is held here. If the interval that is ending ran past the stall
+            // deadline, the mechanism read inert for the excess: say so once, off every lock,
+            // BEFORE closing the interval (if the logger itself wedged, the worker then still
+            // reads stalled, which is true). A stuck worker cannot log its own onset.
+            // try/catch: an escaping logger exception would reach run()'s catch and kill the
+            // worker.
+            {
+                const auto ran = pulse_.active_for();
+                const auto deadline =
+                    std::chrono::nanoseconds{stall_deadline_ns_.load(std::memory_order_relaxed)};
+                if (ran > deadline) {
+                    try {
+                        spdlog::warn(
+                            "spark_service: poll thread ran one pass for {} ms (stall deadline "
+                            "{} ms): the service mechanism read inert for the excess and is "
+                            "resuming",
+                            std::chrono::duration_cast<std::chrono::milliseconds>(ran).count(),
+                            std::chrono::duration_cast<std::chrono::milliseconds>(deadline)
+                                .count());
+                    } catch (...) {
+                    }
+                }
+            }
+            pulse_.end();
             int pr = ::poll(fds, nfds, static_cast<int>(timeout_ms));
+            // errno first, before any clock call can clobber it.
+            const int poll_errno = errno;
+            pulse_.begin();
             if (pr < 0) {
-                if (errno == EINTR)
+                if (poll_errno == EINTR)
                     continue;
                 // Unrecoverable — the mechanism thread is about to exit and
                 // every currently-armed key will silently stop updating
@@ -894,7 +937,7 @@ private:
                 // this round).
                 spdlog::error("spark_service: poll failed ({}) — mechanism thread exiting, "
                              "every armed key is now silently dead",
-                             err_str(errno));
+                             err_str(poll_errno));
                 fault_all(true, "mechanism thread terminating", faults);
                 drop_coverage_all(established);
                 // fault_all only covers already-armed units — a watch() that
@@ -1129,8 +1172,18 @@ make_service_mechanism(std::shared_ptr<std::atomic<std::size_t>> /*f3_counter*/)
     return std::make_unique<LinuxServiceMechanism>();
 }
 
-bool set_service_test_controls_for_test(ISparkMechanism&, ServiceMechanismTestControls) {
-    return false; // nothing to control on Linux — no probe lane exists here
+bool set_service_test_controls_for_test(ISparkMechanism& mech, ServiceMechanismTestControls controls) {
+    auto* real = dynamic_cast<LinuxServiceMechanism*>(&mech);
+    if (!real)
+        return false;
+    // The Windows-only fields have nothing to control here (no probe lane exists on Linux):
+    // refuse the whole control rather than silently ignore one, so a caller that forgets to
+    // check gets a visible false.
+    if (controls.probe_hook || controls.probe_lane_cap != 0 || controls.health_grace.count() != 0 ||
+        controls.admission_backoff_seed.count() != 0 || controls.fail_next_wait)
+        return false;
+    real->apply_test_controls(controls);
+    return true;
 }
 
 std::optional<ServiceMechanismDebugCounters> service_debug_counters_for_test(const ISparkMechanism&) {

@@ -3460,6 +3460,9 @@ TEST_CASE("Establishment: the live watch gate rejects a key superseded while que
 
 #include <yuzu/agent/scoped_fd.hpp> // ScopedFd
 
+#include <spdlog/sinks/base_sink.h> // SvcLogCapture (#8985)
+#include <spdlog/spdlog.h>
+
 #include <cstdlib>     // getenv
 #include <cstring>     // strlen
 #include <filesystem>
@@ -4122,8 +4125,9 @@ TEST_CASE("Service spark (real mechanism, private bus): losing the bus faults an
 namespace {
 
 /// The one absent unit every [8985] case watches.
-SparkParams absent_unit_params_8985() {
-    return SparkParams{ServiceSparkParams{"yuzu-nosuch-8985-" + std::to_string(::getpid()) + ".service"}};
+SparkParams absent_unit_params_8985(const std::string& tag = "a") {
+    return SparkParams{ServiceSparkParams{"yuzu-nosuch-8985" + tag + "-" +
+                                          std::to_string(::getpid()) + ".service"}};
 }
 
 /// True when the mechanism started on a host with no usable system bus (boot-inert): the
@@ -4195,6 +4199,344 @@ TEST_CASE("Service mechanism (Linux, direct): a poll thread killed by a non-std 
           "inert, never boot_inert (#8985)",
           "[spark][mechanism][linux][8985]") {
     service_exception_death_case_8985([] { throw 8985; });
+}
+
+// ── #8985 stall detection: a Linux Service poll thread stuck inside a pass reads inert ─────
+
+namespace {
+
+/// A one-shot gate for the establishment sink: arm() makes the NEXT sink call block until
+/// release(); once released it never blocks again. The worker is parked inside the sink, which
+/// is a callback running on the stamped poll thread, so the pass is genuinely stuck.
+struct SinkGate8985 {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool armed{false};
+    bool entered{false};
+    bool released{false};
+    std::atomic<int> calls{0};
+
+    void arm() {
+        std::lock_guard lk(mu);
+        armed = true;
+    }
+    void on_report() {
+        calls.fetch_add(1, std::memory_order_acq_rel);
+        std::unique_lock lk(mu);
+        if (!armed || released)
+            return;
+        armed = false;
+        entered = true;
+        cv.notify_all();
+        cv.wait(lk, [this] { return released; });
+    }
+    [[nodiscard]] bool wait_entered(std::chrono::milliseconds timeout = 5000ms) {
+        std::unique_lock lk(mu);
+        return cv.wait_for(lk, timeout * yuzu::test::kSpinScale, [this] { return entered; });
+    }
+    void release() {
+        {
+            std::lock_guard lk(mu);
+            released = true;
+        }
+        cv.notify_all();
+    }
+};
+
+/// Releases the gate on every exit path. Declared AFTER the mechanism, so it is destroyed
+/// FIRST: a failed REQUIRE can then never leave stop() joining a worker parked in the sink.
+struct GateReleaser8985 {
+    SinkGate8985& gate;
+    explicit GateReleaser8985(SinkGate8985& g) : gate(g) {}
+    ~GateReleaser8985() { gate.release(); }
+    GateReleaser8985(const GateReleaser8985&) = delete;
+    GateReleaser8985& operator=(const GateReleaser8985&) = delete;
+};
+
+/// Captures the warn lines the mechanism writes through the process default logger (those
+/// that carry "spark_service:"). The RegLogCapture technique: nothing else may log through
+/// spdlog's free functions while an instance is alive, and an instance is declared BEFORE the
+/// mechanism so the worker is joined before the previous logger is restored. Zero captured
+/// lines MUST be read as "the swap did not reach the library" (#3355), never as "no warn".
+class SvcLogCapture {
+public:
+    SvcLogCapture() : sink_(std::make_shared<Sink>()), prev_(spdlog::default_logger()) {
+        INFO("default logger level " << static_cast<int>(prev_->level()));
+        REQUIRE(prev_->level() <= spdlog::level::warn);
+        std::vector<spdlog::sink_ptr> sinks = prev_->sinks();
+        sinks.push_back(sink_);
+        auto logger = std::make_shared<spdlog::logger>(kName, sinks.begin(), sinks.end());
+        logger->set_level(prev_->level());
+        spdlog::set_default_logger(std::move(logger));
+    }
+    ~SvcLogCapture() {
+        spdlog::set_default_logger(prev_);
+        spdlog::drop(kName);
+    }
+    SvcLogCapture(const SvcLogCapture&) = delete;
+    SvcLogCapture& operator=(const SvcLogCapture&) = delete;
+
+    /// The first captured line containing `needle`, or "" when none.
+    [[nodiscard]] std::string find(std::string_view needle) const {
+        std::lock_guard lk(sink_->mu_lines);
+        for (const auto& l : sink_->lines)
+            if (l.find(needle) != std::string::npos)
+                return l;
+        return {};
+    }
+
+private:
+    static constexpr const char* kName = "svc_warn_capture";
+    struct Sink final : spdlog::sinks::base_sink<std::mutex> {
+        void sink_it_(const spdlog::details::log_msg& msg) override {
+            const std::string_view payload(msg.payload.data(), msg.payload.size());
+            if (payload.find("spark_service:") == std::string_view::npos)
+                return;
+            std::lock_guard lk(mu_lines);
+            lines.emplace_back(payload);
+        }
+        void flush_() override {}
+        mutable std::mutex mu_lines;
+        std::vector<std::string> lines;
+    };
+    std::shared_ptr<Sink> sink_;
+    std::shared_ptr<spdlog::logger> prev_;
+};
+
+SparkEstablishedFn gate_sink_8985(SinkGate8985& gate) {
+    return [&gate](const std::string&, SparkIncarnation, std::chrono::steady_clock::time_point,
+                   SparkCoverage) { gate.on_report(); };
+}
+
+void start_mechanism_8985(ISparkMechanism& mech) {
+    mech.start([](const std::string&, SparkData) {},
+               [](const std::string&, bool, std::string_view) {});
+}
+
+void set_stall_deadline_8985(ISparkMechanism& mech, std::chrono::milliseconds d) {
+    ServiceMechanismTestControls c;
+    c.stall_deadline = d;
+    REQUIRE(set_service_test_controls_for_test(mech, std::move(c)));
+}
+
+/// One consistent snapshot: stalled, therefore inert, never boot_inert, never worker_dead.
+bool reads_stalled_8985(const ISparkMechanism& mech) {
+    const auto s = mech.stats();
+    return s.stalled && s.inert && !s.boot_inert && !s.worker_dead;
+}
+
+bool reads_healthy_8985(const ISparkMechanism& mech) {
+    const auto s = mech.stats();
+    return !s.stalled && !s.inert;
+}
+
+} // namespace
+
+TEST_CASE("Service mechanism (Linux, direct): a poll thread stuck in its first pass reads stalled "
+          "and inert, and logs when it resumes (#8985)",
+          "[spark][mechanism][linux][8985][stall]") {
+    // Declaration order matters: the gate and the log capture outlive the mechanism; the
+    // releaser is destroyed FIRST so a failed REQUIRE cannot leave stop() joining a parked worker.
+    SinkGate8985 gate;
+    SvcLogCapture log;
+    auto mech = make_service_mechanism();
+    REQUIRE(mech);
+    GateReleaser8985 releaser{gate};
+    REQUIRE(mech->set_established_sink(gate_sink_8985(gate)));
+    set_stall_deadline_8985(*mech, 50ms);
+    gate.arm();
+    start_mechanism_8985(*mech);
+    if (mech->stats().boot_inert) {
+        skip_or_fail_dbus("no system bus on this host: the Service stall case cannot run");
+        return;
+    }
+    // Queued right after start(), usually while the worker is still in its initial subscribe():
+    // the first report is then made in the first pass, before the first poll, and only the
+    // entry stamp covers it. When the worker has already reached poll, the post-poll stamp
+    // covers the pass instead, so this case cannot tell the two apart reliably (plan 4.4, M8).
+    REQUIRE(mech->watch("k-8985-first", absent_unit_params_8985()).has_value());
+    REQUIRE(gate.wait_entered());
+
+    CHECK(eventually([&] { return reads_stalled_8985(*mech); }));
+
+    gate.release();
+    CHECK(eventually([&] { return reads_healthy_8985(*mech); }));
+    // The pass ran well past the 50 ms deadline, so the worker says so as it resumes (the
+    // peek sits before its next wait, off every lock).
+    std::string line;
+    const bool logged = eventually([&] {
+        line = log.find("read inert");
+        return !line.empty();
+    });
+    INFO("captured nothing: the default-logger swap may not reach libyuzu_agent_core (#3355)");
+    CHECK(logged);
+    if (logged) {
+        CHECK(line.find("resuming") != std::string::npos);
+        CHECK(line.find("50 ms") != std::string::npos); // the deadline is stated
+    }
+}
+
+TEST_CASE("Service mechanism (Linux, direct): a poll thread stuck in a pass after a wait reads "
+          "stalled and inert (#8985)",
+          "[spark][mechanism][linux][8985][stall]") {
+    SinkGate8985 gate;
+    auto mech = make_service_mechanism();
+    REQUIRE(mech);
+    GateReleaser8985 releaser{gate};
+    REQUIRE(mech->set_established_sink(gate_sink_8985(gate)));
+    set_stall_deadline_8985(*mech, 50ms);
+    start_mechanism_8985(*mech);
+    if (mech->stats().boot_inert) {
+        skip_or_fail_dbus("no system bus on this host: the Service stall case cannot run");
+        return;
+    }
+    REQUIRE(mech->watch("k-8985-one", absent_unit_params_8985("one")).has_value());
+    REQUIRE(eventually([&] { return gate.calls.load(std::memory_order_acquire) >= 1; }));
+    // Quiescent: the first pass has finished and the worker is parked in poll().
+    REQUIRE(eventually([&] { return reads_healthy_8985(*mech); }));
+
+    gate.arm();
+    REQUIRE(mech->watch("k-8985-two", absent_unit_params_8985("two")).has_value());
+    REQUIRE(gate.wait_entered());
+    CHECK(eventually([&] { return reads_stalled_8985(*mech); }));
+
+    gate.release();
+    CHECK(eventually([&] { return reads_healthy_8985(*mech); }));
+}
+
+TEST_CASE("Service mechanism (Linux, direct): a parked idle poll thread never reads stalled "
+          "(#8985)",
+          "[spark][mechanism][linux][8985][stall]") {
+    SinkGate8985 gate;
+    auto mech = make_service_mechanism();
+    REQUIRE(mech);
+    GateReleaser8985 releaser{gate};
+    REQUIRE(mech->set_established_sink(gate_sink_8985(gate)));
+    start_mechanism_8985(*mech);
+    if (mech->stats().boot_inert) {
+        skip_or_fail_dbus("no system bus on this host: the Service stall case cannot run");
+        return;
+    }
+    REQUIRE(mech->watch("k-8985-idle", absent_unit_params_8985()).has_value());
+    REQUIRE(eventually([&] { return gate.calls.load(std::memory_order_acquire) >= 1; }));
+    // The worker has finished its pass and is parked in poll() for its (long) backstop.
+    REQUIRE(eventually([&] { return reads_healthy_8985(*mech); }));
+
+    const auto deadline = 200ms * yuzu::test::kSpinScale;
+    set_stall_deadline_8985(*mech, deadline);
+    const auto until = std::chrono::steady_clock::now() + 3 * deadline;
+    int stalled_samples = 0;
+    int samples = 0;
+    while (std::chrono::steady_clock::now() < until) {
+        ++samples;
+        if (mech->stats().stalled)
+            ++stalled_samples;
+        std::this_thread::sleep_for(5ms);
+    }
+    CHECK(samples > 10);
+    CHECK(stalled_samples == 0);
+    CHECK(reads_healthy_8985(*mech));
+}
+
+TEST_CASE("Service mechanism (Linux, direct): a zero stall_deadline control leaves the deadline "
+          "unchanged (#8985)",
+          "[spark][mechanism][linux][8985][stall]") {
+    SinkGate8985 gate;
+    auto mech = make_service_mechanism();
+    REQUIRE(mech);
+    GateReleaser8985 releaser{gate};
+    REQUIRE(mech->set_established_sink(gate_sink_8985(gate)));
+    set_stall_deadline_8985(*mech, 10s);
+    ServiceMechanismTestControls zero; // every field zero: nothing to apply
+    REQUIRE(set_service_test_controls_for_test(*mech, std::move(zero)));
+    gate.arm();
+    start_mechanism_8985(*mech);
+    if (mech->stats().boot_inert) {
+        skip_or_fail_dbus("no system bus on this host: the Service stall case cannot run");
+        return;
+    }
+    REQUIRE(mech->watch("k-8985-zero", absent_unit_params_8985()).has_value());
+    REQUIRE(gate.wait_entered());
+    // The pass is genuinely stuck, but far inside the 10 s deadline: a zero control that reset
+    // the deadline to zero would read stalled here at once.
+    std::this_thread::sleep_for(300ms * yuzu::test::kSpinScale);
+    CHECK_FALSE(mech->stats().stalled);
+    CHECK_FALSE(mech->stats().inert);
+    gate.release();
+}
+
+TEST_CASE("Service mechanism (Linux): a control carrying a Windows-only field is refused, and a "
+          "mechanism that is not the Linux Service mechanism is refused (#8985)",
+          "[spark][mechanism][linux][8985]") {
+    auto mech = make_service_mechanism();
+    REQUIRE(mech);
+    {
+        ServiceMechanismTestControls c;
+        c.stall_deadline = 50ms;
+        CHECK(set_service_test_controls_for_test(*mech, std::move(c)));
+    }
+    {
+        ServiceMechanismTestControls c;
+        c.probe_hook = [](std::wstring_view) {};
+        CHECK_FALSE(set_service_test_controls_for_test(*mech, std::move(c)));
+    }
+    {
+        ServiceMechanismTestControls c;
+        c.probe_lane_cap = 1;
+        CHECK_FALSE(set_service_test_controls_for_test(*mech, std::move(c)));
+    }
+    {
+        ServiceMechanismTestControls c;
+        c.health_grace = 1ms;
+        CHECK_FALSE(set_service_test_controls_for_test(*mech, std::move(c)));
+    }
+    {
+        ServiceMechanismTestControls c;
+        c.admission_backoff_seed = 1ms;
+        CHECK_FALSE(set_service_test_controls_for_test(*mech, std::move(c)));
+    }
+    {
+        ServiceMechanismTestControls c;
+        c.fail_next_wait = true;
+        CHECK_FALSE(set_service_test_controls_for_test(*mech, std::move(c)));
+    }
+    {
+        FakeMechanism fake;
+        ServiceMechanismTestControls c;
+        c.stall_deadline = 50ms;
+        CHECK_FALSE(set_service_test_controls_for_test(fake, std::move(c)));
+    }
+}
+
+TEST_CASE("Service mechanism (Linux, direct): a poll thread that died never reads stalled "
+          "(#8985)",
+          "[spark][mechanism][linux][8985][stall]") {
+    auto mech = make_service_mechanism();
+    REQUIRE(mech);
+    REQUIRE(mech->set_established_sink([](const std::string&, SparkIncarnation,
+                                           std::chrono::steady_clock::time_point,
+                                           SparkCoverage) { throw std::runtime_error("8985"); }));
+    const auto deadline = 50ms * yuzu::test::kSpinScale;
+    set_stall_deadline_8985(*mech, deadline);
+    start_mechanism_8985(*mech);
+    if (mech->stats().boot_inert) {
+        skip_or_fail_dbus("no system bus on this host: the Service stall case cannot run");
+        return;
+    }
+    REQUIRE(mech->watch("k-8985-dead", absent_unit_params_8985()).has_value());
+    REQUIRE(eventually([&] { return mech->stats().worker_dead; }));
+    // The pulse Scope closed during unwinding, before the catch block published the death, so a
+    // dead worker is quiescent from the moment worker_dead is visible: hold that for three
+    // deadlines (a pulse that was never closed would read stalled after one).
+    const auto until = std::chrono::steady_clock::now() + 3 * deadline;
+    int bad_samples = 0;
+    while (std::chrono::steady_clock::now() < until) {
+        const auto s = mech->stats();
+        if (!(s.worker_dead && s.inert && !s.stalled && !s.boot_inert))
+            ++bad_samples;
+        std::this_thread::sleep_for(5ms);
+    }
+    CHECK(bad_samples == 0);
 }
 
 #endif // __linux__ && YUZU_HAVE_LIBSYSTEMD

@@ -1248,8 +1248,9 @@ registry_watch_admission_for_test(const ISparkMechanism& mech, const std::string
 /// RegistryMechanismTestControls above, for the same reason (the class lives
 /// in spark_service.cpp's anonymous namespace). Zero / empty means "leave
 /// unchanged"; a null `probe_hook` clears any installed hook. Set-then-use: no
-/// concurrent-access support. Only meaningful for the WINDOWS Service
-/// mechanism - the Linux sd-bus mechanism has no probe lane to control.
+/// concurrent-access support. Everything here is meaningful for the WINDOWS Service
+/// mechanism; the Linux sd-bus mechanism honours `stall_deadline` only (it has no probe
+/// lane, no SCM wait to fail), and refuses a control that sets any other Windows-only field.
 struct ServiceMechanismTestControls {
     /// Runs on the detached probe worker, BEFORE its own OpenServiceW call,
     /// with the service name being probed (the original, unfolded name).
@@ -1296,9 +1297,11 @@ struct ServiceMechanismDebugCounters {
 };
 
 /// Returns true if `mech` is the Windows Service mechanism and the controls
-/// were applied; false on every non-Windows platform, for the Linux sd-bus
-/// mechanism, and for any other mechanism type (a caller that forgets to
-/// check gets a visible false).
+/// were applied, or the Linux sd-bus mechanism and the controls carry only fields it
+/// honours (`stall_deadline`); false on a platform with no Service mechanism, for a Linux
+/// control that sets any Windows-only field (`probe_hook`, `probe_lane_cap`, `health_grace`,
+/// `admission_backoff_seed`, `fail_next_wait`; nothing is applied then), and for any other
+/// mechanism type (a caller that forgets to check gets a visible false).
 [[nodiscard]] YUZU_EXPORT bool
 set_service_test_controls_for_test(ISparkMechanism& mech, ServiceMechanismTestControls controls);
 
