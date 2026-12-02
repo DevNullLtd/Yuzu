@@ -51,7 +51,9 @@
 #include <utility>
 #include <vector>
 
+#include <fcntl.h>
 #include <sys/random.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #if defined(__APPLE__)
