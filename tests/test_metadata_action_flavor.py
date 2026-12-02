@@ -39,7 +39,8 @@ or `rebase -x` cannot point it at another repository or index; a checkout that
 works only with GIT_DIR or GIT_WORK_TREE set, or with `-c` settings passed
 through the environment, fails instead. If git cannot list the files, takes
 longer than GIT_TIMEOUT, or lists a scanned file as skip-worktree (a sparse
-checkout, whose work tree lacks the tracked copy), the test fails. The
+checkout, or a bit set by hand, whose work-tree copy is absent or not what
+git tracks), the test fails. The
 timeout is best effort: a git stuck in uninterruptible I/O is sent SIGKILL
 but may not exit, so the call can still block, and the work-tree reads that
 follow have no bound.
@@ -238,7 +239,8 @@ def discover(root=ROOT):
     if skipped:
         raise RuntimeError(f"skip-worktree entries in {root} (a sparse checkout?): {skipped}; this lint reads "
                            f"the work tree, so run it in a full checkout (`git sparse-checkout disable` clears "
-                           f"the bits, restores missing files and keeps local edits)")
+                           f"the bits, restores missing files and keeps local edits; it also sets "
+                           f"extensions.worktreeConfig in the repository's config)")
     return sorted({p for _, p in entries if is_scanned(p) and (Path(root) / p).is_file()})
 
 
@@ -798,6 +800,8 @@ class SelfTest(unittest.TestCase):
             "TAGS names the meta step in another case": (r.replace(TAGS_ENV, TAGS_ENV.replace("steps.meta", "steps.Meta")), {}),
             "TAGS expression in another case": (
                 r.replace(TAGS_ENV, "          TAGS: ${{ Steps.meta.Outputs.TAGS }}\n"), {}),
+            "TAGS with leading whitespace": (
+                r.replace(TAGS_ENV, '          TAGS: " \t${{ steps.meta.outputs.tags }}"\n'), {}),
             "TAGS as a block scalar": (
                 r.replace(TAGS_ENV, "          TAGS: |\n            ${{ steps.meta.outputs.tags }}\n"), {}),
             # `tagged` is not a real subcommand: the case only proves TAG_RUN_RE's lookahead.
