@@ -93,8 +93,8 @@ std::string refusal_remediation(PolicyDispatchDenialReason reason, bool authorin
                      "administrator if it persists.";
     // WP06 F4: the two snapshot reasons are refused at dispatch only; authoring never yields them.
     if (reason == PolicyDispatchDenialReason::InstructionPairMismatch)
-        return out + "The action behind an instruction the policy's check or fix names is no "
-                     "longer the one its author was authorised for when the fragment was stored. "
+        return out + "The action behind an instruction the policy's check or fix names differs "
+                     "from the one its author was authorised for when the fragment was stored. "
                      "Restore the instruction's action, or re-approve the fragment (" +
                reapprove_path +
                ") under an account that is authorised for the instruction as it is now.";
@@ -131,8 +131,8 @@ void answer_instruction_missing(httplib::Response& res, std::string_view which) 
     const std::string remediation =
         std::string("The policy's ") + std::string(which) +
         " instruction was deleted, so nothing was sent and the policy's devices are recorded as "
-        "error. Restore the instruction, or change the policy's fragment to name one that "
-        "exists.";
+        "error. Restore the instruction, or delete the policy and create one whose fragment names "
+        "an instruction that exists (a fragment is never edited).";
     opts.remediation = remediation;
     opts.reason = kReasonInstructionMissing;
     res.set_content(detail::a4_error(res, "policy instruction no longer exists", opts),

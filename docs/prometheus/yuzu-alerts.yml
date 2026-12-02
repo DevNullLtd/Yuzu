@@ -3192,7 +3192,9 @@ groups:
       # instruction under a stored policy). The window is 25 hours, not one: a refused policy is
       # refused again only at its next evaluation, which is hourly by default and can be daily, so a
       # one-hour window would clear between evaluations while the devices stay `blocked`. It clears
-      # 25 hours after the last refusal. The metric is per phase and pre-seeded at 0.
+      # 25 hours after the last refusal. A policy evaluated less often than every 25 hours (its
+      # interval is not capped) clears between evaluations; its devices' `blocked` status is the
+      # state. The metric is per phase and pre-seeded at 0.
       - alert: YuzuPolicyInstructionPairMismatch
         expr: |
           sum by (phase) (increase(yuzu_server_policy_instruction_pair_mismatch_total[25h])) > 0
@@ -3252,14 +3254,17 @@ groups:
             the last 25 hours: the policy evaluator did not dispatch a policy instruction because
             its instruction id no longer resolves to a definition. The affected devices carry an
             `error` verdict (result instruction_missing, phase check, fix or verify). Restore the
-            instruction, or point the policy's fragment at an existing one. The alert clears 25
-            hours after the last skipped step.
+            instruction, or delete the policy and create one whose fragment names an instruction
+            that exists (a fragment is never edited). The alert clears 25 hours after the last
+            skipped step, so a policy evaluated less often than daily can clear while its devices
+            still show `error`: read the policy's device status for the current state.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/policy-engine.md"
 
       # WP06 F4: the evaluator could not write a per-device `error` or `blocked` verdict. Those
       # devices keep their PREVIOUS verdict, which may read compliant, until the policy next writes
-      # one for them. A STATE alert on a gauge, not an increase() alert. The gauge counts devices,
-      # exactly, per policy: a device leaves it when a verdict for that device is next written, when
+      # one for them. A STATE alert on a gauge, not an increase() alert. The gauge counts
+      # (policy, device) pairs, exactly: a device under two such policies counts twice. A pair leaves
+      # it when a verdict for that device is next written, when
       # its policy is disabled or deleted, or 24 hours after it entered; it is per server and does not
       # survive a restart. Seeded at 0, so a healthy server exports it; `for: 5m` ignores a blip that
       # the next write already cleared.
@@ -3274,8 +3279,9 @@ groups:
           description: >-
             yuzu_server_policy_error_verdict_unwritten_agents is above zero: a policy check or fix
             was refused or failed (a deleted instruction, a mismatched pair, a gated action), but its
-            per-device `error` or `blocked` verdict could not be written for that many devices, so
-            they still show their previous verdict, which may read compliant. The server log names
+            per-device `error` or `blocked` verdict could not be written for that many
+            (policy, device) pairs, so those devices still show their previous verdict, which may
+            read compliant. The server log names
             the policy (policy_evaluator and PolicyStore warnings). Check Postgres reachability and
             the policy store, then wait for the current evaluation to finish and run
             POST /api/policies/{id}/evaluate once; do not call it in a loop during database trouble.
@@ -3292,7 +3298,9 @@ groups:
       # five minutes earlier, not increase()[5m]: on a five-minute step a range window drops a rise
       # that falls between the last sample before a step and the first after it, so a retry could
       # count in no window at all. A pool that lends no connection in time is not counted here (it
-      # fails the chunk and is logged as a lease timeout).
+      # fails the chunk and is logged as a lease timeout). Floor: retries that all fall in one or two
+      # windows an hour (one policy on an hourly interval, or writes that cluster in one tick) never
+      # fire this rule; YuzuPolicyErrorVerdictWriteFailed is the alert for writes that are lost.
       - alert: YuzuPolicyErrorVerdictWriteRetrying
         expr: |
           count_over_time((

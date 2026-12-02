@@ -3091,7 +3091,7 @@ TEST_CASE("PolicyStore snapshot (D8): an entry with an empty plugin or action is
 
 // ============================================================================
 // WP06 F4 on G01 (D7): the batched error writer, fenced or not, and partial progress of
-// mark_blocked. All RED until the writer lands: they use only API that exists as a declaration.
+// mark_blocked.
 // ============================================================================
 
 namespace {
@@ -3386,8 +3386,7 @@ TEST_CASE("PolicyStore mark_blocked (D7/F4-gauge): a later chunk failing still r
 }
 
 // ============================================================================
-// WP06 F4 (D4, F7): reapprove_fragment, the one writer of a snapshot after creation. RED until the
-// store method lands (it exists as a declaration whose body refuses).
+// WP06 F4 (D4, F7): reapprove_fragment, the one writer of a snapshot after creation.
 // ============================================================================
 
 namespace {

@@ -1416,10 +1416,11 @@ PolicyStore::set_agents_error_status(const std::string& policy_id,
     // started; a row whose last_check_at is later than that (a sibling replica wrote a verdict while
     // this call waited on retries) is left alone and counted `superseded`. The call's start is
     // expressed on the database clock as NOW() minus the whole seconds elapsed since it began
-    // ($4, steady clock), so the server's wall clock never enters the comparison. On the first
-    // attempt that is NOW() itself, so the guard changes nothing unless a row is dated in the
-    // future. Residual: a sibling write less than a second after the call began can still be
-    // overwritten on a retry (second granularity, rounded toward writing).
+    // ($4, steady clock), so the server's wall clock never enters the comparison. Residual: the
+    // bound is coarse. `$4` is floored whole seconds and the `::bigint` cast of NOW() rounds, so
+    // the effective start can be up to about two seconds later than the real one, and a sibling
+    // write in that margin can still be overwritten. A first attempt that ran after a wait for a
+    // pool lease has `$4` > 0 too, so it is not exempt from the guard.
     const std::string unfenced_sql =
         "INSERT INTO policy_store.policy_status "
         "(policy_id, agent_id, status, last_check_at, last_fix_at, check_result, "

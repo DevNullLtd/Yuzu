@@ -24028,9 +24028,9 @@ private:
         // caller. A degraded instruction read refuses (503), never admits. An instruction that does
         // not exist, or has no plugin or action, is a 400. The pair comes back as two fields.
         // Residual (comp-4, recorded in policy-engine.md): a principal demoted or removed AFTER
-        // approving keeps the stored fragment live. The approver is recorded
-        // (`approved_by`/`approved_at`), so an access review can find their fragments, but nothing
-        // re-checks them on demotion; re-approve by a current holder re-blesses the snapshot.
+        // approving keeps the stored fragment live. The approver is stored
+        // (`approved_by`/`approved_at`, readable by SQL only; no API surface shows it), and nothing
+        // re-checks them on demotion; a re-approve that changes the pairs replaces the record.
         const AuthorizeInstructionFn authorize_instruction =
             [this, authorize_dispatch](const httplib::Request& req,
                                        const std::string& instruction_id) -> InstructionAuthority {

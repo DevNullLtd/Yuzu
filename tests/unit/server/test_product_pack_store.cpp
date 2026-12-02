@@ -1281,9 +1281,9 @@ TEST_CASE("ProductPackStore::uninstall: a retried DELETE after a late metadata-d
 namespace {
 
 /// Minimal WorkflowRoutes harness scoped to the product-pack routes only. Every other Deps
-/// field stays default (nullptr/empty std::function) — safe, because auth_fn/scope_fn/
-/// command_dispatch_fn/caller_fn are never invoked by the GET/POST/DELETE product-pack handlers
-/// (only by this file's other registered routes, none of which this harness dispatches to).
+/// field stays default (nullptr/empty std::function) — safe, because scope_fn/command_dispatch_fn/
+/// caller_fn are never invoked by the GET/POST/DELETE product-pack handlers, and the install route
+/// reads auth_fn only when it is wired (an empty one records no installer).
 struct ProductPackRestHarness {
     // Declaration order matters (gov Gate 8 round-3, cpp-safety): `sink` stores the
     // registered handlers, one of which captures `this` to append into `audit_rows` — so
@@ -1708,7 +1708,7 @@ TEST_CASE("pack_advisory_note folds a hostile pack id and never throws", "[produ
 // A fragment is now authorised against the instructions it names when it is stored, so a pack
 // whose bundle lists the fragment before the definition it names would be refused for ordering
 // alone. Install therefore orders documents by kind (definitions, fragments, policies, workflows),
-// stably within a kind. RED today: install walks the bundle in document order.
+// stably within a kind.
 
 TEST_CASE("ProductPackStore::install (D5): documents install by kind, definitions first, "
           "stable within a kind",

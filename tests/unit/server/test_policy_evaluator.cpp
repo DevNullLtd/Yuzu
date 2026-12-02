@@ -2985,9 +2985,7 @@ TEST_CASE("policy dispatch approval: a post-fix check whose definition needs app
 // WP06 F4 on G01: the authorised-pair snapshot at the dispatch seam
 // (decisions D2, D3, D4, D6, D8; Justin's rulings F1 and F3).
 //
-// All RED today: they run against the evaluator's existing API and fail on behaviour (a pair is
-// dispatched, a status row is missing, a counter does not exist yet). Reasons are compared as
-// tokens (`to_string`), so the file compiles before the two new enumerators exist.
+// Reasons are compared as tokens (`to_string`).
 //   - mismatch / missing-snapshot are REFUSALS: `blocked`, reason in the row, G01's gate first;
 //   - the blocked row keeps the CURRENT pair (F3: the approved pair goes in the audit row);
 //   - a deleted instruction is an ERROR (`instruction_missing`), never `dispatch_failed`.
@@ -3266,7 +3264,7 @@ TEST_CASE("policy snapshot (D3): a deleted post-fix check instruction is recorde
 // ---------------------------------------------------------------------------
 // WP06 F4 on G01, second batch: F3 (the approved pair is audit-only), the verify and fix phases,
 // the fence, the F1 order of refusals at remediate (gate, then caller, then snapshot), visibility,
-// and the unwritten-agents gauge (D7, F4-gauge). RED until the evaluator seam and the writer land.
+// and the unwritten-agents gauge (D7, F4-gauge).
 // ---------------------------------------------------------------------------
 namespace {
 
@@ -3965,7 +3963,7 @@ TEST_CASE("policy snapshot (D7): a connection-class retry is counted and does no
 
 // ---------------------------------------------------------------------------
 // WP06 F4 (D4, F7): re-approve heals a snapshot_missing policy, and nothing in the evaluator writes
-// a snapshot. RED until PolicyStore::reapprove_fragment lands.
+// a snapshot.
 // ---------------------------------------------------------------------------
 TEST_CASE("policy snapshot (D4): re-approving a fragment heals its blocked policy at the next "
           "evaluate, and a tick never writes the snapshot",

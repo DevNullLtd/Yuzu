@@ -130,8 +130,8 @@ inline constexpr std::string_view kPolicyLifecycle =
     "policy lifecycle: governed by the Policy securable and audited; policy evaluation has no "
     "approval step and dispatches only pairs the dispatch gate allows (no approval-gated, "
     "destructive or reserved pair)";
-/// The two routes that store a policy fragment's authorised-pair snapshot: fragment create and
-/// re-approve. Their own class, so the decision to exempt them is recorded where it was made and
+/// Two of the three routes that store a policy fragment's authorised-pair snapshot: fragment create
+/// and re-approve (`POST /api/product-packs`, the third, is `kContentAuthoring`). Their own class, so the decision to exempt them is recorded where it was made and
 /// moves only by a new ruling. Each needs Policy:Write AND the caller authorised, through the
 /// dispatch dry run, for every instruction the fragment names; the dispatch gate still refuses
 /// every approval-gated, destructive or reserved pair at each policy dispatch.

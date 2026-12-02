@@ -1743,7 +1743,7 @@ TEST_CASE("POST /api/policies/:id/remediate (F2): a deleted fix instruction is t
 //
 // The one way a stored fragment's authorised-pair snapshot changes. Same permission as fragment
 // create (Policy:Write) PLUS the caller authorised for every instruction the fragment names, through
-// the same authoriser. RED until the route exists.
+// the same authoriser.
 
 namespace {
 
