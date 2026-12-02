@@ -884,8 +884,12 @@ class SelfTest(unittest.TestCase):
 
                 # A skip-worktree entry (a sparse checkout) is refused, not read as absent.
                 git("update-index", "--skip-worktree", ".github/workflows/a.yml")
-                with self.assertRaisesRegex(RuntimeError, r"skip-worktree entries .*\.github/workflows/a\.yml"):
+                with self.assertRaisesRegex(RuntimeError, r"skip-worktree entries .*\.github/workflows/a\.yml") as cm:
                     discover(Path(tmp))
+                # The remedy it names must not discard the edits a skip-worktree bit can hide.
+                self.assertIn("`git sparse-checkout disable`", str(cm.exception))
+                for destructive in ("git checkout", "git update-index", "git reset", "git restore", "git stash"):
+                    self.assertNotIn(destructive, str(cm.exception))
         finally:
             # Drop every GIT_* (ours and any the test left), then restore the caller's own.
             for k in [k for k in os.environ if k.startswith("GIT_")]:
