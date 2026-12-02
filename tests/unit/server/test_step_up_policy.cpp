@@ -140,11 +140,12 @@ TEST_CASE("step-up policy: the DEX Scoring tab's three POSTs are exempt operatio
     }
 }
 
-TEST_CASE("step-up policy: the policy fragment re-approve route is classified like fragment create",
+TEST_CASE("step-up policy: fragment create and re-approve are exempt under their own owner-ruled "
+          "class",
           "[stepup][policy]") {
-    // WP06 F4 (F7): re-approving a snapshot blesses a pair for system-caller dispatch, but the
-    // ruling is to match fragment create, which is exempt under the Policy securable. This pins the
-    // exact key and class so a change of that decision is deliberate, not a drift.
+    // WP06 F4: the two routes that store an authorised-pair snapshot are exempt by owner ruling
+    // (jcass931, 2026-12-02), under a class of their own. This pins the exact keys and the class so
+    // a change of that decision is deliberate, not a drift.
     const auto* create = step_up_policy_for("POST", R"(/api/policy-fragments)");
     const auto* reapprove = step_up_policy_for("POST", R"(/api/policy-fragments/([^/]+)/reapprove)");
     REQUIRE(create != nullptr);
@@ -152,7 +153,11 @@ TEST_CASE("step-up policy: the policy fragment re-approve route is classified li
     CHECK(reapprove->cls == StepUpClass::kExempt);
     CHECK(reapprove->cls == create->cls);
     CHECK(reapprove->reason == create->reason);
-    CHECK(reapprove->reason == step_up_detail::kPolicyLifecycle);
+    CHECK(reapprove->reason == step_up_detail::kPolicySnapshotApproval);
+    CHECK(step_up_detail::kPolicySnapshotApproval.find("owner ruling, jcass931, 2026-12-02") !=
+          std::string_view::npos);
+    // The lifecycle class never claims an approval step policy evaluation does not have.
+    CHECK(step_up_detail::kPolicyLifecycle.find("no approval step") != std::string_view::npos);
 }
 
 TEST_CASE("step-up policy: kOwnGate is the three elevation routes", "[stepup][policy]") {
@@ -371,7 +376,8 @@ TEST_CASE("step-up policy: every kExempt reason is one of the named exempt class
         kSyncTrigger,          kAgentUploadProtocol,    kScimBearer,      kMcpTransport,
         kContentAuthoring,     kPolicyLifecycle,        kEvidenceCapture, kCancelsRecord,
         kCreatesRerunRecord,   kAlertingConfig,         kMfaEnrolment,    kSchedulingGatedWork,
-        kSelfNotificationState, kReferenceDataReplace,  kCollectionSettings, kLifecycleRules};
+        kSelfNotificationState, kReferenceDataReplace,  kCollectionSettings, kLifecycleRules,
+        kPolicySnapshotApproval};
     std::set<std::string_view> used;
     for (const auto& e : kStepUpPolicy) {
         if (e.cls != StepUpClass::kExempt)
