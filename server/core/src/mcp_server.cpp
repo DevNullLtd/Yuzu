@@ -28039,9 +28039,8 @@ McpServer::HandlerFn McpServer::build_handler(
                     caller.approval_provenance = yuzu::server::ApprovalProvenance::Ticket;
                 // #9162: a service-scoped token is held to its ITServiceOwner ceiling twice. Here,
                 // for Execution:Execute itself (the REST twin's scoped gate runs the same ceiling;
-                // this handler has no permission gate of its own, and unlike REST it does not
-                // also refuse a service-scoped token while RBAC enforcement is off, which is
-                // unchanged and now only narrower), and per step at the dispatch chokepoint,
+                // this handler has no permission gate of its own; the RBAC-off refusal just
+                // below matches the REST twin), and per step at the dispatch chokepoint,
                 // which decides each pair on the MINTER's grant and reads `caller.service_scoped`
                 // to add the ceiling. Both fail closed: an unwired ceiling function or an
                 // unreadable ceiling refuses the call, nothing is sent.

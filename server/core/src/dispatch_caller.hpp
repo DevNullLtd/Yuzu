@@ -171,12 +171,14 @@ struct DispatchCaller {
     /// every caller derived from a session (and again by the MCP `execute_bundle` handler), so ANY
     /// dispatch a service-scoped session reaches through the shared chokepoint is held to the
     /// ceiling; the bundle surfaces (`POST /api/v1/bundles`, MCP `execute_bundle`) are where that
-    /// was missing, since other routes refuse a service-scoped token outright. It is threaded
+    /// was missing (other routes either refuse a service-scoped token outright or apply the
+    /// ceiling themselves, as the live device read does). It is threaded
     /// unchanged through `BundleOrchestrator::dispatch`, which rebuilds the caller per step and
     /// must pass it on (the #1398 defect class: a rebuild that drops a field silently defeats its
-    /// gate). NOT carried by a caller built by hand rather than derived from a session (the REST
-    /// `caller_from_session` helpers, MCP `quarantine_caller`, `DeploymentRoutes::caller_from_session`,
-    /// headless and `system` callers): a new surface that dispatches caller-chosen pairs on a
+    /// gate). NOT carried by every caller built by hand rather than derived from a session (the REST
+    /// `caller_from_session` helpers, `DeploymentRoutes::caller_from_session`, headless and
+    /// `system` callers do not stamp it; MCP `quarantine_caller` DOES, from the session's
+    /// `token_scope_service`): a new surface that dispatches caller-chosen pairs on a
     /// service-scoped token's behalf must stamp it. Not an approval field: it only narrows.
     bool service_scoped = false;
 };

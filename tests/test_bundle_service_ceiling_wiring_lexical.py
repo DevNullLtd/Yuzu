@@ -38,12 +38,12 @@ REST = ROOT / "server/core/src/rest_api_v1.cpp"
 MCP = ROOT / "server/core/src/mcp_server.cpp"
 
 
-def _paren_args(t: str, open_idx: int) -> str:
+def _paren_args(t: str, open_idx: int, op: str = "(", cl: str = ")") -> str:
     d = 0
     for k in range(open_idx, len(t)):
-        if t[k] == "(":
+        if t[k] == op:
             d += 1
-        elif t[k] == ")":
+        elif t[k] == cl:
             d -= 1
             if d == 0:
                 return t[open_idx + 1:k]
@@ -61,6 +61,10 @@ def server_problems(src: str) -> list[str]:
         out.append(f"server.cpp: dispatch_has_permission( appears {total} times, expected 3 (one definition, two uses)")
     if len(re.findall(r"visibility::dispatch_permission_for_caller\(", t)) != 1:
         out.append("server.cpp: the binder must delegate to visibility::dispatch_permission_for_caller( exactly once")
+    if not re.search(r"visibility::dispatch_permission_for_caller\(\s*rbac_store_\.get\(\),\s*principal,\s*securable,\s*op,\s*"
+                     r"service_scoped\s*,", t):
+        out.append("server.cpp: the binder must forward its own service_scoped parameter to "
+                   "visibility::dispatch_permission_for_caller( (a hard-coded false defeats the ceiling)")
     if len(re.findall(r"(?<![A-Za-z0-9_])\.service_scoped\s*=\s*!sess\.token_scope_service\.empty\(\)", t)) != 1:
         out.append("server.cpp: derive_dispatch_caller must stamp .service_scoped = !sess.token_scope_service.empty()")
     return out
@@ -88,6 +92,9 @@ def rest_problems(src: str) -> list[str]:
         return ["rest_api_v1.cpp: service_scoped must be derived once from session->token_scope_service"]
     if "authorize_dispatch_fn(pre_caller" not in t:
         return ["rest_api_v1.cpp: the bundle route must run the all-or-nothing authorizer pre-check"]
+    pre = re.search(r"DispatchCaller\s+pre_caller\s*\{", t)
+    if not pre or not re.search(r"\.service_scoped\s*=\s*service_scoped\s*$", _paren_args(t, pre.end() - 1, "{", "}")):
+        return ["rest_api_v1.cpp: the pre-check's pre_caller must carry .service_scoped = service_scoped"]
     return []
 
 
@@ -144,6 +151,10 @@ def self_test(server: str, orch: str, rest: str, mcp: str) -> list[str]:
     expect_fail("a REST dispatch without the flag", rest_problems,
                 rest.replace("yuzu::server::ApprovalProvenance::None,\n                                                service_scoped);",
                              "yuzu::server::ApprovalProvenance::None,\n                                                false);", 1))
+    expect_fail("an inner binder that forwards false", server_problems,
+                server.replace("op, service_scoped, &degraded)", "op, false, &degraded)", 1))
+    expect_fail("a REST pre-check caller that stamps false", rest_problems,
+                rest.replace(".service_scoped = service_scoped};", ".service_scoped = false};", 1))
     expect_fail("a REST bundle route without the pre-check", rest_problems,
                 rest.replace("authorize_dispatch_fn(pre_caller", "other_fn(pre_caller", 1))
     expect_fail("an MCP dispatch without the flag", mcp_problems,

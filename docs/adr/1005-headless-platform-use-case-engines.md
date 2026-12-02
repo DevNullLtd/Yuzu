@@ -2522,8 +2522,10 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
        scoped gates only: a service-scoped session's reach into those
        dashboard fragments is not covered by this ceiling and was not verified
        end to end (UNVERIFIED); a follow-up issue is to be filed at push time.
-       The bundle routes named in owner ruling 5 are a further case where the
-       ceiling does not apply. The stored reply is in the
+       The bundle routes named in owner ruling 5 are no longer such a case:
+       `POST /api/v1/bundles` and MCP `execute_bundle` hold a service-scoped
+       token to the ceiling on every step (#9162, fixed in the C2 change).
+       The stored reply is in the
        response store, and every `Response:Read` holder (seeded `Operator`,
        `Viewer` and `ITServiceOwner`) can read the stored rows of these kinds
        within device visibility: the Forensics tier does not cover them. Moving

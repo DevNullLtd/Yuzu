@@ -4947,6 +4947,16 @@ test('live service ceiling wiring lexical gate (#2146)',
   timeout: 90,
 )
 
+# #9162: pins that the bundle surfaces carry the service-token ceiling: the stamp in
+# derive_dispatch_caller, the orchestrator's pass-through, both binder uses, the REST pre-check and
+# the MCP execute_bundle ceiling-before-precheck order. Own in-memory mutation self-test, no build.
+test('bundle service ceiling wiring lexical gate (#9162)',
+  _python3_test,
+  args: [files('test_bundle_service_ceiling_wiring_lexical.py')],
+  suite: 'docs',
+  timeout: 90,
+)
+
 # #2182: static lexical gate pinning that agent.cpp still CALLS the tested OtaUpdateThread /
 # CtxSlot stop_seen() primitives (no AgentImpl seam exists to test that, #1492) and keeps the
 # flag-then-cancel_ctx() teardown order. Carries its own in-memory mutation self-test. No build
