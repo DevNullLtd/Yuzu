@@ -144,9 +144,9 @@ out-of-band dispatch already takes, and a response labelled `~unverified`
 (it is withheld from callers without `Forensics:Read`; see the Forensics
 section below).
 
-### Non-tracked correlation-id prefixes (`polchk-`, `bundle-`, `preflight-`, `deployment-`)
+### Non-tracked correlation-id prefixes (`polchk-`, `bundle-`, `preflight-`, `deployment-`, `fsjob-`)
 
-`notify_exec_tracker` skips four server-minted correlation-id prefixes that ride
+`notify_exec_tracker` skips five server-minted correlation-id prefixes that ride
 the `execution_id` column on `responses` (so their rows are retrievable via
 `ResponseStore::query_by_execution`) but are **NOT operator executions** —
 creating a tracker row for them would publish a phantom `agent-transition` SSE
@@ -173,6 +173,10 @@ event and leave an orphan `agent_exec_status` row that the executions drawer /
   `preflight-` checks, the execute phase MUTATES — but that safety lives in the
   store's claim-before-dispatch CAS, not here; this ladder only keeps the phantom
   tracker rows out.)
+- **`fsjob-`** — minted by `FileSearchJobRunner` as `fsjob-<job_id>-<agent_id>-<slice>`; the
+  one-device slices of a fleet file search job. The runner reads each slice's rows back via
+  `query_by_execution`; there is no `ExecutionTracker` row, and `FileSearchJobStore` is the job's
+  completion authority, deliberately outside this ladder.
 
 All ids are **server-minted, never caller-supplied** into `notify_exec_tracker`,
 and their namespaces are disjoint from real tracker ids (32-hex, no prefix), so a
@@ -301,6 +305,10 @@ such a command as a source), and bundle collation applies the caller's own decis
 (approval to dispatch a step does not imply reading its output; a step the caller may not read stays
 `pending` with an empty output; a collation that serves a Forensics-tier step's output writes the
 `response.forensics.read` row with `surface=bundle`, REST fail-closed and MCP `audit_persisted:false`).
+The file search job tick, which has no request, resolves the job creator's authority with
+`resolve_forensics_visible_stored`, reads each `file_search` slice's rows through
+`ResponseTierFilter::exclude` with that answer, and copies the match rows to
+`file_search_job_store.job_match`, which has no reader.
 `tests/test_forensics_tier_wiring_lexical.py` pins that `server.cpp`
 wires the plugin set and the resolver into each of these.
 
