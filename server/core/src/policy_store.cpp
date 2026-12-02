@@ -481,6 +481,30 @@ PolicyStore::create_fragment(const std::string& yaml_source, const std::string& 
             "      compliance: <CEL expression>\n",
             "docs/user-manual/policy-engine.md"));
 
+    // WP06 F4 (D8): the snapshot must cover EVERY instruction the YAML names, as an object with
+    // a `plugin` and an `action` string each. The named ids are derived HERE from the YAML, never
+    // taken from the caller, so no storing path can persist an instruction nobody was authorised
+    // for, and a joined "plugin.action" string (ambiguous: both parts may contain '.') is refused.
+    // A fragment that names no instruction needs no snapshot.
+    {
+        const auto named = peek_fragment_instructions(yaml_source);
+        if (!named.empty()) {
+            const auto pairs = nlohmann::json::parse(instruction_pairs, nullptr, false);
+            if (!pairs.is_object())
+                return std::unexpected(
+                    "fragment instructions were not authorized (no authorization snapshot)");
+            for (const auto& n : named) {
+                const auto it = pairs.find(n.id);
+                const bool two_fields = it != pairs.end() && it->is_object() &&
+                                        it->contains("plugin") && it->at("plugin").is_string() &&
+                                        it->contains("action") && it->at("action").is_string();
+                if (!two_fields)
+                    return std::unexpected("fragment " + n.role + " instruction '" + n.id +
+                                           "' was not authorized");
+            }
+        }
+    }
+
     auto id_val = extract_yaml_value(yaml_source, "id");
     if (auto err = explicit_id_error(id_val, "fragment"))
         return std::unexpected(*err);
