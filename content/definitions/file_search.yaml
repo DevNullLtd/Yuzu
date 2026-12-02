@@ -203,18 +203,18 @@ metadata:
     hashed. Linux only: on macOS and Windows the answer is a partial coverage row and a search
     row reading failed with the reason unsupported. One package name per call. A listed path on
     a filesystem a file search would not walk is a gap and is never opened; links are counted
-    and never followed, except that a top-level bin or lib link reading exactly usr/<same> is
-    read as text and the path is looked up under /usr. Directories, links and missing files are
-    counted on the files row. An answer cut by a budget names next_offset on the files row:
-    repeat the call with that offset and the same row's list digest; a package that changed in
-    between answers list_changed, and the caller starts again at offset 0. Every answer ends
-    with a search row. An answer whose search row reads invalid or busy is the search row alone
-    (an internal_error is too); every other answer carries a coverage row, so an empty result is
-    never confusable with a failed or partial one. The coverage verdict is of that one answer,
-    not of earlier offsets: it is not a snapshot of the whole package, so keep every answer's
-    coverage and gap rows. On by default (an operator can switch it off with the plugin kill
-    switch); a non-administrator needs an approval for each call. What is stored is readable
-    only with Forensics:Read.
+    and never followed, except that a top-level bin or lib link reading exactly usr/<same> or
+    /usr/<same> is read as text and the path is looked up under /usr. Directories, links and
+    missing files are counted on the files row. An answer cut by a budget names next_offset on
+    the files row: repeat the call with that offset and the same row's list digest; a package
+    that changed in between answers list_changed, and the caller starts again at offset 0. Every
+    answer ends with a search row. An answer whose search row reads invalid or busy is the
+    search row alone (an internal_error is too); every other answer carries a coverage row, so
+    an empty result is never confusable with a failed or partial one. The coverage verdict is of
+    that one answer, not of earlier offsets: it is not a snapshot of the whole package, so keep
+    every answer's coverage and gap rows. On by default (an operator can switch it off with the
+    plugin kill switch); a non-administrator needs an approval for each call. What is stored is
+    readable only with Forensics:Read.
   tags: [filesystem, inventory, packages, extents]
 
 spec:

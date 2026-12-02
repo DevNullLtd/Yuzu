@@ -121,9 +121,9 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "every regular file from FIEMAP; files are opened and never read",
          "constrained: dpkg and rpm only; a path on a mount a search would not walk is a gap and is never "
          "opened; links are counted and never followed, except that the merged-usr alias is read as text "
-         "and a path is rewritten under /usr only when a top-level bin or lib link reads exactly usr/<same>; "
-         "one package name per call, continued by offset and list; the verdict reads partial when a path "
-         "was not checked"},
+         "and a path is rewritten under /usr only when a top-level bin or lib link reads exactly usr/<same> "
+         "or /usr/<same>; one package name per call, continued by offset and list; the verdict reads "
+         "partial when a path was not checked"},
         /* .macos_leg   = */
         {YUZU_SUPPORT_PLANNED, 1, "none yet",
          "planned: the action touches nothing and answers a partial coverage row and "
