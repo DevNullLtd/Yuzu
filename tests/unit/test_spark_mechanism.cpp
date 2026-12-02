@@ -621,6 +621,45 @@ TEST_CASE("Registry name-verdict test seams: declared everywhere, default off, a
 #endif
 }
 
+// #7877 R3 A-3: the chain test controls default to unset and the chain counters to zero, with one
+// slot per cause, on every platform; the lock-free callback accessor refuses a non-Registry
+// mechanism. The surface is inert: nothing in the chain exists yet to move any of it.
+TEST_CASE("Registry chain test surface: controls unset, counters zero, one slot per cause "
+          "(#7877 R3 A-3)",
+          "[spark][mechanism][7877]") {
+    RegistryMechanismTestControls ctl;
+    CHECK_FALSE(ctl.chain.has_value());
+    CHECK(ctl.chain_floor.count() == 0);
+    CHECK(ctl.chain_traversal_budget.count() == 0);
+    CHECK_FALSE(static_cast<bool>(ctl.chain_hook));
+    const RegistryMechanismDebugCounters zero;
+    CHECK(zero.chain_nodes_live == 0);
+    CHECK(zero.chain_partial_now == 0);
+    CHECK(zero.chain_debt_owed_now == 0);
+    CHECK(zero.chain_installed_total == 0);
+    CHECK(zero.chain_installed_partial == 0);
+    CHECK(zero.chain_partial_total.size() == registry_chain::kChainCauseCount);
+    for (const auto n : zero.chain_partial_total)
+        CHECK(n == 0);
+    CHECK(zero.chain_signals == 0);
+    CHECK(zero.chain_callbacks_entered == 0);
+    CHECK(zero.chain_kept_stale == 0);
+    CHECK(zero.chain_verify_launched == 0);
+    CHECK(zero.chain_verify_same == 0);
+    CHECK(zero.chain_verify_lost == 0);
+    CHECK(zero.chain_verify_unverifiable == 0);
+    CHECK(zero.chain_verify_refused == 0);
+    CHECK(zero.chain_same_resync == 0);
+    CHECK(zero.chain_debt_starved == 0);
+
+    FakeMechanism fake;
+    CHECK_FALSE(registry_chain_callbacks_entered_for_test(fake).has_value());
+#ifndef _WIN32
+    // Off Windows there is no Registry mechanism at all, so the accessor has nothing to read.
+    CHECK(make_registry_mechanism() == nullptr);
+#endif
+}
+
 TEST_CASE("arm(Service) validation: name charset and length", "[spark][mechanism]") {
     SparkEngine engine;
     wire_fake(engine, SparkType::Service);

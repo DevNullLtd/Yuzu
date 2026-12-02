@@ -61,6 +61,7 @@
 #include <yuzu/agent/spark.hpp>
 
 #include "spark_file_sentinel.hpp"
+#include "spark_registry_chain.hpp" // ChainCause and kChainCauseCount (pure, every platform)
 
 #include <array>
 #include <atomic>
@@ -960,6 +961,35 @@ set_file_test_controls_for_test(ISparkMechanism& mech, FileMechanismTestControls
 [[nodiscard]] YUZU_EXPORT std::optional<FileMechanismDebugCounters>
 file_debug_counters_for_test(const ISparkMechanism& mech);
 
+/// The stages of the Registry ancestor event chain that a test can intercept (#7877 R3 PR-A). The
+/// hook type lives here, beside the other hook types, and not in spark_registry_chain.hpp: the
+/// chain header stays the pure decision half and names nothing a test seam needs. Worker side
+/// (run on the detached probe worker before each step; the hook may park, throw or return a
+/// code): `reserve`, `event`, `wait`, `open` (with the level) and `notify` (with the level).
+/// Install side: `install` runs at the entry of the chain install under the mechanism's lock on
+/// the calling thread (it may throw or park); `repoint`, `disarm` and `retire` RECORD only (they
+/// never throw and never park). Nothing calls the hook yet: the chain is introduced by later
+/// commits, so every stage is declared and none is reached.
+enum class RegistryChainStage : std::uint8_t {
+    reserve,
+    event,
+    wait,
+    open,
+    notify,
+    install,
+    repoint,
+    disarm,
+    retire,
+};
+
+/// The chain test hook: called with the stage and, for `open` and `notify`, the level (the node's
+/// index in configured-path order; zero for every other stage). Returning a code injects that raw
+/// status for the stage (the node open's or the registration's); `nullopt` runs the real step.
+/// State must be owned by value (the hook is captured into the job as a shared_ptr, like
+/// `name_hook`). A call that leaves it null clears any installed hook.
+using RegistryChainHook =
+    std::function<std::optional<long>(RegistryChainStage stage, std::size_t level)>;
+
 /// Test controls for the Windows Registry mechanism (#2012/#3840 PR-B1). Same
 /// TU-boundary free-function shape as set_file_retire_fault_hook_for_test above,
 /// for the same reason (the class lives in spark_registry.cpp's anonymous
@@ -1052,6 +1082,23 @@ struct RegistryMechanismTestControls {
     /// check in fault_action_still_current judge the edge stale although the pointer matches.
     /// Assigned (not "leave unchanged") on every control call, so a later call clears it.
     std::uint64_t staged_fault_serial_skew{0};
+    /// Overrides the SEED of the chain switch only (#7877 R3 PR-A): `false` pins the pre-chain
+    /// behaviour, `true` lets the chain run where its structural conditions hold, unset leaves the
+    /// seed. The seed is added by a later commit (FALSE at first), so today the value is only
+    /// stored and read back. Assigned (not "leave unchanged") on every control call, so a later
+    /// call that leaves it unset restores the seed.
+    std::optional<bool> chain{};
+    /// The floor between two event verifications of one watch. Zero leaves the current value
+    /// unchanged (kRegChainFloor in spark_registry_chain.hpp until a test sets one); a positive
+    /// value replaces it, like `sweep_cadence`.
+    std::chrono::milliseconds chain_floor{0};
+    /// The wall-clock budget of one chain arm. Zero leaves the current value unchanged
+    /// (kRegChainTraversalBudget until a test sets one); a positive value replaces it.
+    /// Independent of the shelter walk's own budget.
+    std::chrono::milliseconds chain_traversal_budget{0};
+    /// The chain stage hook (see RegistryChainStage). Like `name_hook`, a call that leaves it
+    /// null clears any installed hook.
+    RegistryChainHook chain_hook;
 };
 
 /// Mechanism-internal counters the public SparkMechanismStats does not carry
@@ -1173,6 +1220,30 @@ struct RegistryMechanismDebugCounters {
     /// the primary oracle for a root-sheltered watch looping on a shared hive handle. It misses a
     /// fire whose handler threw on an allocation failure before that point.
     std::uint64_t notifications_consumed{0};
+    /// Registry ancestor event chain (#7877 R3 PR-A), all test-only like the rest and zero until
+    /// the chain exists. Gauges: nodes armed across live watches; watches whose installed chain
+    /// is partial (is_partial(cause): neither complete, root nor off); watches with unsettled
+    /// event debt.
+    std::uint64_t chain_nodes_live{0};
+    std::uint64_t chain_partial_now{0};
+    std::uint64_t chain_debt_owed_now{0};
+    /// Installs by outcome; every install is also counted under its cause in `chain_partial_total`.
+    std::uint64_t chain_installed_total{0};
+    std::uint64_t chain_installed_partial{0};
+    /// Installs by cause, indexed by static_cast<std::size_t>(registry_chain::ChainCause). The
+    /// cause `complete`, `root` and `off` are not partial causes (a reviewer sums the table).
+    std::array<std::uint64_t, registry_chain::kChainCauseCount> chain_partial_total{};
+    std::uint64_t chain_signals{0};           ///< a chain callback reached the point where debt was recorded
+    std::uint64_t chain_callbacks_entered{0}; ///< a chain callback was entered, before it took the lock
+    std::uint64_t chain_kept_stale{0};        ///< a KEPT chain whose node count no longer matched
+    /// Event verifications, kept apart from `verify_launched` and its siblings.
+    std::uint64_t chain_verify_launched{0};
+    std::uint64_t chain_verify_same{0};
+    std::uint64_t chain_verify_lost{0};
+    std::uint64_t chain_verify_unverifiable{0};
+    std::uint64_t chain_verify_refused{0};
+    std::uint64_t chain_same_resync{0};  ///< resyncs staged from a Same verdict after a signal
+    std::uint64_t chain_debt_starved{0}; ///< floors with owed debt and no launch, past the bound
     /// The effective verification interval in ms (0 = off). Production default 0.
     std::int64_t path_verify_ms{0};
     std::size_t probe_workers_active{0};
@@ -1182,6 +1253,10 @@ struct RegistryMechanismDebugCounters {
     std::size_t retiring{0};
     std::size_t drain_backlog{0};
 };
+
+static_assert(std::tuple_size_v<decltype(RegistryMechanismDebugCounters::chain_partial_total)> ==
+                  registry_chain::kChainCauseCount,
+              "chain_partial_total has exactly one slot per ChainCause");
 
 /// Returns true if `mech` is the Windows Registry mechanism and the controls
 /// were applied; false on every non-Windows platform and for any other
@@ -1203,6 +1278,14 @@ registry_debug_counters_for_test(const ISparkMechanism& mech);
 /// std:: types in this header do.)
 [[nodiscard]] YUZU_EXPORT std::optional<std::wstring>
 registry_committed_name_for_test(const ISparkMechanism& mech, const std::string& spark_key);
+
+/// How many times a Registry chain wait callback was entered (#7877 R3 PR-A), read with a relaxed
+/// load and NO lock: the one test read that does not go through the debug counters, which take
+/// the mechanism's lock (a test must be able to read it while a thread it parked holds that
+/// lock). `nullopt` if `mech` is not the Windows Registry mechanism, on every non-Windows
+/// platform included. Zero until a later commit introduces the callback.
+[[nodiscard]] YUZU_EXPORT std::optional<std::uint64_t>
+registry_chain_callbacks_entered_for_test(const ISparkMechanism& mech);
 
 /// A copy of the scalars that decide how a Registry watch's launch is admitted and retried
 /// (test observer; none of them is reachable through the counters). Taken under the

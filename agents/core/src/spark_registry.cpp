@@ -251,6 +251,7 @@
 
 #include "guard_win_handle.hpp" // detail::EventHandle
 #include "spark_detached_call.hpp"
+#include "spark_registry_chain.hpp"   // the pure chain half (every-platform header)
 #include "spark_registry_verdict.hpp" // the pure verdict classifier (every-platform header)
 #include <yuzu/log_token.hpp>
 
@@ -259,6 +260,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -1756,6 +1758,16 @@ public:
             name_hook_ = std::make_shared<const NameHook>(std::move(c.name_hook));
         else
             name_hook_.reset();
+        if (c.chain_floor.count() > 0)
+            chain_floor_ms_.store(c.chain_floor.count(), std::memory_order_relaxed);
+        if (c.chain_traversal_budget.count() > 0)
+            chain_traversal_budget_ms_.store(c.chain_traversal_budget.count(),
+                                             std::memory_order_relaxed);
+        if (c.chain_hook)
+            chain_hook_ = std::make_shared<const RegistryChainHook>(std::move(c.chain_hook));
+        else
+            chain_hook_.reset();
+        chain_control_ = c.chain; // under mu_, like the hooks; overrides the seed only
         verify_fail_duplicate_ = c.verify_fail_duplicate; // under mu_, like the hooks
         fault_serial_skew_ = c.staged_fault_serial_skew;  // under mu_, read at staging
         nudge_locked();
@@ -1811,6 +1823,24 @@ public:
         d.warns_claimed_shelter_constrained =
             warns_claimed_shelter_constrained_.load(std::memory_order_relaxed);
         d.notifications_consumed = notifications_consumed_.load(std::memory_order_relaxed);
+        // The chain counters (#7877 R3 PR-A): zero until the chain exists.
+        d.chain_nodes_live = chain_nodes_live_.load(std::memory_order_relaxed);
+        d.chain_partial_now = chain_partial_now_.load(std::memory_order_relaxed);
+        d.chain_debt_owed_now = chain_debt_owed_now_.load(std::memory_order_relaxed);
+        d.chain_installed_total = chain_installed_total_.load(std::memory_order_relaxed);
+        d.chain_installed_partial = chain_installed_partial_.load(std::memory_order_relaxed);
+        for (std::size_t i = 0; i < chain_partial_total_.size(); ++i)
+            d.chain_partial_total[i] = chain_partial_total_[i].load(std::memory_order_relaxed);
+        d.chain_signals = chain_signals_.load(std::memory_order_relaxed);
+        d.chain_callbacks_entered = chain_callbacks_entered_.load(std::memory_order_relaxed);
+        d.chain_kept_stale = chain_kept_stale_.load(std::memory_order_relaxed);
+        d.chain_verify_launched = chain_verify_launched_.load(std::memory_order_relaxed);
+        d.chain_verify_same = chain_verify_same_.load(std::memory_order_relaxed);
+        d.chain_verify_lost = chain_verify_lost_.load(std::memory_order_relaxed);
+        d.chain_verify_unverifiable = chain_verify_unverifiable_.load(std::memory_order_relaxed);
+        d.chain_verify_refused = chain_verify_refused_.load(std::memory_order_relaxed);
+        d.chain_same_resync = chain_same_resync_.load(std::memory_order_relaxed);
+        d.chain_debt_starved = chain_debt_starved_.load(std::memory_order_relaxed);
         d.path_verify_ms = path_verify_ms_.load(std::memory_order_relaxed);
         return d;
     }
@@ -1824,6 +1854,12 @@ public:
         if (it == watches_.end())
             return std::nullopt;
         return it->second->committed_name;
+    }
+
+    /// The lock-free test read behind registry_chain_callbacks_entered_for_test: a relaxed load
+    /// of a counter that publishes nothing but itself, taking no lock.
+    [[nodiscard]] std::uint64_t chain_callbacks_entered_for_test() const {
+        return chain_callbacks_entered_.load(std::memory_order_relaxed);
     }
 
     /// Test observer: a copy of the per-watch admission scalars of `key`'s watch (see
@@ -2028,6 +2064,15 @@ private:
     }
     [[nodiscard]] std::chrono::milliseconds traversal_budget() const {
         return kRegProbeTraversalBudget;
+    }
+    /// The event-verification floor and the chain arm's own budget (#7877 R3 PR-A): their
+    /// production constants (spark_registry_chain.hpp) unless a test control set a positive value.
+    [[nodiscard]] std::chrono::milliseconds chain_floor() const {
+        return std::chrono::milliseconds(chain_floor_ms_.load(std::memory_order_relaxed));
+    }
+    [[nodiscard]] std::chrono::milliseconds chain_traversal_budget() const {
+        return std::chrono::milliseconds(
+            chain_traversal_budget_ms_.load(std::memory_order_relaxed));
     }
     [[nodiscard]] std::size_t retiring_cap() const {
         return retiring_cap_.load(std::memory_order_relaxed);
@@ -3998,6 +4043,8 @@ private:
         drain_outcomes_; ///< sweeper-thread private scratch between run_off_lock and publish_locked
     std::shared_ptr<const ProbeHook> probe_hook_;                ///< test seam
     std::shared_ptr<const NameHook> name_hook_;                  ///< test seam (#7877 item 31, R1)
+    std::shared_ptr<const RegistryChainHook> chain_hook_;        ///< test seam (#7877 R3 PR-A)
+    std::optional<bool> chain_control_; ///< test seam, under mu_: overrides the chain seed only
     bool verify_fail_duplicate_{false}; ///< test seam, under mu_: DuplicateHandle treated as failed
     std::uint64_t fault_serial_skew_{0}; ///< test seam, under mu_: added to a staged edge's serial
     std::shared_ptr<const std::function<void()>> sweep_hook_; ///< test seam (sre6-1 coverage)
@@ -4074,10 +4121,31 @@ private:
     std::atomic<std::uint64_t> verify_walk_constrained_{0};
     std::atomic<std::uint64_t> commit_shelter_constrained_{0};
     std::atomic<std::uint64_t> warns_claimed_shelter_constrained_{0};
+    // #7877 R3 PR-A (test-only): the ancestor event chain's gauges and counters. All zero until the
+    // chain exists; nothing increments them yet.
+    std::atomic<std::uint64_t> chain_nodes_live_{0};
+    std::atomic<std::uint64_t> chain_partial_now_{0};
+    std::atomic<std::uint64_t> chain_debt_owed_now_{0};
+    std::atomic<std::uint64_t> chain_installed_total_{0};
+    std::atomic<std::uint64_t> chain_installed_partial_{0};
+    std::array<std::atomic<std::uint64_t>, registry_chain::kChainCauseCount> chain_partial_total_{};
+    std::atomic<std::uint64_t> chain_signals_{0};
+    std::atomic<std::uint64_t> chain_callbacks_entered_{0}; ///< read lock-free (the W33 barrier)
+    std::atomic<std::uint64_t> chain_kept_stale_{0};
+    std::atomic<std::uint64_t> chain_verify_launched_{0};
+    std::atomic<std::uint64_t> chain_verify_same_{0};
+    std::atomic<std::uint64_t> chain_verify_lost_{0};
+    std::atomic<std::uint64_t> chain_verify_unverifiable_{0};
+    std::atomic<std::uint64_t> chain_verify_refused_{0};
+    std::atomic<std::uint64_t> chain_same_resync_{0};
+    std::atomic<std::uint64_t> chain_debt_starved_{0};
     std::atomic<std::size_t> retiring_cap_{kRetiringCap};
     std::atomic<std::int64_t> caller_wait_ms_{kRegCallerWaitBudget.count()};
     std::atomic<std::int64_t> health_grace_ms_{kRegHealthGrace.count()};
     std::atomic<std::int64_t> sweep_cadence_ms_{kRegSweepCadence.count()};
+    std::atomic<std::int64_t> chain_floor_ms_{registry_chain::kRegChainFloor.count()};
+    std::atomic<std::int64_t> chain_traversal_budget_ms_{
+        registry_chain::kRegChainTraversalBudget.count()};
     std::atomic<std::int64_t> backend_retry_base_ms_{kRegBackendRetryBase.count()};
     std::atomic<std::int64_t> admission_seed_ms_{kRegAdmissionBackoffSeed.count()};
     /// OFF (0) until the constructor seeds it from the factory argument or a test
@@ -4136,6 +4204,13 @@ registry_watch_admission_for_test(const ISparkMechanism& mech, const std::string
     return real->watch_admission_for_test(spark_key);
 }
 
+std::optional<std::uint64_t> registry_chain_callbacks_entered_for_test(const ISparkMechanism& mech) {
+    const auto* real = dynamic_cast<const WindowsRegistryMechanism*>(&mech);
+    if (!real)
+        return std::nullopt;
+    return real->chain_callbacks_entered_for_test(); // lock-free: a relaxed load, no mu_
+}
+
 } // namespace yuzu::agent
 
 #else // ── Non-Windows: registry-change spark is Windows-only ─────────────────
@@ -4168,6 +4243,10 @@ std::optional<std::wstring> registry_committed_name_for_test(const ISparkMechani
 
 std::optional<RegistryWatchAdmission>
 registry_watch_admission_for_test(const ISparkMechanism&, const std::string&) {
+    return std::nullopt;
+}
+
+std::optional<std::uint64_t> registry_chain_callbacks_entered_for_test(const ISparkMechanism&) {
     return std::nullopt;
 }
 
