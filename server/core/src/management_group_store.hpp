@@ -187,9 +187,12 @@ public:
     ///  1. Take the transaction id (`pg_current_xact_id`), kept to confirm the outcome later.
     ///  2. Lock the group and every group below it (`SELECT ... FOR UPDATE`, in id order). A
     ///     concurrent `assign_role` insert on a locked group, and a group created or re-parented
-    ///     under one, needs `FOR KEY SHARE` on that row for its foreign-key check (a check that
-    ///     runs when that transaction commits, the key being deferrable), which conflicts with
-    ///     the lock: it waits, then fails its key check once this delete has committed.
+    ///     under one, needs `FOR KEY SHARE` on that row for its foreign-key check, which
+    ///     conflicts with the lock: it waits, then fails its key check once this delete has
+    ///     committed. The role and member foreign keys are checked when the INSERT runs (they
+    ///     are not deferrable), so that insert waits at the statement; only the `parent_id`
+    ///     key is `DEFERRABLE INITIALLY DEFERRED`, so a group created or re-parented under a
+    ///     locked group waits and fails at its own COMMIT.
     ///  3. The lock statement runs again (a fresh snapshot, because under READ COMMITTED a
     ///     statement that waited for a lock does not see a group committed after the statement
     ///     began) until two consecutive passes lock the same set, at most `kMaxSubtreeLockPasses`

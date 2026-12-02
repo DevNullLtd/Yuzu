@@ -16236,8 +16236,11 @@ McpServer::HandlerFn McpServer::build_handler(
                     // retry-hint-exempt: this write path stays on the fail-soft
                     // get_group() (unlike get_management_group above, which
                     // moved to get_group_checked for #1762) — a collapsed
-                    // not-found/degrade nullopt, mirroring REST's PUT route's
-                    // own flat 404 exactly (also still on get_group()).
+                    // not-found/degrade nullopt answered as a flat
+                    // "group not found". REST's PUT route differs: it reads
+                    // through get_group_checked and answers a failed read as
+                    // a store fault (503), only an authoritative absence as
+                    // 404.
                     mcp_audit("denied", "group not found");
                     res.set_content(a4_error(kInvalidParams, "group not found"), "application/json");
                     return;
