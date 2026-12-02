@@ -1099,8 +1099,8 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
          "with offset and the answer's list digest (list_changed: restart at offset 0). Read the "
          "coverage row; each answer's verdict is its own. Read-only, on by default, "
          "AdminOrApproval, one approval per call; stored results are readable only with "
-         "Forensics:Read; busy, device_busy, timed_out, rejected and pkgdb:timeout, pkgdb:busy are "
-         "retryable"},
+         "Forensics:Read; busy, device_busy, timed_out, rejected, internal_error, pkgdb:busy and any "
+         "<source>:timeout, <source>:locked or <source>:changed_during_read are retryable"},
         // status
         {"status.version", "Agent version, build number, and git commit hash"},
         {"status.info", "Platform OS, architecture, and hostname"},
