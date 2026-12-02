@@ -4303,8 +4303,8 @@ public:
         metrics_.describe("yuzu_exec_outbox_poll_published_total",
                           "Durable event_outbox rows re-published onto this replica's in-memory "
                           "SSE bus by the delivery poll: other server processes' rows, and own "
-                          "completion events and standing device results of unfinished runs after "
-                          "a commit reported failed",
+                          "completion events and a device's own result that still stands on an "
+                          "unfinished run, after a commit reported failed",
                           "counter");
         metrics_.counter("yuzu_exec_outbox_poll_published_total");
         metrics_.describe("yuzu_exec_outbox_poll_horizon_rewind_total",
@@ -7819,7 +7819,7 @@ public:
                 execution_tracker_->set_event_bus(execution_event_bus_.get());
                 execution_tracker_->set_metrics(&metrics_); // ADR-1007
                 // #3834: describe + pre-seed the _checked readers' read-degrade counter
-                // (5 methods x 3 reasons) so absent-vs-zero is meaningful on a dashboard.
+                // (7 methods x 3 reasons) so absent-vs-zero is meaningful on a dashboard.
                 ExecutionTracker::seed_read_degrade_metrics(metrics_);
                 execution_tracker_->set_forensics_plugin_set(forensics_plugins()); // #4990
                 // ADR-1007: pre-seed to 0 so absent-vs-zero is meaningful —
