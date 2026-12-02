@@ -669,7 +669,7 @@ plugin-config tools still answer `503` with no hint (#6178).
 
 The removals feed epoch bump (`POST /api/v1/inventory/removals/epoch-bump` and `bump_device_removals_epoch`)
 audits first too, and its outcome row follows the rule above even though the mutation is NOT idempotent:
-the epoch it replaces is read before the `attempted` row (a failed read is a `503` and no row), an
+the epoch it replaces is read before the `attempted` row (a failed read is a `503` and no row; that read feeds only the `attempted` and `failure` rows, the `success` row and the result take the value read inside the bump transaction), an
 `attempted` row that cannot be stored refuses the bump (REST `503` with `Sec-Audit-Failed`, MCP an error
 carrying `audit_persisted:false`), and an outcome row that cannot be stored after the bump took effect
 answers `200` / a success result with `audit_persisted:false`, never a `503` that would invite a repeat.
