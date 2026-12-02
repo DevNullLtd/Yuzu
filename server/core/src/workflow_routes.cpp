@@ -4464,12 +4464,17 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
         }
 
         // Install callback: delegate each document to the appropriate store
-        // comp-2: a fragment's snapshot is stored in the name of the installing principal.
+        // comp-2: a fragment's snapshot is stored in the name of the installing principal. With
+        // no session lookup wired the installer stays empty: a pack with no snapshot installs as
+        // before, and the store refuses any fragment snapshot that has no approver (fail closed),
+        // never a call through an empty function.
         std::string installer;
-        if (const auto sess = auth_fn(req, res))
-            installer = sess->username;
-        else
-            return; // auth_fn answered 401
+        if (auth_fn) {
+            if (const auto sess = auth_fn(req, res))
+                installer = sess->username;
+            else
+                return; // auth_fn answered 401
+        }
         auto install_fn =
             [instruction_store, policy_store, workflow_engine, authorize_instruction_fn, &audit_fn,
              &installer, &req](
