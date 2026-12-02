@@ -215,7 +215,9 @@ public:
         // through here instead of early-returning: it would open a fresh
         // sd_bus/eventfd over the still-live bus_/wake_fd_ (leaking them) and
         // then move-assign thread_ over a still-joinable std::thread, which
-        // calls std::terminate(). Do not add a second production call to
+        // calls std::terminate(). The thread has THREE death exits that clear
+        // started_ this way: the two run() catch blocks and the poll() failure
+        // branch (#8985). Do not add a second production call to
         // SparkEngine::start() without also hardening this guard to match
         // stop()'s resource-conjunction shape.
         if (started_)
@@ -934,7 +936,12 @@ private:
                 // indistinguishable from "healthy and quiet" in the engine's
                 // stats (governance Gate-6 sre finding — a more severe
                 // version of the re-arm fault-swallowing bug fixed earlier
-                // this round).
+                // this round). The death is published through worker_dead_
+                // (which folds into stats().inert, never boot_inert), and
+                // admission closes below: started_ is cleared in the same
+                // mu_ section that drains pending_, so a watch() can never
+                // land in a queue nothing will ever read again (#8985).
+                worker_dead_.store(true, std::memory_order_release);
                 spdlog::error("spark_service: poll failed ({}) — mechanism thread exiting, "
                              "every armed key is now silently dead",
                              err_str(poll_errno));
@@ -953,6 +960,10 @@ private:
                         if (cmd.op == Cmd::Add)
                             faults.push_back({cmd.key, true, "mechanism thread terminating"});
                     pending_.clear();
+                    // Close admission (#8985): watch() is gated on started_. stop() still
+                    // joins this thread, because its early-return guard also requires
+                    // !thread_.joinable().
+                    started_ = false;
                 }
                 dispatch(emits, faults, established);
                 break;

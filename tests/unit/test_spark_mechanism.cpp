@@ -3454,6 +3454,7 @@ TEST_CASE("Establishment: the live watch gate rejects a key superseded while que
 #include <fcntl.h>  // open flags, pipe2
 #include <poll.h>   // poll
 #include <signal.h> // kill
+#include <sys/resource.h> // setrlimit (the #8985 poll-failure child)
 #include <spawn.h>  // posix_spawn (the private-bus child, #5719 item 5)
 #include <sys/wait.h> // waitpid
 #include <unistd.h> // getpid
@@ -4593,6 +4594,184 @@ TEST_CASE("Service mechanism (Linux, direct): a poll thread that died never read
         std::this_thread::sleep_for(5ms);
     }
     CHECK(bad_samples == 0);
+}
+
+// ── #8985: a Linux Service poll() failure stops accepting watches and reads inert ───────────
+//
+// The route to a real poll() failure: ::poll returns EINVAL when nfds exceeds the soft
+// RLIMIT_NOFILE. The worker polls two descriptors while the bus is up, so a soft limit of 1,
+// lowered only AFTER start(), the first watch and the first settled report (lowering it before
+// start() takes the boot-inert path instead; 0 makes sd-bus's own poll fail first, which takes
+// the bus-lost path), fails the NEXT poll. The worker is woken by unwatch() of an unknown key.
+// setrlimit is process-wide, so this runs in a hidden CHILD process (the private-bus harness),
+// the window is short, nothing inside it opens a file or a socket, and the limit is restored by
+// an RAII guard on every exit path. The parent checks the child's captured log for the unique
+// "spark_service: poll failed" line: proof this branch, not a bus-lost path, ended the thread.
+//
+// Child report tokens: "R" = armed on the private bus (Poll coverage) before the limit is
+// lowered; "D" = worker_dead, inert and not boot_inert; "W" = a fresh watch() was refused as
+// not started; "Q" = never read stalled past three lowered stall deadlines; "T" = stop()
+// returned. "I" = the mechanism reported inert (no bus reachable).
+#define YUZU_SPARK_8985_POLLFAIL_CHILD_CASE_NAME \
+    "Service 8985 child: poll failure on a private bus then read inert"
+
+namespace {
+/// Lowers ONLY the soft RLIMIT_NOFILE and restores it on every exit path.
+class NofileSoftLimit8985 {
+public:
+    explicit NofileSoftLimit8985(rlim_t soft) {
+        if (::getrlimit(RLIMIT_NOFILE, &saved_) != 0)
+            return;
+        rlimit lowered = saved_;
+        lowered.rlim_cur = soft;
+        lowered_ = ::setrlimit(RLIMIT_NOFILE, &lowered) == 0;
+    }
+    ~NofileSoftLimit8985() {
+        if (lowered_)
+            ::setrlimit(RLIMIT_NOFILE, &saved_);
+    }
+    NofileSoftLimit8985(const NofileSoftLimit8985&) = delete;
+    NofileSoftLimit8985& operator=(const NofileSoftLimit8985&) = delete;
+    [[nodiscard]] bool lowered() const { return lowered_; }
+
+private:
+    rlimit saved_{};
+    bool lowered_{false};
+};
+} // namespace
+
+TEST_CASE(YUZU_SPARK_8985_POLLFAIL_CHILD_CASE_NAME, "[.][8985-pollfail-child]") {
+    const int report_fd = private_bus_child_report_fd();
+
+    std::atomic<bool> poll_coverage{false};
+    auto mech = make_service_mechanism();
+    REQUIRE(mech);
+    REQUIRE(mech->set_established_sink([&](const std::string&, SparkIncarnation,
+                                           std::chrono::steady_clock::time_point,
+                                           SparkCoverage c) {
+        if (c == SparkCoverage::Poll)
+            poll_coverage.store(true, std::memory_order_release);
+    }));
+    const auto deadline = 50ms * yuzu::test::kSpinScale;
+    set_stall_deadline_8985(*mech, deadline);
+    start_mechanism_8985(*mech);
+    if (mech->stats().boot_inert) {
+        deaf_child_report(report_fd, "I\n");
+        mech->stop();
+        FAIL("service mechanism reported inert on the private bus");
+    }
+    // The private bus has no org.freedesktop.systemd1, so the unit reads as absent: Stopped plus
+    // Poll coverage.
+    REQUIRE(mech->watch("k-8985-pollfail", absent_unit_params_8985()).has_value());
+    REQUIRE(eventually([&] { return poll_coverage.load(std::memory_order_acquire); }));
+    // Quiescent: the first pass is over and the worker is parked in poll().
+    REQUIRE(eventually([&] { return reads_healthy_8985(*mech); }));
+    deaf_child_report(report_fd, "R\n");
+
+    // The window: nothing here opens a file or a socket, and plain locals carry the results out
+    // so that no assertion machinery runs while the limit is low.
+    bool limit_lowered = false;
+    bool dead = false;
+    SparkMechanismStats seen{};
+    bool refused = false;
+    std::string refusal;
+    bool never_stalled = true;
+    {
+        NofileSoftLimit8985 limit{1};
+        limit_lowered = limit.lowered();
+        if (limit_lowered) {
+            mech->unwatch("no-such-key"); // wakes the worker; its NEXT poll fails with EINVAL
+            dead = eventually([&] { return mech->stats().worker_dead; });
+            seen = mech->stats();
+            // worker_dead is stored a moment before started_ clears, so poll for the refusal.
+            refused = eventually([&] {
+                auto r = mech->watch("k-8985-fresh", absent_unit_params_8985("fresh"));
+                if (r.has_value())
+                    return false;
+                refusal = r.error();
+                return true;
+            });
+            // A dead worker is quiescent: hold "not stalled" past three lowered deadlines (a
+            // pulse never closed on this exit would read stalled after one).
+            const auto until = std::chrono::steady_clock::now() + 3 * deadline;
+            while (std::chrono::steady_clock::now() < until) {
+                if (mech->stats().stalled)
+                    never_stalled = false;
+                std::this_thread::sleep_for(5ms);
+            }
+        }
+    } // the limit is restored here
+
+    REQUIRE(limit_lowered);
+    CHECK(dead);
+    CHECK(seen.worker_dead);
+    CHECK(seen.inert);
+    CHECK_FALSE(seen.boot_inert);
+    CHECK(refused);
+    CHECK(refusal.find("not started") != std::string::npos);
+    CHECK(never_stalled);
+    const auto after = mech->stats();
+    CHECK(after.worker_dead);
+    CHECK(after.inert);
+    CHECK_FALSE(after.boot_inert);
+    CHECK_FALSE(after.stalled);
+    if (dead && seen.worker_dead && seen.inert && !seen.boot_inert)
+        deaf_child_report(report_fd, "D\n");
+    if (refused && refusal.find("not started") != std::string::npos)
+        deaf_child_report(report_fd, "W\n");
+    if (never_stalled)
+        deaf_child_report(report_fd, "Q\n");
+
+    mech->stop(); // must return: the worker is already gone
+    deaf_child_report(report_fd, "T\n");
+    expect_all_stats_false_8985(mech->stats());
+}
+
+TEST_CASE("Service mechanism (Linux, private bus): a poll() failure stops accepting watches and "
+          "reads inert, never boot_inert (#8985)",
+          "[spark][mechanism][linux][8985][pollfail]") {
+    const std::string daemon = find_on_path("dbus-daemon");
+    if (daemon.empty())
+        skip_or_fail_dbus("dbus-daemon is not installed: the private-bus poll-failure case needs "
+                          "it");
+    yuzu::test::TempDir scratch("yuzu_test_8985_");
+    std::error_code ec;
+    std::filesystem::create_directories(scratch.path, ec);
+    REQUIRE(!ec);
+    PrivateBus bus(scratch.path, daemon);
+    if (!bus.path_fits())
+        skip_or_fail_dbus("the scratch socket path is too long for sockaddr_un: " + bus.sock());
+    const std::string child_log = (scratch.path / "child.log").string();
+    REQUIRE(bus.start());
+
+    int rpipe[2];
+    REQUIRE(::pipe2(rpipe, O_CLOEXEC) == 0);
+    yuzu::agent::ScopedFd report_r{rpipe[0]};
+    yuzu::agent::ScopedFd report_w{rpipe[1]};
+    SpawnedChild child{spawn_hidden_case(self_exe(), YUZU_SPARK_8985_POLLFAIL_CHILD_CASE_NAME,
+                                         {"DBUS_SYSTEM_BUS_ADDRESS=" + bus.address()},
+                                         report_w.get(), child_log)};
+    report_w.reset();
+
+    // The child keeps its bus up throughout (nfds must stay 2), so the daemon stays alive until
+    // the child has reported everything it will report.
+    const std::string reports = read_until(report_r.get(), 30000ms, [](const std::string& b) {
+        return b.find('T') != std::string::npos || b.find('I') != std::string::npos;
+    });
+    int status = 0;
+    const bool exited = yuzu::test::spin_until([&] { return child.try_reap(status); }, 10000ms);
+    const std::string log = slurp(child_log);
+    INFO("child tokens: " << reports << "\nchild output:\n" << log);
+    CHECK(reports.find('R') != std::string::npos); // armed with Poll coverage before the limit
+    CHECK(reports.find('D') != std::string::npos); // worker_dead, inert, not boot_inert
+    CHECK(reports.find('W') != std::string::npos); // a fresh watch() refused
+    CHECK(reports.find('Q') != std::string::npos); // dead worker never stalled
+    CHECK(reports.find('T') != std::string::npos); // stop() returned
+    REQUIRE(exited);
+    CHECK(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == 0);
+    // The proof that the poll-failure branch, not a bus-lost path, ended the worker.
+    CHECK(log.find("spark_service: poll failed") != std::string::npos);
 }
 
 #endif // __linux__ && YUZU_HAVE_LIBSYSTEMD
