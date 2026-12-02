@@ -2164,6 +2164,14 @@ private:
     }
 
     void run() try {
+        // The pulse interval opens here, as the FIRST statement of the try body (#8985), so the
+        // entry stamp exists by construction and every exit closes it: the loop end, each
+        // `break`, and an exception (the Scope is destroyed during unwinding, BEFORE a catch
+        // handler below runs). A dead worker therefore never reads stalled. The loop closes the
+        // interval around its one deliberate wait, WaitForSingleObjectEx. APCs delivered inside
+        // that alertable wait run while the interval is closed, so they read as parked (an
+        // accepted limit): the claim is "work on this thread outside the wait", not "callbacks".
+        const SparkWorkerPulse::Scope pulse_scope(pulse_);
         std::vector<PendingEmit> emits;
         std::vector<PendingFault> faults;
         std::vector<PendingEstablished> established;
@@ -2217,7 +2225,34 @@ private:
                 timeout = static_cast<DWORD>(std::clamp<long long>(ms, 0, 0xFFFFFFFEll));
             }
 
+            // No mechanism lock is held here. If the interval that is ending ran past the stall
+            // deadline, the mechanism read inert for the excess: say so once, off every lock,
+            // BEFORE closing the interval (if the logger itself wedged, the worker then still
+            // reads stalled, which is true). A stuck worker cannot log its own onset.
+            // try/catch: an escaping logger exception would reach run()'s catch and kill the
+            // worker.
+            {
+                const auto ran = pulse_.active_for();
+                const auto deadline =
+                    std::chrono::nanoseconds{stall_deadline_ns_.load(std::memory_order_relaxed)};
+                if (ran > deadline) {
+                    try {
+                        spdlog::warn(
+                            "spark_service: SCM thread ran one pass for {} ms (stall deadline "
+                            "{} ms): the service mechanism read inert for the excess and is "
+                            "resuming",
+                            std::chrono::duration_cast<std::chrono::milliseconds>(ran).count(),
+                            std::chrono::duration_cast<std::chrono::milliseconds>(deadline)
+                                .count());
+                    } catch (...) {
+                    }
+                }
+            }
+            pulse_.end();
             const DWORD r = WaitForSingleObjectEx(wake_.get(), timeout, /*alertable=*/TRUE);
+            // The last error first, before any clock call can clobber it.
+            const DWORD wait_err = GetLastError();
+            pulse_.begin();
             if (stop_.load(std::memory_order_acquire))
                 break;
 
@@ -2228,7 +2263,7 @@ private:
                 // finding — this path previously had no log line at all).
                 spdlog::error("spark_service: WaitForSingleObjectEx failed (err={}) — mechanism "
                              "thread exiting, every armed key is now silently dead",
-                             GetLastError());
+                             wait_err);
                 for (auto& [name, wp] : svcs_) {
                     if (wp->faulted)
                         continue;

@@ -205,6 +205,10 @@ struct SparkMechanismStats {
     ///    (`worker_dead`, #8985: the Linux poll thread, the Windows SCM thread). That cause
     ///    DOES refuse watch() ("service mechanism not started" on Linux, "SCM unavailable"
     ///    on Windows) and never clears while the mechanism runs: only stop() resets it.
+    ///    They also raise it while one pass of that worker has run longer than the stall
+    ///    deadline (`stalled`; the Windows SCM thread's alertable wait is its one parked
+    ///    stretch), and the Linux one while its system bus is lost and not yet confirmed
+    ///    again (`backend_down`). Neither of those refuses watch(), and each clears itself.
     /// The mechanism stays REGISTERED in both cases (so a boot-time refusal is an honest
     /// rejection rather than "unknown type"), which is exactly why this bit is needed:
     /// without it, `registered` and `functional` are indistinguishable on the wire, and an
