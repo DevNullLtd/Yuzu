@@ -2198,6 +2198,9 @@ TEST_CASE("policy dispatch approval: an operator refusal always writes an audit 
     CHECK(rows[0].detail.find("action=execute_staged") != std::string::npos);
     CHECK(rows[0].detail.find("reason=gated") != std::string::npos);
     CHECK(rows[0].detail.find("origin=operator") != std::string::npos);
+    // C-4: the stored pair matches, so the row names no approved pair (only a mismatch does).
+    CHECK(rows[0].detail.find("approved_plugin") == std::string::npos);
+    CHECK(rows[0].detail.find("approved_action") == std::string::npos);
     auto second = ev.evaluate_now(pid);
     REQUIRE(second.has_value());
     CHECK(audit_rows(audit, "policy.dispatch").size() == 2);

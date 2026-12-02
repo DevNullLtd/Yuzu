@@ -792,8 +792,11 @@ PolicyEvaluator::dispatch_instruction(const std::string& instruction_id,
             refused.denial = denial;
             refused.denied_plugin = def.plugin;
             refused.denied_action = def.action;
-            refused.approved_plugin = approved_plugin;
-            refused.approved_action = approved_action;
+            // C-4: the approved pair is reported only when it differs from the current one.
+            if (snapshot_state == SnapshotState::Mismatch) {
+                refused.approved_plugin = approved_plugin;
+                refused.approved_action = approved_action;
+            }
             return refused;
         }
     }
@@ -1091,12 +1094,23 @@ PolicyEvaluator::kickoff_check(const Policy& p, DispatchOrigin origin) {
                 PolicyEvaluator& ev;
                 const std::string& id;
                 const bool& complete;
+                // Never throws (safe-g8-1): it can run while an exception from the write is
+                // unwinding. If recording the time fails the mark is dropped, so the next
+                // kickoff writes again (never a suppression that outlives a failed write).
                 ~MarkGuard() {
-                    std::lock_guard<std::mutex> lk(ev.mu_);
-                    if (complete)
-                        ev.missing_written_at_[id] = ev.now();
-                    else
-                        ev.missing_written_at_.erase(id);
+                    try {
+                        std::lock_guard<std::mutex> lk(ev.mu_);
+                        if (complete)
+                            ev.missing_written_at_[id] = ev.now();
+                        else
+                            ev.missing_written_at_.erase(id);
+                    } catch (...) {
+                        try {
+                            std::lock_guard<std::mutex> lk(ev.mu_);
+                            ev.missing_written_at_.erase(id);
+                        } catch (...) {
+                        }
+                    }
                 }
             } mark{*this, p.id, complete};
             complete = write_error_verdicts(
