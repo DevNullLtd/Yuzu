@@ -439,6 +439,45 @@ TEST_CASE("capability catalogue: app_control.wdac_policy and app_control.applock
 TEST_CASE("capability catalogue: every live-read pair is ReadOnly, Mutability::None, ExecuteGate::None and "
           "on its recorded securable",
           "[server][dispatch][capability][live]") {
+    // The pairs the SERVICE-TOKEN CEILING reads come from `live::kind_grant_pairs` (live_model.cpp),
+    // not from this catalogue. This test is what keeps the two one fact: every table kind's pair is
+    // the catalogue row of the (plugin, action) the kind dispatches, on the same securable and
+    // operation, and process_tree's second pair is the connections kind's. A hand-kept securable
+    // that drifted would check the ceiling against the wrong pair and fail open without a sound.
+    const auto tokens = yuzu::server::live::dashboard_kind_tokens();
+    CHECK(tokens.size() == 22);
+    auto registry = build_registry(all_labeled_sources());
+    const auto check_pair = [&](std::string_view plugin, std::string_view action,
+                                const yuzu::server::live::LiveGrantPair& pair) {
+        INFO(plugin << "/" << action);
+        const auto row = registry.classify(plugin, action);
+        REQUIRE(row.has_value());
+        CHECK(row->dispatch_class == DispatchClass::ReadOnly);
+        CHECK(row->mutability == Mutability::None);
+        CHECK(row->execute_gate == ExecuteGate::None);
+        CHECK(row->operation == authz::Operation::Read);
+        CHECK(pair.operation == "Read");
+        CHECK(row->risk_tier == authz::RiskTier::Low);
+        CHECK_FALSE(row->system_reserved);
+        CHECK(row->securable == pair.securable);
+    };
+    for (const auto& token : tokens) {
+        const auto lk = yuzu::server::live::resolve_dashboard_kind(token);
+        REQUIRE(lk);
+        INFO(token);
+        const auto pairs = yuzu::server::live::kind_grant_pairs(token);
+        REQUIRE_FALSE(pairs.empty());
+        check_pair(lk->plugin, lk->action, pairs[0]);
+        if (!lk->plugin2.empty()) {
+            // process_tree's secondary dispatch is a pair of its own.
+            REQUIRE(pairs.size() == 2);
+            check_pair(lk->plugin2, lk->action2, pairs[1]);
+        } else {
+            CHECK(pairs.size() == 1);
+        }
+    }
+    // The securables themselves, spelled out: a change here is a security decision (the ceiling and
+    // the grant the dispatch chokepoint decides both move with it).
     const std::vector<std::pair<std::string, std::string>> expected_securable{
         {"uptime", "Inventory"},          {"processes", "Inventory"},
         {"process_tree", "Inventory"},    {"services", "Infrastructure"},
@@ -451,29 +490,20 @@ TEST_CASE("capability catalogue: every live-read pair is ReadOnly, Mutability::N
         {"battery", "Inventory"},         {"thermal", "Inventory"},
         {"smart", "Inventory"},           {"volumes", "Inventory"},
         {"adapters", "Infrastructure"},   {"wifi", "Infrastructure"}};
-    CHECK(expected_securable.size() == yuzu::server::live::dashboard_kind_tokens().size());
-    auto registry = build_registry(all_labeled_sources());
-    const auto check_pair = [&](std::string_view plugin, std::string_view action,
-                                std::string_view securable) {
-        INFO(plugin << "/" << action);
-        const auto row = registry.classify(plugin, action);
-        REQUIRE(row.has_value());
-        CHECK(row->dispatch_class == DispatchClass::ReadOnly);
-        CHECK(row->mutability == Mutability::None);
-        CHECK(row->execute_gate == ExecuteGate::None);
-        CHECK(row->operation == authz::Operation::Read);
-        CHECK(row->risk_tier == authz::RiskTier::Low);
-        CHECK_FALSE(row->system_reserved);
-        CHECK(row->securable == securable);
-    };
+    CHECK(expected_securable.size() == tokens.size());
     for (const auto& [token, securable] : expected_securable) {
-        const auto lk = yuzu::server::live::resolve_dashboard_kind(token);
-        REQUIRE(lk);
         INFO(token);
-        check_pair(lk->plugin, lk->action, securable);
+        const auto pairs = yuzu::server::live::kind_grant_pairs(token);
+        REQUIRE_FALSE(pairs.empty());
+        CHECK(pairs[0].securable == securable);
     }
-    // process_tree's secondary dispatch (network_diag/connections) is the connections kind's pair.
-    check_pair("network_diag", "connections", "Infrastructure");
+    // process_tree's second pair is the connections kind's own pair, which is its catalogue row.
+    const auto conns = yuzu::server::live::kind_grant_pairs("connections");
+    const auto tree = yuzu::server::live::kind_grant_pairs("process_tree");
+    REQUIRE(conns.size() == 1);
+    REQUIRE(tree.size() == 2);
+    CHECK(tree[1] == conns[0]);
+    check_pair("network_diag", "connections", conns[0]);
 }
 
 TEST_CASE("capability catalogue: system_reserved is true only for core_dispatch_capabilities.hpp "
