@@ -219,6 +219,9 @@ void record_directory_desync(yuzu::MetricsRegistry* metrics, std::string_view op
                      "this replica does not hold (outcome={}); no write was attempted. Likely a "
                      "buggy gateway or an agent sending a malformed session_id",
                      count, outcome);
+    } else if (op == "batch_heartbeat" && outcome == "replay_no_delivery_path") {
+        // #5649: an expected, self-healing event, not a guard rejection; counter only, so a
+        // fleet re-announce does not become one warning per session.
     } else if (op == "proxy_register" || op == "session_lookup" ||
                (op == "notify_stream_status" && outcome == "connected_unverified") ||
                (op == "announce_connected" && outcome == "session_held_by_other_agent")) {
@@ -389,7 +392,13 @@ GatewayUpstreamServiceImpl::GatewayUpstreamServiceImpl(AgentRegistry& registry, 
             "(no write is attempted and the id is never echoed in unknown_session_ids); the "
             "expected rate is zero, so a sustained rate means a buggy gateway, or an agent "
             "sending a malformed session_id (the gateway forwards agent heartbeats "
-            "verbatim).",
+            "verbatim). #5649: op=\"proxy_register\" outcome \"replay_noop\" counts a replay of a "
+            "session this replica already held, answered without touching its placement, and "
+            "op=\"batch_heartbeat\" outcome \"replay_no_delivery_path\" counts a session a "
+            "BatchHeartbeat listed for replay because this replica holds it with no delivery "
+            "path; neither is a rejection, both are expected while a second server replica "
+            "converges, and a rise in the second with no rise in outcome \"unknown_session\" "
+            "is the case the renew_leases/unknown_session gate metric cannot see.",
             "counter");
         // PR #4299 review (SHOULD 1, observability-conventions.md:12): seed
         // only the (op,outcome) pairs this file ACTUALLY emits (see the
@@ -464,6 +473,15 @@ GatewayUpstreamServiceImpl::GatewayUpstreamServiceImpl(AgentRegistry& registry, 
         // as malformed_home_id / malformed_cluster_id above.
         metrics_->counter("yuzu_server_gateway_route_desync_total",
                           {{"op", "batch_heartbeat"}, {"outcome", "malformed_session_id"}});
+        // #5649: not a rejection. replay_noop counts a ProxyRegister replay of a session this
+        // replica already held (answered without touching placement); replay_no_delivery_path
+        // counts a session a BatchHeartbeat listed for replay because this replica holds it with
+        // no delivery path. A rise in the second with no rise in unknown_session is exactly the
+        // case the unknown_session gate metric cannot see.
+        metrics_->counter("yuzu_server_gateway_route_desync_total",
+                          {{"op", "proxy_register"}, {"outcome", "replay_noop"}});
+        metrics_->counter("yuzu_server_gateway_route_desync_total",
+                          {{"op", "batch_heartbeat"}, {"outcome", "replay_no_delivery_path"}});
         // HA WS-5: session-keyed RPCs now resolve against the DIRECTORY.
         // `unknown_session` under op=session_lookup/proxy_inventory means
         // unknown to the directory; `ambiguous_session` is a session_id that
@@ -1227,6 +1245,11 @@ gw_enrolled:
 
     std::string session_id; // non-empty here means "adopting an existing session"
     bool store_confirmed_adopt = false; // did renew_leases/reclaim actually touch a row?
+    // #5244 / #5649: true only when the adopt rests on a LIVE row this replica just renewed
+    // (`renew_leases` >= 1), or, with no directory configured, on this replica's own
+    // gateway_sessions_ entry. A reclaim of a tombstoned or absent row is NOT this: it re-arms a
+    // row for a session the registry may hold nothing for, so it must still install one.
+    bool adopt_of_live_session = false;
     if (!presented_session.empty()) {
         if (!is_server_minted_session_id(presented_session)) {
             record_directory_desync(metrics_, "proxy_register", "malformed_session_id");
@@ -1299,6 +1322,7 @@ gw_enrolled:
                 // known it — either way the store just confirmed it).
                 adopt = true;
                 store_confirmed_adopt = true;
+                adopt_of_live_session = true;
             } else {
                 // Zero rows: no LIVE row under this session. Try to reclaim a
                 // TOMBSTONED (or entirely absent) row — a guarded CAS that
@@ -1339,6 +1363,7 @@ gw_enrolled:
             std::lock_guard lock(sessions_mu_);
             auto it = gateway_sessions_.find(presented_session);
             adopt = it != gateway_sessions_.end() && it->second == info.agent_id();
+            adopt_of_live_session = adopt;
         }
 
         if (held_by_other_agent) {
@@ -1379,6 +1404,38 @@ gw_enrolled:
         hook();
     }
 
+    // #5244 / #5649: a replay of a session this replica ALREADY HOLDS is idempotent. The decision
+    // above confirmed the session (a live directory row just renewed, or, with no directory
+    // configured, this replica's own gateway_sessions_ memory), and the registry's current session
+    // for this agent is that very session, so there is nothing to install: register_agent would
+    // build a fresh AgentSession and empty its placement (gateway_node, wire capabilities, stream
+    // home) until a re-announce reaches THIS replica, which with several upstream servers it may
+    // not. `session_is` compares under the registry lock and is checked after the interleave hook,
+    // which covers registrations that do not take this agent's registration lock (a direct
+    // Register); same-agent ProxyRegister calls are already serialised by it. Not taken when:
+    //   - the adopt came from a reclaim (the registry may hold nothing for that session);
+    //   - the registry's current session is a different one (a stale replay; the install below
+    //     and the directory decision above already govern that case);
+    //   - a single-use enrolment token was consumed to re-enrol the id, because the leaf issue,
+    //     the older-leaf supersede and the no-leaf count below must still run.
+    // Deliberately skipped, because a same-session replay needs none of them: the #823
+    // device-token revoke sweep (the identity did not change; it does NOT mean the sweep already
+    // ran, since a first-ever registration skips it, and a token minted since is kept: #9199),
+    // the root-group add (idempotent, but a failed first add is no longer repaired by a replay),
+    // the agent-online publish, and the client-leaf signer. The replay carries the stored
+    // RegisterRequest verbatim, so the signer would mint and record a leaf the gateway discards.
+    if (adopt_of_live_session && !reenrolled_with_token &&
+        registry_.session_is(info.agent_id(), session_id)) {
+        response->set_session_id(session_id);
+        response->set_accepted(true);
+        response->set_enrollment_status("enrolled");
+        record_directory_desync(metrics_, "proxy_register", "replay_noop");
+        spdlog::debug("[gateway] ProxyRegister: replay of held session {} for agent {} is a "
+                      "no-op (placement kept)",
+                      ::yuzu::log_key_token(session_id), safe_agent_id);
+        return grpc::Status::OK;
+    }
+
     // #3401 Gap 2: register_agent fails closed if the W1.5/#823 device-token revoke sweep
     // itself errors. Note the peer trust note above already ran — a store fault does not
     // un-trust the gateway peer (that entry has its own TTL eviction, UP-2/UP-3); only the
@@ -1405,7 +1462,9 @@ gw_enrolled:
     if (!session_id.empty()) {
         // -- Adopted an existing session (replay path) -------------------------
         //
-        // register_agent above just installed a brand-new AgentSession, so
+        // Reached for a reclaim, a re-enrol, a stale or different-session replay, or when this
+        // replica did not hold the session: a same-session replay of a held live session returned
+        // above. register_agent just installed a brand-new AgentSession, so
         // this session's gateway_node/wire_capabilities/stream_home_id are
         // EMPTY again regardless of what they held a moment ago — that trio
         // is deliberately NOT carried forward here (it would risk publishing
@@ -1657,6 +1716,27 @@ grpc::Status GatewayUpstreamServiceImpl::BatchHeartbeat(grpc::ServerContext* con
             if (resolution.store_only.contains(hb.session_id()) &&
                 hb.session_id().size() <= kMaxGatewaySessionIdLen)
                 replay_ids.insert(hb.session_id());
+            // #5649: a replica that holds the session LOCALLY but never received its CONNECTED
+            // (the replay reached this replica, the re-announce another) has a session with no
+            // placement and nothing else will tell it so. List it so the gateway replays, which is
+            // safe: a replay of a held session is idempotent (ProxyRegister) and triggers a
+            // re-announce. Convergence is probabilistic, not bounded: each round's CONNECTED lands
+            // on a replica the gateway picks. Not done while the directory read is degraded (the
+            // replay's own renew would refuse and the gateway would retry each round), and a
+            // lost-race session is skipped, as in the other branches of this loop.
+            else if (!store_degraded && !resolution.store_only.contains(hb.session_id()) &&
+                     hb.session_id().size() <= kMaxGatewaySessionIdLen &&
+                     registry_.session_is(agent_id, hb.session_id()) &&
+                     registry_.lacks_local_delivery_path(agent_id)) {
+                bool listed = false;
+                {
+                    std::lock_guard lock(sessions_mu_);
+                    if (!lost_race_sessions_.contains(hb.session_id()))
+                        listed = replay_ids.insert(hb.session_id()).second;
+                }
+                if (listed)
+                    record_directory_desync(metrics_, "batch_heartbeat", "replay_no_delivery_path");
+            }
         } else {
             const auto& sid = hb.session_id();
             if (sid.empty()) {
