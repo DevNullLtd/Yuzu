@@ -21881,8 +21881,8 @@ TEST_CASE("MCP execute_instruction: the description says a late final result has
     for (const auto& t : listed.at("result").at("tools"))
         if (t.at("name") == "execute_instruction")
             description = t.at("description").get<std::string>();
-    CHECK(description.find("A final result that follows a database write reported failed but "
-                           "committed also carries neither count") != std::string::npos);
+    CHECK(description.find("A final result carries neither count when the write that finished "
+                           "the run was reported failed") != std::string::npos);
 }
 
 TEST_CASE("MCP list_workflow_executions: advertised read-only with a bounded input schema",

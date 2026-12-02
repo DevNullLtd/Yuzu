@@ -395,7 +395,7 @@ replica sees live execution progress driven from any replica. See
 | Metric | Type | Description |
 |---|---|---|
 | `yuzu_exec_outbox_poll_published_total` | counter | Durable `event_outbox` rows re-published onto **this** replica's in-memory SSE bus by the ~2s delivery poll: events written by another server process, plus some of this process's own events from a transaction whose commit was reported failed (completion events, and a device's own final result while it still stands on an unfinished run). On a single-replica deployment it can move after such a report, or after a restart (rows from an earlier server process), so an increase alone does not prove a lost commit acknowledgement. Flat while idle *or* while stalled behind a long-running transaction that pins the substrate's `pg_snapshot_xmin` — the two are not distinguished today (delivery-lag observability is tracked for WS-11). |
-| `yuzu_exec_outbox_poll_horizon_rewind_total` | counter | Times the delivery poll found the database's transaction horizon below its cursor (a lossy failover or restore) and moved the cursor down. The poll does not go back for earlier events, so live subscribers may miss events: read a run to confirm its state. Events can still arrive again or late after a change of database history, such as a restore into a new database server (#9106). At most once per such change for each server process that stayed running (one started afterwards records none). An increase with no failover or restore means the database changed underneath the server. |
+| `yuzu_exec_outbox_poll_horizon_rewind_total` | counter | Times the delivery poll found the database's transaction horizon below its cursor (a lossy failover or restore) and moved the cursor down. The poll does not go back for earlier events, so live subscribers may miss events: read a run to confirm its state. Events can still arrive again or late after a change of database history, such as a restore into a new database server (#9106). A server process that was already running counts a given change of database history at most once; one started afterwards counts none. An increase with no failover or restore means the database changed underneath the server. |
 | `yuzu_exec_outbox_reap_total` | counter | Aged-out `event_outbox` rows deleted by the clock-guarded 24h retention sweep. |
 | `yuzu_exec_outbox_reap_clock_anomaly_total` | counter | Retention sweep passes DECLINED because the substrate `now()` reading was implausible (forward- or backward-skewed vs the persisted anchor) — the clock-guard refusing to delete under a mistrusted clock. A non-zero/rising value means investigate host/DB clock integrity, not retention. |
 | `yuzu_exec_outbox_store_degrade_total` | counter | `event_outbox` **reap OR cross-replica poll** passes that reported a failure (pool-acquire timeout / query error), distinct from a clock-anomaly decline. A poll pass in which only the late send of an unconfirmed commit failed is counted too, although it may still have delivered other servers' events. The two sources share one series today (a `stage` label to separate reap from poll is a follow-up); correlate with `yuzu_pg_acquire_timeout_total` / Postgres health. |
@@ -454,9 +454,11 @@ visible on a dashboard.
   flight, and the shutdown drain can see 0 running and end early. Those were already true; the
   counter makes them visible.
 - `method="overlay_server_outcomes"` is the read of the devices the response-deadline sweep gave up
-  on. The REST, MCP and dashboard routes that need it answer a degrade, with two exceptions: the
-  Instructions drawer shows the reported results under a notice, and the legacy failed-only rerun
-  counts the reported failures only.
+  on. When it degrades, the REST, MCP and dashboard routes that need it answer `503` or a
+  retryable error, with three exceptions. The dashboard executions list reads it only for a
+  confined caller, and answers `200` with its "retry shortly" note, as for any other degrade. The
+  other two carry on without the read: the Instructions drawer shows the stored device results
+  under a notice, and the legacy failed-only rerun counts the stored failures only.
 - `reason="pool_acquire_timeout"` means no database connection was obtained. That is pool
   saturation **or** a database that is unreachable or in connect backoff (or shutdown), so it is
   not by itself a reason to raise `--postgres-pool-size`. Check `yuzu_server_pg_reachable` first:
