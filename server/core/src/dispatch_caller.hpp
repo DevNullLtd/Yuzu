@@ -171,8 +171,9 @@ struct DispatchCaller {
     /// every caller derived from a session (and again by the MCP `execute_bundle` handler), so ANY
     /// dispatch a service-scoped session reaches through the shared chokepoint is held to the
     /// ceiling; the bundle surfaces (`POST /api/v1/bundles`, MCP `execute_bundle`) are where that
-    /// was missing (other routes either refuse a service-scoped token outright or apply the
-    /// ceiling themselves, as the live device read does). It is threaded
+    /// was missing (the live device reads apply the ceiling themselves; every other route decides a
+    /// service-scoped token by its scoped-permission gate's service confinement on the minter's
+    /// grant, or refuses it, and does not add the ITServiceOwner ceiling). It is threaded
     /// unchanged through `BundleOrchestrator::dispatch`, which rebuilds the caller per step and
     /// must pass it on (the #1398 defect class: a rebuild that drops a field silently defeats its
     /// gate). NOT carried by every caller built by hand rather than derived from a session (the REST

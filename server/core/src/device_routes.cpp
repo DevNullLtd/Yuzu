@@ -487,11 +487,6 @@ void DeviceRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn p
                "Waiting for the device to respond&hellip;</div>";
     };
 
-    // Shell: a header + one auto-loading panel per live instruction. Probe Execute once
-    // here (LOW, review #1585): a read-only operator (Read but not Execute) would
-    // otherwise get the full nine-card interactive shell — each card then degrading to a
-    // permission note on /run — which reveals the behavioral categories the product can
-    // enumerate. Render a single placeholder instead when Execute is absent.
     // The service-token CEILING over every pair a "Get live info" kind dispatches, shared by the run
     // arm and the result poll. The card dispatches as the system, so the minter's grants never
     // decide it; a service-scoped session is held to the ITServiceOwner role on the same pairs,
@@ -499,7 +494,7 @@ void DeviceRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn p
     // admitted and sees exactly what it saw before. htmx swallows a raw 4xx (the card would stay at
     // "Loading"), so a refusal is the card's own note; the ceiling writes its audit row itself, and
     // the JSON body it writes goes to a throwaway. Returns true when admitted (`out` then carries
-    // the secondary-pair verdict the run arm reads).
+    // the secondary-pair verdict the run arm and the result poll read).
     auto live_ceiling = [this, note](const httplib::Request& req, httplib::Response& res,
                                      const std::string& kind,
                                      yuzu::server::live::LiveCeilingDecision& out) -> bool {
@@ -530,6 +525,11 @@ void DeviceRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn p
         return false;
     };
 
+    // Shell: a header + one auto-loading panel per live instruction. Probe Execute once
+    // here (LOW, review #1585): a read-only operator (Read but not Execute) would
+    // otherwise get the full nine-card interactive shell — each card then degrading to a
+    // permission note on /run — which reveals the behavioral categories the product can
+    // enumerate. Render a single placeholder instead when Execute is absent.
     sink.Get("/fragments/device/live", [this, note, can_execute](const httplib::Request& req,
                                                                  httplib::Response& res) {
         const std::string id = req.has_param("id") ? req.get_param_value("id") : "";
@@ -674,6 +674,11 @@ void DeviceRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn p
         const DexAgentResponse* terminal = nullptr; // SUCCESS or any failure terminal
         for (const auto& r : rows) {
             if (r.agent_id != id) continue; // another agent's rows are never rendered here
+            // #9164: the row's SERVER-recorded plugin must be this kind's plugin. The command-id
+            // prefix above is a string the caller supplied; this is what the server recorded when
+            // it dispatched the id, so a service-scoped session cannot read another plugin's
+            // output through a kind its ceiling holds.
+            if (r.plugin != lk->plugin) continue;
             if (!r.output.empty()) with_output = &r;
             if (r.status >= 1) terminal = &r; // 1=SUCCESS, 2+=FAILURE/TIMEOUT/REJECTED
         }
@@ -685,7 +690,8 @@ void DeviceRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn p
         if (!command_id2.empty() && secondary_allowed) {
             rows2 = responses_fn_(command_id2, id);
             for (const auto& r : rows2)
-                if (r.agent_id == id && !r.output.empty() && !r.output.starts_with("error|"))
+                if (r.agent_id == id && r.plugin == lk->plugin2 && !r.output.empty() &&
+                    !r.output.starts_with("error|"))
                     output2 = r.output;
         }
         // Authoritative agent OS for row-shape disambiguation (K-4), resolved

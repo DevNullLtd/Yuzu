@@ -18730,8 +18730,9 @@ private:
         // chokepoint decides those pairs on the minter's grant and never sees the token's scope,
         // so the ceiling is read here, through the one AuthRoutes reader, for a service-scoped
         // session only. The REST route, the MCP tool and the dashboard cards hold the SAME function
-        // (live_service_ceiling.hpp); the dashboard decides once, with no `requested` row and no
-        // re-decision.
+        // (live_service_ceiling.hpp); the dashboard cards decide it once per request (the run route
+        // before dispatch, the result route before any stored row is read) and write no
+        // `requested` row.
         auto service_ceiling_fn = [this](const httplib::Request& req, httplib::Response& res,
                                          const yuzu::server::auth::Session& session,
                                          const std::string& securable, const std::string& op,
@@ -22251,8 +22252,12 @@ private:
                 // #4990: this poll reads back a command the route dispatched itself from a
                 // fixed non-Forensics plugin, so the Forensics tier is excluded outright.
                 const auto tier = ResponseTierFilter::for_fixed_plugin_poll(forensics_plugins());
+                // #9164: each row carries the SERVER-recorded plugin (`StoredResponse::plugin`, the
+                // label `resolve_response_provenance` authored at ingest, never the echoed id), so
+                // the result route can require it to equal the kind's plugin instead of trusting the
+                // command-id prefix the caller supplied.
                 for (const auto& r : response_store_->query(command_id, tier, q).value_or(std::vector<StoredResponse>{}))
-                    out.push_back({r.agent_id, r.status, r.output, r.error_detail, /*plugin=*/{}});
+                    out.push_back({r.agent_id, r.status, r.output, r.error_detail, r.plugin});
                 return out;
             },
             audit_fn);

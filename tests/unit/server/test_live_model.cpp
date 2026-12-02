@@ -69,6 +69,37 @@ TEST_CASE("live kind table: one table, 22 dashboard kinds", "[live][model]") {
 // CO-2: the 22 `device.live.<kind>` audit verbs, written out as literals. The works-council
 // access-audit posture counts each kind separately, so a renamed token must not rename its
 // verb silently: this list is compared to the table both as a set and per token.
+// #9164: the dashboard result poll admits a stored row when its server-recorded plugin equals the
+// kind's plugin and decides the service-token ceiling on the SUPPLIED kind. That is only sound while
+// the kinds that share a plugin share the securables they are held to: a plugin whose kinds fell
+// under different securables would let a session whose ceiling holds one kind read the other's
+// output with a command id it did not dispatch. This pins the property for the table as it stands.
+// It says nothing about OTHER actions of the same plugin that are not a kind (the stored row carries
+// the plugin, not the action: tracked as a follow-up).
+TEST_CASE("live kind table: kinds that share a plugin share the securables they are held to",
+          "[live][model][security][ceiling]") {
+    std::map<std::string, std::set<std::pair<std::string, std::string>>> by_plugin;
+    for (const auto& k : all_kinds()) {
+        CAPTURE(k);
+        const auto lk = live::resolve_dashboard_kind(k);
+        REQUIRE(lk);
+        const auto pairs = live::kind_grant_pairs(k);
+        REQUIRE_FALSE(pairs.empty());
+        // The primary pair is the kind's own plugin's; the secondary belongs to plugin2.
+        by_plugin[lk->plugin].insert({std::string(pairs.front().securable),
+                                      std::string(pairs.front().operation)});
+        if (!lk->plugin2.empty()) {
+            REQUIRE(pairs.size() == 2);
+            by_plugin[lk->plugin2].insert({std::string(pairs.back().securable),
+                                           std::string(pairs.back().operation)});
+        }
+    }
+    for (const auto& [plugin, pairs] : by_plugin) {
+        CAPTURE(plugin);
+        CHECK(pairs.size() == 1);
+    }
+}
+
 TEST_CASE("live kind table: the 22 audit verbs are pinned as literals", "[live][model][audit]") {
     const std::vector<std::pair<std::string, std::string>> expected = {
         {"uptime", "device.live.uptime"},

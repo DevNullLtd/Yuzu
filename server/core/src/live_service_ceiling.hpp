@@ -17,8 +17,9 @@
 /// could read `users` through a token whose ceiling lacks it. `decide_live_service_ceiling` closes
 /// that for every kind: it runs the ceiling on each pair `kind_grant_pairs` names. The REST route and
 /// the MCP tool call it twice, before the `requested` audit row and again at the #7110
-/// re-decision; the dashboard cards call it once (they write no `requested` row and have no
-/// re-decision), and dispatch as the system, so the minter's grant is not consulted there at all.
+/// re-decision; the dashboard cards decide it once per request (the run route before it dispatches,
+/// the result route before it reads a stored row; they write no `requested` row), and dispatch as
+/// the system, so the minter's grant is not consulted there at all.
 ///
 /// The name of the injected function is deliberately none of the gate-call names the api-parity
 /// script counts (`perm_fn`, `scoped_perm_fn`, ...): the handlers keep exactly their two scoped

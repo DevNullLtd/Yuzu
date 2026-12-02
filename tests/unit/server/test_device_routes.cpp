@@ -140,7 +140,14 @@ struct LiveHarness {
             // #1634: production scopes by agent_id at the store seam; the stub returns
             // by command_id and relies on the route's post-filter for isolation tests.
             auto it = rows_by_cmd.find(cmd);
-            return it != rows_by_cmd.end() ? it->second : fake_rows;
+            auto out = it != rows_by_cmd.end() ? it->second : fake_rows;
+            // #9164: production rows carry the SERVER-recorded plugin, which for a command this route
+            // dispatched is the plugin its id is prefixed with. A fixture row that names no plugin
+            // gets that label; one that names a plugin keeps it (the mismatch cases below).
+            const std::string recorded = cmd.substr(0, cmd.find('-'));
+            for (auto& r : out)
+                if (r.plugin.empty()) r.plugin = recorded;
+            return out;
         };
         auto audit = [this](const httplib::Request&, const std::string& a, const std::string& r,
                             const std::string&, const std::string& tid,
@@ -510,6 +517,36 @@ TEST_CASE("device live process_tree: dual-dispatch (list_tree + connections), jo
                             "&command_id2=echo-evil&agent_id=a-1&kind=process_tree&n=1");
         REQUIRE(r);
         CHECK(r->status == 400);
+    }
+    SECTION("a row whose recorded plugin is not the kind's plugin never renders (#9164)") {
+        LiveHarness h;
+        // The id prefix matches (os_info-), but the server recorded a DIFFERENT plugin for these
+        // rows: the output must not be read through this kind.
+        DexAgentResponse foreign{"a-1", 1, "uptime_display|SECRET-OTHER-PLUGIN", ""};
+        foreign.plugin = "echo";
+        h.fake_rows = {foreign};
+        auto r = h.sink.Get(
+            "/fragments/device/live/result?command_id=os_info-test&agent_id=a-1&kind=uptime&n=1");
+        REQUIRE(r);
+        CHECK(r->body.find("SECRET-OTHER-PLUGIN") == std::string::npos);
+        // An unverified label (the record write failed) is dropped the same way.
+        h.fake_rows.front().plugin = "~unverified";
+        r = h.sink.Get(
+            "/fragments/device/live/result?command_id=os_info-test&agent_id=a-1&kind=uptime&n=1");
+        REQUIRE(r);
+        CHECK(r->body.find("SECRET-OTHER-PLUGIN") == std::string::npos);
+    }
+    SECTION("a secondary row whose recorded plugin is not network_diag is never joined (#9164)") {
+        LiveHarness h;
+        h.rows_by_cmd["processes-test"] = {{"a-1", 1, "proc|800|4|svchost.exe|abc|", ""}};
+        DexAgentResponse foreign{"a-1", 1, "conn|tcp|10.0.0.5|52000|203.0.113.77|443|800", ""};
+        foreign.plugin = "echo";
+        h.rows_by_cmd["network_diag-test"] = {foreign};
+        auto r = h.sink.Get("/fragments/device/live/result?command_id=processes-test"
+                            "&command_id2=network_diag-test&agent_id=a-1&kind=process_tree&n=1");
+        REQUIRE(r);
+        CHECK(r->body.find("svchost.exe") != std::string::npos);
+        CHECK(r->body.find("203.0.113.77") == std::string::npos);
     }
     SECTION("secondary not ready: tree renders best-effort WITHOUT connections, no re-poll") {
         LiveHarness h;

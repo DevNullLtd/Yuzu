@@ -1968,7 +1968,41 @@ TEST_CASE("dashboard live result: a service-scoped session is held to the ceilin
         REQUIRE(res);
         CHECK(unwired.responses_read == 0);
         CHECK(res->body.find("gp-note") != std::string::npos);
+        CHECK(res->body.find("unavailable on this server") != std::string::npos);
     }
+}
+
+TEST_CASE("dashboard live result: the ceiling holds while RBAC enforcement is off (#9164 review)",
+          "[pg][auth_routes][authz_gates][service_scope][live][ceiling][device]") {
+    YUZU_REQUIRE_PG_DB_TPL(rbac_db_, rbac_gates_tpl);
+    GatesRig r{rbac_db_.dsn()};
+    r.rbac.set_rbac_enabled(false);
+    DashRig d{r};
+    d.session = service_session();
+    const auto res = d.result("users", "users");
+    REQUIRE(res);
+    CHECK(d.responses_read == 0);
+    CHECK(res->body.find("ITServiceOwner") != std::string::npos);
+}
+
+TEST_CASE("dashboard live result: an unreadable ceiling refuses with a retry note and reads nothing (#9164 review)",
+          "[pg][auth_routes][authz_gates][service_scope][live][ceiling][device]") {
+    YUZU_REQUIRE_PG_DB_TPL(rbac_db_, rbac_gates_tpl);
+    GatesRig r{rbac_db_.dsn()};
+    DashRig d{r};
+    d.session = service_session();
+    {
+        yuzu::server::pg::PgConn conn{PQconnectdb(rbac_db_.dsn().c_str())};
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        yuzu::server::pg::PgResult drop{
+            PQexec(conn.get(), "DROP TABLE rbac_store.role_permissions CASCADE")};
+        REQUIRE(drop.ok());
+    }
+    const auto res = d.result("uptime", "os_info");
+    REQUIRE(res);
+    CHECK(d.responses_read == 0);
+    CHECK(res->body.find("could not be checked") != std::string::npos);
+    CHECK(res->body.find("\"error\"") == std::string::npos);
 }
 
 TEST_CASE("dashboard live run: a pair the ITServiceOwner role holds is admitted; a revoked one is refused",

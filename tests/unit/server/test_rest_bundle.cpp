@@ -16,7 +16,7 @@
 
 #include "agent_registry.hpp"        // classify_and_authorize_dispatch: the REAL chokepoint decision
 #include "capability_fragments.hpp"  // the SHIPPED composed catalogue
-#include "engine_aware_visibility.hpp" // the production dispatch binder
+#include "engine_aware_visibility.hpp" // dispatch_permission_for_caller (the shared decision)
 #include "pg/pg_pool.hpp"
 #include "response_store.hpp"
 #include "rest_api_v1.hpp"
@@ -80,14 +80,16 @@ struct BundleHarness {
     bool is_admin = true;
     /// #9162: non-empty makes the harness session a service-scoped API token.
     std::string token_scope_service;
-    /// The dry-run authorizer the route runs on every step before it sends any (#9164 review). A
-    /// step whose `plugin.action` equals `deny_step` is refused Forbidden (a missing grant or the
-    /// ceiling); `wire_authorizer=false` leaves it unwired (the route then fails CLOSED).
     /// When set, the dry run asks THIS instead of the stub: the tests that need the real chokepoint
-    /// decision and the production binder over a real RbacStore (the ITServiceOwner ceiling).
+    /// decision over `dispatch_permission_for_caller` on a real RbacStore (the ITServiceOwner
+    /// ceiling). The server.cpp binder that wraps that call is not under test here; the bundle
+    /// lexical gate pins it.
     std::function<std::expected<yuzu::server::CommandCapability, yuzu::server::detail::DispatchDenial>(
         const yuzu::server::DispatchCaller&, std::string_view, std::string_view)>
         real_authorizer;
+    /// The dry-run authorizer the route runs on every step before it sends any (#9164 review). A
+    /// step whose `plugin.action` equals `deny_step` is refused Forbidden (a missing grant or the
+    /// ceiling); `wire_authorizer=false` leaves it unwired (the route then fails CLOSED).
     std::string deny_step;
     bool wire_authorizer = true; ///< set by the constructor (routes are registered there)
     std::vector<std::string> authorized; ///< every `plugin.action` the authorizer was asked about

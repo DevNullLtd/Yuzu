@@ -17,8 +17,9 @@ TRIPWIRE, not proof. Pinned, on comment-stripped text with string contents blank
      call `live::decide_live_service_ceiling(` exactly twice inside the live read (the first
      decision and the re-decision after the `requested` row), the first before the `requested`
      audit row, and both before the first dispatch the handler makes (searched from the handler's
-     own start anchor, so a dispatch placed ahead of a decision is seen); the dashboard run route
-     in device_routes.cpp calls it exactly once, before `dispatch_fn_(`.
+     own start anchor, so a dispatch placed ahead of a decision is seen); device_routes.cpp holds
+     ONE call, inside the shared `live_ceiling` lambda, which the dashboard run route calls before
+     `dispatch_fn_(` and the result route calls before `responses_fn_(`.
 
 The self-test mutates the real sources: a removed or commented wiring or decision, a setter moved
 after its `register_routes(`, and a dispatch inserted ahead of the first or the second decision.
