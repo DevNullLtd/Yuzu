@@ -32,12 +32,16 @@ Which files: every top-level workflow in .github/workflows (`.yml` or
 `.yaml`) and every `action.yml`/`action.yaml`, all matched in any letter case,
 that `git ls-files` lists as tracked or untracked-and-not-ignored, and that
 still exists in the work tree. So a local, untracked action.yml can fail the
-lint on a developer's machine but not in CI. git runs without the caller's
-repository-local variables (`git rev-parse --local-env-vars`: GIT_DIR,
-GIT_WORK_TREE, GIT_INDEX_FILE and the rest), so a hook or `rebase -x` cannot
-point it at another repository or index. If git cannot list the files, takes
+lint on a developer's machine but not in CI. The listing runs without the
+caller's repository-local variables (`git rev-parse --local-env-vars`: GIT_DIR,
+GIT_WORK_TREE, GIT_INDEX_FILE, GIT_CONFIG_PARAMETERS and the rest), so a hook
+or `rebase -x` cannot point it at another repository or index; a checkout that
+works only with GIT_DIR or GIT_WORK_TREE set, or with `-c` settings passed
+through the environment, fails instead. If git cannot list the files, takes
 longer than GIT_TIMEOUT, or lists a scanned file as skip-worktree (a sparse
-checkout, whose work tree lacks the tracked copy), the test fails.
+checkout, whose work tree lacks the tracked copy), the test fails. The
+timeout is best effort: a git stuck in uninterruptible I/O is killed but
+cannot be reaped, and the work-tree reads that follow have no bound.
 
 What it pins in those files:
 
@@ -87,10 +91,13 @@ What it pins in those files:
   the called file keeps the flavor: that move is a deliberate change to this
   contract;
 - each of those jobs has exactly one step whose `run` calls
-  `image-publish.sh tag`, its env `TAGS` is exactly
-  `${{ steps.<id>.outputs.tags }}` for the id of one of the job's own
-  metadata-action steps (any letter case, as GitHub resolves it), and its
-  `run` reads `$TAGS`. A tag list typed by hand would skip the flavor pin.
+  `image-publish.sh tag`, its env `TAGS` is `${{ steps.<id>.outputs.tags }}`
+  and nothing else (spaces inside the braces optional, any letter case, as
+  GitHub resolves it; the `steps['<id>']` index form is refused) for the id of
+  one of the job's own metadata-action steps, and its `run` reads `$TAGS`. A
+  tag list typed by hand into TAGS would skip the flavor pin.
+  tests/test_image_vuln_gate.py separately requires exactly one
+  `scripts/ci/image-publish.sh tag` in each of the four publish jobs.
 
 What it cannot see: an action from another repository that wraps
 metadata-action (a remote composite action or reusable workflow); a fork whose
@@ -106,9 +113,15 @@ is still caught where it is written); a wrapper given a fork as a bare slug
 with no ref (`action: someone/metadata-action`), should the wrapper accept
 one; a reference whose `@` comes from an expression placed straight after the
 name (`docker/metadata-action${{ env.AT_REF }}`); a wrapper given the
-owner and the repository as separate inputs; and a Tag step whose script
-reads `$TAGS` but also passes a hand-typed tag (image-publish.sh's
-distinct-tags check still refuses a second `:latest`).
+owner and the repository as separate inputs; a Tag step whose script reads
+`$TAGS` but also, or instead, passes a hand-typed tag, or assigns TAGS itself
+(image-publish.sh's distinct-tags check refuses a second `:latest` on a stable
+release only; on a prerelease a hand-typed `:latest` is the only one, and it
+is accepted); a second tag mover not spelled `image-publish.sh tag` (the
+script path in a variable, a quoted `"tag"`, a line break after the script
+name, a local action or a reusable workflow); and a publish job not named
+above: docker-publish-agent-bundle, which has no metadata-action step and
+sets its one tag by hand on purpose, and any publish job added later.
 
 The real files are checked as they stand. The checks themselves are proved
 against an embedded fixture shaped like release.yml: each mutation of it must
@@ -157,12 +170,15 @@ REF_PREFIXES = ("docker://", "./", "docker/")
 ODD_CHARS = {chr(c): f"U+{c:04X}" for c in (0x85, 0x2028, 0x2029, 0xFEFF)}
 ACCEPTED_FLAVORS = ("latest=false", "latest=false\n")
 STRUCTURAL_VALUE_KEYS = ("repository", "image")
-# Each git call is bounded: Docs Lint runs this script with no other timeout but its job's.
-GIT_TIMEOUT = 60
+# Bound on each git call. Docs Lint sets no step timeout (only the job's 5 minutes), and 20 s
+# stays under meson's 30 s test timeout, so a single hung call is still reported by name
+# there. Best effort: see the module docstring.
+GIT_TIMEOUT = 20
 # A publish job's Tag step: it runs `image-publish.sh tag`, its TAGS is the
-# job's own metadata-action output, and its script reads $TAGS.
+# job's own metadata-action output (GitHub reads the expression in any letter
+# case), and its script reads $TAGS.
 TAG_RUN_RE = re.compile(r"image-publish\.sh\s+tag(?![A-Za-z0-9_-])")
-TAGS_EXPR_RE = re.compile(r"\$\{\{\s*steps\.([A-Za-z_][A-Za-z0-9_-]*)\.outputs\.tags\s*\}\}")
+TAGS_EXPR_RE = re.compile(r"\$\{\{\s*steps\.([A-Za-z_][A-Za-z0-9_-]*)\.outputs\.tags\s*\}\}", re.IGNORECASE)
 TAGS_USE_RE = re.compile(r"\$\{?TAGS(?![A-Za-z0-9_])")
 
 
@@ -181,25 +197,34 @@ def run_git(root, *args, env=None):
         return subprocess.run(["git", "-C", str(root), *args], capture_output=True, check=True,
                               timeout=GIT_TIMEOUT, env=env).stdout
     except subprocess.TimeoutExpired as e:
-        raise RuntimeError(f"git {args[0]} did not finish within {GIT_TIMEOUT} s in {root}") from e
+        err = (e.stderr or b"").decode("utf-8", "replace").strip()
+        detail = f"; its stderr so far: {err}" if err else ""
+        raise RuntimeError(f"git {args[0]} did not finish within {GIT_TIMEOUT} s in {root}{detail}") from e
     except subprocess.CalledProcessError as e:
         err = e.stderr.decode("utf-8", "replace").strip()
         detail = f": {err}" if err else ""
-        raise RuntimeError(f"git {args[0]} failed in {root}{detail}; this lint needs a git checkout") from e
+        stripped = "" if env is None else " (run without the caller's repository-local GIT_* variables)"
+        raise RuntimeError(f"git {args[0]} failed in {root}{detail}{stripped}; this lint needs a git checkout") from e
 
 
 def repo_env():
     """os.environ without the variables git treats as repository-local (`git rev-parse --local-env-vars`).
 
     A GIT_DIR, GIT_WORK_TREE or GIT_INDEX_FILE left set by a hook or `rebase -x`
-    would otherwise point the listing at another repository or index.
+    would otherwise point the listing at another repository or index. The list is
+    git's own and needs no repository, so it is read from ROOT with the caller's
+    environment. Dropping GIT_CONFIG_PARAMETERS and GIT_CONFIG_COUNT also drops `-c`
+    settings passed through the environment (safe.directory in a container, say).
     """
     local = set(run_git(ROOT, "rev-parse", "--local-env-vars").decode("ascii").split())
     return {k: v for k, v in os.environ.items() if k.upper() not in local}
 
 
 def discover(root=ROOT):
-    """Repo-relative paths of every scanned file that git lists (tracked or new, not ignored)."""
+    """Repo-relative paths of every scanned file that git lists (tracked or new, not ignored).
+
+    RuntimeError when git fails or overruns GIT_TIMEOUT, or lists a scanned path as skip-worktree.
+    """
     out = run_git(root, "ls-files", "-z", "-t", "--cached", "--others", "--exclude-standard", env=repo_env())
     # Each entry is "<status> <path>"; S marks a skip-worktree entry (a sparse checkout, or
     # `update-index --skip-worktree`), whose work-tree copy is absent or not what git tracks.
@@ -207,7 +232,8 @@ def discover(root=ROOT):
     skipped = sorted(p for status, p in entries if status == b"S" and is_scanned(p))
     if skipped:
         raise RuntimeError(f"skip-worktree entries in {root} (a sparse checkout?): {skipped}; this lint reads "
-                           f"the work tree, so run it in a full checkout")
+                           f"the work tree, so run it in a full checkout (`git sparse-checkout disable`, or "
+                           f"`git update-index --no-skip-worktree <path>`)")
     return sorted({p for _, p in entries if is_scanned(p) and (Path(root) / p).is_file()})
 
 
@@ -392,7 +418,9 @@ def file_problems(name, text):
 def tag_step_problems(job, job_steps, meta_steps):
     """Problems with a publish job's Tag step: one step runs `image-publish.sh tag` with this job's meta tags.
 
-    A tag list typed by hand into TAGS would skip the flavor pin altogether.
+    A tag list typed by hand into TAGS would skip the flavor pin altogether. The count of
+    `image-publish.sh tag` calls in all four publish jobs is also pinned, by a plain substring,
+    in tests/test_image_vuln_gate.py.
     """
     where = f"{RELEASE_NAME}: job {job}"
     tag_steps = [s for s in job_steps if isinstance(s, dict) and isinstance(s.get("run"), str)
@@ -404,10 +432,11 @@ def tag_step_problems(job, job_steps, meta_steps):
                        if id(s) in meta_steps and isinstance(s, dict) and isinstance(s.get("id"), str)})
     env = step.get("env")
     tags = env.get("TAGS") if isinstance(env, dict) else None
+    shown = repr(tags) if isinstance(env, dict) and "TAGS" in env else "missing"
     m = TAGS_EXPR_RE.fullmatch(tags.strip()) if isinstance(tags, str) else None
     found = []
     if m is None or m.group(1).lower() not in meta_ids:
-        found.append(f"{where}: the Tag step's env TAGS is {tags!r}, expected `${{{{ steps.<id>.outputs.tags }}}}` "
+        found.append(f"{where}: the Tag step's env TAGS is {shown}, expected `${{{{ steps.<id>.outputs.tags }}}}` "
                      f"naming this job's metadata-action step (ids: {meta_ids})")
     if not TAGS_USE_RE.search(step["run"]):
         found.append(f"{where}: the Tag step's run does not read $TAGS")
@@ -643,9 +672,13 @@ class SelfTest(unittest.TestCase):
             "TAGS from another step": (r.replace(TAGS_ENV, "          TAGS: ${{ steps.other.outputs.tags }}\n", 1),
                                        "expected `${{ steps.<id>.outputs.tags }}` naming this job's metadata-action step"),
             "TAGS from another output": (r.replace(TAGS_ENV, "          TAGS: ${{ steps.meta.outputs.labels }}\n", 1),
-                                         "the Tag step's env TAGS is"),
-            "TAGS dropped": (r.replace(TAGS_ENV, "", 1), "the Tag step's env TAGS is None"),
-            "lower-case tags key": (r.replace(TAGS_ENV, TAGS_ENV.replace("TAGS:", "tags:"), 1), "the Tag step's env TAGS is None"),
+                                         "the Tag step's env TAGS is '${{ steps.meta.outputs.labels }}'"),
+            "hand-typed tag after the TAGS expression": (
+                r.replace(TAGS_ENV, '          TAGS: "${{ steps.meta.outputs.tags }} ghcr.io/example/yuzu-x:latest"\n', 1),
+                "the Tag step's env TAGS is '${{ steps.meta.outputs.tags }} ghcr.io/example/yuzu-x:latest'"),
+            "TAGS dropped": (r.replace(TAGS_ENV, "", 1), "job docker-publish: the Tag step's env TAGS is missing"),
+            "lower-case tags key": (r.replace(TAGS_ENV, TAGS_ENV.replace("TAGS:", "tags:"), 1),
+                                    "job docker-publish: the Tag step's env TAGS is missing"),
             "TAGS from a step that is not metadata-action": (
                 replace_nth(r, "uses: docker/metadata-action@", "uses: docker/other-action@", 2),
                 "job docker-publish-chisel: the Tag step's env TAGS"),
@@ -749,6 +782,13 @@ class SelfTest(unittest.TestCase):
                 r.replace(TAGS_ENV, "          TAGS: ${{steps.meta.outputs.tags}}\n").replace('"$TAGS"', '"${TAGS}"'), {}),
             # GitHub resolves `steps.<id>` without regard to case.
             "TAGS names the meta step in another case": (r.replace(TAGS_ENV, TAGS_ENV.replace("steps.meta", "steps.Meta")), {}),
+            "TAGS expression in another case": (
+                r.replace(TAGS_ENV, "          TAGS: ${{ Steps.meta.Outputs.TAGS }}\n"), {}),
+            "TAGS as a block scalar": (
+                r.replace(TAGS_ENV, "          TAGS: |\n            ${{ steps.meta.outputs.tags }}\n"), {}),
+            "another image-publish.sh subcommand starting with tag": (
+                r.replace(TAG_STEP, TAG_STEP + '      - run: exec scripts/ci/image-publish.sh tagged "$RUNNER_TEMP/g" x\n'),
+                {}),
         }
         for label, (mutated, extra) in variants.items():
             with self.subTest(label=label):
@@ -821,6 +861,11 @@ class SelfTest(unittest.TestCase):
                 for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
                     del os.environ[k]
 
+                # A skip-worktree entry on a path the lint does not scan is no reason to refuse.
+                git("add", "docs/actions.yml")
+                git("update-index", "--skip-worktree", "docs/actions.yml")
+                self.assertEqual(discover(Path(tmp)), sorted(expected))
+
                 # A skip-worktree entry (a sparse checkout) is refused, not read as absent.
                 git("update-index", "--skip-worktree", ".github/workflows/a.yml")
                 with self.assertRaisesRegex(RuntimeError, r"skip-worktree entries .*\.github/workflows/a\.yml"):
@@ -838,12 +883,19 @@ class SelfTest(unittest.TestCase):
     def test_git_overrun_and_failure_are_errors(self):
         timeout = subprocess.TimeoutExpired(["git"], GIT_TIMEOUT)
         with mock.patch.object(subprocess, "run", side_effect=timeout):
-            with self.assertRaisesRegex(RuntimeError, rf"git ls-files did not finish within {GIT_TIMEOUT} s"):
+            with self.assertRaisesRegex(RuntimeError, rf"git ls-files did not finish within {GIT_TIMEOUT} s in [^;]*$"):
+                run_git(ROOT, "ls-files")
+        timeout = subprocess.TimeoutExpired(["git"], GIT_TIMEOUT, stderr=b"waiting for fsmonitor")
+        with mock.patch.object(subprocess, "run", side_effect=timeout):
+            with self.assertRaisesRegex(RuntimeError, r"within \d+ s in .*; its stderr so far: waiting for fsmonitor$"):
                 run_git(ROOT, "ls-files")
         failed = subprocess.CalledProcessError(128, ["git"], stderr=b"fatal: not a git repository")
         with mock.patch.object(subprocess, "run", side_effect=failed):
-            with self.assertRaisesRegex(RuntimeError, "git ls-files failed in .*: fatal: not a git repository"):
+            with self.assertRaisesRegex(RuntimeError, "git ls-files failed in .*: fatal: not a git repository; this"):
                 run_git(ROOT, "ls-files")
+            with self.assertRaisesRegex(RuntimeError, r"not a git repository \(run without the caller's "
+                                                      r"repository-local GIT_\* variables\); this"):
+                run_git(ROOT, "ls-files", env={})
         with mock.patch.object(subprocess, "run", wraps=subprocess.run) as spy:
             discover()
         self.assertTrue(spy.call_args_list)
