@@ -2915,8 +2915,8 @@ TEST_CASE("#3972 T10b: an unstamped (seq == 0) entry is counted on its own lane;
     // A stamped entry after an unstamped one does not move either counter.
     CHECK(f.worker->wrapped_send_for_test(hand_entry(OutboxDomain::Lifecycle, 9, "l-9")) == SendResult::Sent);
     CHECK(f.worker->unstamped_for_test(OutboxDomain::Lifecycle) == 2);
-    // The blocker-read-fault counter has no injection seam without a production change; it
-    // stays at zero on every path above.
+    // The blocker-read-fault counter is driven by [5766h1] (the hold-read fault seam); here it
+    // stays at zero on every unstamped and stamped path above, none of which faults.
     CHECK(f.worker->blocker_read_faults_for_test(OutboxDomain::Lifecycle) == 0);
     CHECK(f.worker->blocker_read_faults_for_test(OutboxDomain::Compliance) == 0);
 }
@@ -2981,6 +2981,233 @@ TEST_CASE("#3972 T11b: a Health entry is held, denied and released on the COMPLI
     CHECK(f.worker->releases_for_test(OutboxDomain::Compliance) == 1);
     CHECK(f.worker->releases_for_test(OutboxDomain::Lifecycle) == 0);
     CHECK(f.worker->cross_lane_order_release_count() == 1);
+}
+
+// ---------------------------------------------------------------------------
+// #5766: the three fail-open hold reads, driven through the drain worker's hold-read fault seam
+// (set_hold_read_fault_point_for_test). Nothing in production can make these reads throw, so
+// without the seam the catch arms are unexercised. Hand-fed (wrapped_send_for_test, never
+// start()ed): the state machine is driven call by call, with no drain thread and no clock in it.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+struct OfferOutcome {
+    SendResult first{SendResult::Retain}; ///< the first call's decision: what the case asserts on
+    SendResult last{SendResult::Retain};  ///< the last call's result: Sent once the offer was consumed
+    int calls{0};
+};
+
+/// Offers the SAME entry again (same event id) until its result is consumed (Sent) or `max_calls`
+/// is reached. wrapped_send() hard-codes a 200 ms wait for the detached send (the fixed offer
+/// wait), so on a slow box a launching offer can come back Retain with the send still running;
+/// the same event id then consumes it on a re-offer instead of launching twice. Use ONLY for an
+/// offer that is expected to launch or consume: re-offering a DENIED entry is a further gate
+/// decision (it keeps denying), and it is counter-neutral only while the blocker is still running
+/// (once the blocker finishes, wrapped_send() clears the leftover allowance).
+OfferOutcome offer_until_consumed(GuardianOutboxDrainWorker& w, const OutboxEntry& e, int max_calls = 100) {
+    OfferOutcome o;
+    for (int i = 0; i < max_calls; ++i) {
+        const auto r = w.wrapped_send_for_test(e);
+        if (i == 0)
+            o.first = r;
+        o.last = r;
+        ++o.calls;
+        if (r == SendResult::Sent)
+            break;
+    }
+    return o;
+}
+
+} // namespace
+
+TEST_CASE("#5766 H1: a throwing blocker read launches (fails open) and is counted on the held lane",
+          "[spark][guardian][drain][order][5766][5766h1]") {
+    const auto c5 = hand_entry(OutboxDomain::Compliance, 5, "c-5");
+    const auto l7 = hand_entry(OutboxDomain::Lifecycle, 7, "l-7");
+    const auto l8 = hand_entry(OutboxDomain::Lifecycle, 8, "l-8");
+    SECTION("lifecycle entry behind a compliance blocker") {
+        // H = 1 h so a release can never be what launches l-7: only the catch arm can.
+        HoldRig f(20, std::chrono::hours{1});
+        f.sink.set_permits(kComplianceIdx, 0);
+        CHECK(f.worker->wrapped_send_for_test(c5) == SendResult::Retain); // the older send parks
+        REQUIRE(f.compliance().in_flight_snapshot().running);
+
+        f.worker->set_hold_read_fault_point_for_test(1);
+        REQUIRE(f.worker->hold_read_fault_pending_for_test() == 1);
+        const auto o = offer_until_consumed(*f.worker, l7);
+        CHECK(o.last == SendResult::Sent); // the blocker read threw: fails open, launches
+        CHECK(f.worker->hold_read_fault_pending_for_test() == 0); // the fault fired exactly once
+        CHECK(f.worker->blocker_read_faults_for_test(OutboxDomain::Lifecycle) == 1);
+        CHECK(f.worker->blocker_read_faults_for_test(OutboxDomain::Compliance) == 0);
+        CHECK(f.worker->denials_for_test(OutboxDomain::Lifecycle) == 0);
+        CHECK(f.worker->releases_for_test(OutboxDomain::Lifecycle) == 0);
+
+        // Control, unarmed and only after the armed send was consumed: the same blocker really
+        // does hold the next entry, so the armed Sent above can only have come from the catch arm.
+        CHECK(f.worker->wrapped_send_for_test(l8) == SendResult::Retain);
+        CHECK(f.worker->denials_for_test(OutboxDomain::Lifecycle) == 1);
+        CHECK(f.worker->blocker_read_faults_for_test(OutboxDomain::Lifecycle) == 1);
+    }
+    SECTION("health entry behind a lifecycle blocker: counted on the compliance lane") {
+        // Health maps to the compliance lane (lane_of()), so the fault lands there.
+        HoldRig f(20, std::chrono::hours{1});
+        f.sink.set_permits(kLifecycleIdx, 0);
+        CHECK(f.worker->wrapped_send_for_test(hand_entry(OutboxDomain::Lifecycle, 5, "l-5")) ==
+              SendResult::Retain);
+        REQUIRE(f.lifecycle().in_flight_snapshot().running);
+
+        f.worker->set_hold_read_fault_point_for_test(1);
+        const auto o = offer_until_consumed(*f.worker, hand_entry(OutboxDomain::Health, 7, "h-7"));
+        CHECK(o.last == SendResult::Sent);
+        CHECK(f.worker->hold_read_fault_pending_for_test() == 0);
+        CHECK(f.worker->blocker_read_faults_for_test(OutboxDomain::Compliance) == 1);
+        CHECK(f.worker->blocker_read_faults_for_test(OutboxDomain::Lifecycle) == 0);
+        CHECK(f.worker->denials_for_test(OutboxDomain::Compliance) == 0);
+    }
+}
+
+TEST_CASE("#5766 H2: a throwing epoch check on an armed hold restarts the hold instead of releasing",
+          "[spark][guardian][drain][order][5766][5766h2]") {
+    const auto c5 = hand_entry(OutboxDomain::Compliance, 5, "c-5");
+    const auto l7 = hand_entry(OutboxDomain::Lifecycle, 7, "l-7");
+    const auto l8 = hand_entry(OutboxDomain::Lifecycle, 8, "l-8");
+    SECTION("the hold clock is reset") {
+        // H = 0: without the fault the SECOND call after a denial is the release (T11).
+        HoldRig f(20, 0ms, 2);
+        f.sink.set_permits(kComplianceIdx, 0);
+        CHECK(f.worker->wrapped_send_for_test(c5) == SendResult::Retain);
+        REQUIRE(f.compliance().in_flight_snapshot().running);
+        CHECK(f.worker->wrapped_send_for_test(l7) == SendResult::Retain);
+        CHECK(f.worker->denials_for_test(OutboxDomain::Lifecycle) == 1);
+
+        f.worker->set_hold_read_fault_point_for_test(2);
+        REQUIRE(f.worker->hold_read_fault_pending_for_test() == 2);
+        // The epoch check threw: it fails toward clearing, so this call is a denial, not the release.
+        CHECK(f.worker->wrapped_send_for_test(l7) == SendResult::Retain);
+        CHECK(f.worker->denials_for_test(OutboxDomain::Lifecycle) == 2);
+        CHECK(f.worker->releases_for_test(OutboxDomain::Lifecycle) == 0);
+        CHECK(f.worker->hold_read_fault_pending_for_test() == 0);
+
+        // Unarmed, the next call releases: the third call is what T11's second call is.
+        const auto o = offer_until_consumed(*f.worker, l7);
+        CHECK(o.last == SendResult::Sent);
+        CHECK(f.worker->releases_for_test(OutboxDomain::Lifecycle) == 1);
+        CHECK(f.worker->denials_for_test(OutboxDomain::Lifecycle) == 2);
+    }
+    SECTION("a leftover allowance unit is cleared, not spent") {
+        HoldRig f(20, 0ms, 2);
+        f.sink.set_permits(kComplianceIdx, 0);
+        CHECK(f.worker->wrapped_send_for_test(c5) == SendResult::Retain);
+        REQUIRE(f.compliance().in_flight_snapshot().running);
+        CHECK(f.worker->wrapped_send_for_test(l7) == SendResult::Retain);
+        const auto o = offer_until_consumed(*f.worker, l7); // the release; one unit is left of two
+        CHECK(o.last == SendResult::Sent);
+        CHECK(f.worker->releases_for_test(OutboxDomain::Lifecycle) == 1);
+        // The re-offers above are counter-neutral only while the blocker is still running (a
+        // finished blocker makes wrapped_send() clear the leftover unit itself), so assert it.
+        REQUIRE(f.compliance().in_flight_snapshot().running);
+
+        f.worker->set_hold_read_fault_point_for_test(2);
+        // Armed, l-8 would overtake on the leftover unit; the faulted epoch check clears it.
+        CHECK(f.worker->wrapped_send_for_test(l8) == SendResult::Retain);
+        CHECK(f.worker->denials_for_test(OutboxDomain::Lifecycle) == 2);
+        CHECK(f.worker->hold_read_fault_pending_for_test() == 0);
+        CHECK(f.worker->releases_for_test(OutboxDomain::Lifecycle) == 1);
+    }
+    SECTION("control: unarmed, the leftover unit is spent") {
+        HoldRig f(20, 0ms, 2);
+        f.sink.set_permits(kComplianceIdx, 0);
+        CHECK(f.worker->wrapped_send_for_test(c5) == SendResult::Retain);
+        REQUIRE(f.compliance().in_flight_snapshot().running);
+        CHECK(f.worker->wrapped_send_for_test(l7) == SendResult::Retain);
+        CHECK(offer_until_consumed(*f.worker, l7).last == SendResult::Sent);
+        CHECK(offer_until_consumed(*f.worker, l8).last == SendResult::Sent); // the leftover unit
+        CHECK(f.worker->denials_for_test(OutboxDomain::Lifecycle) == 1);
+        CHECK(f.worker->releases_for_test(OutboxDomain::Lifecycle) == 1);
+    }
+}
+
+TEST_CASE("#5766 H3: a throwing first-denial epoch sample escapes nowhere and fails toward clearing",
+          "[spark][guardian][drain][order][5766][5766h3]") {
+    const auto c5 = hand_entry(OutboxDomain::Compliance, 5, "c-5");
+    const auto l7 = hand_entry(OutboxDomain::Lifecycle, 7, "l-7");
+    HoldRig f(20, 0ms, 2);
+    // Move the REAL lifecycle epoch first: enqueue one lifecycle `armed` and drain it, so the
+    // lifecycle lane empties and its empty_epoch rises from 0. A sample that is then lost keeps
+    // epoch_at_hold's initial 0, which no longer matches the real epoch.
+    REQUIRE(f.arm("x"));
+    f.rt->drain([](const OutboxEntry&) { return SendResult::Sent; });
+    REQUIRE(f.rt->lifecycle_empty_epoch() >= 1);
+    f.sink.set_permits(kComplianceIdx, 0);
+    CHECK(f.worker->wrapped_send_for_test(c5) == SendResult::Retain);
+    REQUIRE(f.compliance().in_flight_snapshot().running);
+
+    SECTION("armed: the stale sample costs one extra denial") {
+        f.worker->set_hold_read_fault_point_for_test(3);
+        REQUIRE(f.worker->hold_read_fault_pending_for_test() == 3);
+        // Offer 1: denied; the epoch sample throws and is swallowed (epoch_at_hold stays 0).
+        SendResult r1{SendResult::Sent};
+        CHECK_NOTHROW(r1 = f.worker->wrapped_send_for_test(l7));
+        CHECK(r1 == SendResult::Retain);
+        CHECK(f.worker->denials_for_test(OutboxDomain::Lifecycle) == 1);
+        CHECK(f.worker->hold_read_fault_pending_for_test() == 0);
+        // Offer 2: the epoch check sees real epoch != 0 and clears the clock, so this is another
+        // denial (which re-samples the epoch), where the unarmed control below releases.
+        CHECK(f.worker->wrapped_send_for_test(l7) == SendResult::Retain);
+        CHECK(f.worker->denials_for_test(OutboxDomain::Lifecycle) == 2);
+        CHECK(f.worker->releases_for_test(OutboxDomain::Lifecycle) == 0);
+        // Offer 3: the re-sample succeeded, so this one releases.
+        CHECK(offer_until_consumed(*f.worker, l7).last == SendResult::Sent);
+        CHECK(f.worker->releases_for_test(OutboxDomain::Lifecycle) == 1);
+        CHECK(f.worker->denials_for_test(OutboxDomain::Lifecycle) == 2);
+    }
+    SECTION("control: unarmed, the second offer releases") {
+        CHECK(f.worker->wrapped_send_for_test(l7) == SendResult::Retain);
+        CHECK(f.worker->denials_for_test(OutboxDomain::Lifecycle) == 1);
+        CHECK(offer_until_consumed(*f.worker, l7).last == SendResult::Sent);
+        CHECK(f.worker->denials_for_test(OutboxDomain::Lifecycle) == 1);
+        CHECK(f.worker->releases_for_test(OutboxDomain::Lifecycle) == 1);
+    }
+}
+
+TEST_CASE("#5766 H4: the hold-read fault seam's own contract",
+          "[spark][guardian][drain][order][5766][5766seamcontract]") {
+    const auto c5 = hand_entry(OutboxDomain::Compliance, 5, "c-5");
+    const auto l7 = hand_entry(OutboxDomain::Lifecycle, 7, "l-7");
+    const auto l8 = hand_entry(OutboxDomain::Lifecycle, 8, "l-8");
+    HoldRig f(20, std::chrono::hours{1});
+    CHECK(f.worker->hold_read_fault_pending_for_test() == 0);
+
+    // A point whose arm is not reached stays pending. With no blocker, arm 1 is reached (and does
+    // not fire for point 2) and arm 2 is not.
+    f.worker->set_hold_read_fault_point_for_test(2);
+    CHECK(f.worker->hold_read_fault_pending_for_test() == 2);
+    CHECK(offer_until_consumed(*f.worker, l7).last == SendResult::Sent);
+    CHECK(f.worker->hold_read_fault_pending_for_test() == 2);
+    CHECK(f.worker->blocker_read_faults_for_test(OutboxDomain::Lifecycle) == 0);
+
+    // A point outside 1..3 matches no arm: it never fires and stays readable.
+    f.worker->set_hold_read_fault_point_for_test(4);
+    CHECK(offer_until_consumed(*f.worker, l8).last == SendResult::Sent);
+    CHECK(f.worker->hold_read_fault_pending_for_test() == 4);
+    CHECK(f.worker->blocker_read_faults_for_test(OutboxDomain::Lifecycle) == 0);
+
+    // set(1) then set(0) disarms: the next blocked offer is an ordinary denial, not a fault.
+    f.sink.set_permits(kComplianceIdx, 0);
+    CHECK(f.worker->wrapped_send_for_test(c5) == SendResult::Retain);
+    REQUIRE(f.compliance().in_flight_snapshot().running);
+    f.worker->set_hold_read_fault_point_for_test(1);
+    f.worker->set_hold_read_fault_point_for_test(0);
+    CHECK(f.worker->hold_read_fault_pending_for_test() == 0);
+    CHECK(f.worker->wrapped_send_for_test(hand_entry(OutboxDomain::Lifecycle, 9, "l-9")) == SendResult::Retain);
+    CHECK(f.worker->denials_for_test(OutboxDomain::Lifecycle) == 1);
+    CHECK(f.worker->blocker_read_faults_for_test(OutboxDomain::Lifecycle) == 0);
+
+    // A second call overwrites the first.
+    f.worker->set_hold_read_fault_point_for_test(1);
+    f.worker->set_hold_read_fault_point_for_test(2);
+    CHECK(f.worker->hold_read_fault_pending_for_test() == 2);
 }
 
 namespace {
