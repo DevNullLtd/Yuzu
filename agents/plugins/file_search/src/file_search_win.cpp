@@ -1,10 +1,10 @@
 /**
  * file_search_win.cpp -- the Windows shell of the file_search plugin: the one volume that holds the root, the
  * leg of the searched unit over confined_fs, the facts of a matched file with the two ioctls, the NTFS reads
- * bound to the volume, the name rule, the cursor key and the worker environment, bound to the neutral shell through file_search_os.hpp. It binds
- * Win32 and NT calls to the pure rules of file_search_win_rules.hpp and DECIDES NOTHING itself: every
- * classification, status reading and mapping is a function there, unit-tested on every OS. Self-gated to
- * Windows (empty elsewhere, where file_search_posix.cpp binds the same names).
+ * bound to the volume, the name rule, the cursor key and the worker environment, bound to the neutral shell
+ * through file_search_os.hpp. It binds Win32 and NT calls to the pure rules of file_search_win_rules.hpp and
+ * DECIDES NOTHING itself: every classification, status reading and mapping is a function there, unit-tested on
+ * every OS. Self-gated to Windows (empty elsewhere, where file_search_posix.cpp binds the same names).
  *
  * ONE VOLUME, TWO SOURCES. A Windows search never crosses a volume (to the walk a mount point is a reparse entry
  * and is skipped; the file records are one volume's), so the plan holds ONE unit, the volume of the root. It is
