@@ -513,6 +513,11 @@ TEST_CASE("file_search ntfs source: an error or a refused buffer ends read_faile
     Fake unordered;
     unordered.page(0, 100, {rec(30, u"a.hit"), rec(29, u"b.hit")});
     CHECK(unordered.slice().end == SourceEnd::read_failed);
+    // and so would the same record number twice in one page
+    Fake repeated;
+    repeated.page(0, 100, {rec(30, u"a.hit"), rec(30, u"b.hit")});
+    CHECK(repeated.slice().end == SourceEnd::read_failed);
+    CHECK(repeated.emitted.empty());
 
     // a position the source did not write, and a volume with no reads bound, read nothing
     fsr::Position walked = at_position(0, 20);
@@ -705,12 +710,13 @@ TEST_CASE("file_search ntfs source: low record numbers are passed over, an unnam
     records.push_back(rec(20, u"a/b.hit"));
     records.push_back(rec(21, u"long")); // the pattern cannot judge it
     records.push_back(rec(22, std::u16string(u"pair") + char16_t{0xD83D} + char16_t{0xDE00} + u".hit"));
+    records.push_back(rec(23, u"")); // a record with no name: nothing a position or a row can hold
     f.page(0, 100, records);
     const NtfsEnumResult r = f.slice();
     CHECK(f.emitted == Strs{"/C:/first.hit", "/C:/pair\xf0\x9f\x98\x80.hit"});
     CHECK(f.names_calls == std::vector<std::vector<std::uint64_t>>{{16, 22}});
-    CHECK(r.walk.gaps_dropped == 5);
-    CHECK(r.walk.stats.entries == 7); // the two low records are not entries of the search
+    CHECK(r.walk.gaps_dropped == 6);
+    CHECK(r.walk.stats.entries == 8); // the two low records are not entries of the search
 }
 
 TEST_CASE("file_search ntfs source: a slice that holds rows emits a file whole or not at all, so no name repeats; "
