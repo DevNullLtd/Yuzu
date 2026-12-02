@@ -1866,9 +1866,10 @@ struct DashRig {
     std::unique_ptr<httplib::Response> run(const std::string& kind) {
         return sink.Get("/fragments/device/live/run?id=a-1&kind=" + kind);
     }
-    std::unique_ptr<httplib::Response> result(const std::string& kind, const std::string& plugin) {
+    std::unique_ptr<httplib::Response> result(const std::string& kind, const std::string& plugin,
+                                              const std::string& extra = {}) {
         return sink.Get("/fragments/device/live/result?command_id=" + plugin +
-                        "-test&agent_id=a-1&kind=" + kind + "&n=1");
+                        "-test&agent_id=a-1&kind=" + kind + "&n=1" + extra);
     }
 };
 auth::Session plain_minter() {
@@ -1944,6 +1945,21 @@ TEST_CASE("dashboard live result: a service-scoped session is held to the ceilin
         const auto res = d.result("users", "users");
         REQUIRE(res);
         CHECK(d.responses_read == 1);
+    }
+    SECTION("process_tree: the second pair is read only while the ceiling holds it") {
+        d.session = service_session();
+        const std::string with2 = "&command_id2=network_diag-test";
+        REQUIRE(d.result("process_tree", "processes", with2));
+        CHECK(d.responses_read == 2); // the ceiling holds both pairs: tree and connections
+        d.responses_read = 0;
+        REQUIRE(r.rbac.remove_permission("ITServiceOwner", "Infrastructure", "Read").has_value());
+        REQUIRE(d.result("process_tree", "processes", with2));
+        CHECK(d.responses_read == 1); // the tree alone: a supplied connections id is never read
+        d.responses_read = 0;
+        DashRig plain{r};
+        plain.session = plain_minter();
+        REQUIRE(plain.result("process_tree", "processes", with2));
+        CHECK(plain.responses_read == 2); // not service-scoped: unchanged
     }
     SECTION("an unwired ceiling function refuses a service-scoped session and reads nothing") {
         DashRig unwired{r, /*wire_ceiling=*/false};

@@ -646,8 +646,13 @@ void DeviceRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn p
         // service-scoped session whose ceiling lacks the kind's pair gets no output through this
         // route even with a command id it did not dispatch (#9164 review). Not service-scoped:
         // admitted unchanged.
-        [[maybe_unused]] yuzu::server::live::LiveCeilingDecision ceiling;
+        yuzu::server::live::LiveCeilingDecision ceiling;
         if (!live_ceiling(req, res, kind, ceiling)) return;
+        // A kind's SECOND pair (process_tree's connections) is held to the ceiling too: a service-
+        // scoped session whose ceiling lacks it was never dispatched it by the run arm, and a
+        // command id it supplies here is not read (the tree renders without it, as the run arm
+        // serves it).
+        const bool secondary_allowed = ceiling.secondary_omit.empty();
         if (!responses_fn_) {
             note(res, "Live device query unavailable on this server.");
             return;
@@ -677,7 +682,7 @@ void DeviceRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn p
         // without it (own local outlives the loop below, like `rows`).
         std::string output2;
         std::vector<DexAgentResponse> rows2;
-        if (!command_id2.empty()) {
+        if (!command_id2.empty() && secondary_allowed) {
             rows2 = responses_fn_(command_id2, id);
             for (const auto& r : rows2)
                 if (r.agent_id == id && !r.output.empty() && !r.output.starts_with("error|"))
