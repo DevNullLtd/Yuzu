@@ -494,13 +494,15 @@ private:
     // (`caller_authorize`, remediate only; a non-null pointer to an EMPTY function refuses, so an
     // operator route that forgot to wire it fails closed), then the snapshot refusal, then the send.
     // `phase` is "check", "fix" or "verify", the metric label. `snapshot` has no default: a caller
-    // cannot omit it.
+    // cannot omit it. `send_started`, when given, is set true immediately before `dispatch_fn`
+    // runs: from then on the fix may have reached an agent even if the call throws (UP-g8-1).
     std::expected<DispatchInstructionResult, std::string>
     dispatch_instruction(const std::string& instruction_id,
                          const std::unordered_map<std::string, std::string>& parameters,
                          const std::vector<std::string>& targets, std::string_view phase,
                          const std::string& snapshot,
-                         const CallerAuthorizeFn* caller_authorize = nullptr);
+                         const CallerAuthorizeFn* caller_authorize = nullptr,
+                         bool* send_started = nullptr);
 
     /// The shared body of both `remediate` overloads. A null `caller` is the system caller.
     RemediateResult remediate_impl(const std::string& policy_id,

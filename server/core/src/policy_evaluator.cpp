@@ -611,7 +611,10 @@ namespace {
 /// releases the claimed ids unchanged, so a refused or failed remediation never leaves them
 /// looking "in flight" until `fixing_stale_seconds`. An arm that must order the release against
 /// another write calls `release()` itself; once the fix is sent the claim belongs to the FixWait
-/// entry and the guard is `disarm()`ed. A release that fails is logged and counted
+/// entry and the guard is `disarm()`ed. UP-g8-1: once the send may have started (`watch_send`'s
+/// flag is set), the destructor never releases: an exception thrown during or after the send
+/// leaves the claim to the stale sweep, so a second fix cannot be claimed and sent while the
+/// first may be running. A release that fails is logged and counted
 /// (`yuzu_server_policy_eval_errors_total{phase="remediate_release"}`, UP-8); the claim then ages
 /// out through the stale sweep. The destructor never throws.
 class RemediationClaimGuard {
@@ -622,7 +625,21 @@ public:
           generation_(generation) {}
     RemediationClaimGuard(const RemediationClaimGuard&) = delete;
     RemediationClaimGuard& operator=(const RemediationClaimGuard&) = delete;
-    ~RemediationClaimGuard() { release("before the fix was sent"); }
+    ~RemediationClaimGuard() {
+        if (armed_ && send_started_ && *send_started_) {
+            armed_ = false;
+            try {
+                spdlog::warn("policy_evaluator: remediate: policy {} failed after the fix may have "
+                             "been sent; its claim is left to expire after fixing_stale_seconds",
+                             policy_id_);
+            } catch (...) {
+            }
+            return;
+        }
+        release("before the fix was sent");
+    }
+    /// UP-g8-1: `flag` becomes true when the send may have started; it must outlive the guard.
+    void watch_send(const bool* flag) noexcept { send_started_ = flag; }
 
     /// Release now (idempotent). `why` names the arm in the log line.
     void release(std::string_view why) noexcept {
@@ -658,6 +675,7 @@ private:
     std::vector<std::string> ids_;
     int64_t generation_;
     bool armed_{true};
+    const bool* send_started_{nullptr};
 };
 
 /// How a definition's current pair compares with the fragment's authorised-pair snapshot.
@@ -698,7 +716,8 @@ PolicyEvaluator::dispatch_instruction(const std::string& instruction_id,
                                       const std::unordered_map<std::string, std::string>& parameters,
                                       const std::vector<std::string>& targets,
                                       std::string_view phase, const std::string& snapshot,
-                                      const CallerAuthorizeFn* caller_authorize) {
+                                      const CallerAuthorizeFn* caller_authorize,
+                                      bool* send_started) {
     if (targets.empty() || !d_.dispatch_fn)
         return DispatchInstructionResult{};
     // db_error, not a legitimate no-op (gov Gate 3 architect finding): a null
@@ -811,6 +830,8 @@ PolicyEvaluator::dispatch_instruction(const std::string& instruction_id,
     }
 
     auto execid = gen_execution_id();
+    if (send_started)
+        *send_started = true; // UP-g8-1: past this point the instruction may have been sent
     auto outcome = d_.dispatch_fn(def.plugin, def.action, targets, /*scope_expr=*/"", parameters,
                                   execid);
     return DispatchInstructionResult{.execution_id = execid,
@@ -1432,8 +1453,12 @@ PolicyEvaluator::remediate_impl(const std::string& policy_id,
         return out;
     }
 
-    // safe-1: from here until the fix is sent, the guard releases the claim on every way out.
+    // safe-1: from here until the fix is sent, the guard releases the claim on every way out,
+    // except once the send may have started (UP-g8-1): `send_started` is declared first so it
+    // outlives the guard that reads it.
+    bool send_started = false;
     RemediationClaimGuard claim_guard(*d_.policy_store, d_.metrics, policy_id, claimed, claim_gen);
+    claim_guard.watch_send(&send_started);
 
     auto fix_params = build_params(frag->fix_parameters, p->inputs);
     std::string verify_instr = !frag->post_check_instruction.empty() ? frag->post_check_instruction
@@ -1450,7 +1475,7 @@ PolicyEvaluator::remediate_impl(const std::string& policy_id,
     auto dispatch_result =
         dispatch_instruction(frag->fix_instruction, fix_params, claimed, "fix",
                              frag->instruction_pairs,
-                             caller ? &caller->authorize : nullptr);
+                             caller ? &caller->authorize : nullptr, &send_started);
     if (!dispatch_result) {
         // Dispatch never happened — release every claim so it does not sit
         // orphaned until the stale window expires.

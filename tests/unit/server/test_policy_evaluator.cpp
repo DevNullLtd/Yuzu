@@ -3667,6 +3667,52 @@ TEST_CASE("policy remediate (safe-1): an operator callback that throws releases 
     CHECK(h.status_of(f.pid, "agentA") == "fixing");
 }
 
+TEST_CASE("policy remediate (UP-g8-1): an exception after the fix may have been sent keeps the "
+          "claim, so a second fix is not claimed and sent while the first may be running",
+          "[pg][policy][evaluator][snapshot][f1][claim]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    Harness h(pool);
+    h.capability_registry = &full_registry();
+    can_non_compliant(h, "echo");
+    h.canned["agentA|tags"] = {1, "ok"};
+    const auto f = author_fix_flow(h, "tags", "set", "tags", "set");
+    // The send itself runs (the harness counts it and records the pair), then the call throws:
+    // the shape of a sink or metric that throws after dispatch_confined has sent.
+    bool throw_after_send = false;
+    auto deps = h.deps();
+    auto send = deps.dispatch_fn;
+    deps.dispatch_fn = [&throw_after_send, send](
+                           const std::string& plugin, const std::string& action,
+                           const std::vector<std::string>& agents, const std::string& scope,
+                           const std::unordered_map<std::string, std::string>& params,
+                           const std::string& execid) {
+        auto outcome = send(plugin, action, agents, scope, params, execid);
+        if (throw_after_send)
+            throw std::runtime_error("failed after the send");
+        return outcome;
+    };
+    PolicyEvaluator ev(deps);
+    make_non_compliant(h, ev, f.pid);
+
+    PolicyEvaluator::RemediateCaller allowed;
+    allowed.visible = std::nullopt;
+    allowed.authorize = [](const std::string&, const std::string&,
+                           const std::string&) -> std::optional<PolicyEvaluator::CallerRefusal> {
+        return std::nullopt;
+    };
+    const int before = h.dispatch_calls;
+    throw_after_send = true;
+    CHECK_THROWS_AS(ev.remediate(f.pid, {"agentA"}, allowed), std::runtime_error);
+    CHECK(h.dispatch_calls == before + 1); // the fix was sent once
+
+    throw_after_send = false;
+    auto rr = ev.remediate(f.pid, {"agentA"}, allowed);
+    CHECK_FALSE(rr.ok); // the first attempt's claim is still held: "already in flight"
+    CHECK(rr.error.find("already in flight") != std::string::npos);
+    CHECK(h.dispatch_calls == before + 1); // no second fix was sent
+}
+
 TEST_CASE("policy remediate (UP-8): a claim that cannot be released is counted",
           "[pg][policy][evaluator][snapshot][f1][claim]") {
     YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
