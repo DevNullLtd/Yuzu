@@ -3630,6 +3630,154 @@ TEST_CASE("journal_stats() forwards the drain worker's cross-lane hold release c
 }
 
 // ---------------------------------------------------------------------------
+// #5766: the two send-lane forwards in journal_stats() (send_orphan_exceptions, send_stalls).
+// Same plumbing seam as the cross-lane release forward above: deleting a forward leaves every
+// worker-level test green while the heartbeat tag reads as "never happened". Built by hand at
+// prefer_spark=false (the worker is constructed, not started), so the entries are hand-fed on this
+// thread; hand-fed entries are unstamped (seq 0), so wrapped_send() skips the blocker read (fail
+// open), which is all these cases need. Tagged [drain] like the [tsan] case below so they run in
+// agent shard A with the rest of the drain-worker suite.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+/// A never-started engine whose drain worker is driven by hand. Owns a gate that the detached send
+/// for event "c-5" parks on; the destructor opens it and waits the detached workers out BEFORE the
+/// engine goes away, so a REQUIRE unwind can never leave a parked send running against a dead
+/// engine. Declared state is ordered so the engine and spark engine die after the gate is open.
+struct SendForwardRig {
+    struct Gate {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool open{false};
+        bool throw_after_open{false}; ///< c-5 throws once released (F1's orphan exception)
+    };
+    std::shared_ptr<Gate> gate{std::make_shared<Gate>()}; ///< shared: a parked detached send keeps it alive
+    std::optional<KvStore> kv;
+    SparkEngine spark_engine;
+    std::unique_ptr<GuardianEngine> engine;
+    yuzu::agent::GuardianOutboxDrainWorker* worker{nullptr};
+
+    explicit SendForwardRig(std::chrono::milliseconds stall_threshold = {}, bool throw_after_open = false) {
+        gate->throw_after_open = throw_after_open;
+        auto opened = KvStore::open(unique_kv_path());
+        REQUIRE(opened.has_value());
+        kv.emplace(std::move(*opened));
+        REQUIRE(spark_engine.register_mechanism(SparkType::Service, std::make_unique<FakeServiceMechanism>())
+                    .has_value());
+        spark_engine.start();
+        engine = std::make_unique<GuardianEngine>(&*kv, "agent-test", /*prefer_spark=*/false);
+        REQUIRE(engine->start_local().has_value());
+        if (stall_threshold.count() > 0)
+            engine->set_drain_worker_send_stall_threshold_for_test(stall_threshold);
+        engine->wire_spark_engine(&spark_engine, /*spark_disabled_by_config=*/false,
+                                  [g = gate](const OutboxEntry& e) {
+                                      if (e.event_id == "c-5") {
+                                          std::unique_lock<std::mutex> lk{g->mu};
+                                          g->cv.wait(lk, [&] { return g->open; });
+                                          if (g->throw_after_open)
+                                              throw std::runtime_error("#5766 F1: injected orphan send throw");
+                                      }
+                                      return SendResult::Sent;
+                                  });
+        worker = engine->drain_worker_for_test();
+        REQUIRE(worker != nullptr);
+    }
+    void release() {
+        {
+            std::lock_guard<std::mutex> lk{gate->mu};
+            gate->open = true;
+        }
+        gate->cv.notify_all();
+    }
+    ~SendForwardRig() {
+        release();
+        CHECK(yuzu::test::spin_until([&] { return worker->active_send_workers() == 0; }));
+        engine->stop();
+        spark_engine.stop();
+    }
+    SendForwardRig(const SendForwardRig&) = delete;
+    SendForwardRig& operator=(const SendForwardRig&) = delete;
+};
+
+OutboxEntry send_forward_entry(const std::string& id) {
+    OutboxEntry e;
+    e.domain = yuzu::agent::OutboxDomain::Compliance;
+    e.event_id = e.rule_id = id; // seq stays 0: unstamped, so the cross-lane blocker read is skipped
+    return e;
+}
+
+} // namespace
+
+TEST_CASE("#5766 F1: journal_stats() forwards the send orphan-exception count",
+          "[spark][guardian][reconcile][journal][drain][5766][5766f1]") {
+    SendForwardRig rig{{}, /*throw_after_open=*/true};
+    CHECK(rig.worker->send_orphan_exception_count() == 0);
+    CHECK(rig.engine->journal_stats().send_orphan_exceptions == 0);
+
+    // c-5 parks in the compliance executor (past the 200 ms offer wait), then throws once released.
+    CHECK(rig.worker->wrapped_send_for_test(send_forward_entry("c-5")) == SendResult::Retain);
+    REQUIRE(rig.worker->compliance_send_exec_for_test().in_flight_snapshot().running);
+    rig.release();
+    // Wait for "done, not running": a different entry offered while the send still runs takes the
+    // mismatch_still_running path, which reclaims nothing and so discards no exception.
+    REQUIRE(yuzu::test::spin_until([&] {
+        const auto s = rig.worker->compliance_send_exec_for_test().in_flight_snapshot();
+        return s.in_flight && !s.running;
+    }));
+
+    // A different entry reclaims the finished orphan (discarding its exception) and launches.
+    // Re-offer the SAME id until consumed: the 200 ms offer wait is a fixed constant, so a
+    // launching offer can come back Retain on a slow box.
+    bool sent = false;
+    for (int i = 0; i < 100 && !sent; ++i)
+        sent = rig.worker->wrapped_send_for_test(send_forward_entry("c-6")) == SendResult::Sent;
+    REQUIRE(sent);
+
+    // The site first, so a forward that reads 1 cannot come from anywhere else, then the forward.
+    REQUIRE(rig.worker->send_orphan_exception_count() == 1);
+    CHECK(rig.engine->journal_stats().send_orphan_exceptions == 1); // the assignment under test
+    CHECK_FALSE(rig.worker->compliance_send_exec_for_test().in_flight_snapshot().in_flight);
+}
+
+TEST_CASE("#5766 F2: journal_stats() forwards send stalls (a short threshold through the engine seam)",
+          "[spark][guardian][reconcile][journal][drain][5766][5766f2]") {
+    using namespace std::chrono_literals;
+    // Hook B: without it the threshold is the production 5 s and this case would wait that out.
+    SendForwardRig rig{300ms};
+    CHECK(rig.engine->journal_stats().send_stalls == 0);
+    CHECK(rig.worker->wrapped_send_for_test(send_forward_entry("c-5")) == SendResult::Retain);
+
+    // Hook-site assertion: remaining_to_stall reads 0 when nothing is in flight, so require the
+    // send to be running first. With the production threshold it reads about 4.8 s, so this one-
+    // sided bound proves the threshold reached the executor (and a slow box cannot fail it).
+    const auto snap = rig.worker->compliance_send_exec_for_test().in_flight_snapshot();
+    REQUIRE(snap.running);
+    CHECK(snap.remaining_to_stall <= 300ms);
+
+    // Re-offer the parked entry: every offer checks the stall clock. No "not yet counted"
+    // assertion: that would be an upper bound on scheduling.
+    REQUIRE(yuzu::test::spin_until([&] {
+        (void)rig.worker->wrapped_send_for_test(send_forward_entry("c-5"));
+        return rig.worker->send_stall_count() == 1;
+    }));
+    CHECK(rig.engine->journal_stats().send_stalls == 1); // the assignment under test
+}
+
+TEST_CASE("#5766 F2 control: the engine seam installs the threshold the executor reads",
+          "[spark][guardian][reconcile][journal][drain][5766][5766f2][5766f2ctl]") {
+    using namespace std::chrono_literals;
+    // A deliberately LONG threshold: it exceeds the 5 s production default, so
+    // remaining_to_stall > the production constant cannot hold on a path that ignores the seam,
+    // whatever the scheduler does. This is the scheduling-proof kill for a missing wiring `if`.
+    SendForwardRig rig{60s};
+    CHECK(rig.worker->wrapped_send_for_test(send_forward_entry("c-5")) == SendResult::Retain);
+    const auto snap = rig.worker->compliance_send_exec_for_test().in_flight_snapshot();
+    REQUIRE(snap.running);
+    CHECK(snap.remaining_to_stall > yuzu::agent::GuardianOutboxSendExecutor::kGuardianSendStallThreshold);
+}
+
+// ---------------------------------------------------------------------------
 // Death test: the drain worker taking GuardianEngine::mtx_ must ABORT, not hang.
 // ---------------------------------------------------------------------------
 #ifndef _WIN32
