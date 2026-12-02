@@ -41,7 +41,7 @@ inline std::string authorized_pairs_for(const std::string& yaml,
 inline std::expected<std::string, std::string>
 create_fragment_for_test(yuzu::server::PolicyStore& store, const std::string& yaml,
                          yuzu::server::InstructionStore* instructions = nullptr) {
-    return store.create_fragment(yaml, authorized_pairs_for(yaml, instructions));
+    return store.create_fragment(yaml, authorized_pairs_for(yaml, instructions), "test-approver");
 }
 
 } // namespace yuzu::test

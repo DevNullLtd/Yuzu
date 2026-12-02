@@ -3031,7 +3031,7 @@ std::string author_snapshot(Harness& h, const std::string& check_instruction,
                             const std::string& snapshot, const std::string& fix_instruction = {},
                             const std::string& verify_instruction = {}) {
     auto fid = h.ps.create_fragment(
-        fragment_yaml(check_instruction, fix_instruction, verify_instruction), snapshot);
+        fragment_yaml(check_instruction, fix_instruction, verify_instruction), snapshot, "test-approver");
     REQUIRE(fid.has_value());
     return policy_over(h, *fid);
 }
@@ -3846,7 +3846,7 @@ TEST_CASE("policy snapshot (red, D4): re-approving a fragment heals its blocked 
     CHECK(h.dispatch_calls == 0);
 
     // The re-approval: the approver was told echo.status for this id.
-    auto r = h.ps.reapprove_fragment(fragment_id, "", snapshot_of({{check, "echo", "status"}}));
+    auto r = h.ps.reapprove_fragment(fragment_id, "", snapshot_of({{check, "echo", "status"}}), "test-approver");
     REQUIRE(r.has_value());
     CHECK(*r == PolicyStore::ReapproveOutcome::Updated);
     CHECK(h.status_of(pid, "agentA") == "blocked"); // nothing heals until the next evaluate

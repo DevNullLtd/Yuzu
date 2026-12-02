@@ -99,19 +99,21 @@ public:
     [[nodiscard]] bool is_open() const noexcept { return open_; }
 
     // ── Fragments ────────────────────────────────────────────────────────
-    /// WP06 F4: `instruction_pairs` is REQUIRED and has no default, so a new storing path cannot
-    /// forget to say what its author was authorised for. It is the JSON snapshot described on
-    /// `PolicyFragment::instruction_pairs`; "" stores no snapshot. This step only records it; the
-    /// coverage rule (every named instruction has an entry) arrives with the shape check.
+    /// WP06 F4: `instruction_pairs` and `approved_by` are REQUIRED and have no default, so a new
+    /// storing path cannot forget to say what its author was authorised for, or who that author
+    /// is. `instruction_pairs` is the JSON snapshot described on `PolicyFragment::instruction_pairs`;
+    /// it must cover every instruction the YAML names (a fragment that names none takes ""), and a
+    /// non-empty snapshot is refused without an approver. The approval time is the store's clock.
     [[nodiscard]] std::expected<std::string, std::string>
-    create_fragment(const std::string& yaml_source, const std::string& instruction_pairs);
+    create_fragment(const std::string& yaml_source, const std::string& instruction_pairs,
+                    const std::string& approved_by);
 
     /// What `reapprove_fragment` did.
     enum class ReapproveOutcome : uint8_t {
         Updated,   ///< the snapshot was replaced
         Unchanged, ///< nothing to do: the stored snapshot already equals the new one, or the fragment names no instruction
         Stale,     ///< the stored snapshot is not the one the caller read: someone else re-approved first
-        NotFound,  ///< no such fragment (never created, or deleted meanwhile)
+        NotFound,  ///< no such fragment when it was read (one deleted after the read is `Stale`)
     };
 
     /// WP06 F4 (D4, F7): replace a fragment's authorised-pair snapshot. The ONLY way a snapshot
@@ -125,11 +127,12 @@ public:
     /// read before it authorised: a snapshot that changed in between is `Stale` and is NOT
     /// overwritten, so an approver who read an old state cannot clobber a newer approval. Replacing
     /// a snapshot with an equal one is `Unchanged` and writes nothing, so a repeated call is a
-    /// no-op. The fragment's YAML and every other column are untouched; `updated_at` moves on an
-    /// `Updated`.
+    /// no-op. The fragment's YAML and every other column are untouched; on an `Updated`,
+    /// `updated_at` and `approved_at` move and `approved_by` becomes the new approver (required);
+    /// an `Unchanged` keeps the previous approver.
     [[nodiscard]] std::expected<ReapproveOutcome, std::string>
     reapprove_fragment(const std::string& fragment_id, const std::string& expected_pairs,
-                       const std::string& new_pairs);
+                       const std::string& new_pairs, const std::string& approved_by);
     [[nodiscard]] std::expected<std::vector<PolicyFragment>, PolicyReadError>
     query_fragments(const FragmentQuery& q = {}) const;
     [[nodiscard]] std::expected<std::optional<PolicyFragment>, PolicyReadError>

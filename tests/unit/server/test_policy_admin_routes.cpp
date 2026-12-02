@@ -1651,7 +1651,7 @@ TEST_CASE("POST /api/policies/:id/evaluate (red, D4): a fragment with no snapsho
     {
         yuzu::server::pg::PgConn conn{PQconnectdb(db.dsn().c_str())};
         REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
-        yuzu::server::pg::PgResult upd{PQexec(conn.get(), "UPDATE policy_store.policy_fragments SET instruction_pairs = ''")};
+        yuzu::server::pg::PgResult upd{PQexec(conn.get(), "UPDATE policy_store.policy_fragments SET instruction_pairs = '', approved_by = '', approved_at = 0")};
         REQUIRE(upd.ok());
     }
 
@@ -1749,7 +1749,7 @@ std::pair<std::string, std::string> legacy_fragment_and_policy(RefusalRoutes& r,
     yuzu::server::pg::PgConn conn{PQconnectdb(dsn.c_str())};
     REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
     yuzu::server::pg::PgResult upd{PQexec(
-        conn.get(), ("UPDATE policy_store.policy_fragments SET instruction_pairs = '' WHERE id = '" +
+        conn.get(), ("UPDATE policy_store.policy_fragments SET instruction_pairs = '', approved_by = '', approved_at = 0 WHERE id = '" +
                      fid + "'")
                         .c_str())};
     REQUIRE(upd.ok());
@@ -1931,7 +1931,7 @@ TEST_CASE("POST /api/policy-fragments/:id/reapprove (red, D4): an approval that 
     const std::string competitor = R"({"i.status":{"plugin":"echo","action":"other_read"}})";
     r.routes.set_authorize_instruction_fn(
         [&](const httplib::Request&, const std::string&) -> InstructionAuthority {
-            auto won = r.ps.reapprove_fragment(fid, "", competitor);
+            auto won = r.ps.reapprove_fragment(fid, "", competitor, "test-approver");
             REQUIRE(won.has_value());
             InstructionAuthority a;
             a.ok = true;
@@ -2157,4 +2157,37 @@ TEST_CASE("POST /api/policy-fragments/:id/reapprove (comp-1): a lost outcome row
     CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
     CHECK(nlohmann::json::parse(res->body).at("audit_persisted") == false);
     CHECK_FALSE(stored_snapshot(r, fid).empty());
+}
+
+// ── WP06 F4 (comp-2): the snapshot records who approved it ─────────────────────────────────────
+
+TEST_CASE("POST /api/policy-fragments and /reapprove (comp-2): the snapshot is stored in the name of "
+          "the principal who was authorised",
+          "[pg][policy][admin][snapshot][reapprove][comp2]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, policy_admin_store_tpl);
+    RefusalRoutes r(db.dsn(), &route_full_registry());
+    const auto check = r.define("i.status", "echo", "status");
+
+    auto created = r.sink.Post("/api/policy-fragments", fragment_yaml("comp2 fragment", check),
+                               "text/plain");
+    REQUIRE(created);
+    REQUIRE(created->status == 201);
+    const auto fid = nlohmann::json::parse(created->body).at("id").get<std::string>();
+    {
+        auto f = r.ps.get_fragment(fid);
+        REQUIRE(f.has_value());
+        REQUIRE(f->has_value());
+        CHECK((*f)->approved_by == "tester"); // the RefusalRoutes session
+        CHECK((*f)->approved_at > 0);
+    }
+
+    const auto [lfid, pid] = legacy_fragment_and_policy(r, db.dsn(), check);
+    auto res = r.sink.Post("/api/policy-fragments/" + lfid + "/reapprove", "");
+    REQUIRE(res);
+    REQUIRE(res->status == 200);
+    auto f = r.ps.get_fragment(lfid);
+    REQUIRE(f.has_value());
+    REQUIRE(f->has_value());
+    CHECK((*f)->approved_by == "tester");
+    CHECK((*f)->approved_at > 0);
 }

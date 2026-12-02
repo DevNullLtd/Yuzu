@@ -2945,12 +2945,38 @@ TEST_CASE("PolicyStore snapshot (ready): create_fragment stores the snapshot and
     PolicyStore store{pool};
     REQUIRE(store.is_open());
 
-    auto id = store.create_fragment(kSnapshotFragment, kFullSnapshot);
+    auto id = store.create_fragment(kSnapshotFragment, kFullSnapshot, "test-approver");
     REQUIRE(id.has_value());
     auto frag = store.get_fragment(*id);
     REQUIRE(frag.has_value());
     REQUIRE(frag->has_value());
     CHECK((*frag)->instruction_pairs == kFullSnapshot);
+    // comp-2: who approved the snapshot, and when.
+    CHECK((*frag)->approved_by == "test-approver");
+    CHECK((*frag)->approved_at > 0);
+}
+
+TEST_CASE("PolicyStore snapshot (comp-2): a snapshot with no approver is refused, and a fragment "
+          "with no snapshot records none",
+          "[policy_store][pg][snapshot][comp2]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, policy_store_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    PolicyStore store{pool};
+    REQUIRE(store.is_open());
+
+    auto anonymous = store.create_fragment(kSnapshotFragment, kFullSnapshot, "");
+    REQUIRE_FALSE(anonymous.has_value());
+    CHECK_THAT(anonymous.error(), ContainsSubstring("approver"));
+
+    auto none = store.create_fragment(
+        "apiVersion: yuzu.io/v1alpha1\nkind: PolicyFragment\ndisplayName: No Snapshot\n", "",
+        "someone");
+    REQUIRE(none.has_value());
+    auto frag = store.get_fragment(*none);
+    REQUIRE(frag.has_value());
+    REQUIRE(frag->has_value());
+    CHECK((*frag)->approved_by.empty()); // nothing was approved
+    CHECK((*frag)->approved_at == 0);
 }
 
 TEST_CASE("PolicyStore snapshot (ready): a fragment that names no instruction stores no snapshot",
@@ -2959,7 +2985,7 @@ TEST_CASE("PolicyStore snapshot (ready): a fragment that names no instruction st
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     PolicyStore store{pool};
     auto id = store.create_fragment(
-        "apiVersion: yuzu.io/v1alpha1\nkind: PolicyFragment\ndisplayName: No Instruction\n", "");
+        "apiVersion: yuzu.io/v1alpha1\nkind: PolicyFragment\ndisplayName: No Instruction\n", "", "test-approver");
     REQUIRE(id.has_value());
     auto frag = store.get_fragment(*id);
     REQUIRE(frag.has_value());
@@ -3004,7 +3030,7 @@ TEST_CASE("PolicyStore snapshot (red, D8): create_fragment refuses a snapshot th
     // snap.fix is named by the YAML but absent from the snapshot.
     const std::string missing_fix =
         R"({"snap.check":{"plugin":"p","action":"a"},"snap.verify":{"plugin":"p","action":"c"}})";
-    auto r = store.create_fragment(kSnapshotFragment, missing_fix);
+    auto r = store.create_fragment(kSnapshotFragment, missing_fix, "test-approver");
     REQUIRE_FALSE(r.has_value());
     CHECK_THAT(r.error(), ContainsSubstring("snap.fix"));
 }
@@ -3015,9 +3041,9 @@ TEST_CASE("PolicyStore snapshot (red, D8): create_fragment refuses an empty snap
     YUZU_REQUIRE_PG_DB_TPL(db, policy_store_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     PolicyStore store{pool};
-    CHECK_FALSE(store.create_fragment(kSnapshotFragment, "").has_value());
-    CHECK_FALSE(store.create_fragment(kSnapshotFragment, "not json").has_value());
-    CHECK_FALSE(store.create_fragment(kSnapshotFragment, "[]").has_value());
+    CHECK_FALSE(store.create_fragment(kSnapshotFragment, "", "test-approver").has_value());
+    CHECK_FALSE(store.create_fragment(kSnapshotFragment, "not json", "test-approver").has_value());
+    CHECK_FALSE(store.create_fragment(kSnapshotFragment, "[]", "test-approver").has_value());
 }
 
 TEST_CASE("PolicyStore snapshot (red, D8): an entry must be two fields, never a joined string",
@@ -3029,13 +3055,13 @@ TEST_CASE("PolicyStore snapshot (red, D8): an entry must be two fields, never a 
     // "p.a" cannot say whether the plugin is "p" or "p.a": both parts may contain '.'.
     const std::string joined =
         R"({"snap.check":"p.a","snap.fix":"p.b","snap.verify":"p.c"})";
-    CHECK_FALSE(store.create_fragment(kSnapshotFragment, joined).has_value());
+    CHECK_FALSE(store.create_fragment(kSnapshotFragment, joined, "test-approver").has_value());
 
     // An object missing one of its two fields is no better.
     const std::string no_action =
         R"({"snap.check":{"plugin":"p"},"snap.fix":{"plugin":"p","action":"b"},)"
         R"("snap.verify":{"plugin":"p","action":"c"}})";
-    CHECK_FALSE(store.create_fragment(kSnapshotFragment, no_action).has_value());
+    CHECK_FALSE(store.create_fragment(kSnapshotFragment, no_action, "test-approver").has_value());
 }
 
 TEST_CASE("PolicyStore snapshot (red, D8): an entry with an empty plugin or action is refused",
@@ -3054,13 +3080,13 @@ TEST_CASE("PolicyStore snapshot (red, D8): an entry with an empty plugin or acti
 
     for (const auto& [plugin, action] : {std::pair{"", "b"}, std::pair{"p", ""}, std::pair{"", ""}}) {
         INFO("plugin='" << plugin << "' action='" << action << "'");
-        auto r = store.create_fragment(kSnapshotFragment, with(plugin, action));
+        auto r = store.create_fragment(kSnapshotFragment, with(plugin, action), "test-approver");
         REQUIRE_FALSE(r.has_value());
         CHECK_THAT(r.error(), ContainsSubstring("snap.fix"));
     }
     // The control, last (a stored fragment would turn a later refusal into a name conflict): the
     // same shape with real values is accepted.
-    CHECK(store.create_fragment(kSnapshotFragment, with("p", "b")).has_value());
+    CHECK(store.create_fragment(kSnapshotFragment, with("p", "b"), "test-approver").has_value());
 }
 
 // ============================================================================
@@ -3275,12 +3301,12 @@ namespace {
 // Store a fragment that names three instructions, then blank its snapshot the way a database that
 // predates the snapshot holds it.
 std::string legacy_fragment(PolicyStore& store, const std::string& dsn, const std::string& yaml) {
-    auto id = store.create_fragment(yaml, kFullSnapshot);
+    auto id = store.create_fragment(yaml, kFullSnapshot, "test-approver");
     REQUIRE(id.has_value());
     PgConn conn{PQconnectdb(dsn.c_str())};
     REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
     const std::string sql =
-        "UPDATE policy_store.policy_fragments SET instruction_pairs = '' WHERE id = '" + *id + "'";
+        "UPDATE policy_store.policy_fragments SET instruction_pairs = '', approved_by = '', approved_at = 0 WHERE id = '" + *id + "'";
     PgResult upd{PQexec(conn.get(), sql.c_str())};
     REQUIRE(upd.ok());
     return *id;
@@ -3307,14 +3333,19 @@ TEST_CASE("PolicyStore re-approve (red, D4): a legacy fragment's empty snapshot 
     REQUIRE(before->has_value());
     REQUIRE((*before)->instruction_pairs.empty());
 
-    auto r = store.reapprove_fragment(id, "", kFullSnapshot);
+    auto r = store.reapprove_fragment(id, "", kFullSnapshot, "test-approver");
     REQUIRE(r.has_value());
     CHECK(*r == PolicyStore::ReapproveOutcome::Updated);
     auto after = store.get_fragment(id);
     REQUIRE(after.has_value());
     REQUIRE(after->has_value());
     CHECK((*after)->instruction_pairs == kFullSnapshot);
-    // The fragment itself is write-once: only the snapshot (and updated_at) moved.
+    // comp-2: the approval is in the re-approver's name.
+    CHECK((*before)->approved_by.empty());
+    CHECK((*after)->approved_by == "test-approver");
+    CHECK((*after)->approved_at > 0);
+    CHECK_FALSE(store.reapprove_fragment(id, kFullSnapshot, kFullSnapshot, "").has_value());
+    // The fragment itself is write-once: only the snapshot, its approval and updated_at moved.
     CHECK((*after)->yaml_source == (*before)->yaml_source);
     CHECK((*after)->name == (*before)->name);
     CHECK((*after)->check_instruction == (*before)->check_instruction);
@@ -3328,9 +3359,9 @@ TEST_CASE("PolicyStore re-approve (red, D4): an equal snapshot is a no-op, howev
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     PolicyStore store{pool};
     const auto id = legacy_fragment(store, db.dsn(), kSnapshotFragment);
-    REQUIRE(store.reapprove_fragment(id, "", kFullSnapshot).has_value());
+    REQUIRE(store.reapprove_fragment(id, "", kFullSnapshot, "test-approver").has_value());
 
-    auto again = store.reapprove_fragment(id, kFullSnapshot, kFullSnapshot);
+    auto again = store.reapprove_fragment(id, kFullSnapshot, kFullSnapshot, "test-approver");
     REQUIRE(again.has_value());
     CHECK(*again == PolicyStore::ReapproveOutcome::Unchanged);
 
@@ -3338,7 +3369,7 @@ TEST_CASE("PolicyStore re-approve (red, D4): an equal snapshot is a no-op, howev
     const std::string reordered =
         R"({"snap.verify":{"action":"c","plugin":"p"},"snap.fix":{"action":"b","plugin":"p"},)"
         R"("snap.check":{"action":"a","plugin":"p"}})";
-    auto reorder = store.reapprove_fragment(id, kFullSnapshot, reordered);
+    auto reorder = store.reapprove_fragment(id, kFullSnapshot, reordered, "test-approver");
     REQUIRE(reorder.has_value());
     CHECK(*reorder == PolicyStore::ReapproveOutcome::Unchanged);
     CHECK(snapshot_text(store, id) == kFullSnapshot); // not rewritten
@@ -3352,12 +3383,12 @@ TEST_CASE("PolicyStore re-approve (red, D4): an approver who read an old snapsho
     PolicyStore store{pool};
     const auto id = legacy_fragment(store, db.dsn(), kSnapshotFragment);
     // Approver A read "" and approver B has since re-approved.
-    REQUIRE(store.reapprove_fragment(id, "", kFullSnapshot).has_value());
+    REQUIRE(store.reapprove_fragment(id, "", kFullSnapshot, "test-approver").has_value());
     const std::string other =
         R"({"snap.check":{"plugin":"p","action":"a"},"snap.fix":{"plugin":"p","action":"x"},)"
         R"("snap.verify":{"plugin":"p","action":"c"}})";
 
-    auto stale = store.reapprove_fragment(id, "", other);
+    auto stale = store.reapprove_fragment(id, "", other, "test-approver");
     REQUIRE(stale.has_value());
     CHECK(*stale == PolicyStore::ReapproveOutcome::Stale);
     CHECK(snapshot_text(store, id) == kFullSnapshot); // B's approval stands
@@ -3381,12 +3412,12 @@ TEST_CASE("PolicyStore re-approve (red, D4): a snapshot that does not meet the c
     };
     for (const auto& b : bad) {
         INFO("snapshot: " << b);
-        auto r = store.reapprove_fragment(id, "", b);
+        auto r = store.reapprove_fragment(id, "", b, "test-approver");
         REQUIRE_FALSE(r.has_value());
         CHECK_FALSE(r.error().empty());
     }
     // A snapshot that is an object but leaves an instruction uncovered or empty names it.
-    auto uncovered = store.reapprove_fragment(id, "", bad[2]);
+    auto uncovered = store.reapprove_fragment(id, "", bad[2], "test-approver");
     REQUIRE_FALSE(uncovered.has_value());
     CHECK_THAT(uncovered.error(), ContainsSubstring("snap.fix"));
     CHECK(snapshot_text(store, id).empty());
@@ -3399,14 +3430,14 @@ TEST_CASE("PolicyStore re-approve (red, D4): a missing fragment, and a fragment 
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     PolicyStore store{pool};
 
-    auto missing = store.reapprove_fragment("no-such-fragment", "", kFullSnapshot);
+    auto missing = store.reapprove_fragment("no-such-fragment", "", kFullSnapshot, "test-approver");
     REQUIRE(missing.has_value());
     CHECK(*missing == PolicyStore::ReapproveOutcome::NotFound);
 
     auto none = store.create_fragment(
-        "apiVersion: yuzu.io/v1alpha1\nkind: PolicyFragment\ndisplayName: Names Nothing\n", "");
+        "apiVersion: yuzu.io/v1alpha1\nkind: PolicyFragment\ndisplayName: Names Nothing\n", "", "test-approver");
     REQUIRE(none.has_value());
-    auto r = store.reapprove_fragment(*none, "", "");
+    auto r = store.reapprove_fragment(*none, "", "", "test-approver");
     REQUIRE(r.has_value());
     CHECK(*r == PolicyStore::ReapproveOutcome::Unchanged); // nothing to approve, nothing stored
     CHECK(snapshot_text(store, *none).empty());
@@ -3422,7 +3453,7 @@ TEST_CASE("PolicyStore re-approve (red, D4): only the named fragment changes",
     second.replace(second.find("Snapshot Fragment"), 17, "Second Fragment");
     const auto b = legacy_fragment(store, db.dsn(), second);
 
-    auto r = store.reapprove_fragment(a, "", kFullSnapshot);
+    auto r = store.reapprove_fragment(a, "", kFullSnapshot, "test-approver");
     REQUIRE(r.has_value());
     CHECK(*r == PolicyStore::ReapproveOutcome::Updated);
     CHECK(snapshot_text(store, a) == kFullSnapshot);

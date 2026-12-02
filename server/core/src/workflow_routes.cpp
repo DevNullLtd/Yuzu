@@ -4420,7 +4420,7 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
     });
 
     // POST /api/product-packs -- install product pack from YAML bundle
-    sink.Post("/api/product-packs", [perm_fn, audit_fn, emit_fn, product_pack_store,
+    sink.Post("/api/product-packs", [auth_fn, perm_fn, audit_fn, emit_fn, product_pack_store,
                                      instruction_store, policy_store, workflow_engine,
                                      authorize_instruction_fn = deps.authorize_instruction_fn](
                                         const httplib::Request& req, httplib::Response& res) {
@@ -4464,9 +4464,15 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
         }
 
         // Install callback: delegate each document to the appropriate store
+        // comp-2: a fragment's snapshot is stored in the name of the installing principal.
+        std::string installer;
+        if (const auto sess = auth_fn(req, res))
+            installer = sess->username;
+        else
+            return; // auth_fn answered 401
         auto install_fn =
             [instruction_store, policy_store, workflow_engine, authorize_instruction_fn, &audit_fn,
-             &req](
+             &installer, &req](
                 const std::string& kind,
                 const std::string& yaml_source) -> std::expected<std::string, std::string> {
             if (kind == "InstructionDefinition") {
@@ -4559,7 +4565,8 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                     pairs[n.id] = nlohmann::json{{"plugin", a.plugin}, {"action", a.action}};
                 }
                 return policy_store->create_fragment(yaml_source,
-                                                     pairs.empty() ? std::string{} : pairs.dump());
+                                                     pairs.empty() ? std::string{} : pairs.dump(),
+                                                     installer);
             } else if (kind == "Policy") {
                 if (!policy_store || !policy_store->is_open())
                     return std::unexpected("policy store not available");

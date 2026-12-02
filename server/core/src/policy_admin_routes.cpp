@@ -314,7 +314,15 @@ void PolicyAdminRoutes::register_routes(HttpRouteSink& sink,
             if (!authorize_fragment_instructions(req, res, yaml_source, instruction_pairs))
                 return;
 
-            auto result = policy_store_->create_fragment(yaml_source, instruction_pairs);
+            // comp-2: the snapshot is stored in the name of the principal it was authorised for.
+            std::string approver;
+            if (!instruction_pairs.empty()) {
+                const auto sess = auth_fn_(req, res);
+                if (!sess)
+                    return; // auth_fn_ answered 401
+                approver = sess->username;
+            }
+            auto result = policy_store_->create_fragment(yaml_source, instruction_pairs, approver);
             if (!result) {
                 // #396: store-level kConflictPrefix maps to HTTP 409. Strip
                 // the internal prefix from the operator-facing JSON body
@@ -416,6 +424,10 @@ void PolicyAdminRoutes::register_routes(HttpRouteSink& sink,
             if (!authorize_fragment_instructions(req, res, f.yaml_source, instruction_pairs,
                                                  "policy_fragment.reapprove", id))
                 return;
+            // comp-2: the approval is stored in the name of the principal just authorised.
+            const auto approver = auth_fn_(req, res);
+            if (!approver)
+                return; // auth_fn_ answered 401
 
             // The snapshot as it stands in audit text: re-serialised, never the stored bytes.
             const auto compact = [](const std::string& s) {
@@ -442,7 +454,8 @@ void PolicyAdminRoutes::register_routes(HttpRouteSink& sink,
             }
             // Compare-and-set against the snapshot this request read, so an approver cannot
             // overwrite a newer approval that landed while they were being authorised.
-            auto outcome = policy_store_->reapprove_fragment(id, f.instruction_pairs, instruction_pairs);
+            auto outcome = policy_store_->reapprove_fragment(id, f.instruction_pairs, instruction_pairs,
+                                                             approver->username);
             if (!outcome) {
                 const bool degraded = is_db_error(outcome.error());
                 audit_fn_(req, "policy_fragment.reapprove", degraded ? "error" : "denied",

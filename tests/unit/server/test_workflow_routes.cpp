@@ -9121,6 +9121,9 @@ TEST_CASE("POST /api/product-packs (D5, D8): an authorised fragment installs and
     const auto snapshot = nlohmann::json::parse((*frag)->instruction_pairs, nullptr, false);
     CHECK(snapshot ==
           nlohmann::json{{"pre.existing", {{"plugin", "os_info"}, {"action", "os_name"}}}});
+    // comp-2: stored in the name of the installing principal.
+    CHECK((*frag)->approved_by == "tester");
+    CHECK((*frag)->approved_at > 0);
 }
 
 TEST_CASE("POST /api/product-packs (D5): a fragment that names no instruction installs with no "

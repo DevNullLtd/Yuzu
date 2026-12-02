@@ -44,6 +44,11 @@ struct PolicyFragment {
     /// "" = no snapshot (a fragment stored before the column existed, or one that names no
     /// instruction). Two separate fields, never a joined string: both parts may contain '.'.
     std::string instruction_pairs;
+    /// WP06 F4 (comp-2): the principal whose authorisation `instruction_pairs` records (the
+    /// fragment's author, or whoever last re-approved it), and when (epoch seconds). "" and 0 when
+    /// there is no snapshot.
+    std::string approved_by;
+    int64_t approved_at{0};
     int64_t created_at{0};
     int64_t updated_at{0};
 };

@@ -110,7 +110,8 @@ using yaml_scan::extract_yaml_value;
 constexpr const char* kFragmentCols =
     "id, name, description, yaml_source, check_instruction, check_compliance, "
     "check_parameters, fix_instruction, fix_parameters, post_check_instruction, "
-    "post_check_compliance, post_check_parameters, created_at, updated_at, instruction_pairs";
+    "post_check_compliance, post_check_parameters, created_at, updated_at, instruction_pairs, "
+    "approved_by, approved_at";
 
 PolicyFragment read_fragment(PGresult* res, int row) {
     PolicyFragment f;
@@ -130,6 +131,8 @@ PolicyFragment read_fragment(PGresult* res, int row) {
     f.created_at = to_i64(PQgetvalue(res, row, c++));
     f.updated_at = to_i64(PQgetvalue(res, row, c++));
     f.instruction_pairs = text_col(res, row, c++);
+    f.approved_by = text_col(res, row, c++);
+    f.approved_at = to_i64(PQgetvalue(res, row, c++));
     return f;
 }
 
@@ -361,10 +364,15 @@ const std::vector<pg::PgMigration>& migrations() {
          "   OR post_check_instruction LIKE 'crossplatform.tar.%' "
          "   OR yaml_source LIKE '%crossplatform.tar.%';"},
         // v6 (WP06 F4): the authorised (plugin, action) of each fragment instruction, stored with
-        // the fragment as a JSON object ('' for a fragment stored before this column, or one that
-        // names no instruction). Idempotent (IF NOT EXISTS). Existing rows keep '' and are never
-        // backfilled: a backfill would authorise whatever each id resolves to today.
-        {6, "ALTER TABLE policy_fragments ADD COLUMN IF NOT EXISTS instruction_pairs TEXT NOT NULL DEFAULT '';"},
+        // the fragment as a JSON object ('' for a fragment with no snapshot, or one that names no
+        // instruction), and who approved that snapshot and when (comp-2: the principal whose
+        // authorisation it records, '' and 0 with no snapshot). Idempotent (IF NOT EXISTS). Rows
+        // without a snapshot keep '' and are never backfilled: a backfill would authorise
+        // whatever each id resolves to today, in nobody's name.
+        {6, "ALTER TABLE policy_fragments "
+            "ADD COLUMN IF NOT EXISTS instruction_pairs TEXT NOT NULL DEFAULT '', "
+            "ADD COLUMN IF NOT EXISTS approved_by TEXT NOT NULL DEFAULT '', "
+            "ADD COLUMN IF NOT EXISTS approved_at BIGINT NOT NULL DEFAULT 0;"},
     };
     return kMigrations;
 }
@@ -495,7 +503,8 @@ std::optional<std::string> snapshot_coverage_error(const std::string& yaml_sourc
 // ── Fragment CRUD ────────────────────────────────────────────────────────────
 
 std::expected<std::string, std::string>
-PolicyStore::create_fragment(const std::string& yaml_source, const std::string& instruction_pairs) {
+PolicyStore::create_fragment(const std::string& yaml_source, const std::string& instruction_pairs,
+                             const std::string& approved_by) {
     if (!open_)
         return std::unexpected(std::string(kPolicyDbErrorPrefix) + "database not open");
     if (yaml_source.empty())
@@ -522,6 +531,10 @@ PolicyStore::create_fragment(const std::string& yaml_source, const std::string& 
     // snapshot_coverage_error). A fragment that names no instruction needs no snapshot.
     if (auto err = snapshot_coverage_error(yaml_source, instruction_pairs))
         return std::unexpected(*err);
+    // comp-2: a snapshot is always stored in someone's name.
+    if (!instruction_pairs.empty() && approved_by.empty())
+        return std::unexpected("the approver of the instruction snapshot is required");
+    const std::string approver = instruction_pairs.empty() ? std::string{} : sanitize_pg_text(approved_by);
 
     auto id_val = extract_yaml_value(yaml_source, "id");
     if (auto err = explicit_id_error(id_val, "fragment"))
@@ -606,13 +619,14 @@ PolicyStore::create_fragment(const std::string& yaml_source, const std::string& 
         "(id, name, description, yaml_source, check_instruction, check_compliance, "
         " check_parameters, fix_instruction, fix_parameters, post_check_instruction, "
         " post_check_compliance, post_check_parameters, created_at, updated_at, "
-        " instruction_pairs) "
-        "VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) RETURNING id",
+        " instruction_pairs, approved_by, approved_at) "
+        "VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17) RETURNING id",
         std::vector<std::string>{id, name, description, yaml_source, check_instruction,
                                  check_compliance, check_params_json.dump(), fix_instruction,
                                  fix_params_json.dump(), post_instruction, post_compliance,
                                  post_params_json.dump(), std::to_string(now),
-                                 std::to_string(now), instruction_pairs});
+                                 std::to_string(now), instruction_pairs, approver,
+                                 std::to_string(instruction_pairs.empty() ? 0 : now)});
     if (res.status() != PGRES_TUPLES_OK || PQntuples(res.get()) == 0) {
         spdlog::error("PolicyStore: insert failed in create_fragment: {}",
                       PQerrorMessage(lease.get()));
@@ -625,7 +639,7 @@ PolicyStore::create_fragment(const std::string& yaml_source, const std::string& 
 
 std::expected<PolicyStore::ReapproveOutcome, std::string>
 PolicyStore::reapprove_fragment(const std::string& fragment_id, const std::string& expected_pairs,
-                                const std::string& new_pairs) {
+                                const std::string& new_pairs, const std::string& approved_by) {
     if (!open_)
         return std::unexpected(std::string(kPolicyDbErrorPrefix) + "database not open");
     if (fragment_id.empty())
@@ -657,6 +671,9 @@ PolicyStore::reapprove_fragment(const std::string& fragment_id, const std::strin
     // The same rule creation applies, so a snapshot can never be stored here that create would refuse.
     if (auto err = snapshot_coverage_error(yaml_source, new_pairs))
         return std::unexpected(*err);
+    // comp-2: an approval is always stored in someone's name.
+    if (approved_by.empty())
+        return std::unexpected("the approver of the instruction snapshot is required");
 
     // Equal is a no-op, however the keys are ordered (compared as JSON, not as text).
     const auto stored_json = nlohmann::json::parse(stored, nullptr, false);
@@ -667,13 +684,15 @@ PolicyStore::reapprove_fragment(const std::string& fragment_id, const std::strin
     if (stored != expected_pairs)
         return ReapproveOutcome::Stale;
 
-    // Compare-and-set. Only `instruction_pairs` and `updated_at` change: the YAML and every parsed
-    // column are left exactly as created.
+    // Compare-and-set. Only the snapshot, its approver and approval time, and `updated_at` change:
+    // the YAML and every parsed column are left exactly as created.
     pg::PgResult upd = pg::exec_params(
         lease.get(),
-        "UPDATE policy_store.policy_fragments SET instruction_pairs = $3, updated_at = $4 "
+        "UPDATE policy_store.policy_fragments SET instruction_pairs = $3, updated_at = $4, "
+        "approved_by = $5, approved_at = $4 "
         "WHERE id = $1 AND instruction_pairs = $2 RETURNING id",
-        std::vector<std::string>{fragment_id, expected_pairs, new_pairs, std::to_string(now_epoch())});
+        std::vector<std::string>{fragment_id, expected_pairs, new_pairs, std::to_string(now_epoch()),
+                                 sanitize_pg_text(approved_by)});
     if (upd.status() != PGRES_TUPLES_OK) {
         spdlog::error("PolicyStore: update failed in reapprove_fragment: {}",
                       PQerrorMessage(lease.get()));
