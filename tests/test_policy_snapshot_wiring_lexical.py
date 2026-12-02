@@ -37,7 +37,15 @@ REQUIRED = [
      "the fragment route authorises before it stores"),
     ("workflow_routes.cpp", "authorize_instruction_fn(req, n.id)",
      "pack install authorises each instruction a fragment names"),
+    ("server.cpp", "set_caller_visible_fn(caller_visible)",
+     "the remediation route is handed the operator's visible device set"),
+    ("policy_admin_routes.cpp", "remediate(id, agent_ids, caller)",
+     "an operator remediation passes the operator to the evaluator"),
 ]
+
+# The two-argument PolicyEvaluator::remediate is the SYSTEM caller (no operator, no visibility
+# filter). Nothing outside the evaluator itself may call it from production code.
+SYSTEM_REMEDIATE = re.compile(r"(?:->|\.)remediate\(\s*[^,()]+,\s*[^,()]+\)")
 
 CALL = re.compile(r"create_fragment\s*\(")
 EMPTY_SNAPSHOT = re.compile(r'""\s*\)|/\*\s*instruction_pairs\s*=\s*\*/\s*""')
@@ -98,6 +106,13 @@ def main():
         allowed = ALLOWED_WRITERS.get(name, 0)
         if n > allowed:
             failures.append(f"{name}: {n} write(s) to policy_fragments, {allowed} allowed")
+
+    for path in sorted(SRC.glob("*.cpp")):
+        if path.name == "policy_evaluator.cpp":
+            continue
+        for m in SYSTEM_REMEDIATE.finditer(path.read_text(encoding="utf-8")):
+            failures.append(f"{path.name}: the system-caller remediate(id, ids) is called from "
+                            f"production code ({m.group(0)!r}); an operator route passes the operator")
 
     for name, needle, what in REQUIRED:
         path = SRC / name

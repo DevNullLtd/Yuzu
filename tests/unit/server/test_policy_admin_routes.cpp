@@ -38,6 +38,7 @@
 #include <stdexcept>
 #include <string>
 #include <tuple>
+#include <unordered_set>
 #include <vector>
 
 using namespace yuzu::server;
@@ -611,6 +612,10 @@ struct RefusalRoutes {
                 a.action = (*def)->action;
                 return a;
             });
+        // The operator of these tests sees every device (an admin with RBAC off); a test of
+        // visibility replaces this.
+        routes.set_caller_visible_fn(
+            [](const httplib::Request&) -> authz::VisibleSet { return std::nullopt; });
     }
 
     std::string define(const std::string& id, const std::string& plugin, const std::string& action,
@@ -638,7 +643,9 @@ struct RefusalRoutes {
             y += "  fix:\n    instruction: " + fix + "\n";
         if (!post.empty())
             y += "  postCheck:\n    instruction: " + post + "\n    compliance: \"result.hostname != ''\"\n";
-        auto id = yuzu::test::create_fragment_for_test(ps, y);
+        // The snapshot is the pair each id resolves to NOW, so the evaluator's compare at dispatch
+        // passes unless a test deliberately moves a definition afterwards.
+        auto id = yuzu::test::create_fragment_for_test(ps, y, &is);
         REQUIRE(id.has_value());
         return *id;
     }
@@ -1390,4 +1397,280 @@ TEST_CASE("POST /api/policy-fragments (D5): a fragment that names no instruction
     REQUIRE(frags.has_value());
     REQUIRE(frags->size() == 1);
     CHECK((*frags)[0].instruction_pairs.empty());
+}
+
+// ── WP06 F4 on G01 (F1, D2, D4): the operator of a manual remediation, and the new refusals ───────
+//
+// The order at /remediate is: the dispatch gate (409 and `blocked`, as G01), then the operator
+// (the authoriser's status, no status row), then the snapshot (409 and `blocked`). The fix reaches
+// only the devices the operator may execute on. The new refusal reasons are G01's own 409.
+
+namespace {
+
+// A policy whose check is echo.status and whose fix is `fix_plugin.fix_action`, with agentA and
+// agentB already `non_compliant`. Returns the policy id.
+std::string non_compliant_policy(RefusalRoutes& r, const std::string& fix_plugin,
+                                 const std::string& fix_action) {
+    const auto check = r.define("i.status", "echo", "status");
+    const auto fix = r.define("i.fix", fix_plugin, fix_action);
+    const auto fid = r.fragment("f1 fragment", check, fix);
+    const auto pid = r.policy("f1 policy", fid, r.group_id);
+    for (const char* agent : {"agentA", "agentB"})
+        REQUIRE(r.ps.update_agent_status(pid, agent, "non_compliant").has_value());
+    return pid;
+}
+
+std::string status_row(RefusalRoutes& r, const std::string& pid, const std::string& agent) {
+    auto s = r.ps.get_agent_status(pid, agent);
+    if (!s || !*s)
+        return "<none>";
+    return (*s)->status;
+}
+
+const AuditCall* remediate_audit(const RefusalRoutes& r) {
+    for (const auto& c : r.audit_calls)
+        if (c.action == "policy.remediate")
+            return &c;
+    return nullptr;
+}
+
+InstructionAuthority refused_authority(int status, std::string message) {
+    InstructionAuthority a;
+    a.ok = false;
+    a.status = status;
+    a.message = std::move(message);
+    return a;
+}
+
+} // namespace
+
+TEST_CASE("POST /api/policies/:id/remediate (red, F1): an operator the authoriser refuses gets its "
+          "status, nothing is sent and no status row is written",
+          "[pg][policy][admin][snapshot][f1]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, policy_admin_store_tpl);
+    RefusalRoutes r(db.dsn(), &route_full_registry());
+    const auto pid = non_compliant_policy(r, "tags", "set");
+    r.routes.set_authorize_instruction_fn(
+        [](const httplib::Request&, const std::string&) {
+            return refused_authority(403, "you may not run tags.set");
+        });
+
+    auto res = r.sink.Post("/api/policies/" + pid + "/remediate", R"({"agent_ids":["agentA"]})",
+                           "application/json");
+    REQUIRE(res);
+    CHECK(res->status == 403);
+    CHECK(r.dispatch_calls == 0);
+    const auto err = nlohmann::json::parse(res->body).at("error");
+    CHECK(err.at("code") == 403);
+    CHECK(err.at("message") == "you may not run tags.set");
+    CHECK(status_row(r, pid, "agentA") == "non_compliant"); // not blocked, not fixing
+    const auto* audit = remediate_audit(r);
+    REQUIRE(audit != nullptr);
+    CHECK(audit->result == "denied");
+    CHECK(audit->detail == "reason=fix_instruction_not_authorized");
+}
+
+TEST_CASE("POST /api/policies/:id/remediate (red, F1): an authoriser that cannot answer is a 503, "
+          "and an unwired one refuses",
+          "[pg][policy][admin][snapshot][f1]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, policy_admin_store_tpl);
+    RefusalRoutes r(db.dsn(), &route_full_registry());
+    const auto pid = non_compliant_policy(r, "tags", "set");
+
+    r.routes.set_authorize_instruction_fn(
+        [](const httplib::Request&, const std::string&) {
+            return refused_authority(503, "instruction store degraded");
+        });
+    auto degraded = r.sink.Post("/api/policies/" + pid + "/remediate", R"({"agent_ids":["agentA"]})",
+                                "application/json");
+    REQUIRE(degraded);
+    CHECK(degraded->status == 503);
+    {
+        const auto* audit = remediate_audit(r);
+        REQUIRE(audit != nullptr);
+        CHECK(audit->result == "error"); // an infrastructure fault is not an operator denial
+    }
+
+    r.routes.set_authorize_instruction_fn(nullptr);
+    auto unwired = r.sink.Post("/api/policies/" + pid + "/remediate", R"({"agent_ids":["agentA"]})",
+                               "application/json");
+    REQUIRE(unwired);
+    CHECK(unwired->status == 503);
+    CHECK(r.dispatch_calls == 0);
+    CHECK(status_row(r, pid, "agentA") == "non_compliant");
+}
+
+TEST_CASE("POST /api/policies/:id/remediate (red, F1): the gate is decided before the operator, so a "
+          "gated fix is still G01's 409 and blocked for a refused operator",
+          "[pg][policy][admin][snapshot][f1]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, policy_admin_store_tpl);
+    RefusalRoutes r(db.dsn(), &route_full_registry());
+    const auto pid = non_compliant_policy(r, "content_dist", "execute_staged");
+    int asked = 0;
+    r.routes.set_authorize_instruction_fn(
+        [&asked](const httplib::Request&, const std::string&) {
+            ++asked;
+            return refused_authority(403, "no");
+        });
+
+    auto res = r.sink.Post("/api/policies/" + pid + "/remediate", R"({"agent_ids":["agentA"]})",
+                           "application/json");
+    REQUIRE(res);
+    CHECK(res->status == 409);
+    CHECK(asked == 0);
+    CHECK(nlohmann::json::parse(res->body).at("error").at("remediation").get<std::string>().rfind(
+              "policy_dispatch_refused: gated", 0) == 0);
+    CHECK(status_row(r, pid, "agentA") == "blocked");
+}
+
+TEST_CASE("POST /api/policies/:id/remediate (red, F1): the operator is authorised for the pair the "
+          "evaluator will dispatch, not one resolved a moment later",
+          "[pg][policy][admin][snapshot][f1]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, policy_admin_store_tpl);
+    RefusalRoutes r(db.dsn(), &route_full_registry());
+    const auto pid = non_compliant_policy(r, "tags", "set");
+    // The authoriser resolves the id to a different pair than the evaluator did (the definition
+    // was edited between the two reads): the operator was authorised for the wrong pair.
+    r.routes.set_authorize_instruction_fn(
+        [](const httplib::Request&, const std::string&) {
+            InstructionAuthority a;
+            a.ok = true;
+            a.status = 200;
+            a.plugin = "tags";
+            a.action = "other_set";
+            return a;
+        });
+    auto res = r.sink.Post("/api/policies/" + pid + "/remediate", R"({"agent_ids":["agentA"]})",
+                           "application/json");
+    REQUIRE(res);
+    CHECK(res->status == 409);
+    CHECK(r.dispatch_calls == 0);
+    CHECK(status_row(r, pid, "agentA") == "non_compliant");
+}
+
+TEST_CASE("POST /api/policies/:id/remediate (red, F1): an authorised operator is dispatched to, and "
+          "only on the devices they may execute on",
+          "[pg][policy][admin][snapshot][f1]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, policy_admin_store_tpl);
+    RefusalRoutes r(db.dsn(), &route_full_registry());
+    const auto pid = non_compliant_policy(r, "tags", "set");
+    r.routes.set_caller_visible_fn([](const httplib::Request&) -> authz::VisibleSet {
+        return authz::VisibleSet{std::unordered_set<std::string>{"agentA"}};
+    });
+
+    auto res = r.sink.Post("/api/policies/" + pid + "/remediate", "{}", "application/json");
+    REQUIRE(res);
+    CHECK(res->status == 202);
+    CHECK(r.dispatch_calls == 1);
+    CHECK(nlohmann::json::parse(res->body).at("agents") == 1);
+    CHECK(status_row(r, pid, "agentA") == "fixing");
+    CHECK(status_row(r, pid, "agentB") == "non_compliant"); // never claimed
+}
+
+TEST_CASE("POST /api/policies/:id/remediate (red, F1): an unwired visibility function means no "
+          "devices, never all of them",
+          "[pg][policy][admin][snapshot][f1]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, policy_admin_store_tpl);
+    RefusalRoutes r(db.dsn(), &route_full_registry());
+    const auto pid = non_compliant_policy(r, "tags", "set");
+    r.routes.set_caller_visible_fn(nullptr);
+
+    auto res = r.sink.Post("/api/policies/" + pid + "/remediate", "{}", "application/json");
+    REQUIRE(res);
+    CHECK(res->status == 409);
+    CHECK(res->body.find("no in-scope agents") != std::string::npos);
+    CHECK(r.dispatch_calls == 0);
+    CHECK(status_row(r, pid, "agentA") == "non_compliant");
+}
+
+TEST_CASE("POST /api/policies/:id/remediate (red, D2): a fix whose definition now resolves to another "
+          "pair than the author was authorised for is G01's 409 with its own reason, and blocked",
+          "[pg][policy][admin][snapshot][d2]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, policy_admin_store_tpl);
+    RefusalRoutes r(db.dsn(), &route_full_registry());
+    const auto pid = non_compliant_policy(r, "tags", "set");
+    // Repoint the fix instruction after the fragment was stored, to another allowed pair.
+    {
+        yuzu::server::pg::PgConn conn{PQconnectdb(db.dsn().c_str())};
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        yuzu::server::pg::PgResult upd{PQexec(conn.get(),
+                            "UPDATE instruction_store.instruction_definitions SET action = 'status', "
+                            "plugin = 'echo' WHERE id = 'i.fix'")};
+        REQUIRE(upd.ok());
+    }
+
+    auto res = r.sink.Post("/api/policies/" + pid + "/remediate", R"({"agent_ids":["agentA"]})",
+                           "application/json");
+    REQUIRE(res);
+    CHECK(res->status == 409);
+    CHECK(r.dispatch_calls == 0);
+    const auto err = nlohmann::json::parse(res->body).at("error");
+    CHECK(err.at("message") == "policy dispatch refused");
+    CHECK(err.at("remediation").get<std::string>().rfind(
+              "policy_dispatch_refused: instruction_pair_mismatch", 0) == 0);
+    // Its own wording, not G01's "names an action that policy evaluation does not dispatch".
+    CHECK(err.at("remediation").get<std::string>().find("authorised for when the fragment was stored") !=
+          std::string::npos);
+    CHECK(status_row(r, pid, "agentA") == "blocked");
+    const auto* audit = remediate_audit(r);
+    REQUIRE(audit != nullptr);
+    CHECK(audit->result == "denied");
+    CHECK(audit->detail == "reason=instruction_pair_mismatch");
+}
+
+TEST_CASE("POST /api/policies/:id/evaluate (red, D4): a fragment with no snapshot is G01's 409 with "
+          "its own reason, not a mismatch",
+          "[pg][policy][admin][snapshot][d4]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, policy_admin_store_tpl);
+    RefusalRoutes r(db.dsn(), &route_full_registry());
+    const auto check = r.define("i.status", "echo", "status");
+    const auto fid = r.fragment("legacy", check);
+    const auto pid = r.policy("legacy policy", fid, r.group_id);
+    {
+        yuzu::server::pg::PgConn conn{PQconnectdb(db.dsn().c_str())};
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        yuzu::server::pg::PgResult upd{PQexec(conn.get(), "UPDATE policy_store.policy_fragments SET instruction_pairs = ''")};
+        REQUIRE(upd.ok());
+    }
+
+    auto res = r.sink.Post("/api/policies/" + pid + "/evaluate", "");
+    REQUIRE(res);
+    CHECK(res->status == 409);
+    CHECK(r.dispatch_calls == 0);
+    const auto err = nlohmann::json::parse(res->body).at("error");
+    CHECK(err.at("remediation").get<std::string>().rfind("policy_dispatch_refused: snapshot_missing",
+                                                         0) == 0);
+    CHECK(err.at("remediation").get<std::string>().find("stored before the actions its author was "
+                                                        "authorised for were recorded") !=
+          std::string::npos);
+    const auto* found = [&]() -> const AuditCall* {
+        for (const auto& c : r.audit_calls)
+            if (c.action == "policy.evaluate")
+                return &c;
+        return nullptr;
+    }();
+    REQUIRE(found != nullptr);
+    CHECK(found->result == "denied");
+    CHECK(found->detail == "reason=snapshot_missing");
+}
+
+TEST_CASE("POST /api/policies/:id/evaluate (F2, current behaviour pinned): a deleted check "
+          "instruction writes the error rows and the route's answer is unchanged",
+          "[pg][policy][admin][snapshot][d3]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, policy_admin_store_tpl);
+    RefusalRoutes r(db.dsn(), &route_full_registry());
+    const auto check = r.define("i.status", "echo", "status");
+    const auto fid = r.fragment("missing", check);
+    const auto pid = r.policy("missing policy", fid, r.group_id);
+    REQUIRE(r.is.delete_definition(check).has_value());
+
+    auto res = r.sink.Post("/api/policies/" + pid + "/evaluate", "");
+    REQUIRE(res);
+    // The status and A4 code of this answer are an open decision (plan flag F2): today it is the
+    // same 409 a policy with no check gives. What is decided is that the agents are no longer left
+    // with their previous verdict.
+    CHECK(res->status == 409);
+    CHECK(r.dispatch_calls == 0);
+    CHECK(status_row(r, pid, "agentA") == "error");
+    CHECK(status_row(r, pid, "agentB") == "error");
 }

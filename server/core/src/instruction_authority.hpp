@@ -15,6 +15,8 @@
 /// The pair is TWO fields, `plugin` and `action`, never one joined string: both parts may contain
 /// '.', so `("a.b","c")` and `("a","b.c")` would join to the same text.
 
+#include "authz_model.hpp"
+
 #include <httplib.h>
 
 #include <functional>
@@ -32,5 +34,11 @@ struct InstructionAuthority {
 
 using AuthorizeInstructionFn =
     std::function<InstructionAuthority(const httplib::Request&, const std::string& instruction_id)>;
+
+/// The devices the request's principal may execute on (`derive_exec_visible`, through the same
+/// `derive_dispatch_caller` the closure above uses). `nullopt` means unfiltered and present-empty
+/// means none; a request with no principal resolves to NONE. An UNWIRED function must never be
+/// read as unfiltered: the operator remediation route substitutes `authz::deny_all()` for it.
+using CallerVisibleFn = std::function<authz::VisibleSet(const httplib::Request&)>;
 
 } // namespace yuzu::server

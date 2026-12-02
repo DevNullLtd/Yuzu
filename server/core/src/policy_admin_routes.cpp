@@ -85,6 +85,17 @@ std::string refusal_remediation(PolicyDispatchDenialReason reason, bool authorin
         return out + "Policy evaluation cannot check this action now, because the server's "
                      "capability registry is not available. Try again later, and tell the "
                      "administrator if it persists.";
+    // WP06 F4: the two snapshot reasons are refused at dispatch only; authoring never yields them.
+    if (reason == PolicyDispatchDenialReason::InstructionPairMismatch)
+        return out + "The action behind an instruction the policy's check or fix names is no "
+                     "longer the one its author was authorised for when the fragment was stored. "
+                     "Restore the instruction's action, or store the fragment again under an "
+                     "account that is authorised for the instruction as it is now.";
+    if (reason == PolicyDispatchDenialReason::SnapshotMissing)
+        return out + "The fragment was stored before the actions its author was authorised for were "
+                     "recorded, so policy evaluation cannot confirm who approved the action it "
+                     "would dispatch. Store the fragment again under an account that is authorised "
+                     "for its instructions.";
     if (reason == PolicyDispatchDenialReason::ApprovalRequired) {
         if (authoring)
             return out + "The instruction has an approval mode that needs approval, and policy "
@@ -744,7 +755,46 @@ void PolicyAdminRoutes::register_routes(HttpRouteSink& sink,
                         agent_ids.push_back(a.get<std::string>());
                 }
             }
-            auto result = policy_evaluator_->remediate(id, agent_ids);
+            // WP06 F4 (F1): this is an OPERATOR remediation. The fix runs as the system caller, so
+            // the operator is authorised here for the exact pair the evaluator will dispatch (the
+            // pair is handed to the callback, which refuses when its own resolution differs), and
+            // the fix reaches only the devices the operator may execute on. Unwired means none
+            // and refused, never everything and allowed.
+            PolicyEvaluator::RemediateCaller caller;
+            caller.visible = caller_visible_fn_ ? caller_visible_fn_(req) : authz::deny_all();
+            caller.authorize = [this, &req](const std::string& instruction_id,
+                                            const std::string& plugin, const std::string& action)
+                -> std::optional<PolicyEvaluator::CallerRefusal> {
+                if (!authorize_instruction_fn_)
+                    return PolicyEvaluator::CallerRefusal{503,
+                                                          "instruction authorization is not available"};
+                const auto a = authorize_instruction_fn_(req, instruction_id);
+                if (!a.ok)
+                    return PolicyEvaluator::CallerRefusal{a.status == 0 ? 403 : a.status, a.message};
+                if (a.plugin != plugin || a.action != action)
+                    return PolicyEvaluator::CallerRefusal{
+                        409, "the fix instruction changed while the request was being authorized; "
+                             "try again"};
+                return std::nullopt;
+            };
+            auto result = policy_evaluator_->remediate(id, agent_ids, caller);
+            if (!result.ok && result.caller_refusal) {
+                // The operator may not run the fix (or the authoriser could not answer): the
+                // authoriser's own status, no status row was written, and a refusal is audited as
+                // denied while an unavailable answer is an infrastructure error.
+                const int code = result.caller_refusal->status;
+                const bool unavailable = code == 503;
+                audit_fn_(req, "policy.remediate", unavailable ? "error" : "denied", "policy", id,
+                          unavailable ? "reason=fix_instruction_authorization_unavailable"
+                                      : "reason=fix_instruction_not_authorized");
+                res.status = code;
+                res.set_content(nlohmann::json({{"error", {{"code", code},
+                                                           {"message", result.caller_refusal->message}}},
+                                                {"meta", {{"api_version", "v1"}}}})
+                                    .dump(),
+                                "application/json");
+                return;
+            }
             if (!result.ok && result.denial) {
                 // G01: a refused fix is a 409 of its own, decided before any matching on the
                 // error text (which would have made it a 400).

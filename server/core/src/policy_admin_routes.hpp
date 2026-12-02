@@ -67,6 +67,12 @@ public:
         authorize_instruction_fn_ = std::move(fn);
     }
 
+    /// WP06 F4 (F1): the devices the operator of a manual remediation may execute on. The fix
+    /// reaches only targets inside this set, decided before any claim is taken. UNWIRED = none
+    /// (fail closed), never unfiltered.
+    using CallerVisibleFn = ::yuzu::server::CallerVisibleFn;
+    void set_caller_visible_fn(CallerVisibleFn fn) { caller_visible_fn_ = std::move(fn); }
+
     /// Register all policy/fragment mutator routes on the given server.
     ///
     /// Production overload — wraps `httplib::Server&` in an HttplibRouteSink
@@ -122,6 +128,7 @@ private:
     AuditFn audit_fn_;
     EmitEventFn emit_event_fn_;
     AuthorizeInstructionFn authorize_instruction_fn_;
+    CallerVisibleFn caller_visible_fn_;
     PolicyStore* policy_store_{};
     PolicyEvaluator* policy_evaluator_{};
     yuzu::MetricsRegistry* metrics_{};
