@@ -244,11 +244,16 @@ void CommandOutboxDelivery::deliver(const OutboxCommand& c, const std::string& l
                 auto outcome = decline_or_cancel_exec(c.execution_id, c.principal,
                                                       c.occurrence_id, "authority_denied");
                 // governance Gate 8 re-review (unhappy-path + cpp-safety, SHOULD):
-                // kCancelFailed must annotate too — mark_cancelled itself failing
-                // leaves the execution 'running' exactly like the two declined
-                // cases, and this audit row is the ONLY compliance evidence this
-                // occurrence ever gets; leaving it bare here would silently
-                // misrepresent a failed cancel as a clean one.
+                // kCancelFailed must annotate too — this audit row is the ONLY
+                // compliance evidence this occurrence ever gets, and leaving it
+                // bare would silently misrepresent an unconfirmed cancel as a
+                // clean one.
+                //
+                // #3844: kCancelFailed means NOT CONFIRMED, not "still running":
+                // the execution is usually left 'running', but is 'cancelled' if
+                // only the COMMIT acknowledgement was lost. The detail token
+                // exec_not_cancelled=mark_cancelled_failed is kept as it was for
+                // consumers; docs/user-manual/audit-log.md says how to read it.
                 //
                 // switch, no `default:` (cpp-safety fix-round SHOULD, PR #5226
                 // review round 2): -Werror=switch then makes a future 6th
@@ -691,7 +696,8 @@ CommandOutboxDelivery::ExecCancelOutcome CommandOutboxDelivery::decline_or_cance
         return ExecCancelOutcome::kAlreadyTerminal;
     case ExecutionTracker::MarkCancelledOutcome::kFailed:
         spdlog::error("command_outbox_delivery: mark_cancelled failed for execution_id={} "
-                      "occurrence='{}' ({})",
+                      "occurrence='{}' ({}) — the cancel is not confirmed and may have been "
+                      "stored; check the execution's status",
                       execution_id, occurrence_id, context);
         if (d_.metrics)
             d_.metrics
