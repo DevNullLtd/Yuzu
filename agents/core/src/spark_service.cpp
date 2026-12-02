@@ -1736,18 +1736,20 @@ public:
     }
 
     /// See the Linux twin: this mechanism tracks none of the File-mechanism counters,
-    /// but it MUST publish `inert` so an SCM-denied service mechanism is distinguishable
-    /// from a healthy idle one. `started_inert_` here is ENTIRELY boot-time (#4685) —
-    /// Windows Service has no runtime-inert concept either — so `.boot_inert` is the
-    /// same atomic, not a separate flag.
+    /// but it MUST publish `inert` so a service mechanism that is not a capability is
+    /// distinguishable from a healthy idle one. `started_inert_` is ENTIRELY boot-time
+    /// (#4685: the SCM or the wake event could not be acquired), and that alone is
+    /// `.boot_inert`. `.inert` is the union of that and the runtime causes (#8985): the
+    /// SCM thread died of an exception (`worker_dead_`), or the stall pulse (`pulse_`)
+    /// reads a pass longer than the stall deadline. A runtime cause NEVER sets
+    /// `.boot_inert`: Guardian arms against `!boot_inert`, and a runtime cause must not read
+    /// as a bind failure. This mechanism has no bus concept: `backend_down` stays false.
     [[nodiscard]] SparkMechanismStats stats() const override {
         const bool boot = started_inert_.load(std::memory_order_acquire);
         const bool dead = worker_dead_.load(std::memory_order_acquire);
         const bool stalled = pulse_.stalled(
             std::chrono::nanoseconds{stall_deadline_ns_.load(std::memory_order_relaxed)});
-        // Shape only (#8985): nothing raises the cause fields yet, and `inert` is not yet
-        // folded from them. This mechanism has no bus concept: backend_down stays false.
-        return {.inert = boot,
+        return {.inert = boot || dead || stalled,
                 .boot_inert = boot,
                 .stalled = stalled,
                 .worker_dead = dead,
@@ -2574,23 +2576,29 @@ private:
         for (auto& [name, wp] : svcs_)
             teardown_watch(*wp);
     } catch (const std::exception& e) {
-        // MF3, first statement of the catch block: invalidate every
-        // currently-tracked key's coverage to None BEFORE anything else, so
-        // an exception mid-loop can never leave a stale positive coverage the
-        // engine keeps trusting after this thread is gone — THEN the existing
-        // teardown, THEN the existing log (now wrapped).
-        invalidate_established_noexcept();
+        // The worker is dead: publish it FIRST (#8985), one atomic store that is not coverage
+        // state. It folds into stats().inert, never into boot_inert, and clears only when
+        // stop() resets it after the join.
+        worker_dead_.store(true, std::memory_order_release);
         // Governance UP-1(B): mark this mechanism no longer accepting new watches.
         // scm_ok_, NOT started_: WindowsServiceMechanism::stop() early-returns on a
         // bare `if (!started_) return` (unlike Linux's resource-conjunction guard)
         // — flipping started_ here would make a later stop() skip thread_.join()
         // entirely, and the eventual ~thread() on a still-joinable thread calls
-        // std::terminate(). scm_ok_ is atomic (no lock needed), unpublished by
-        // stats() (which reads the distinct started_inert_ flag, untouched here),
-        // and is already one of watch_incarnation()'s two admission guards —
-        // flipping it alone correctly makes a future arm() return "SCM unavailable"
-        // instead of silently queuing into a dead thread.
+        // std::terminate(). scm_ok_ is atomic (no lock needed), is NOT what stats() reads
+        // for boot_inert (that is the distinct started_inert_ flag, untouched here; the
+        // death is published through worker_dead_ above instead), and is already one of
+        // watch_incarnation()'s two admission guards — flipping it alone correctly makes a
+        // future arm() return "SCM unavailable" instead of silently queuing into a dead
+        // thread. Moved up above the MF3 invalidation (#8985): one more atomic store, not
+        // coverage state, so MF3's purpose (no stale positive coverage) is untouched.
         scm_ok_.store(false, std::memory_order_release);
+        // MF3, first after those two single atomic stores: invalidate every
+        // currently-tracked key's coverage to None BEFORE anything else, so
+        // an exception mid-loop can never leave a stale positive coverage the
+        // engine keeps trusting after this thread is gone — THEN the existing
+        // teardown, THEN the existing log (now wrapped).
+        invalidate_established_noexcept();
         for (auto& [name, wp] : svcs_)
             teardown_watch(*wp);
         try {
@@ -2599,18 +2607,21 @@ private:
         } catch (...) {
         }
     } catch (...) {
-        invalidate_established_noexcept();
+        // See the std::exception handler above: worker_dead_ first, then scm_ok_, then MF3.
+        worker_dead_.store(true, std::memory_order_release);
         // Governance UP-1(B): mark this mechanism no longer accepting new watches.
         // scm_ok_, NOT started_: WindowsServiceMechanism::stop() early-returns on a
         // bare `if (!started_) return` (unlike Linux's resource-conjunction guard)
         // — flipping started_ here would make a later stop() skip thread_.join()
         // entirely, and the eventual ~thread() on a still-joinable thread calls
-        // std::terminate(). scm_ok_ is atomic (no lock needed), unpublished by
-        // stats() (which reads the distinct started_inert_ flag, untouched here),
-        // and is already one of watch_incarnation()'s two admission guards —
-        // flipping it alone correctly makes a future arm() return "SCM unavailable"
-        // instead of silently queuing into a dead thread.
+        // std::terminate(). scm_ok_ is atomic (no lock needed), is NOT what stats() reads
+        // for boot_inert (that is the distinct started_inert_ flag, untouched here; the
+        // death is published through worker_dead_ above instead), and is already one of
+        // watch_incarnation()'s two admission guards — flipping it alone correctly makes a
+        // future arm() return "SCM unavailable" instead of silently queuing into a dead
+        // thread.
         scm_ok_.store(false, std::memory_order_release);
+        invalidate_established_noexcept();
         for (auto& [name, wp] : svcs_)
             teardown_watch(*wp);
         try {
@@ -2620,10 +2631,10 @@ private:
     }
 
     // MF3: invalidate every currently-tracked key's coverage to None, by
-    // reference (no SparkEstablishedFn copy, no allocation) — called as the
-    // FIRST statement of each of run()'s exception catch blocks, before any
-    // teardown or log call, so a worker-thread exception leaves no stale
-    // positive coverage for the engine to keep trusting. Hard constraint:
+    // reference (no SparkEstablishedFn copy, no allocation) — called first after the
+    // single worker_dead_ and scm_ok_ atomic stores of each of run()'s exception catch
+    // blocks, before any teardown or log call, so a worker-thread exception leaves no
+    // stale positive coverage for the engine to keep trusting. Hard constraint:
     // zero spdlog calls inside the per-key loop (#2270 is exactly logging
     // breaking a guarantee like this one). noexcept: every fallible call
     // inside is caught, and std::terminate is the honest outcome if that
@@ -2756,6 +2767,12 @@ public:
             health_grace_ms_.store(c.health_grace.count(), std::memory_order_relaxed);
         if (c.admission_backoff_seed.count() > 0)
             admission_seed_ms_.store(c.admission_backoff_seed.count(), std::memory_order_relaxed);
+        // #8985: a positive value applies, zero leaves the deadline unchanged (the house rule,
+        // like the fields above). stats() reads it relaxed.
+        if (c.stall_deadline.count() > 0)
+            stall_deadline_ns_.store(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(c.stall_deadline).count(),
+                std::memory_order_relaxed);
         wake_signal(); // nudge run() in case a lowered cap/grace should apply promptly
     }
 

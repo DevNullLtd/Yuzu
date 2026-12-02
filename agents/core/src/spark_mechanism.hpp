@@ -201,16 +201,18 @@ struct SparkMechanismStats {
     ///    consecutive failed passes and clear it on the next successful pass, both while
     ///    running. watch() is still accepted (the obligation is served when a pass next
     ///    succeeds), so `inert` then means "not a capability right now", not "refusing
-    ///    arms". The Linux Service mechanism raises it when its poll thread has died
-    ///    (`worker_dead`, #8985). That cause DOES refuse watch() ("service mechanism not
-    ///    started") and never clears while the mechanism runs: only stop() resets it.
+    ///    arms". The Service mechanisms raise it when their worker thread has died
+    ///    (`worker_dead`, #8985: the Linux poll thread, the Windows SCM thread). That cause
+    ///    DOES refuse watch() ("service mechanism not started" on Linux, "SCM unavailable"
+    ///    on Windows) and never clears while the mechanism runs: only stop() resets it.
     /// The mechanism stays REGISTERED in both cases (so a boot-time refusal is an honest
     /// rejection rather than "unknown type"), which is exactly why this bit is needed:
     /// without it, `registered` and `functional` are indistinguishable on the wire, and an
     /// inert mechanism reports byte-identically to a healthy idle one: "looks healthy, can
-    /// detect nothing". A Linux Service poll thread that has died is reported through `inert`
-    /// and `worker_dead` (#8985), never through `boot_inert`: the mechanism also clears
-    /// `started_` so watch() refuses, and invalidates every tracked coverage. `inert` stays
+    /// detect nothing". A Service worker thread that has died (the Linux poll thread, the
+    /// Windows SCM thread) is reported through `inert` and `worker_dead` (#8985), never
+    /// through `boot_inert`: the mechanism also stops accepting watches (Linux clears
+    /// `started_`, Windows clears `scm_ok_`) and invalidates every tracked coverage. `inert` stays
     /// the UNION of every cause, boot-time and runtime alike — what the heartbeat CSV
     /// (spark_heartbeat.hpp) and the subscription_establishment() coverage overlay
     /// (spark_engine.cpp) both read, since any kind of gap means "not currently

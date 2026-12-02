@@ -13427,6 +13427,103 @@ struct ServiceEmitCollector {
 
 } // namespace
 
+// ── #8985: a dead or wedged Windows Service SCM thread must not read healthy ───────────────
+//
+// Direct-mechanism cases against the real SCM (no engine). Winmgmt is always present and is
+// only ever watched here, never stopped or started. Watching it makes the worker stage an
+// establishment report on the Add, and that report reaches the sink the case installs on the
+// worker itself, so a sink that throws kills the SCM thread through run()'s catch blocks.
+
+namespace {
+
+void expect_all_stats_false_8985w(const SparkMechanismStats& s) {
+    CHECK_FALSE(s.inert);
+    CHECK_FALSE(s.boot_inert);
+    CHECK_FALSE(s.stalled);
+    CHECK_FALSE(s.worker_dead);
+    CHECK_FALSE(s.backend_down);
+}
+
+void start_service_mechanism_8985w(ISparkMechanism& mech) {
+    mech.start([](const std::string&, SparkData) {},
+               [](const std::string&, bool, std::string_view) {});
+}
+
+/// Kills the SCM thread with whatever `thrower` throws from the establishment sink, then
+/// checks the death reads inert (and never boot_inert), refuses a fresh watch(), and that
+/// stop() returns and clears every stat.
+template <typename Thrower> void service_exception_death_case_8985w(Thrower thrower) {
+    auto mech = make_service_mechanism();
+    REQUIRE(mech);
+    REQUIRE(mech->set_established_sink([thrower](const std::string&, SparkIncarnation,
+                                                  std::chrono::steady_clock::time_point,
+                                                  SparkCoverage) { thrower(); }));
+    start_service_mechanism_8985w(*mech);
+    REQUIRE_FALSE(mech->stats().boot_inert); // the SCM must be reachable on a Windows host
+
+    const auto spec = service_spec("Winmgmt");
+    REQUIRE(mech->watch(spark_key(spec), spec.params).has_value());
+
+    REQUIRE(eventually([&] { return mech->stats().worker_dead; }));
+    const auto s = mech->stats();
+    CHECK(s.worker_dead);
+    CHECK(s.inert);
+    CHECK_FALSE(s.boot_inert);
+    CHECK_FALSE(s.backend_down);
+    CHECK_FALSE(s.stalled);
+
+    // watch() is refused once the thread has cleared scm_ok_ (a moment after worker_dead is
+    // published: the death stores worker_dead first), so poll for the refusal.
+    std::string refusal;
+    CHECK(eventually([&] {
+        auto r = mech->watch(spark_key(spec) + "-again", spec.params);
+        if (r.has_value())
+            return false;
+        refusal = r.error();
+        return true;
+    }));
+    CHECK(refusal.find("SCM unavailable") != std::string::npos);
+
+    mech->stop(); // must return: the worker is already gone, and started_ was never cleared
+    expect_all_stats_false_8985w(mech->stats());
+}
+
+} // namespace
+
+TEST_CASE("Service mechanism (Windows, direct): an SCM thread killed by a std::exception reads "
+          "inert, never boot_inert (#8985)",
+          "[spark][mechanism][windows][8985]") {
+    service_exception_death_case_8985w([] { throw std::runtime_error("sink threw (8985)"); });
+}
+
+TEST_CASE("Service mechanism (Windows, direct): an SCM thread killed by a non-std exception "
+          "reads inert, never boot_inert (#8985)",
+          "[spark][mechanism][windows][8985]") {
+    service_exception_death_case_8985w([] { throw 8985; });
+}
+
+TEST_CASE("Service mechanism (Windows, direct): a dead SCM thread is joined by the destructor "
+          "when stop() was never called (#8985)",
+          "[spark][mechanism][windows][8985]") {
+    // started_ must stay set after a death: clearing it would make stop() return before the
+    // join, and destroying a joinable std::thread calls std::terminate.
+    {
+        auto mech = make_service_mechanism();
+        REQUIRE(mech);
+        REQUIRE(mech->set_established_sink([](const std::string&, SparkIncarnation,
+                                               std::chrono::steady_clock::time_point,
+                                               SparkCoverage) {
+            throw std::runtime_error("sink threw (8985)");
+        }));
+        start_service_mechanism_8985w(*mech);
+        REQUIRE_FALSE(mech->stats().boot_inert);
+        const auto spec = service_spec("Winmgmt");
+        REQUIRE(mech->watch(spark_key(spec), spec.params).has_value());
+        REQUIRE(eventually([&] { return mech->stats().worker_dead; }));
+    } // ~WindowsServiceMechanism() -> stop() -> join: reaching the next line is the assertion
+    SUCCEED("destroyed a mechanism with a dead worker without terminating");
+}
+
 // Live transition, direct-mechanism variant — env-gated (YUZU_SPARK_LIVE_SERVICE),
 // mirrors the engine-level live test above but installs a test-local sink
 // directly via set_established_sink() before start(), so it can observe every
