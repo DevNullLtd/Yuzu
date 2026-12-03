@@ -54,6 +54,7 @@
 #include <linux_thread_caps.hpp>
 #include <macos_network_mounts.hpp>
 #include <network_fstype.hpp>
+#include <yuzu/agent/scoped_fd.hpp>
 
 #include <algorithm>
 #include <cerrno>
@@ -619,10 +620,11 @@ TEST_CASE("file_search package probe: a directory the account cannot enter is de
     fs::permissions(locked, fs::perms::none);
     // The case holds only where the refusal is real for this account: not root, and no capability the
     // probe's lookup hook could raise.
-    const int entered = ::open(locked.c_str(), O_RDONLY | O_DIRECTORY);
-    bool refused = entered < 0 && errno == EACCES;
-    if (entered >= 0)
-        ::close(entered);
+    bool refused = false;
+    {
+        const yuzu::agent::ScopedFd entered{::open(locked.c_str(), O_RDONLY | O_DIRECTORY)};
+        refused = !entered && errno == EACCES; // errno is read while the owner is alive: its destructor may close
+    }
 #if defined(__linux__)
     const auto own = caps::detail::read_caps();
     refused = refused && own.has_value() && !own->permitted.has(caps::kCapDacReadSearch);
