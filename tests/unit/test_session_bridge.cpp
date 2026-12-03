@@ -26,11 +26,11 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
-#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <filesystem>
+#include <format>
 #include <functional>
 #include <future>
 #include <memory>
@@ -2283,9 +2283,7 @@ TEST_CASE("session bridge: the least that fits 500 surveys and 32 MiB, and no mo
     std::vector<std::string> ids;
     std::size_t total = 0;
     for (int i = 0; i < 500; ++i) {
-        char buf[33];
-        std::snprintf(buf, sizeof buf, "%032x", i + 1);
-        ids.emplace_back(buf);
+        ids.push_back(std::format("{:032x}", i + 1));
         auto rec = stream::make_record(ids.back(), "", "survey_plugin", "ask", "ask_collector", {},
                                        {{.account = "CORP\\jsmith", .user_sid = kSidA}}, now - 7200, 10);
         rec.members[0].state = stream::MemberState::answered;

@@ -22,7 +22,7 @@
 
 #include <atomic>
 #include <chrono>
-#include <cstdio>
+#include <format>
 #include <functional>
 #include <future>
 #include <memory>
@@ -46,10 +46,7 @@ constexpr const char* kSuffix = "0123456789abcdef0123456789abcdef";
 /// is never used for a security decision.
 std::string random_hex16() {
     std::random_device entropy;
-    char text[17];
-    std::snprintf(text, sizeof(text), "%08x%08x", static_cast<unsigned>(entropy()),
-                  static_cast<unsigned>(entropy()));
-    return text;
+    return std::format("{:08x}{:08x}", entropy(), entropy());
 }
 
 } // namespace
