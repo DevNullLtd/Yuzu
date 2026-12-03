@@ -101,9 +101,10 @@ SIDs; it is a name derivation, not a protection. Registration and removal are bo
 3. runs the task for the target session id with the pipe suffix as its one argument (`RunEx`, a
    bounded call, 10 s);
 4. waits for the connection (10 s), then reads the connecting client's **session id from the pipe**
-   and accepts it only if it equals the target session id; any other session id is refused (provenance
-   `windows:wrong_session`). The bridge checks the same fact again on the channel it is handed and
-   counts it as `wrong_session`;
+   and accepts it only if it equals the target session id; any other session id is refused by the
+   backend (provenance `windows:wrong_session`) and the bridge counts that as `start_failed`. The
+   bridge checks the same fact again on the channel it is handed, and only that check counts
+   `wrong_session`;
 5. sends `Hello` (the plugin files the helper may load, each with its SHA-256) and requires a
    `HelloAck` within 10 s. There is no protocol version on the wire: the daemon and the helper are one
    library, and the installer ends a live helper before it replaces files.
@@ -197,7 +198,7 @@ A call is a flagged action run now, with no `answer_window_minutes`.
 
   | Group | Tokens |
   |---|---|
-  | Nothing to reach | `bridge:no_backend` (no backend on this OS), `bridge:no_session`, `bridge:sessions_unavailable`, `bridge:list_timeout`, `bridge:too_many_sessions`, `bridge:sid_unresolved` |
+  | Nothing to reach | `bridge:no_backend` (no backend on this OS; also the bridge did not start, or has stopped, on an OS that has one: the agent log says why, in a line `session bridge not started: ...`), `bridge:no_session`, `bridge:sessions_unavailable`, `bridge:list_timeout`, `bridge:too_many_sessions`, `bridge:sid_unresolved` |
   | Starting the helper | `windows:no_user_sid`, `windows:pipe_setup_failed`, `windows:start_timeout`, `windows:session_task:<deadline_exceeded, call_in_progress or abandoned_call_pending>`, `windows:session_task_missing` (the task is not registered), `windows:session_task_run_failed:<hresult>`, `windows:helper_connect_timeout`, `windows:wrong_session`, `bridge:start_timeout`, `bridge:lock_timeout`, `bridge:peer_timeout`, `bridge:wrong_session`, `bridge:hello_refused`, `bridge:hello_failed`, `bridge:hello_timeout`, `bridge:hello_ack_timeout`, `bridge:plugin_not_loaded` (the helper did not load the plugin the call is for: the plugin file is unreadable by the user, changed since the agent started, or blocked) |
   | During the call | `bridge:send_timeout`, `bridge:call_timeout`, `bridge:released` (the command stream ended while the call waited), `bridge:channel_closed`, `bridge:helper_idle_exit`, `bridge:busy`, `bridge:store_unavailable` (the agent's store could not be read for the call), `bridge:bad_request`, `bridge:not_a_session_action`, `bridge:stopped`, `bridge:plugin_exception` (the plugin threw inside the helper: `status|error|plugin threw exception`), `bridge:error` |
   | The merged answer | `bridge:mixed`, `bridge:output_dropped` |
