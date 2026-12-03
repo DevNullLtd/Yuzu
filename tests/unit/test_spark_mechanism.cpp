@@ -3452,7 +3452,6 @@ TEST_CASE("Establishment: the live watch gate rejects a key superseded while que
 #include <fcntl.h>  // open flags, pipe2
 #include <poll.h>   // poll
 #include <signal.h> // kill
-#include <dlfcn.h>      // the sd-bus entry points the fake systemd1 owner needs (#8985)
 #include <sys/prctl.h> // PR_SET_PDEATHSIG (the fake systemd1 owner child, #8985)
 #include <sys/resource.h> // setrlimit (the #8985 poll-failure child)
 #include <spawn.h>  // posix_spawn (the private-bus child, #5719 item 5)
@@ -4032,101 +4031,30 @@ pid_t spawn_hidden_case(const std::string& exe, const char* case_name,
                         const std::vector<std::string>& env_overrides, int report_w,
                         const std::string& log_path);
 
-/// The sd-bus entry points the private-bus harness uses, resolved from libsystemd at run time.
-/// The agent test executable does not link libsystemd itself (only libyuzu_agent_core does), and
-/// the harness must not change the build files, so the symbols are looked up with dlsym. The
-/// library is already mapped into this process by libyuzu_agent_core; dlopen returns that handle.
-/// Types come from the header, so a signature change is still a compile error.
-struct SdBusApi {
-#define YUZU_SD_FN(fn) decltype(&::fn) fn = nullptr
-    YUZU_SD_FN(sd_bus_new);
-    YUZU_SD_FN(sd_bus_set_address);
-    YUZU_SD_FN(sd_bus_set_bus_client);
-    YUZU_SD_FN(sd_bus_set_method_call_timeout);
-    YUZU_SD_FN(sd_bus_start);
-    YUZU_SD_FN(sd_bus_open_system);
-    YUZU_SD_FN(sd_bus_add_filter);
-    YUZU_SD_FN(sd_bus_request_name);
-    YUZU_SD_FN(sd_bus_process);
-    YUZU_SD_FN(sd_bus_wait);
-    YUZU_SD_FN(sd_bus_call_method);
-    YUZU_SD_FN(sd_bus_message_read);
-    YUZU_SD_FN(sd_bus_message_unref);
-    YUZU_SD_FN(sd_bus_message_is_method_call);
-    YUZU_SD_FN(sd_bus_reply_method_errorf);
-    YUZU_SD_FN(sd_bus_error_free);
-    YUZU_SD_FN(sd_bus_flush_close_unref);
-#undef YUZU_SD_FN
-    bool ok{false};
-};
-
-/// Resolved once; `ok` is false when libsystemd or any symbol could not be found.
-const SdBusApi& sd_bus_api() {
-    static const SdBusApi api = [] {
-        SdBusApi a;
-        void* h = ::dlopen("libsystemd.so.0", RTLD_NOW | RTLD_NOLOAD);
-        if (h == nullptr)
-            h = ::dlopen("libsystemd.so.0", RTLD_NOW);
-        if (h == nullptr)
-            return a;
-        bool all = true;
-#define YUZU_SD_LOAD(fn)                                                                           \
-    do {                                                                                           \
-        a.fn = reinterpret_cast<decltype(a.fn)>(::dlsym(h, #fn));                                  \
-        all = all && a.fn != nullptr;                                                              \
-    } while (false)
-        YUZU_SD_LOAD(sd_bus_new);
-        YUZU_SD_LOAD(sd_bus_set_address);
-        YUZU_SD_LOAD(sd_bus_set_bus_client);
-        YUZU_SD_LOAD(sd_bus_set_method_call_timeout);
-        YUZU_SD_LOAD(sd_bus_start);
-        YUZU_SD_LOAD(sd_bus_open_system);
-        YUZU_SD_LOAD(sd_bus_add_filter);
-        YUZU_SD_LOAD(sd_bus_request_name);
-        YUZU_SD_LOAD(sd_bus_process);
-        YUZU_SD_LOAD(sd_bus_wait);
-        YUZU_SD_LOAD(sd_bus_call_method);
-        YUZU_SD_LOAD(sd_bus_message_read);
-        YUZU_SD_LOAD(sd_bus_message_unref);
-        YUZU_SD_LOAD(sd_bus_message_is_method_call);
-        YUZU_SD_LOAD(sd_bus_reply_method_errorf);
-        YUZU_SD_LOAD(sd_bus_error_free);
-        YUZU_SD_LOAD(sd_bus_flush_close_unref);
-#undef YUZU_SD_LOAD
-        a.ok = all; // the handle is deliberately never dlclose()d: the process owns the mapping
-        return a;
-    }();
-    return api;
-}
-
 /// Parent-side check on the private bus at `address`: does `name` have an owner? One bounded
 /// `org.freedesktop.DBus.NameHasOwner` call on a connection opened to that address explicitly
 /// (DBUS_SYSTEM_BUS_ADDRESS is process-global and is never touched in the parent). False on any
 /// failure, which for a readiness wait is the same as "not yet".
 bool private_bus_name_has_owner(const std::string& address, const char* name) {
-    const SdBusApi& sd = sd_bus_api();
-    if (!sd.ok)
-        return false;
     sd_bus* raw = nullptr;
-    if (sd.sd_bus_new(&raw) < 0 || raw == nullptr)
+    if (sd_bus_new(&raw) < 0 || raw == nullptr)
         return false;
-    std::unique_ptr<sd_bus, decltype(&sd_bus_flush_close_unref)> bus{raw,
-                                                                      sd.sd_bus_flush_close_unref};
-    if (sd.sd_bus_set_address(bus.get(), address.c_str()) < 0 ||
-        sd.sd_bus_set_bus_client(bus.get(), 1) < 0 ||
-        sd.sd_bus_set_method_call_timeout(bus.get(), 2'000'000) < 0 ||
-        sd.sd_bus_start(bus.get()) < 0)
+    std::unique_ptr<sd_bus, decltype(&sd_bus_flush_close_unref)> bus{raw, sd_bus_flush_close_unref};
+    if (sd_bus_set_address(bus.get(), address.c_str()) < 0 ||
+        sd_bus_set_bus_client(bus.get(), 1) < 0 ||
+        sd_bus_set_method_call_timeout(bus.get(), 2'000'000) < 0 ||
+        sd_bus_start(bus.get()) < 0)
         return false;
     sd_bus_error err = SD_BUS_ERROR_NULL;
     sd_bus_message* raw_reply = nullptr;
-    const int r = sd.sd_bus_call_method(bus.get(), "org.freedesktop.DBus", "/org/freedesktop/DBus",
-                                        "org.freedesktop.DBus", "NameHasOwner", &err, &raw_reply,
-                                        "s", name);
-    std::unique_ptr<sd_bus_message, decltype(&sd_bus_message_unref)> reply{
-        raw_reply, sd.sd_bus_message_unref};
-    sd.sd_bus_error_free(&err);
+    const int r = sd_bus_call_method(bus.get(), "org.freedesktop.DBus", "/org/freedesktop/DBus",
+                                     "org.freedesktop.DBus", "NameHasOwner", &err, &raw_reply, "s",
+                                     name);
+    std::unique_ptr<sd_bus_message, decltype(&sd_bus_message_unref)> reply{raw_reply,
+                                                                           sd_bus_message_unref};
+    sd_bus_error_free(&err);
     int has_owner = 0;
-    return r >= 0 && sd.sd_bus_message_read(reply.get(), "b", &has_owner) >= 0 && has_owner != 0;
+    return r >= 0 && sd_bus_message_read(reply.get(), "b", &has_owner) >= 0 && has_owner != 0;
 }
 
 /// A private `dbus-daemon` on a socket under a caller-owned (salted) directory. The config has no
@@ -4309,11 +4237,10 @@ namespace {
 /// with the error NoSuchUnit. LoadUnit therefore reads as unit absence (as an unowned name's
 /// ServiceUnknown did), and Subscribe fails the same way it fails on a bus with no systemd1.
 int fake_systemd1_filter(sd_bus_message* m, void* /*userdata*/, sd_bus_error* /*ret_error*/) {
-    const SdBusApi& sd = sd_bus_api();
-    if (sd.sd_bus_message_is_method_call(m, "org.freedesktop.systemd1.Manager", nullptr) <= 0)
+    if (sd_bus_message_is_method_call(m, "org.freedesktop.systemd1.Manager", nullptr) <= 0)
         return 0;
-    (void)sd.sd_bus_reply_method_errorf(m, "org.freedesktop.systemd1.NoSuchUnit",
-                                        "no such unit (test double)");
+    (void)sd_bus_reply_method_errorf(m, "org.freedesktop.systemd1.NoSuchUnit",
+                                     "no such unit (test double)");
     return 1; // handled: no second, generic reply
 }
 } // namespace
@@ -4332,22 +4259,19 @@ TEST_CASE(YUZU_SPARK_8985_FAKE_SYSTEMD1_CHILD_CASE_NAME, "[.][8985-fake-systemd1
         return; // the parent is already gone
     const int report_fd = private_bus_child_report_fd();
 
-    const SdBusApi& sd = sd_bus_api();
-    REQUIRE(sd.ok);
     sd_bus* raw = nullptr;
-    REQUIRE(sd.sd_bus_open_system(&raw) >= 0);
-    std::unique_ptr<sd_bus, decltype(&sd_bus_flush_close_unref)> bus{raw,
-                                                                      sd.sd_bus_flush_close_unref};
-    REQUIRE(sd.sd_bus_add_filter(bus.get(), nullptr, fake_systemd1_filter, nullptr) >= 0);
-    REQUIRE(sd.sd_bus_request_name(bus.get(), "org.freedesktop.systemd1", 0) >= 0);
+    REQUIRE(sd_bus_open_system(&raw) >= 0);
+    std::unique_ptr<sd_bus, decltype(&sd_bus_flush_close_unref)> bus{raw, sd_bus_flush_close_unref};
+    REQUIRE(sd_bus_add_filter(bus.get(), nullptr, fake_systemd1_filter, nullptr) >= 0);
+    REQUIRE(sd_bus_request_name(bus.get(), "org.freedesktop.systemd1", 0) >= 0);
     deaf_child_report(report_fd, "O\n");
     while (::getppid() == parent) {
-        const int pr = sd.sd_bus_process(bus.get(), nullptr);
+        const int pr = sd_bus_process(bus.get(), nullptr);
         if (pr < 0)
             break; // the connection to the daemon is gone
         if (pr > 0)
             continue;
-        if (sd.sd_bus_wait(bus.get(), 200'000) < 0)
+        if (sd_bus_wait(bus.get(), 200'000) < 0)
             break;
     }
 }

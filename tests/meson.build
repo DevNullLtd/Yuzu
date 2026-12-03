@@ -113,6 +113,18 @@ if host_machine.system() == 'darwin'
   # shared ES client in a later slice) compiles the same way core itself does.
   agent_test_native_deps += endpoint_security_deps
   agent_test_native_args += endpoint_security_args
+elif host_machine.system() == 'linux'
+  # test_spark_mechanism.cpp's private-bus harness (#8985) calls the real sd-bus API
+  # directly (a fake org.freedesktop.systemd1 owner and its parent-side probe), under
+  # the same YUZU_HAVE_LIBSYSTEMD gate that agent_platform_args carries. The yuzu_agent_core_dep
+  # above declares no `dependencies:`, so libsystemd never propagates to this exe either.
+  # Same shape as the echo tests' probe below and agents/core/meson.build: honours
+  # systemd_guard, so a build without libsystemd still configures when it is auto/disabled.
+  libsystemd_agent_test_dep = dependency('libsystemd', required: get_option('systemd_guard'),
+                                         include_type: 'system')
+  if libsystemd_agent_test_dep.found()
+    agent_test_native_deps += libsystemd_agent_test_dep
+  endif
 elif host_machine.system() == 'windows'
   # test_icmp_probe.cpp (Wave 2 WP-0): ws2_32 for WSAStartup/getaddrinfo/
   # htons, iphlpapi for IcmpCreateFile/IcmpCloseHandle -- icmp_probe.hpp's
