@@ -229,7 +229,8 @@ REQUIRED: list[tuple[str, str, str]] = [
     ("file-search-job-admin-read",
      r"(?P<k>const auto creator_is_admin=\[this\]\(const std::string&username\)->"
      r"yuzu::server::ArmingResult\{"
-     r"if\(!auth_db_\|\|username\.empty\(\)\)return false;"
+     r"if\(!auth_db_\)return std::unexpected\(std::string\(\"auth store not wired\"\)\);"
+     r"if\(username\.empty\(\)\)return false;"
      r"auto creator=auth_db_->get_user\(username\);"
      r"if\(creator\)return creator->role==auth::Role::admin;"
      r"return yuzu::server::legacy_admin_lookup_failure\(creator\.error\(\)\);\};)",
