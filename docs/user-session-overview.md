@@ -156,8 +156,9 @@ How a form behaves:
   program cannot submit it. The taskbar button flashes three times.
 - It works from the keyboard alone: Tab to move, Space on a tick box, Enter for the default button,
   Esc for Cancel.
-- Closing it (Cancel, Esc or the close box) means **declined**, not an error. A Yes and No message
-  box has no close box.
+- Closing it (Cancel, Esc or the close box) means **declined**, not an error. The exception is a
+  message box with only an OK button: closing it answers OK, as the Windows message box does; only a
+  box with a Cancel button reads as declined. A Yes and No message box has no close box.
 - Left alone, an ask-now form closes at its time limit and reports
   `status|unavailable|dialog timed out`. The time limit is shorter when the send itself had little
   time left (the call's time left, less 5 seconds), and a form that would stay up under 2 seconds is

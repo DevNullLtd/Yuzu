@@ -367,8 +367,9 @@ process.
 - **Keyboard.** Tab order, Enter for the default button, Esc for Cancel, Space on a check box; every
   label precedes its control.
 - **Ending.** OK (or Yes/No) answers. Cancel, Esc or the close box is **declined** (in a call, `cancelled|true`
-  for `input` and `survey`; a message box with Cancel answers `response|cancel`). A yes/no message box
-  has no close item and ignores a close request. A form that reaches its time answers
+  for `input` and `survey`; a message box with Cancel answers `response|cancel`). Closing an OK-only
+  message box answers `response|ok`, as the Windows message box does; only a box with Cancel answers
+  `response|cancel`. A yes/no message box has no close item and ignores a close request. A form that reaches its time answers
   `status|unavailable|dialog timed out`; the user signing out closes it (`session ended`); the daemon's
   cancel (a survey's window ending, `survey_cancel`, the agent stopping) closes it within seconds.
   An `input` answered with OK and no text answers an empty `response|` row (it is not a cancel).
