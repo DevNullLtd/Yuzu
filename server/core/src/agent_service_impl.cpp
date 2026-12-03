@@ -2628,6 +2628,12 @@ void AgentServiceImpl::notify_exec_tracker(const std::string& command_id,
     if (execution_id.starts_with("preflight-"))
         return;
 
+    // File search job slice ids ("fsjob-<job>-<agent>-<slice>", minted by FileSearchJobRunner)
+    // are the same case: the runner reads each slice's rows back via query_by_execution, there is
+    // no ExecutionTracker row, and the FileSearchJobStore is the job's completion authority. Skip.
+    if (execution_id.starts_with("fsjob-"))
+        return;
+
     // Deployment correlation ids ("deployment-<id>-stage" / "-exec", minted by the
     // deployment engine) are the same case: the deployment re-reads stage/execute
     // responses via query_by_execution; the DeploymentRunStore is the completion

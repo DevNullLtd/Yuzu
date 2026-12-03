@@ -1753,6 +1753,10 @@ if build_server
       'unit/server/test_preflight_eval.cpp',
       'unit/server/test_preflight_run_store.cpp',
       'unit/server/test_preflight_runner.cpp',
+      'unit/server/test_file_search_job_rules.cpp', # file search job: pure rules and the stored-answer reader (#8470)
+      'unit/server/test_file_search_job_store.cpp', # file search job: born-on-Postgres store
+      'unit/server/test_file_search_job_runner.cpp', # file search job: the runner and its production stored-answer read
+      'unit/server/test_forensics_visibility_stored.cpp', # Forensics visibility for a stored principal (no session)
       'unit/server/test_preflight_routes.cpp',
       'unit/server/test_deployment_parse.cpp',
       'unit/server/test_deployment_run_store.cpp',
