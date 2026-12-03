@@ -80,6 +80,24 @@ agents/core/src/spark_registry.cpp:
      Runtime proof of the same order is the recorded `repoint`/`disarm`/`retire` stages of the
      chain test hook (W34); this pin is the second net.
 
+  6. The chain consumer (#7877 R3 commit A-6b; the design record's pins 6a and 6b). Owed chain
+     debt is turned into one event verification by the sweeper, and the sweeper is woken for it,
+     by TWO named helpers that are DEFINED ONCE and inline (a forward declaration makes the body
+     lookup read the wrong body): `bool chain_due_locked(...)` (the due test, the best-effort room
+     check, the restamps and the staging) and `void chain_wake_locked(...)` (the wake clause).
+     Pin 6a: neither body names the path-verification interval (`path_verify_interval`,
+     `verify_interval`, `path_verify_ms_`) or the enablement predicate (`chain_enabled(`). The
+     chain's due test and wake are functions of the debt and the floor alone: debt exists only
+     where a chain was armed, so an interval of zero (the one-switch OFF) must neither stage it
+     nor stop the sweeper waking for it, and an enablement test here would leave owed debt that
+     can never be staged and a wake that never advances. Pin 6b: the call of each helper PRECEDES
+     the periodic guard in its Idle case, so it cannot sit inside the `interval > 0` test (the
+     sweep's `chain_due_locked(` before the first `path_verify_interval().count() > 0`, the wake's
+     `chain_wake_locked(` before the first `verify_interval.count() > 0`). Moving either call into
+     or after the guard makes the chain a function of the interval, the one coupling D2 rules out
+     (M11). The bodies are read from the first Idle case of `sweep_locked` up to its first `break;`
+     and of `next_wake_locked` up to its first `continue;`, so a missing case or token fails loudly.
+
 Robustness: `//` and `/* */` comments are blanked (the text of a string or character literal is
 blanked too, so a log or stage string that names an API cannot count as a call) and whitespace is
 collapsed, so a commented-out guard cannot satisfy a pin. Lexical only. Stated limits: an aliased
@@ -134,6 +152,15 @@ INSTALL_HEADER = "bool install_chain_locked(RegWatch& w, ProbeResult& res, Sweep
 SET_WAIT = "SetThreadpoolWait("
 RETIRE_KEYS = "old_chains.push_back(std::move(w.chain_keys))"
 RETIRE_EVENT = "old_events.push_back(std::move(w.chain_event))"
+# Chain pins 6a and 6b (A-6b): the two consumer helpers, the two Idle cases that call them.
+CHAIN_DUE_HEADER = "bool chain_due_locked("
+CHAIN_WAKE_HEADER = "void chain_wake_locked("
+SWEEP_HEADER = "void sweep_locked(SweepWork& work)"
+NEXT_WAKE_HEADER = "Clock::time_point next_wake_locked(Clock::time_point now) const"
+IDLE_CASE = "case ProbeState::Idle:"
+SWEEP_PERIODIC_GUARD = "path_verify_interval().count() > 0"
+WAKE_PERIODIC_GUARD = "verify_interval.count() > 0"
+_INTERVAL_NAMES = re.compile(r"verify_interval|path_verify_ms_|chain_enabled\(")
 _WOW64 = re.compile(r"KEY_WOW64_(?:32|64)KEY")
 _PROBE_JOB_SITE = re.compile(r"(?<![A-Za-z0-9_])(?<!struct )ProbeJob ?\{")
 PROBE_JOB_SITES = 3
@@ -213,6 +240,18 @@ def brace_args(text, brace):
         return None
     args = _split_top(text[brace + 1:end - 1])
     return args[:-1] if len(args) > 1 and args[-1] == "" else args
+
+
+def slice_between(text, start_token, end_token):
+    """The text between the first `start_token` and the first `end_token` after it (the start
+    token included), or None when either is missing (a missing token fails loudly)."""
+    if text is None:
+        return None
+    at = text.find(start_token)
+    if at < 0:
+        return None
+    end = text.find(end_token, at + len(start_token))
+    return None if end < 0 else text[at:end]
 
 
 _NULLISH = re.compile(r'\bnullptr\b|\bNULL\b|(?<![A-Za-z0-9_])L?""|^0$')
@@ -328,6 +367,7 @@ def problems(src):
 
     out.extend(chain_problems(t))
     out.extend(install_problems(t))
+    out.extend(consumer_problems(t))
     return out
 
 
@@ -446,6 +486,68 @@ def install_problems(t):
                    f" precede the first retire statement (closing a key signals the event it was"
                    f" registered on, and a closed event must never be a live wait's target)"
                    f" (chain pin 10)")
+    return out
+
+
+def _defined_once(t, header, pin):
+    """The problems of a helper header that is not DEFINED exactly once and inline: `body_of`
+    reads the first occurrence, so a forward declaration or a second definition would make a pin
+    read the wrong body silently."""
+    out = []
+    count = t.count(header)
+    if count != 1:
+        out.append(f"{SOURCE}: expected exactly 1 occurrence of `{header}`, found {count}: define"
+                   f" it once, inline (a forward declaration or a second definition makes the body"
+                   f" lookup read the wrong body) ({pin})")
+        return out
+    at = t.index(header)
+    brace = t.find("{", at)
+    semi = t.find(";", at)
+    if brace < 0 or (0 <= semi < brace):
+        out.append(f"{SOURCE}: `{header}` is only declared here, not defined ({pin})")
+    return out
+
+
+def consumer_problems(t):
+    """Chain pins 6a (the two helper bodies name no interval and no enablement test) and 6b (each
+    helper's call precedes the periodic guard in its Idle case), over normalised text `t`."""
+    out = []
+    for header in (CHAIN_DUE_HEADER, CHAIN_WAKE_HEADER):
+        found = _defined_once(t, header, "chain pin 6a")
+        out.extend(found)
+        if found:
+            continue
+        body = body_of(t, header)
+        if body is None:
+            out.append(f"{SOURCE}: cannot find the body of `{header}` (chain pin 6a)")
+            continue
+        named = _INTERVAL_NAMES.search(body)
+        if named:
+            out.append(f"{SOURCE}: the body of `{header}` names `{named.group(0)}`: the chain's due"
+                       f" test and wake are functions of the debt and the floor alone, never of the"
+                       f" path-verification interval or of the enablement predicate (an interval of"
+                       f" zero must neither stage owed debt nor stop the sweeper waking for it)"
+                       f" (chain pin 6a)")
+    for what, header, call, guard, end in (
+        ("sweep_locked", SWEEP_HEADER, "chain_due_locked(", SWEEP_PERIODIC_GUARD, "break;"),
+        ("next_wake_locked", NEXT_WAKE_HEADER, "chain_wake_locked(", WAKE_PERIODIC_GUARD, "continue;"),
+    ):
+        body = body_of(t, header)
+        idle = slice_between(body, IDLE_CASE, end)
+        if idle is None:
+            out.append(f"{SOURCE}: cannot find the Idle case (`{IDLE_CASE}` up to `{end}`) of"
+                       f" `{header}` (chain pin 6b)")
+            continue
+        at, periodic = idle.find(call), idle.find(guard)
+        if at < 0:
+            out.append(f"{SOURCE}: the Idle case of {what} must call `{call}...)` (chain pin 6b)")
+        elif periodic < 0:
+            out.append(f"{SOURCE}: cannot find the periodic guard `{guard}` in the Idle case of"
+                       f" {what} (chain pin 6b)")
+        elif at > periodic:
+            out.append(f"{SOURCE}: in the Idle case of {what} the call `{call}...)` must PRECEDE the"
+                       f" periodic guard `{guard}`: a call inside or after it makes the chain a"
+                       f" function of the interval (chain pin 6b)")
     return out
 
 
@@ -599,6 +701,68 @@ public:
         w.chain_keys = std::move(res.chain_keys);
         w.chain_event = std::move(res.chain_event);
         return true;
+    }
+    // The chain consumer (chain pins 6a and 6b): two helpers, each defined once and inline, neither
+    // naming an interval or the enablement predicate; each CALLED before the periodic guard of its
+    // Idle case, so neither can sit inside the `interval > 0` test.
+    bool chain_due_locked(RegWatch& w, SweepWork& work, Clock::time_point now) {
+        if (!w.chain.owed() || !w.armed || w.chain.snap != 0 || w.probe != ProbeState::Idle ||
+            now < w.chain.due_at)
+            return false;
+        if (verify_lane_.active_workers() >= kRegVerifyLaneCap) {
+            w.chain.due_at = now + sweep_cadence();
+            return false;
+        }
+        registry_chain::stage(w.chain, now, admission_seed());
+        w.verify_probe = true;
+        w.probe = ProbeState::Deferred;
+        return true;
+    }
+    void chain_wake_locked(const RegWatch& w, Clock::time_point& wake) const {
+        if (w.armed && w.chain.owed() && w.chain.snap == 0)
+            wake = std::min(wake, w.chain.due_at);
+    }
+    Clock::time_point next_wake_locked(Clock::time_point now) const {
+        auto wake = now + std::chrono::hours(1);
+        const auto verify_interval = path_verify_interval();
+        for (const auto& [k, w] : watches_) {
+            switch (w->probe) {
+            case ProbeState::Pending:
+                wake = std::min(wake, now + cadence);
+                break;
+            case ProbeState::Idle:
+                if (w->armed && w->needs_resync)
+                    wake = std::min(wake, w->resync_retry_at);
+                chain_wake_locked(*w, wake);
+                if (w->armed && !w->subkey.empty() && verify_interval.count() > 0)
+                    wake = std::min(wake, w->last_verify_at + verify_interval);
+                continue;
+            }
+        }
+        return wake;
+    }
+    void sweep_locked(SweepWork& work) {
+        for (auto& [k, wp] : watches_) {
+            RegWatch& w = *wp;
+            switch (w.probe) {
+            case ProbeState::Pending:
+                break;
+            case ProbeState::Idle: {
+                if (w.armed && w.needs_resync && now >= w.resync_retry_at)
+                    w.needs_resync = false;
+                const bool chain_staged = chain_due_locked(w, work, now);
+                if (w.armed && !w.subkey.empty() && path_verify_interval().count() > 0 &&
+                    now - w.last_verify_at >= path_verify_interval()) {
+                    w.last_verify_at = now;
+                    if (!chain_staged) {
+                        w.verify_probe = true;
+                        w.probe = ProbeState::Deferred;
+                    }
+                }
+                break;
+            }
+            }
+        }
     }
 private:
     // The three lanes, in the order the real file declares them (pin 7).
@@ -1011,6 +1175,127 @@ class RegistryRootGuardPin(unittest.TestCase):
                        "        chain_record(RegistryChainStage::retire);")
         self.assertEqual(problems(noisy), [])
 
+    def test_consumer_mutations_are_caught(self):
+        # Chain pins 6a and 6b (A-6b), M11 and its family, each violation planted in the stand-in
+        # (first shown clean by test_stand_in_is_clean). The expected text names the pin and the
+        # part of it that must catch the mutation.
+        due_call = "const bool chain_staged = chain_due_locked(w, work, now);"
+        wake_call = "chain_wake_locked(*w, wake);"
+        sweep_guard = ("if (w.armed && !w.subkey.empty() && path_verify_interval().count() > 0 &&\n"
+                       "                    now - w.last_verify_at >= path_verify_interval()) {")
+        wake_guard = "if (w->armed && !w->subkey.empty() && verify_interval.count() > 0)"
+        due_def = "bool chain_due_locked(RegWatch& w, SweepWork& work, Clock::time_point now) {"
+        wake_def = "void chain_wake_locked(const RegWatch& w, Clock::time_point& wake) const {"
+        due_test = "if (!w.chain.owed() || !w.armed"
+        wake_test = "if (w.armed && w.chain.owed() && w.chain.snap == 0)"
+        no_stage = "const bool chain_staged = false;"
+        cases = {
+            # 6b, M11: the sweep's call inside the periodic guard, or after it, or gone
+            "the due call moved inside the periodic guard (M11)":
+                (mutate(mutate(GOOD, due_call, no_stage), "w.last_verify_at = now;",
+                        "w.last_verify_at = now;\n                    chain_due_locked(w, work, now);"),
+                 "must PRECEDE the periodic guard `path_verify_interval().count() > 0`"),
+            "the due call moved after the periodic guard (M11)":
+                (mutate(mutate(GOOD, due_call, no_stage), "                break;\n            }\n            }\n        }\n    }\nprivate:",
+                        "                chain_due_locked(w, work, now);\n                break;\n            }\n            }\n        }\n    }\nprivate:"),
+                 "must PRECEDE the periodic guard `path_verify_interval().count() > 0`"),
+            "the due call gated by the interval (M11)":
+                (mutate(GOOD, due_call,
+                        "const bool chain_staged = path_verify_interval().count() > 0 && chain_due_locked(w, work, now);"),
+                 "must PRECEDE the periodic guard `path_verify_interval().count() > 0`"),
+            "the due call removed":
+                (mutate(GOOD, due_call, no_stage), "must call `chain_due_locked(...)`"),
+            "the due call only in a comment":
+                (mutate(GOOD, due_call, "const bool chain_staged = false; // chain_due_locked(w, work, now);"),
+                 "must call `chain_due_locked(...)`"),
+            # 6b, M11: the wake clause
+            "the wake call moved inside the periodic guard (M11)":
+                (mutate(mutate(GOOD, wake_call, ""), "wake = std::min(wake, w->last_verify_at + verify_interval);",
+                        "{ chain_wake_locked(*w, wake); wake = std::min(wake, w->last_verify_at + verify_interval); }"),
+                 "must PRECEDE the periodic guard `verify_interval.count() > 0`"),
+            "the wake call moved after the periodic guard (M11)":
+                (mutate(mutate(GOOD, wake_call, ""), "w->last_verify_at + verify_interval);\n                continue;\n",
+                        "w->last_verify_at + verify_interval);\n                chain_wake_locked(*w, wake);\n                continue;\n"),
+                 "must PRECEDE the periodic guard `verify_interval.count() > 0`"),
+            "the wake call gated by the interval (M11)":
+                (mutate(GOOD, wake_call, "if (verify_interval.count() > 0) chain_wake_locked(*w, wake);"),
+                 "must PRECEDE the periodic guard `verify_interval.count() > 0`"),
+            "the wake call removed":
+                (mutate(GOOD, wake_call, ""), "must call `chain_wake_locked(...)`"),
+            "the wake call only in a comment":
+                (mutate(GOOD, wake_call, "// chain_wake_locked(*w, wake);"), "must call `chain_wake_locked(...)`"),
+            "the Idle case of sweep_locked renamed away":
+                (mutate(GOOD, "case ProbeState::Idle: {", "case ProbeState::Quiet: {"), "cannot find the Idle case"),
+            "the Idle case of next_wake_locked without its exit":
+                (mutate(GOOD, "w->last_verify_at + verify_interval);\n                continue;\n",
+                        "w->last_verify_at + verify_interval);\n                (void)0;\n"), "cannot find the Idle case"),
+            "the periodic guard of the sweep renamed (a stale pin)":
+                (mutate(GOOD, sweep_guard, "if (w.armed && interval_on(w)) {"), "cannot find the periodic guard"),
+            # 6a, M11: the helper bodies name an interval or the enablement predicate
+            "the due test reading path_verify_interval (6a)":
+                (mutate(GOOD, due_test, "if (path_verify_interval().count() <= 0 || !w.chain.owed() || !w.armed"),
+                 "the body of `bool chain_due_locked(` names `verify_interval`"),
+            "the due test reading verify_interval (6a)":
+                (mutate(GOOD, due_test, "if (verify_interval.count() <= 0 || !w.chain.owed() || !w.armed"),
+                 "the body of `bool chain_due_locked(` names `verify_interval`"),
+            "the due test reading path_verify_ms_ (6a)":
+                (mutate(GOOD, due_test, "if (path_verify_ms_.load() <= 0 || !w.chain.owed() || !w.armed"),
+                 "the body of `bool chain_due_locked(` names `path_verify_ms_`"),
+            "the due test consulting chain_enabled (6a)":
+                (mutate(GOOD, due_test, "if (!chain_enabled(w) || !w.chain.owed() || !w.armed"),
+                 "the body of `bool chain_due_locked(` names `chain_enabled(`"),
+            "the wake reading verify_interval (6a)":
+                (mutate(GOOD, wake_test, "if (verify_interval_ms() > 0 && w.armed && w.chain.owed() && w.chain.snap == 0)"),
+                 "the body of `void chain_wake_locked(` names `verify_interval`"),
+            "the wake reading path_verify_interval (6a)":
+                (mutate(GOOD, wake_test, "if (path_verify_interval().count() > 0 && w.armed && w.chain.owed() && w.chain.snap == 0)"),
+                 "the body of `void chain_wake_locked(` names `verify_interval`"),
+            "the wake consulting chain_enabled (6a)":
+                (mutate(GOOD, wake_test, "if (chain_enabled(w) && w.armed && w.chain.owed() && w.chain.snap == 0)"),
+                 "the body of `void chain_wake_locked(` names `chain_enabled(`"),
+            # 6a: the body lookup itself
+            "the due helper renamed away":
+                (mutate(GOOD, due_def, "bool chain_due_now(RegWatch& w, SweepWork& work, Clock::time_point now) {"),
+                 "expected exactly 1 occurrence of `bool chain_due_locked(`"),
+            "the wake helper renamed away":
+                (mutate(GOOD, wake_def, "void chain_wake_now(const RegWatch& w, Clock::time_point& wake) const {"),
+                 "expected exactly 1 occurrence of `void chain_wake_locked(`"),
+            "the due helper forward-declared before its definition":
+                (mutate(GOOD, "class Mechanism {\npublic:", "class Mechanism {\npublic:\n    bool chain_due_locked(RegWatch&, SweepWork&, Clock::time_point);"),
+                 "expected exactly 1 occurrence of `bool chain_due_locked(`"),
+            "the wake helper forward-declared before its definition":
+                (mutate(GOOD, "class Mechanism {\npublic:", "class Mechanism {\npublic:\n    void chain_wake_locked(const RegWatch&, Clock::time_point&) const;"),
+                 "expected exactly 1 occurrence of `void chain_wake_locked(`"),
+            "the due helper defined twice":
+                (mutate(GOOD, due_def, "bool chain_due_locked(RegWatch& w, SweepWork& work, Clock::time_point now) { return false; }\n    " + due_def),
+                 "expected exactly 1 occurrence of `bool chain_due_locked(`"),
+            "the due helper only declared (the definition elsewhere under another name)":
+                (mutate(GOOD, due_def, "bool chain_due_locked(RegWatch& w, SweepWork& work, Clock::time_point now);\n    bool other(RegWatch& w) {"),
+                 "is only declared here, not defined"),
+        }
+        for name, (mutated, text) in cases.items():
+            with self.subTest(mutation=name):
+                found = problems(mutated)
+                self.assertNotEqual(found, [], f"mutation not caught: {name}")
+                joined = " ".join(found)
+                self.assertTrue("chain pin 6a" in joined or "chain pin 6b" in joined,
+                                f"not caught by pin 6a or 6b: {name}")
+                self.assertIn(text, joined, f"caught by the wrong part of pins 6a/6b: {name}")
+
+    def test_consumer_allowed_shapes_stay_clean(self):
+        # What pins 6a and 6b must NOT flag: the names in comments and literals, an interval used
+        # OUTSIDE the two helper bodies (the periodic guard itself), a helper call in a nested
+        # branch that still precedes the periodic guard, and the stage call spelled across lines.
+        noisy = mutate(GOOD, "registry_chain::stage(w.chain, now, admission_seed());",
+                       "// path_verify_interval() is not read here; chain_enabled( neither\n"
+                       '        const char* s = "verify_interval path_verify_ms_ chain_enabled(";\n'
+                       "        registry_chain::stage(w.chain, now,\n                              admission_seed());")
+        self.assertEqual(problems(noisy), [])
+        nested = mutate(GOOD, "const bool chain_staged = chain_due_locked(w, work, now);",
+                        "bool chain_staged = false;\n                if (w.armed) {\n"
+                        "                    chain_staged = chain_due_locked(w, work, now);\n                }")
+        self.assertEqual(problems(nested), [])
+
     def test_chain_allowed_shapes_stay_clean(self):
         # Things the chain pins must NOT flag: a READ of r.key, `r.key == x`, a name that only
         # begins like a result field, chain_err/chain_* fields, literals and comments.
@@ -1132,6 +1417,60 @@ class RegistryRootGuardPin(unittest.TestCase):
                 (mutate(src, "class WindowsRegistryMechanism final : public ISparkMechanism {",
                         INSTALL_HEADER + ";\nclass WindowsRegistryMechanism final : public ISparkMechanism {"),
                  "chain pin 10"),
+        }
+        for name, (mutated, pin) in cases.items():
+            with self.subTest(mutation=name):
+                found = problems(mutated)
+                self.assertNotEqual(found, [], f"mutation not caught: {name}")
+                self.assertIn(pin, " ".join(found), f"caught by the wrong pin: {name}")
+
+    def test_real_source_consumer_mutations_are_caught(self):
+        # Chain pins 6a and 6b (A-6b), M11 and its family, planted in memory in the real file (the
+        # file on disk is never touched), each caught by the pin it targets. The unmutated file is
+        # shown clean first.
+        src = (ROOT / SOURCE).read_text(encoding="utf-8")
+        self.assertEqual(problems(src), [], HINT)
+        due_call = "const bool chain_staged = chain_due_locked(w, work, now);"
+        wake_call = "chain_wake_locked(*w, wake);"
+        no_stage = "const bool chain_staged = false;"
+        sweep_stamp = "w.last_verify_at = now;\n                    if (!chain_staged) {"
+        wake_clause = "wake = std::min(wake, w->last_verify_at + verify_interval);"
+        due_def = "bool chain_due_locked(RegWatch& w, SweepWork& work, Clock::time_point now) {"
+        wake_def = "void chain_wake_locked(const RegWatch& w, Clock::time_point& wake) const {"
+        class_head = "class WindowsRegistryMechanism final : public ISparkMechanism {"
+        cases = {
+            "the due call moved inside the periodic guard (M11)":
+                (mutate(mutate(src, due_call, no_stage), sweep_stamp,
+                        "w.last_verify_at = now;\n                    chain_due_locked(w, work, now);\n"
+                        "                    if (!chain_staged) {"), "chain pin 6b"),
+            "the due call gated by the interval (M11)":
+                (mutate(src, due_call, "const bool chain_staged = path_verify_interval().count() > 0 &&"
+                                       " chain_due_locked(w, work, now);"), "chain pin 6b"),
+            "the due call removed": (mutate(src, due_call, no_stage), "chain pin 6b"),
+            "the wake call moved inside the periodic guard (M11)":
+                (mutate(mutate(src, wake_call, ""), wake_clause,
+                        "{ chain_wake_locked(*w, wake); " + wake_clause + " }"), "chain pin 6b"),
+            "the wake call moved after the periodic guard (M11)":
+                (mutate(mutate(src, wake_call, ""), wake_clause + "\n                continue;",
+                        wake_clause + "\n                chain_wake_locked(*w, wake);\n                continue;"),
+                 "chain pin 6b"),
+            "the wake call removed": (mutate(src, wake_call, ""), "chain pin 6b"),
+            "the due helper reading the interval (6a)":
+                (mutate(src, due_def, due_def + " (void)path_verify_interval();"), "chain pin 6a"),
+            "the due helper reading path_verify_ms_ (6a)":
+                (mutate(src, due_def, due_def + " (void)path_verify_ms_;"), "chain pin 6a"),
+            "the due helper consulting chain_enabled (6a)":
+                (mutate(src, due_def, due_def + " (void)chain_enabled(w);"), "chain pin 6a"),
+            "the wake helper reading the interval (6a)":
+                (mutate(src, wake_def, wake_def + " (void)path_verify_interval();"), "chain pin 6a"),
+            "the wake helper consulting chain_enabled (6a)":
+                (mutate(src, wake_def, wake_def + " (void)chain_enabled(w);"), "chain pin 6a"),
+            "the due helper forward-declared before its definition":
+                (mutate(src, class_head, "bool chain_due_locked(RegWatch& w, SweepWork& work,"
+                                         " Clock::time_point now);\n" + class_head), "chain pin 6a"),
+            "the wake helper forward-declared before its definition":
+                (mutate(src, class_head, "void chain_wake_locked(const RegWatch& w, Clock::time_point& wake)"
+                                         " const;\n" + class_head), "chain pin 6a"),
         }
         for name, (mutated, pin) in cases.items():
             with self.subTest(mutation=name):

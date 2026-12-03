@@ -1141,7 +1141,8 @@ struct RegistryMechanismDebugCounters {
     /// while its job is Pending or running: the job is still a verification job and its
     /// result is committed as the re-arm). A verification a fire converts while it is still
     /// DEFERRED is not counted: it relaunches as an ordinary re-arm on the probe lane. A
-    /// test asserting an exact number of opens per key must not run a fire concurrently.
+    /// test asserting an exact number of opens per key must not run a fire concurrently. An EVENT
+    /// verification (staged for owed chain debt) is counted in `chain_verify_launched`, never here.
     std::uint64_t verify_launched{0};
     /// Verification launches refused, of EITHER status (the lane at its cap, or a launch
     /// failure), counted here INSTEAD of `probe_admission_rejected` / `probe_launch_failed`,
@@ -1251,14 +1252,20 @@ struct RegistryMechanismDebugCounters {
     std::uint64_t chain_signals{0};           ///< a chain callback reached the point where debt was recorded
     std::uint64_t chain_callbacks_entered{0}; ///< a chain callback was entered, before it took the lock
     std::uint64_t chain_kept_stale{0};        ///< a KEPT chain whose node count no longer matched
-    /// Event verifications, kept apart from `verify_launched` and its siblings.
+    /// Event verifications (the sweeper's answer to owed chain debt, staged by chain_due_locked),
+    /// kept apart from `verify_launched` and its siblings: an event verification launches on the
+    /// verification lane but is counted here, from the purpose recorded at staging. `launched`
+    /// and `refused` are counted at the launch and the refusal (a refusal count includes a launch
+    /// that was never attempted, like the other refusal counters); `same`, `lost` and
+    /// `unverifiable` at the harvest.
     std::uint64_t chain_verify_launched{0};
     std::uint64_t chain_verify_same{0};
     std::uint64_t chain_verify_lost{0};
     std::uint64_t chain_verify_unverifiable{0};
     std::uint64_t chain_verify_refused{0};
     std::uint64_t chain_same_resync{0};  ///< resyncs staged from a Same verdict after a signal
-    std::uint64_t chain_debt_starved{0}; ///< floors with owed debt and no launch, past the bound
+    std::uint64_t chain_debt_starved{0}; ///< owed debt due and unlaunched for three floors, once per episode
+                                         ///< (counted at the sweeper's Idle visits only; observation, no fault)
     /// The effective verification interval in ms (0 = off). Production default 0.
     std::int64_t path_verify_ms{0};
     std::size_t probe_workers_active{0};

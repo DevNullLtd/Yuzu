@@ -1372,9 +1372,18 @@ struct RegWatch {
     Clock::time_point resync_retry_at{};
     /// Chain debt (#7877 R3 PR-A): "an ancestor signalled and no decided verification has looked
     /// since", plain scalars written ONLY through the transition functions of
-    /// spark_registry_chain.hpp, under mu_. Written today by on_chain_fire alone (nothing yet
-    /// turns owed debt into an event verification).
+    /// spark_registry_chain.hpp, under mu_: a signal (on_chain_fire), the sweeper's staging of an
+    /// event verification (chain_due_locked), its launch (reconcile_probe_launches_locked), its
+    /// harvest (the verify resolvers) and the conversions that void its snapshot.
     registry_chain::ChainDebt chain;
+    /// The starvation observation of owed chain debt, under mu_ (chain_due_locked writes it; the
+    /// launch of an event verification and a settled debt clear it). `chain_due_since` is the
+    /// first pass the debt was due and not launched (default = none); `chain_starved` is the
+    /// once-per-episode latch that counted chain_debt_starved_ after
+    /// registry_chain::kRegChainDebtStarvedFloors floors of that wait. Observation only: no
+    /// fault, no escalation, no effect on any other field.
+    Clock::time_point chain_due_since{};
+    bool chain_starved{false};
     WindowsRegistryMechanism* owner{nullptr};
     /// Intrusive link while this RETIRED watch waits for a drain worker: the
     /// allocation-free backlog a refused or untrackable drain launch parks it on
@@ -1455,12 +1464,19 @@ struct SweepWork {
         DetachedLaunch status{DetachedLaunch::LaunchFailed};
         std::optional<DetachedCall<ProbeResult>> call;
         /// The lane this launch goes to, recorded at staging from RegWatch::verify_probe as
-        /// explicit data and never recovered later from mutable watch state: a periodic path
-        /// verification (true: verify_lane_, counted in verify_launched_) or an establishment,
-        /// re-arm or retry (false: probe_lane_). The LAST member, with a default member
-        /// initialiser, because ProbeLaunch is positionally brace-initialised at its one
-        /// staging site (sweep_locked's Deferred case).
+        /// explicit data and never recovered later from mutable watch state: a verification
+        /// (true: verify_lane_) or an establishment, re-arm or retry (false: probe_lane_).
         bool verify{false};
+        /// The PURPOSE of a verification, recorded at staging the same way: an EVENT verification
+        /// (the sweeper staged it to answer owed chain debt, `snap != 0` at staging) versus a
+        /// periodic one. An event verification launches on verify_lane_ but is counted in
+        /// chain_verify_launched_ and advances the floor anchor, never in verify_launched_; a
+        /// refused one is counted in chain_verify_refused_. Always false when `verify` is false.
+        /// The LAST member, with a default member initialiser, because ProbeLaunch is
+        /// positionally brace-initialised at its one staging site (sweep_locked's Deferred case):
+        /// an omitted trailing member would value-initialise to false SILENTLY, and the
+        /// consequence is an event verification counted as a periodic one.
+        bool event{false};
     };
     struct Action {
         enum class Kind : std::uint8_t { Fault, Emit } kind{Kind::Emit};
@@ -2295,6 +2311,11 @@ public:
                         w.verify_probe = false;
                         w.verify_admission_attempts = 0;
                         w.next_retry_at = now;
+                        // An EVENT verification that never launched is gone, so its snapshot is
+                        // void and the floor holds (row 5c; guarded on `snap != 0` inside the
+                        // helper, so a converted PERIODIC verification leaves the debt alone).
+                        // Scalar writes only (this is a TP_WAIT callback).
+                        registry_chain::fire_converted_void(w.chain, now, chain_floor());
                     }
                     // A Pending verification is unchanged: its job really is running (or
                     // is staged for this pass, where refuse_launch_locked converts it if
@@ -2361,7 +2382,7 @@ public:
 
     // Called from the chain TP_WAIT callback (reg_on_chain_wait_cb) with `w` guaranteed live. A
     // chain signal is DEBT, never a fire: it records that an ancestor changed and nudges the
-    // sweeper, which (a later commit) turns due debt into one event verification. Nothing here
+    // sweeper, which turns due debt into one event verification (chain_due_locked). Nothing here
     // allocates, emits, faults, launches, touches `armed`, coverage, `needs_resync` or a handle,
     // or can throw; an escaping exception would be process death, as for on_fire.
     void on_chain_fire(RegWatch& w) {
@@ -2428,15 +2449,16 @@ private:
     /// fire's re-arm, every Deferred retry) and every EVENT verification carries it while the
     /// chain is enabled; a PERIODIC verification (`verification` true) only when
     /// registry_chain::periodic_wants_chain says so: an Ancestor-mode watch (its verdict can move
-    /// the shelter) or a partial chain (the repair path). The EVENT term (a verification staged to
-    /// satisfy chain debt) is a later commit's: nothing stages one yet, so no job here is one.
-    /// `create_chain_wait` is decided beside it at each site: `w.chain_wait == nullptr`, never
-    /// from the target's `create_wait`. Under mu_; scalar reads, noexcept (on_fire calls it from a
-    /// TP_WAIT callback).
+    /// the shelter) or a partial chain (the repair path). The EVENT term is `snap != 0`: a
+    /// verification the sweeper staged to answer owed chain debt (chain_due_locked) carries the
+    /// snapshot until its harvest or its void, so it re-arms the chain like any arming job and the
+    /// periodic rule never applies to it. `create_chain_wait` is decided beside it at each site:
+    /// `w.chain_wait == nullptr`, never from the target's `create_wait`. Under mu_; scalar reads,
+    /// noexcept (on_fire calls it from a TP_WAIT callback).
     [[nodiscard]] bool want_chain_locked(const RegWatch& w, bool verification) const noexcept {
         if (!chain_enabled(w))
             return false;
-        if (!verification)
+        if (!verification || w.chain.snap != 0)
             return true;
         return registry_chain::periodic_wants_chain(
             w.mode == WatchMode::Ancestor ? registry_chain::ChainWatchMode::Ancestor
@@ -3766,6 +3788,79 @@ private:
         }
     }
 
+    /// Rows 2 and 3 of the chain debt table (design record 4.2), called from sweep_locked's Idle
+    /// case: turn OWED chain debt into ONE event verification, at the floor. A verification
+    /// staged here is the same Deferred probe the periodic due test stages (`verify_probe`,
+    /// `probe = Deferred`, due now, grace pre-empted), carrying `snap = gen` so its harvest
+    /// settles exactly the signals that landed before it; the Deferred branch of the NEXT pass
+    /// builds its job (`want_chain` through want_chain_locked's event term) and records
+    /// `ProbeLaunch::event` from `snap != 0`. Returns true when it staged.
+    ///
+    /// Due test (row 2): the watch is armed, Idle, owes debt, no event verification is staged or
+    /// outstanding (`snap == 0`) and `now >= due_at`, where due_at already carries the floor (row 1
+    /// stamps `max(now, last_launch_at + floor)`; every void restamps it from the launch anchor).
+    /// It reads NO interval and NO enablement predicate (lexical pin 6a): debt exists only where a
+    /// chain was armed, so a watch that owes debt is always staged, and the job's own `want_chain`
+    /// is decided at the Deferred build. Room (row 3): a BEST-EFFORT check of the verification
+    /// lane's live worker count only, so a full lane restamps `due_at = now + sweep_cadence()` and
+    /// stages nothing (never a zero timeout twice); verifications already staged Deferred are
+    /// invisible to it and the Deferred branch stages with no room check, so a lane that refuses
+    /// anyway is row 5's refusal, not a failure here. Staging (row 2): `stage()` writes
+    /// `due_at = now + admission seed` FIRST (a staging that fails can never spin), then
+    /// `snap = gen`; it NEVER writes `last_verify_at` (the periodic phase's stamp, row 2b: when the
+    /// periodic due test fires in the same visit it takes its own stamp and skips its own staging,
+    /// so ONE job serves both). Scalar writes only, nothing allocates, nothing can throw. Under mu_.
+    ///
+    /// The starvation observation: the first pass the debt is due and not launched anchors
+    /// `chain_due_since`; kRegChainDebtStarvedFloors floors later chain_debt_starved_ is counted
+    /// once per episode. A settled debt or a launched event verification clears the episode.
+    /// Defined once and inline, before next_wake_locked: the lexical gate reads the first
+    /// occurrence of this header.
+    bool chain_due_locked(RegWatch& w, SweepWork& work, Clock::time_point now) {
+        (void)work; // staging is scalar: the Deferred branch of the next pass builds the job
+        if (!w.chain.owed()) {
+            w.chain_due_since = {};
+            w.chain_starved = false;
+            return false;
+        }
+        if (!w.armed || w.chain.snap != 0 || w.probe != ProbeState::Idle || now < w.chain.due_at)
+            return false;
+        if (w.chain_due_since == Clock::time_point{}) {
+            w.chain_due_since = now;
+        } else if (!w.chain_starved &&
+                   now - w.chain_due_since >=
+                       registry_chain::kRegChainDebtStarvedFloors * chain_floor()) {
+            w.chain_starved = true;
+            chain_debt_starved_.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (verify_lane_.active_workers() >= kRegVerifyLaneCap) {
+            w.chain.due_at = now + sweep_cadence(); // row 3: due, no room
+            return false;
+        }
+        registry_chain::stage(w.chain, now, admission_seed());
+        w.verify_probe = true;
+        w.probe = ProbeState::Deferred;
+        w.next_retry_at = now;
+        w.grace_counted = true;
+        nudged_ = true;
+        return true;
+    }
+
+    /// The wake clause of owed chain debt (design record 4.3), called from next_wake_locked's Idle
+    /// case: the sweeper must wake no later than `due_at` for an armed, Idle watch that owes debt
+    /// with no event verification outstanding, so debt recorded while the sweeper sleeps to its
+    /// one-hour ceiling is still staged at the floor. Like chain_due_locked it reads NO interval
+    /// and NO enablement predicate (lexical pin 6a) and sits outside the `interval > 0` guard
+    /// (pin 6b): with the interval OFF the periodic clause is silent and this one is not. Every
+    /// state in which debt cannot launch is handled by the clause that already wakes it (Pending
+    /// and Deferred: the cadence and the retry deadline; an outstanding verification: `snap != 0`
+    /// is silent here). A due_at in the past cannot spin the sweeper: a visit that finds the
+    /// debt due either stages it or restamps due_at (chain_due_locked). Defined once and inline.
+    void chain_wake_locked(const RegWatch& w, Clock::time_point& wake) const {
+        if (w.armed && w.chain.owed() && w.chain.snap == 0)
+            wake = std::min(wake, w.chain.due_at);
+    }
+
     [[nodiscard]] Clock::time_point next_wake_locked(Clock::time_point now) const {
         auto wake = now + std::chrono::hours(1);
         const auto cadence = sweep_cadence();
@@ -3798,6 +3893,9 @@ private:
             case ProbeState::Idle:
                 if (w->armed && w->needs_resync)
                     wake = std::min(wake, w->resync_retry_at); // restored debt, on its backoff
+                // Owed chain debt: wake no later than its due time, whatever the interval says.
+                // BEFORE the periodic clause and outside its guard (lexical pin 6b).
+                chain_wake_locked(*w, wake);
                 // Without this an idle sweeper sleeps to its 1 h ceiling and the
                 // periodic verification never runs.
                 if (w->armed && !w->subkey.empty() && verify_interval.count() > 0)
@@ -3926,8 +4024,9 @@ private:
                     // Build + stage the launch FIRST (the ProbeJob copies two strings):
                     // a throw leaves the watch Deferred and retried next pass, never
                     // Pending-with-no-call (sg-7's own warning against a bare catch).
-                    // The one chain predicate: every retry arms a chain (when enabled), a periodic
-                    // verification only by periodic_wants_chain (the event term is a later commit's).
+                    // The one chain predicate: every retry arms a chain (when enabled), an EVENT
+                    // verification (`snap != 0`, staged by chain_due_locked) always does, a
+                    // periodic one only by periodic_wants_chain.
                     const bool chain_wanted = want_chain_locked(w, w.verify_probe);
                     work.probe_launches.push_back(
                         {w.spark_key, gen_ + 1,
@@ -3940,7 +4039,8 @@ private:
                                   /*want_chain=*/chain_wanted,
                                   /*create_chain_wait=*/chain_wanted && w.chain_wait == nullptr,
                                   chain_traversal_budget(), chain_hook_},
-                         DetachedLaunch::LaunchFailed, std::nullopt, /*verify=*/w.verify_probe});
+                         DetachedLaunch::LaunchFailed, std::nullopt, /*verify=*/w.verify_probe,
+                         /*event=*/w.verify_probe && w.chain.snap != 0});
                     // The duplicate for the name compare, taken only AFTER the push_back
                     // above (its string copies are the only throw sites in this block): a
                     // throw before the duplicate exists leaves nothing to close, and
@@ -3953,7 +4053,7 @@ private:
                     grace_check_locked(w, now);
                 }
                 break;
-            case ProbeState::Idle:
+            case ProbeState::Idle: {
                 // Restored resync debt (its Emit submit threw): re-stage on the
                 // backoff publish_locked() set, not at every sweep. Only while the
                 // watch is established - an un-armed watch has a probe outstanding
@@ -3964,24 +4064,36 @@ private:
                     w.needs_resync = false;
                     resync_retries_.fetch_add(1, std::memory_order_relaxed);
                 }
+                // Owed chain debt (#7877 R3 PR-A, rows 2 and 3): stage ONE event verification when
+                // it is due and the verification lane has room. AFTER the restored-resync block
+                // and BEFORE the periodic due test, outside its interval guard (lexical pin 6b):
+                // the chain is a function of the debt and the floor, never of the interval.
+                const bool chain_staged = chain_due_locked(w, work, now);
                 // Periodic path verification (#7836, #7877 item 33): an idle, healthy watch of
                 // either mode is due (an empty subkey names a predefined root: nothing to
                 // resolve, never verified). Stage it as a Deferred probe due now, so the NEXT
                 // pass launches it through the ordinary launch/publish path (a plain
                 // Pending state would let grace_check_locked fault a healthy watch
                 // after the grace period: grace_counted = true pre-empts that).
+                // When the chain helper staged an event verification in this visit (row 2b), that
+                // job serves both needs: the periodic stamp is taken as ever and the periodic
+                // staging is skipped, so ONE verification runs. A plain periodic verification
+                // (the chain debt inside its floor, or none owed) is staged exactly as before.
                 // Scalar writes only, nothing here can throw.
                 if (w.armed && !w.subkey.empty() && path_verify_interval().count() > 0 &&
                     now - w.last_verify_at >= path_verify_interval()) {
                     w.last_verify_at = now;
-                    w.verify_probe = true;
-                    w.probe = ProbeState::Deferred;
-                    w.next_retry_at = now;
-                    w.grace_counted = true;
-                    nudged_ = true;
+                    if (!chain_staged) {
+                        w.verify_probe = true;
+                        w.probe = ProbeState::Deferred;
+                        w.next_retry_at = now;
+                        w.grace_counted = true;
+                        nudged_ = true;
+                    }
                 }
                 break;
-            }
+            } // Idle
+            } // switch
             if (w.faulted_now != w.faulted_reported) {
                 // Stage the record BEFORE flipping state (PR #4225 review,
                 // same root cause as the probe-launch fix above): push_back's
@@ -4154,12 +4266,22 @@ private:
     /// grace restarted unless already counted) rather than waiting out a verification
     /// backoff that only delays the re-arm of a watch that is already deaf. Otherwise the
     /// ordinary deferral (defer_admission_locked, on the verification schedule for a
-    /// verification of a still-armed watch). Scalar and atomic writes only, noexcept. Under mu_.
-    void refuse_launch_locked(RegWatch& w, DetachedLaunch status) noexcept {
+    /// verification of a still-armed watch). `event` is the staged purpose of the refused launch
+    /// (ProbeLaunch::event): a refused EVENT verification is also counted in chain_verify_refused_.
+    /// The conversion is a snapshot-consuming site (row 5b): the event verification that would
+    /// have consumed `snap` is gone, so the snapshot is void and the floor holds
+    /// (fire_converted_void, guarded on `snap != 0`: a converted PERIODIC job leaves the debt
+    /// alone), BEFORE anything else changes. A refusal of a still-armed watch keeps `snap` (row
+    /// 5): its Deferred retry relaunches the SAME purpose. Scalar and atomic writes only,
+    /// noexcept. Under mu_.
+    void refuse_launch_locked(RegWatch& w, DetachedLaunch status, bool event) noexcept {
+        if (event)
+            chain_verify_refused_.fetch_add(1, std::memory_order_relaxed);
         if (w.verify_probe && !w.armed) {
             count_admission_refusal(/*verification=*/true, status);
             w.verify_probe = false;
             w.verify_admission_attempts = 0;
+            registry_chain::fire_converted_void(w.chain, Clock::now(), chain_floor());
             retry_rearm_now_locked(w);
             return;
         }
@@ -4202,7 +4324,7 @@ private:
                 auto it = watches_.find(pl.key);
                 if (it != watches_.end() && it->second->probe == ProbeState::Pending &&
                     it->second->probe_gen == pl.gen && !it->second->call)
-                    refuse_launch_locked(*it->second, DetachedLaunch::LaunchFailed);
+                    refuse_launch_locked(*it->second, DetachedLaunch::LaunchFailed, pl.event);
                 // A verification job's duplicate of the held handle must not be closed
                 // here, under mu_: hand it to the pass's off-lock disposal (#7877 item 31,
                 // R1). old_keys is reserved to the pass cap and a visited watch stages at
@@ -4232,11 +4354,22 @@ private:
                 // into the re-arm while it was DEFERRED relaunches as an ordinary re-arm
                 // (on_fire clears verify_probe) and is not counted, while one converted
                 // after it launched (it is still a verification job) is.
-                if (pl.verify)
+                if (pl.verify && !pl.event)
                     verify_launched_.fetch_add(1, std::memory_order_relaxed);
+                // An EVENT verification (row 4) is counted apart and advances the floor anchor:
+                // `last_launch_at` is what every later restamp measures the floor from, whether
+                // or not the target fires meanwhile (a fire-converted event verification still
+                // LAUNCHED). It also ends a starvation episode, if one was running. A refused or
+                // never-launched one never reaches here, so the anchor never moves for it.
+                if (pl.event) {
+                    registry_chain::launched(w->chain, Clock::now());
+                    chain_verify_launched_.fetch_add(1, std::memory_order_relaxed);
+                    w->chain_due_since = {};
+                    w->chain_starved = false;
+                }
                 w->call = std::move(pl.call);
             } else {
-                refuse_launch_locked(*w, pl.status);
+                refuse_launch_locked(*w, pl.status, pl.event);
             }
         }
         work.probe_launches.clear();
@@ -4752,7 +4885,8 @@ private:
     // armed, partial chains, owed debt) are derived from the live watches under mu_ in
     // debug_counters(), never stored, so they cannot drift from the watches' own fields. The
     // install counts and the warn count are written by install_chain_locked and the warn
-    // logger; the rest stay zero until the consumer commit.
+    // logger; the event-verification counts are written by the consumer (the launch, the refusal
+    // and the harvest), and chain_debt_starved_ by chain_due_locked.
     std::atomic<std::uint64_t> warns_claimed_chain_partial_{0};
     std::atomic<std::uint64_t> chain_installed_total_{0};
     std::atomic<std::uint64_t> chain_installed_partial_{0};
