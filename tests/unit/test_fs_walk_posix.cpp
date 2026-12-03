@@ -1091,6 +1091,26 @@ TEST_CASE("fs_walk_posix: a refused mount is judged on one spelling before anyth
         CHECK(reason({upper}, deep) == ReadStatus::ok); // a case-sensitive filesystem: a different name
 #endif
     }
+    SECTION("a \"..\" in the middle is refused before anything is opened, whatever it reaches") {
+        // /root/dir/outer.txt/../inner/deep.txt names the refused mount's file through a component that is not a
+        // directory; /root/dir/../dir/inner/deep.txt names it through a real one. Neither may open a hop.
+        const std::string through_file = (t.root / "dir" / "outer.txt").string() + "/../inner/deep.txt";
+        const std::string through_dir = (t.root / "dir").string() + "/../dir/inner/deep.txt";
+        CHECK(reason({mount}, through_file) == ReadStatus::invalid);
+        CHECK(accessed.empty());
+        CHECK(reason({mount}, through_dir) == ReadStatus::invalid);
+        CHECK(accessed.empty());
+        CHECK(reason({}, through_dir) == ReadStatus::invalid); // no refused mount: still refused, never walked
+        CHECK(accessed.empty());
+        CHECK(reason({mount}, (t.root / "dir").string() + "/inner/../outer.txt") == ReadStatus::invalid);
+        CHECK(accessed.empty());
+    }
+    SECTION("a name that merely contains dots is not a \"..\"") {
+        write_file(t.root / "dir" / "..hidden", "x");
+        write_file(t.root / "dir" / "a..b", "y");
+        CHECK(reason({mount}, (t.root / "dir" / "..hidden").string()) == ReadStatus::ok);
+        CHECK(reason({mount}, (t.root / "dir" / "a..b").string()) == ReadStatus::ok);
+    }
     SECTION("a dot as the leaf is invalid, never typed or opened") {
         CHECK(reason({}, (t.root / "dir" / "inner").string() + "/.") == ReadStatus::invalid);
         CHECK(reason({}, (t.root / "dir" / "inner").string() + "/..") == ReadStatus::invalid);
