@@ -516,7 +516,7 @@ private:
 
             if (!first && identity_changed(dev0, id0, lr.dev, lr.file_id)) {
                 // Replaced between two pages: this page is another directory's. Start the directory again
-                // (duplicates are possible, an omission is not).
+                // (duplicates are possible; no omission by replacement).
                 restart();
                 if (depth == 0) {
                     resume_ = fsr::Position{};
@@ -788,11 +788,11 @@ private:
  * ask, and then a directory over max_dir_entries is the dir_truncated gap above, exactly as before). A directory
  * is listed in sorted pages of max_dir_entries names: each page is a FRESH listing of the names above a floor (the
  * resume position's frame name or `after` for the first page of a resumed directory, then the last name of the
- * page before), so nothing is held between pages. In a directory that keeps its identity an entry that exists throughout is visited
- * once, but an entry CREATED below the floor between two pages is never visited and nothing reports a gap (the
- * restart test compares only (device, file id); the NOT DETECTED paragraph above says the same of resumed slices).
- * The Position is unchanged: its `after`
- * and frame names are the floor, so there is no cursor or wire change. A slice may end between two pages, at
+ * page before), so nothing is held between pages. In a directory that keeps its identity an entry that exists
+ * throughout is visited once, but an entry CREATED below the floor between two pages is never visited and nothing
+ * reports a gap (the restart test compares only (device, file id); the NOT DETECTED paragraph above says the same
+ * of resumed slices). The Position is unchanged: its `after` and frame names are the floor, so there is no cursor
+ * or wire change. A slice may end between two pages, at
  * the position of the last completed entry; the next slice resumes above it. A page that does not fit
  * max_retained_bytes is a memory_cap gap, a page fault is one gap with the leg's cause (the directory counts as
  * completed), and a run of entries with equal names longer than a page is a dir_truncated gap, never a silent cut.
