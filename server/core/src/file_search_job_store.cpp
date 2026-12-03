@@ -10,6 +10,7 @@
 
 #include <libpq-fe.h>
 #include <spdlog/spdlog.h>
+#include <yuzu/metrics.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -108,19 +109,6 @@ void log_failure(const char* op, const pg::PgResult& res) {
                  state != nullptr ? state : "none");
 }
 
-/// True when a `... RETURNING` statement ran; false (logged) when it failed.
-bool returned_ok(const char* op, const pg::PgResult& res) {
-    if (res.status() == PGRES_TUPLES_OK)
-        return true;
-    log_failure(op, res);
-    return false;
-}
-
-/// True when a guarded mutate-and-return statement changed a row.
-bool changed_row(const char* op, const pg::PgResult& res) {
-    return returned_ok(op, res) && PQntuples(res.get()) > 0;
-}
-
 constexpr const char* kJobCols =
     "job_id, created_by, root, pattern, kinds, confirmed, status, reason, total, created_at_ms, "
     "canary_deadline_ms, deadline_at_ms, completed_at_ms";
@@ -168,7 +156,52 @@ FileSearchJobStore::DeviceRow read_device(PGresult* res, int i) {
     return d;
 }
 
+constexpr const char* kReadDegradeMetric = "yuzu_server_file_search_job_store_read_degrade_total";
+constexpr const char* kWriteDegradeMetric = "yuzu_server_file_search_job_store_write_degrade_total";
+constexpr const char* kReasonNotOpen = "store_not_open";
+constexpr const char* kReasonPoolTimeout = "pool_acquire_timeout";
+constexpr const char* kReasonQueryError = "query_error";
+
 } // namespace
+
+void FileSearchJobStore::note_degrade(Dir dir, const char* reason) const {
+    // A query error is already logged with its SQLSTATE where it happened.
+    if (std::string_view(reason) != kReasonQueryError)
+        spdlog::warn("FileSearchJobStore: {} degraded (reason={})",
+                     dir == Dir::read ? "read" : "write", reason);
+    if (metrics_ != nullptr)
+        metrics_
+            ->counter(dir == Dir::read ? kReadDegradeMetric : kWriteDegradeMetric,
+                      {{"reason", reason}})
+            .increment();
+}
+
+bool FileSearchJobStore::checked(Dir dir, const char* op, const pg::PgResult& res) const {
+    if (res.status() == PGRES_TUPLES_OK)
+        return true;
+    log_failure(op, res);
+    note_degrade(dir, kReasonQueryError);
+    return false;
+}
+
+bool FileSearchJobStore::changed(Dir dir, const char* op, const pg::PgResult& res) const {
+    return checked(dir, op, res) && PQntuples(res.get()) > 0;
+}
+
+bool FileSearchJobStore::run_txn(const std::function<bool(PGconn*)>& body) {
+    bool began = false;
+    bool body_ok = false;
+    const bool committed = pool_.with_txn_for(kWriteTimeout, [&](PGconn* conn) -> bool {
+        began = true;
+        body_ok = body(conn);
+        return body_ok;
+    });
+    if (!committed && !began)
+        note_degrade(Dir::write, kReasonPoolTimeout);
+    else if (!committed && body_ok)
+        note_degrade(Dir::write, kReasonQueryError); // the commit itself failed
+    return committed;
+}
 
 FileSearchJobStore::FileSearchJobStore(pg::PgPool& pool) : pool_(pool) {
     auto lease = pool_.acquire();
@@ -188,7 +221,11 @@ FileSearchJobStore::FileSearchJobStore(pg::PgPool& pool) : pool_(pool) {
 FileSearchJobStore::CreateJobResult
 FileSearchJobStore::create_job(const JobRow& job, const std::vector<std::string>& agent_ids,
                                const std::vector<std::string>& canary_ids) {
-    if (!open_ || job.job_id.empty() || job.created_by.empty() || agent_ids.empty() ||
+    if (!open_) {
+        note_degrade(Dir::write, kReasonNotOpen);
+        return CreateJobResult::error;
+    }
+    if (job.job_id.empty() || job.created_by.empty() || agent_ids.empty() ||
         (job.status != "canary" && job.status != "running"))
         return CreateJobResult::error;
     std::unordered_set<std::string_view> targets;
@@ -208,7 +245,7 @@ FileSearchJobStore::create_job(const JobRow& job, const std::vector<std::string>
 
     const std::vector<std::string_view> ids(agent_ids.begin(), agent_ids.end());
     const std::vector<std::string_view> canaries(canary_ids.begin(), canary_ids.end());
-    const bool ok = pool_.with_txn_for(kWriteTimeout, [&](PGconn* conn) -> bool {
+    const bool ok = run_txn([&](PGconn* conn) -> bool {
         pg::PgResult r1 = pg::exec_params(
             conn,
             "INSERT INTO file_search_job_store.jobs "
@@ -221,7 +258,7 @@ FileSearchJobStore::create_job(const JobRow& job, const std::vector<std::string>
                 job.confirmed ? "true" : "false", job.status, std::to_string(agent_ids.size()),
                 std::to_string(job.created_at_ms), std::to_string(job.canary_deadline_ms),
                 std::to_string(job.deadline_at_ms)});
-        if (!changed_row("create_job", r1))
+        if (!changed(Dir::write, "create_job", r1))
             return false;
         pg::PgResult r2 =
             pg::exec_params(conn,
@@ -232,46 +269,55 @@ FileSearchJobStore::create_job(const JobRow& job, const std::vector<std::string>
                             std::vector<std::string>{job.job_id, pg::to_text_array(ids),
                                                      pg::to_text_array(canaries),
                                                      std::to_string(job.created_at_ms)});
-        return changed_row("create_job", r2);
+        return changed(Dir::write, "create_job", r2);
     });
     return ok ? CreateJobResult::created : CreateJobResult::error;
 }
 
 std::expected<std::optional<FileSearchJobStore::JobRow>, std::string>
 FileSearchJobStore::get_job_checked(const std::string& job_id, const std::string& created_by) {
-    if (!open_)
+    if (!open_) {
+        note_degrade(Dir::read, kReasonNotOpen);
         return std::unexpected("file search job store not open");
+    }
     auto lease = pool_.try_acquire_for(kReadTimeout);
-    if (!lease)
+    if (!lease) {
+        note_degrade(Dir::read, kReasonPoolTimeout);
         return std::unexpected("pool acquire timeout");
+    }
     const std::string sql =
         std::string("SELECT ") + kJobCols +
         " FROM file_search_job_store.jobs WHERE job_id = $1 AND created_by = $2";
     pg::PgResult res =
         pg::exec_params(lease.get(), sql.c_str(), std::vector<std::string>{job_id, created_by});
-    if (!returned_ok("get_job_checked", res))
+    if (!checked(Dir::read, "get_job_checked", res))
         return std::unexpected("query failed");
     if (PQntuples(res.get()) == 0)
         return std::optional<JobRow>{std::nullopt};
     return std::optional<JobRow>{read_job(res.get(), 0)};
 }
 
-std::vector<FileSearchJobStore::JobRow> FileSearchJobStore::list_active() {
-    std::vector<JobRow> out;
-    if (!open_)
-        return out;
+std::expected<std::vector<FileSearchJobStore::JobRow>, FileSearchJobStore::StoreReadError>
+FileSearchJobStore::list_active() {
+    if (!open_) {
+        note_degrade(Dir::read, kReasonNotOpen);
+        return std::unexpected(StoreReadError::store_not_open);
+    }
     auto lease = pool_.try_acquire_for(kReadTimeout);
-    if (!lease)
-        return out;
+    if (!lease) {
+        note_degrade(Dir::read, kReasonPoolTimeout);
+        return std::unexpected(StoreReadError::pool_acquire_timeout);
+    }
     // No LIMIT: an active job left off this list would never be advanced or finished.
     const std::string sql = std::string("SELECT ") + kJobCols +
                             " FROM file_search_job_store.jobs "
                             "WHERE status IN ('canary','running') "
                             "ORDER BY created_at_ms, job_id";
     pg::PgResult res = pg::exec_params(lease.get(), sql.c_str(), std::vector<std::string>{});
-    if (!returned_ok("list_active", res))
-        return out;
+    if (!checked(Dir::read, "list_active", res))
+        return std::unexpected(StoreReadError::query_error);
     const int rows = PQntuples(res.get());
+    std::vector<JobRow> out;
     out.reserve(static_cast<std::size_t>(rows));
     for (int i = 0; i < rows; ++i)
         out.push_back(read_job(res.get(), i));
@@ -280,11 +326,15 @@ std::vector<FileSearchJobStore::JobRow> FileSearchJobStore::list_active() {
 
 std::optional<std::vector<FileSearchJobStore::DeviceRow>>
 FileSearchJobStore::list_devices(const std::string& job_id, std::string_view state, int limit) {
-    if (!open_)
+    if (!open_) {
+        note_degrade(Dir::read, kReasonNotOpen);
         return std::nullopt;
+    }
     auto lease = pool_.try_acquire_for(kReadTimeout);
-    if (!lease)
+    if (!lease) {
+        note_degrade(Dir::read, kReasonPoolTimeout);
         return std::nullopt;
+    }
     const std::string sql = std::string("SELECT ") + kDeviceCols +
                             " FROM file_search_job_store.job_device "
                             "WHERE job_id = $1 AND ($2::text = '' OR state = $2::text) "
@@ -292,7 +342,7 @@ FileSearchJobStore::list_devices(const std::string& job_id, std::string_view sta
     pg::PgResult res = pg::exec_params(
         lease.get(), sql.c_str(),
         std::vector<std::string>{job_id, std::string(state), std::to_string(std::max(limit, 0))});
-    if (!returned_ok("list_devices", res))
+    if (!checked(Dir::read, "list_devices", res))
         return std::nullopt;
     const int rows = PQntuples(res.get());
     std::vector<DeviceRow> out;
@@ -303,16 +353,20 @@ FileSearchJobStore::list_devices(const std::string& job_id, std::string_view sta
 }
 
 std::optional<int> FileSearchJobStore::count_in_flight() {
-    if (!open_)
+    if (!open_) {
+        note_degrade(Dir::read, kReasonNotOpen);
         return std::nullopt;
+    }
     auto lease = pool_.try_acquire_for(kReadTimeout);
-    if (!lease)
+    if (!lease) {
+        note_degrade(Dir::read, kReasonPoolTimeout);
         return std::nullopt;
+    }
     pg::PgResult res = pg::exec_params(
         lease.get(),
         "SELECT count(*) FROM file_search_job_store.job_device WHERE state = 'in_flight'",
         std::vector<std::string>{});
-    if (!changed_row("count_in_flight", res))
+    if (!changed(Dir::read, "count_in_flight", res))
         return std::nullopt;
     return to_int(PQgetvalue(res.get(), 0, 0));
 }
@@ -321,11 +375,17 @@ std::optional<FileSearchJobStore::DeviceRow>
 FileSearchJobStore::claim_for_dispatch(const std::string& job_id, const std::string& agent_id,
                                        int expected_slices, const std::string& execution_id,
                                        std::int64_t now_ms, const Fence& fence) {
-    if (!open_ || execution_id.empty())
+    if (!open_) {
+        note_degrade(Dir::write, kReasonNotOpen);
+        return std::nullopt;
+    }
+    if (execution_id.empty())
         return std::nullopt;
     auto lease = pool_.try_acquire_for(kWriteTimeout);
-    if (!lease)
+    if (!lease) {
+        note_degrade(Dir::write, kReasonPoolTimeout);
         return std::nullopt;
+    }
     // One autocommit statement: the row lock makes the claim execute-once, and the
     // epoch fence is part of the write (command_outbox_store.cpp's shape).
     const std::string sql =
@@ -342,47 +402,59 @@ FileSearchJobStore::claim_for_dispatch(const std::string& job_id, const std::str
         pg::exec_params(lease.get(), sql.c_str(),
                         std::vector<std::string>{job_id, agent_id, std::to_string(expected_slices),
                                                  execution_id, std::to_string(now_ms)});
-    if (!changed_row("claim_for_dispatch", res))
+    if (!changed(Dir::write, "claim_for_dispatch", res))
         return std::nullopt;
     return read_device(res.get(), 0);
 }
 
 bool FileSearchJobStore::revert_claim(const std::string& job_id, const std::string& agent_id,
                                       const std::string& execution_id) {
-    if (!open_)
+    if (!open_) {
+        note_degrade(Dir::write, kReasonNotOpen);
         return false;
+    }
     auto lease = pool_.try_acquire_for(kWriteTimeout);
-    if (!lease)
+    if (!lease) {
+        note_degrade(Dir::write, kReasonPoolTimeout);
         return false;
+    }
     pg::PgResult res = pg::exec_params(
         lease.get(),
         "UPDATE file_search_job_store.job_device SET state = 'pending', updated_at_ms = $4::bigint "
         "WHERE job_id = $1 AND agent_id = $2 AND execution_id = $3 AND state = 'in_flight' "
         "RETURNING agent_id",
         std::vector<std::string>{job_id, agent_id, execution_id, std::to_string(wall_now_ms())});
-    return changed_row("revert_claim", res);
+    return changed(Dir::write, "revert_claim", res);
 }
 
 bool FileSearchJobStore::advance_job(const std::string& job_id, std::int64_t /*now_ms*/) {
-    if (!open_)
+    if (!open_) {
+        note_degrade(Dir::write, kReasonNotOpen);
         return false;
+    }
     auto lease = pool_.try_acquire_for(kWriteTimeout);
-    if (!lease)
+    if (!lease) {
+        note_degrade(Dir::write, kReasonPoolTimeout);
         return false;
+    }
     pg::PgResult res = pg::exec_params(lease.get(),
                                        "UPDATE file_search_job_store.jobs SET status = 'running' "
                                        "WHERE job_id = $1 AND status = 'canary' RETURNING job_id",
                                        std::vector<std::string>{job_id});
-    return changed_row("advance_job", res);
+    return changed(Dir::write, "advance_job", res);
 }
 
 bool FileSearchJobStore::finish_job(const std::string& job_id, const std::string& expected_from,
                                     const std::string& to, const std::string& reason,
                                     std::int64_t now_ms) {
-    if (!open_ || (to != "complete" && to != "failed" && to != "cancelled"))
+    if (!open_) {
+        note_degrade(Dir::write, kReasonNotOpen);
+        return false;
+    }
+    if (to != "complete" && to != "failed" && to != "cancelled")
         return false;
     const std::string ts = std::to_string(now_ms);
-    return pool_.with_txn_for(kWriteTimeout, [&](PGconn* conn) -> bool {
+    return run_txn([&](PGconn* conn) -> bool {
         // The IN list refuses a terminal `expected_from`.
         pg::PgResult r1 =
             pg::exec_params(conn,
@@ -391,7 +463,7 @@ bool FileSearchJobStore::finish_job(const std::string& job_id, const std::string
                             "WHERE job_id = $1 AND status = $2 AND status IN ('canary','running') "
                             "RETURNING job_id",
                             std::vector<std::string>{job_id, expected_from, to, reason, ts});
-        if (!changed_row("finish_job", r1))
+        if (!changed(Dir::write, "finish_job", r1))
             return false;
         // Holds the invariant. A concurrent claim or record_answer on one of these
         // rows is serialised by its row lock, and its state guard is re-checked.
@@ -401,7 +473,7 @@ bool FileSearchJobStore::finish_job(const std::string& job_id, const std::string
             "SET state = 'unknown', reason = $2, updated_at_ms = $3::bigint "
             "WHERE job_id = $1 AND state IN ('pending','in_flight') RETURNING agent_id",
             std::vector<std::string>{job_id, "job_" + to, ts});
-        return returned_ok("finish_job", r2);
+        return checked(Dir::write, "finish_job", r2);
     });
 }
 
@@ -411,7 +483,11 @@ FileSearchJobStore::record_answer(const std::string& job_id, const std::string& 
                                   const DeviceUpdate& update,
                                   const std::vector<std::string>& match_rows) {
     const std::string& next = update.next_state;
-    if (!open_ || (next != "pending" && next != "done" && next != "unknown" && next != "failed"))
+    if (!open_) {
+        note_degrade(Dir::write, kReasonNotOpen);
+        return {};
+    }
+    if (next != "pending" && next != "done" && next != "unknown" && next != "failed")
         return {};
     // to_text_array DROPS a NUL byte: refuse rather than store an altered row.
     if (std::ranges::any_of(match_rows,
@@ -421,7 +497,7 @@ FileSearchJobStore::record_answer(const std::string& job_id, const std::string& 
     const std::string incoming = pg::to_text_array(rows);
 
     RecordResult out;
-    const bool committed = pool_.with_txn_for(kWriteTimeout, [&](PGconn* conn) -> bool {
+    const bool committed = run_txn([&](PGconn* conn) -> bool {
         // (1) Stale guard. Its row lock serialises every writer of this device, so
         // the next statement sees all matches already committed for it.
         pg::PgResult r1 = pg::exec_params(
@@ -435,7 +511,7 @@ FileSearchJobStore::record_answer(const std::string& job_id, const std::string& 
                                      std::to_string(update.stalls), std::to_string(update.restarts),
                                      update.coverage, update.reason,
                                      std::to_string(wall_now_ms())});
-        if (!changed_row("record_answer", r1))
+        if (!changed(Dir::write, "record_answer", r1))
             return false;
         // (2) Rows not already held, compared by FULL text (md5 only prefilters),
         // repeats inside the answer once, in answer order, until the device is full.
@@ -462,7 +538,7 @@ FileSearchJobStore::record_answer(const std::string& job_id, const std::string& 
             "       (SELECT count(*) FROM fresh) - (SELECT count(*) FROM added) "
             "FROM held",
             std::vector<std::string>{job_id, agent_id, incoming, std::to_string(kMaxMatchRows)});
-        if (!changed_row("record_answer", r2))
+        if (!changed(Dir::write, "record_answer", r2))
             return false;
         const int stored = to_int(PQgetvalue(r2.get(), 0, 0));
         const int dropped = to_int(PQgetvalue(r2.get(), 0, 1));
@@ -477,7 +553,7 @@ FileSearchJobStore::record_answer(const std::string& job_id, const std::string& 
             "RETURNING agent_id",
             std::vector<std::string>{job_id, agent_id, expected_execution_id, state,
                                      capped ? "true" : "false", std::to_string(stored)});
-        if (!changed_row("record_answer", r3))
+        if (!changed(Dir::write, "record_answer", r3))
             return false;
         out = RecordResult{true, state, stored, dropped};
         return true;

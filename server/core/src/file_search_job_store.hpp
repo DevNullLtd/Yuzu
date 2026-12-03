@@ -4,7 +4,10 @@
 /// Born-on-Postgres store (ADR-0006, schema `file_search_job_store`) for file
 /// search JOBS: the only home of job, per-device and match state. Construction is
 /// fail-closed (`is_open()` false, ADR-0012); at runtime a lease timeout or query
-/// error is reported to the caller and nothing is partly written.
+/// error is reported to the caller and nothing is partly written. A read that
+/// feeds a skip decision is type-distinguishable from "no rows" (`list_active`'s
+/// `std::expected`), and every read or write that could not answer is counted by
+/// reason (`set_metrics`).
 ///
 /// Tables: `jobs`, `job_device` (PK job_id, agent_id) and `job_match` (PK job_id,
 /// agent_id, seq). A match row can be larger than a btree entry may be, so no
@@ -27,14 +30,22 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
+namespace yuzu {
+class MetricsRegistry;
+}
+
+struct pg_conn; // libpq's PGconn (typedef struct pg_conn PGconn)
+
 namespace yuzu::server::pg {
 class PgPool;
-}
+class PgResult;
+} // namespace yuzu::server::pg
 
 namespace yuzu::server {
 
@@ -106,12 +117,34 @@ public:
 
     enum class CreateJobResult { created, confirmation_required, error };
 
+    /// Why an authoritative read could not answer. It is a distinct type from "no
+    /// rows" so a caller that skips on an empty result cannot skip on a failure
+    /// (ADR-0036, playbook "Decisions before code" item 4). The token is the
+    /// `reason` label of `yuzu_server_file_search_job_store_read_degrade_total`.
+    enum class StoreReadError { store_not_open, pool_acquire_timeout, query_error };
+    [[nodiscard]] static constexpr const char* reason_token(StoreReadError e) noexcept {
+        switch (e) {
+        case StoreReadError::store_not_open:
+            return "store_not_open";
+        case StoreReadError::pool_acquire_timeout:
+            return "pool_acquire_timeout";
+        case StoreReadError::query_error:
+            return "query_error";
+        }
+        return "query_error";
+    }
+
     explicit FileSearchJobStore(pg::PgPool& pool);
 
     FileSearchJobStore(const FileSearchJobStore&) = delete;
     FileSearchJobStore& operator=(const FileSearchJobStore&) = delete;
 
     [[nodiscard]] bool is_open() const noexcept { return open_; }
+
+    /// Counts every read and write that could not answer, by reason, in
+    /// `yuzu_server_file_search_job_store_{read,write}_degrade_total`. The server
+    /// pre-seeds the series at boot. Set once, before the first use; null = no counting.
+    void set_metrics(yuzu::MetricsRegistry* m) noexcept { metrics_ = m; }
 
     /// Job + one `pending` device per id, in ONE transaction. `agent_ids` are
     /// non-empty and distinct, `canary_ids` a subset. More than
@@ -125,8 +158,9 @@ public:
     [[nodiscard]] std::expected<std::optional<JobRow>, std::string>
     get_job_checked(const std::string& job_id, const std::string& created_by);
 
-    /// Every `canary` and `running` job, oldest first. Empty on a store failure too.
-    [[nodiscard]] std::vector<JobRow> list_active();
+    /// Every `canary` and `running` job, oldest first. `std::unexpected` is a store
+    /// failure, NOT "no jobs": an idle store answers an empty vector.
+    [[nodiscard]] std::expected<std::vector<JobRow>, StoreReadError> list_active();
 
     /// A job's devices in `state` (empty = every state), canary devices first,
     /// then by agent id, at most `limit` (not clamped further). nullopt = the
@@ -169,7 +203,20 @@ public:
                                              const std::vector<std::string>& match_rows);
 
 private:
+    enum class Dir { read, write };
+    void note_degrade(Dir dir, const char* reason) const;
+    /// True when a `... RETURNING` statement ran; false (logged, counted as a
+    /// query error) when it failed.
+    bool checked(Dir dir, const char* op, const pg::PgResult& res) const;
+    /// `checked` and a row came back. No row is a guarded miss, never a degrade.
+    bool changed(Dir dir, const char* op, const pg::PgResult& res) const;
+    /// One transaction; a lease that never came is a pool timeout, a transaction
+    /// that began and did not commit is a query error, a body that returned false
+    /// (a guarded miss it counted itself) is neither.
+    bool run_txn(const std::function<bool(pg_conn*)>& body);
+
     pg::PgPool& pool_;
+    yuzu::MetricsRegistry* metrics_{nullptr};
     bool open_{false};
 };
 

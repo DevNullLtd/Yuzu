@@ -12,12 +12,15 @@
 
 #include "leader_elector.hpp"
 #include "pg/pg_pool.hpp"
+#include "pg/pg_raii.hpp"
 #include "response_store.hpp"
 
 #include "../test_helpers.hpp"
 #include "test_forensics_tier_fixture.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+
+#include <libpq-fe.h>
 
 #include <algorithm>
 #include <cstddef>
@@ -184,6 +187,14 @@ public:
 
     RunnerPg(const RunnerPg&) = delete;
     RunnerPg& operator=(const RunnerPg&) = delete;
+
+    /// One statement on a second connection (DDL the store API cannot reach).
+    void exec(const std::string& sql) {
+        yuzu::server::pg::PgConn conn{PQconnectdb(db_->dsn().c_str())};
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        yuzu::server::pg::PgResult r{PQexec(conn.get(), sql.c_str())};
+        REQUIRE(r.ok());
+    }
 
     // ---- the fakes ----
     std::int64_t now{1'000'000};
@@ -405,7 +416,7 @@ TEST_CASE("FileSearchJobRunner create stores a job only with the confirmation it
     const auto refused = runner.create(spec(), agents(101), false, "alice");
     REQUIRE_FALSE(refused.has_value());
     CHECK(refused.error() == "confirmation_required");
-    CHECK(fx.store->list_active().empty());
+    CHECK(fx.store->list_active().value().empty());
     CHECK(fx.sent.empty());
 
     const auto big = fx.create(runner, agents(101), "alice", true);
@@ -633,6 +644,33 @@ TEST_CASE("FileSearchJobRunner: with no active job the tick calls nothing",
     CHECK(fx.callers == 0);
     CHECK(fx.clock_reads == 0);
     CHECK(fx.fence_reads == 0);
+}
+
+TEST_CASE("FileSearchJobRunner: a store that cannot list its active jobs holds the tick",
+          "[pg][file_search_job]") {
+    RunnerPg fx;
+    auto runner = fx.make_runner();
+    const auto job = fx.create(runner, agents(3));
+    // The job's window is over: an idle-looking tick would fail it as job_window.
+    fx.now = fx.job(job).deadline_at_ms + 1;
+    fx.resolver_asked.clear();
+    fx.admin_asked.clear();
+    fx.clock_reads = 0;
+
+    fx.exec("ALTER TABLE file_search_job_store.jobs RENAME TO jobs_moved");
+    REQUIRE_FALSE(fx.store->list_active().has_value());
+    runner.tick();
+    CHECK(fx.resolver_asked.empty());
+    CHECK(fx.admin_asked.empty());
+    CHECK(fx.sent.empty());
+    CHECK(fx.reads == 0);
+    CHECK(fx.clock_reads == 0);
+    CHECK(fx.fence_reads == 0);
+
+    // Nothing was decided while the store could not answer.
+    fx.exec("ALTER TABLE file_search_job_store.jobs_moved RENAME TO jobs");
+    CHECK(fx.job(job).status == "running");
+    CHECK(fx.count_state(job, "pending") == 3);
 }
 
 // ── authority ───────────────────────────────────────────────────────────────

@@ -131,7 +131,12 @@ void FileSearchJobRunner::tick() {
     if (!d_.store || !d_.store->is_open() || !d_.caller_for || !d_.dispatch || !d_.forensics_for ||
         !d_.admin_for || !d_.read_chunks || d_.should_stop())
         return;
-    std::vector<FileSearchJobStore::JobRow> jobs = d_.store->list_active();
+    // A store that could not answer is not an idle store: hold this tick (no collect,
+    // settle, deadline-fail or dispatch). The store has counted and logged the degrade.
+    auto active = d_.store->list_active();
+    if (!active)
+        return;
+    std::vector<FileSearchJobStore::JobRow> jobs = std::move(*active);
     if (jobs.empty())
         return;
     const std::int64_t now = d_.now_ms();

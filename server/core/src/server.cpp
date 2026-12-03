@@ -2724,6 +2724,26 @@ public:
                           "counter");
         for (const auto reason : {"store_not_open", "pool_acquire_timeout", "query_error"})
             metrics_.counter("yuzu_server_mgmt_group_read_degrade_total", {{"reason", reason}});
+        // Fleet file search job store (ADR-0006). Every read or write that could not answer,
+        // by reason, so a store outage is distinguishable from an idle runner. Pre-seeded so
+        // the series exist before the first fault.
+        metrics_.describe("yuzu_server_file_search_job_store_read_degrade_total",
+                          "File search job store reads that could not answer (list_active, "
+                          "get_job_checked, list_devices, count_in_flight), by reason "
+                          "(store_not_open/pool_acquire_timeout/query_error)",
+                          "counter");
+        metrics_.describe("yuzu_server_file_search_job_store_write_degrade_total",
+                          "File search job store writes that could not run (create_job, "
+                          "claim_for_dispatch, revert_claim, advance_job, finish_job, "
+                          "record_answer), by reason (store_not_open/pool_acquire_timeout/"
+                          "query_error); a guarded miss is not a degrade",
+                          "counter");
+        for (const auto reason : {"store_not_open", "pool_acquire_timeout", "query_error"}) {
+            metrics_.counter("yuzu_server_file_search_job_store_read_degrade_total",
+                             {{"reason", reason}});
+            metrics_.counter("yuzu_server_file_search_job_store_write_degrade_total",
+                             {{"reason", reason}});
+        }
         // DiscoveryStore observability (ADR-0044). The read-degrade counter is
         // the fail-closed signal: a non-zero rate means list_devices could not
         // answer (store_not_open/pool_acquire_timeout/query_error) — /readyz
@@ -6217,6 +6237,7 @@ public:
         // fail-CLOSED construction posture as PreflightRunStore (ADR-0012 §1).
         if (pg_pool_ && !startup_failed_) {
             file_search_job_store_ = std::make_unique<FileSearchJobStore>(*pg_pool_);
+            file_search_job_store_->set_metrics(&metrics_);
             if (!file_search_job_store_->is_open()) {
                 spdlog::error("[PG] Refusing to start: file-search job store migration/open failed "
                               "(database reachable but the file_search_job_store schema could not "

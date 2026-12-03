@@ -18,9 +18,12 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <yuzu/metrics.hpp>
+
 #include <libpq-fe.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -77,8 +80,17 @@ public:
     JobPg& operator=(const JobPg&) = delete;
 
     FileSearchJobStore& store() noexcept { return *store_; }
+    PgPool& pool() noexcept { return *pool_; }
     FileSearchJobStore::Fence fence() const {
         return {yuzu::server::kServerBackgroundLeaderLock, epoch_};
+    }
+
+    // One statement on a second connection (DDL the API cannot reach).
+    void exec(const std::string& sql) {
+        PgConn conn{PQconnectdb(db_->dsn().c_str())};
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        PgResult r{PQexec(conn.get(), sql.c_str())};
+        REQUIRE(r.ok());
     }
 
     // One value from a second connection, for state the API does not expose.
@@ -156,9 +168,88 @@ TEST_CASE("FileSearchJobStore is not open on an unreachable database",
     CHECK_FALSE(store.is_open());
     CHECK(store.create_job(make_job("j"), {"a"}, {}) == CreateResult::error);
     CHECK_FALSE(store.get_job_checked("j", "alice").has_value()); // a fault, not a miss
-    CHECK(store.list_active().empty());
+    const auto active = store.list_active();
+    REQUIRE_FALSE(active.has_value()); // a fault, never "no jobs"
+    CHECK(active.error() == FileSearchJobStore::StoreReadError::store_not_open);
     CHECK_FALSE(store.list_devices("j", "", 10).has_value());
     CHECK_FALSE(store.count_in_flight().has_value());
+}
+
+TEST_CASE("FileSearchJobStore counts a closed store's reads and writes by reason",
+          "[pg][store][file_search_job]") {
+    PgPool pool{{.conninfo = "host=127.0.0.1 port=1 dbname=nowhere connect_timeout=1", .size = 1}};
+    FileSearchJobStore store{pool};
+    yuzu::MetricsRegistry metrics;
+    store.set_metrics(&metrics);
+    const auto reads = [&](const char* reason) {
+        return metrics
+            .counter("yuzu_server_file_search_job_store_read_degrade_total", {{"reason", reason}})
+            .value();
+    };
+    const auto writes = [&](const char* reason) {
+        return metrics
+            .counter("yuzu_server_file_search_job_store_write_degrade_total", {{"reason", reason}})
+            .value();
+    };
+
+    (void)store.list_active();
+    (void)store.list_devices("j", "", 10);
+    (void)store.count_in_flight();
+    (void)store.get_job_checked("j", "alice");
+    CHECK(reads("store_not_open") == 4.0);
+
+    (void)store.create_job(make_job("j"), {"a"}, {});
+    (void)store.claim_for_dispatch("j", "a", 0, "e", 1, {});
+    (void)store.revert_claim("j", "a", "e");
+    (void)store.advance_job("j", 1);
+    (void)store.finish_job("j", "running", "failed", "x", 1);
+    (void)store.record_answer("j", "a", "e", {"pending", "", 0, 0, "", ""}, {});
+    CHECK(writes("store_not_open") == 6.0);
+
+    // Neither direction counted the other's reason.
+    CHECK(reads("query_error") == 0.0);
+    CHECK(writes("pool_acquire_timeout") == 0.0);
+}
+
+TEST_CASE("FileSearchJobStore list_active reports a lease timeout and a query error as faults",
+          "[pg][store][file_search_job]") {
+    JobPg fx;
+    yuzu::MetricsRegistry metrics;
+    fx.store().set_metrics(&metrics);
+    const auto reads = [&](const char* reason) {
+        return metrics
+            .counter("yuzu_server_file_search_job_store_read_degrade_total", {{"reason", reason}})
+            .value();
+    };
+
+    SECTION("an empty store is a result, not a fault") {
+        const auto idle = fx.store().list_active();
+        REQUIRE(idle.has_value());
+        CHECK(idle->empty());
+        CHECK(reads("query_error") == 0.0);
+    }
+
+    SECTION("every connection leased out is a pool timeout") {
+        auto lease1 = fx.pool().try_acquire_for(std::chrono::milliseconds(1000));
+        auto lease2 = fx.pool().try_acquire_for(std::chrono::milliseconds(1000));
+        auto lease3 = fx.pool().try_acquire_for(std::chrono::milliseconds(1000));
+        auto lease4 = fx.pool().try_acquire_for(std::chrono::milliseconds(1000));
+        REQUIRE((lease1 && lease2 && lease3 && lease4));
+        const auto held = fx.store().list_active();
+        REQUIRE_FALSE(held.has_value());
+        CHECK(held.error() == FileSearchJobStore::StoreReadError::pool_acquire_timeout);
+        CHECK(reads("pool_acquire_timeout") == 1.0);
+    }
+
+    SECTION("a statement that fails is a query error") {
+        fx.exec("ALTER TABLE file_search_job_store.jobs RENAME TO jobs_moved");
+        const auto broken = fx.store().list_active();
+        REQUIRE_FALSE(broken.has_value());
+        CHECK(broken.error() == FileSearchJobStore::StoreReadError::query_error);
+        CHECK(reads("query_error") == 1.0);
+        fx.exec("ALTER TABLE file_search_job_store.jobs_moved RENAME TO jobs");
+        CHECK(fx.store().list_active().has_value());
+    }
 }
 
 TEST_CASE("FileSearchJobStore is not open on a migration failure", "[pg][store][file_search_job]") {
@@ -245,13 +336,13 @@ TEST_CASE("FileSearchJobStore reads are owner-scoped; terminal jobs refuse statu
     REQUIRE(none.has_value());
     CHECK_FALSE(none->has_value());
 
-    REQUIRE(fx.store().list_active().size() == 1);
+    REQUIRE(fx.store().list_active().value().size() == 1);
     CHECK_FALSE(fx.store().finish_job("j1", "running", "failed", "x", 5000)); // wrong source
     CHECK_FALSE(fx.store().finish_job("j1", "canary", "running", "x", 5000)); // not terminal
     CHECK(fx.store().advance_job("j1", 5000));
     CHECK_FALSE(fx.store().advance_job("j1", 5000)); // already running
     CHECK(fx.store().finish_job("j1", "running", "complete", "", 6000));
-    CHECK(fx.store().list_active().empty());
+    CHECK(fx.store().list_active().value().empty());
 
     CHECK_FALSE(fx.store().advance_job("j1", 7000));
     CHECK_FALSE(fx.store().finish_job("j1", "complete", "failed", "x", 7000));
