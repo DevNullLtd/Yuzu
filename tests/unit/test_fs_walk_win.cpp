@@ -905,6 +905,11 @@ TEST_CASE("fs_walk_win: an attribute-only handle carries no data right, and the 
     CHECK(GetLastError() == ERROR_ACCESS_DENIED); // no data right was asked for
     CHECK(content_stamp(probe.file.get()).has_value()); // the attributes are still readable
 
+    // The opener adds SYNCHRONIZE itself: an attribute-only mask without it is not `unsupported`.
+    const auto bare = yuzu::win::open_file_no_reparse(path, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                                      FILE_READ_ATTRIBUTES);
+    CHECK(bare.status == yuzu::win::NoReparseOpen::ok);
+
     const auto data = yuzu::win::open_file_no_reparse(path); // the existing two-argument form
     REQUIRE(data.status == yuzu::win::NoReparseOpen::ok);
     REQUIRE(ReadFile(data.file.get(), buf, sizeof buf, &got, nullptr));
