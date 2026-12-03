@@ -1868,18 +1868,29 @@ TEST_CASE("session bridge: rows past a collector's budget count toward closing i
     const auto pipe = h.backend->pipe(0);
     REQUIRE(wait_stream_starts(pipe, 1));
     const std::uint32_t run = pipe->sent_of<wire::StreamStart>()[0].first;
-    for (std::size_t i = 0; i < wire::kStreamRowsPerRun; ++i) // the row budget, filled
-        pipe->push(run, wire::Row{"answer|" + std::to_string(i)});
-    for (std::size_t i = 0; i < kMaxRejectedFrames; ++i) // each of these is cut
+    // The row budget is filled; what follows is cut, and each cut frame counts toward the close.
+    const auto fill_then_cut = [&](auto&& filler, auto&& cut) {
+        for (std::size_t i = 0; i < wire::kStreamRowsPerRun; ++i)
+            pipe->push(run, wire::Row{filler(i)});
+        for (std::size_t i = 0; i < kMaxRejectedFrames; ++i)
+            pipe->push(run, wire::Row{cut(i)});
+        REQUIRE(pipe->wait_drained());
+        {
+            const std::lock_guard lock(pipe->mu);
+            CHECK_FALSE(pipe->closed); // the limit is one more than this
+        }
+        CHECK(h.events("row_dropped") == kMaxRejectedFrames);
         pipe->push(run, wire::Row{"answer|more"});
-    REQUIRE(pipe->wait_drained());
-    {
-        const std::lock_guard lock(pipe->mu);
-        CHECK_FALSE(pipe->closed); // the limit is one more than this
+        CHECK(pipe->wait_closed());
+    };
+    SECTION("rows with text") {
+        fill_then_cut([](std::size_t i) { return "answer|" + std::to_string(i); },
+                      [](std::size_t) { return std::string{"answer|more"}; });
     }
-    CHECK(h.events("row_dropped") == kMaxRejectedFrames);
-    pipe->push(run, wire::Row{"answer|more"});
-    CHECK(pipe->wait_closed());
+    SECTION("empty and control-only rows take a row each, so they are cut and counted too") {
+        fill_then_cut([](std::size_t) { return std::string{}; },
+                      [](std::size_t i) { return i % 2 == 0 ? std::string{} : std::string{"\x01\n\x02"}; });
+    }
 }
 
 TEST_CASE("session bridge: an answer the store has not taken is not lost to a cancel",

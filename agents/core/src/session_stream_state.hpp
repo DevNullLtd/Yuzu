@@ -634,12 +634,18 @@ struct StagedRun {
 };
 
 /// Take one row from a collector. Returns how many lines were dropped (for the counter); the run
-/// goes on, and its commit says so in a gap.
+/// goes on, and its commit says so in a gap. A frame that leaves no line and no drop (empty, or
+/// control bytes only) still takes one row of the budget, as the helper side counts it, so a
+/// helper cannot send such frames without limit.
 [[nodiscard]] inline std::size_t accept_row(StagedRun& run, std::string_view row) {
     auto clean = wire::sanitize_row(row);
     std::size_t dropped = clean.dropped;
     if (clean.dropped != 0)
         run.row_dropped = true;
+    if (clean.lines.empty() && clean.dropped == 0 && !run.budget.charge(0)) {
+        run.row_limit = true;
+        ++dropped;
+    }
     for (auto& line : clean.lines) {
         if (run.budget.charge(line.size())) {
             run.rows.push_back(std::move(line));

@@ -521,6 +521,19 @@ TEST_CASE("survey state: rows past a budget are dropped and the run says so",
         CHECK(run.row_limit);
         CHECK_FALSE(run.row_dropped);
     }
+    SECTION("a frame that leaves no line still takes a row of the budget") {
+        stream::StagedRun run;
+        for (std::size_t i = 0; i < wire::kStreamRowsPerRun; ++i) // empty, then control bytes only
+            CHECK(stream::accept_row(run, i % 2 == 0 ? "" : "\x01\n\x02") == 0);
+        CHECK(run.rows.empty());
+        CHECK(run.budget.rows == wire::kStreamRowsPerRun);
+        CHECK(run.budget.bytes == 0);
+        CHECK_FALSE(run.row_limit);
+        CHECK(stream::accept_row(run, "") == 1); // the next is cut, as a row with text is
+        CHECK(run.row_limit);
+        CHECK(stream::accept_row(run, "r|over") == 1);
+        CHECK(run.rows.empty());
+    }
     SECTION("the row that passes kStreamRowBytesPerRun") {
         stream::StagedRun run;
         const std::string row = "k|" + std::string(3998, 'x'); // 4000 bytes
