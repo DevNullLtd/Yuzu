@@ -459,6 +459,39 @@ private:
 
     // ── Poll-thread-confined helpers (called only from run()) ──────────────
 
+    /// Bus-level liveness probe for a freshly reopened connection (#8985): one synchronous
+    /// `org.freedesktop.DBus.GetId` call to the bus daemon itself. It proves the connection
+    /// carries a call round trip; it deliberately does NOT look at org.freedesktop.systemd1,
+    /// because a bus with no systemd1 owner is unit ABSENCE by design here (see
+    /// systemd_error_name_is_absence), not a bus fault. Like every other sd-bus call on this
+    /// worker it is synchronous, bounded by the sd-bus call timeout, and made inside the pulse
+    /// interval. Only the bus-supplied error NAME is ever logged, never its message.
+    bool bus_answers_getid(sd_bus* nb) {
+        sd_bus_error err = SD_BUS_ERROR_NULL;
+        sd_bus_message* reply = nullptr;
+        const int r = sd_bus_call_method(nb, "org.freedesktop.DBus", "/org/freedesktop/DBus",
+                                         "org.freedesktop.DBus", "GetId", &err, &reply, "");
+        if (r < 0)
+            spdlog::debug("spark_service: reopened system bus did not answer GetId (name='{}', {})"
+                          " — staying down",
+                          err.name ? err.name : "(none)", err_str(-r));
+        if (reply)
+            sd_bus_message_unref(reply);
+        sd_bus_error_free(&err);
+        return r >= 0;
+    }
+
+    /// A failed reopen advances every unit's backstop (worker-confined, no lock): the poll
+    /// timeout is the soonest per-unit backstop, so a stale one that is already past would
+    /// make poll() return at once and retry the reopen in a tight loop instead of every
+    /// absent_retry() (#8985, UP-1).
+    void pace_reopen_retry() {
+        const auto next = std::chrono::steady_clock::now() + absent_retry();
+        for (auto& [name, uwp] : units_)
+            uwp->next_backstop = next;
+    }
+
+
     ResolveResult resolve_path(sd_bus* bus, UnitWatch& uw) {
         sd_bus_error err = SD_BUS_ERROR_NULL;
         sd_bus_message* reply = nullptr;
@@ -1002,7 +1035,16 @@ private:
             //    whose reconcile deadline passed.
             if (!bus_ok_) {
                 sd_bus* nb = nullptr;
-                if (sd_bus_open_system(&nb) >= 0 && nb) {
+                bool reopened = sd_bus_open_system(&nb) >= 0 && nb;
+                // A connection that opened but does not answer a bus-level call is treated
+                // exactly like a failed open (#8985): the probe runs BEFORE the swap, so a dead
+                // connection never replaces the old one nor reads as a recovery.
+                if (reopened && !bus_answers_getid(nb)) {
+                    sd_bus_unref(nb);
+                    nb = nullptr;
+                    reopened = false;
+                }
+                if (reopened) {
                     // Slot-before-bus: drop every unit's match (each holds a
                     // ref on the OLD connection) before releasing our own
                     // reference to it — mirrors guard_systemd.cpp's
@@ -1042,20 +1084,25 @@ private:
                                    // recovered edge does (governance Gate-3 cpp-expert finding)
                     }
                     if (bus_ok_) {
-                        // Honest claim (#8985): "the reopen succeeded and no re-arm in this pass
-                        // reported a transport failure", not an independent proof of connection
-                        // health. This is the only place `backend_down_` clears; clearing it at
-                        // the provisional `bus_ok_ = true` above would read healthy while the
-                        // re-arm pass can still find the new connection dead.
+                        // What this proves (#8985), and no more: the reopen connected, the bus
+                        // answered a bus-level GetId probe, and no re-arm in this pass reported
+                        // a transport failure. A bus with no systemd1 owner is unit absence by
+                        // design, not a bus fault, so it reads recovered here too. This is the
+                        // only place `backend_down_` clears and the only place the reconnect
+                        // is logged; clearing it at the provisional `bus_ok_ = true` above would
+                        // read healthy while the re-arm pass can still find the new connection
+                        // dead.
                         backend_down_.store(false, std::memory_order_release);
                         fault_all(false, "recovered", faults); // only now confirmed still up
+                        spdlog::info("spark_service: system bus reconnected");
                     }
                     dispatch(emits, faults, established);
-                    spdlog::info("spark_service: system bus reconnected");
                 } else {
                     if (nb)
                         sd_bus_unref(nb);
-                    // stays down; retried again after absent_retry() (kAbsentRetryMs unless lowered by a test)
+                    // stays down; retried again after absent_retry() (kAbsentRetryMs unless
+                    // lowered by a test), not on every loop pass
+                    pace_reopen_retry();
                 }
             } else {
                 const auto now2 = std::chrono::steady_clock::now();

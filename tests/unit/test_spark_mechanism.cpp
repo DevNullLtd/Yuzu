@@ -3464,6 +3464,7 @@ TEST_CASE("Establishment: the live watch gate rejects a key superseded while que
 
 #include <cstdlib>     // getenv
 #include <cstring>     // strlen
+#include <ctime>       // clock_gettime (the #8985 pacing child)
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -4897,6 +4898,235 @@ TEST_CASE("Service mechanism (Linux, private bus): a lost system bus reads inert
     CHECK(reports.find('B') != std::string::npos); // backend_down and inert after the daemon died
     CHECK(reports.find('C') != std::string::npos); // healthy again after the daemon came back
     CHECK(reports.find('T') != std::string::npos); // stop() returned
+    REQUIRE(exited);
+    CHECK(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == 0);
+}
+
+// ── #8985: reopening the system bus is paced, and the clear is not vacuous ───────────────────
+//
+// Two hidden children on a private bus, each with `absent_retry` lowered to 200 ms BEFORE the
+// watch (the retry delay is read when the unit is armed).
+//
+// Pacing (UP-1/CA-1): while the daemon stays dead, a failed reopen must advance every unit's
+// backstop so the next attempt is one absent_retry away. Before the fix the backstop of an armed
+// unit stayed in the past and the worker retried the reopen in a tight loop, about one full core.
+// The child measures CLOCK_PROCESS_CPUTIME_ID against wall time over a window of 7.5 retry
+// periods; the child process holds only the test thread (asleep) and the mechanism worker.
+// Tokens: "R" armed and healthy; "B" bus lost (backend_down, inert); "K" CPU/wall < 0.5 (paced);
+// "S" CPU/wall >= 0.5 (spinning); "T" stop() returned; "I" inert at start.
+//
+// Zero-unit reopen (UP-2): the clear is no longer vacuous. The unit is unwatched while the bus is
+// down (zero units, so the re-arm pass has nothing to find), then the daemon returns: the bus
+// answers the GetId probe, `backend_down` clears, and the "system bus reconnected" line is logged
+// exactly then. Tokens: "R", "B", "U" unit unwatched while down, "C" recovered, "T", "I".
+// A connection that accepts and then fails every call cannot be produced with a stock
+// dbus-daemon, so the probe's FAILURE branch is argued by reading, not driven here.
+#define YUZU_SPARK_8985_PACING_CHILD_CASE_NAME \
+    "Service 8985 child: reopen retries are paced while the bus stays down"
+#define YUZU_SPARK_8985_ZEROUNIT_CHILD_CASE_NAME \
+    "Service 8985 child: a reopen with zero units clears after a bus-level probe"
+
+namespace {
+double process_cpu_seconds_8985() {
+    timespec ts{};
+    ::clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts);
+    return static_cast<double>(ts.tv_sec) + static_cast<double>(ts.tv_nsec) / 1e9;
+}
+
+/// The mechanism, armed on one absent unit with absent_retry lowered, reading healthy.
+struct ReopenChild8985 {
+    std::atomic<bool> poll_coverage{false};
+    std::unique_ptr<ISparkMechanism> mech;
+    int report_fd{-1};
+
+    /// Returns after "R" was reported. Reports "I" and fails when the bus is unreachable.
+    void arm_and_report(const char* key) {
+        report_fd = private_bus_child_report_fd();
+        mech = make_service_mechanism();
+        REQUIRE(mech);
+        REQUIRE(mech->set_established_sink([this](const std::string&, SparkIncarnation,
+                                                  std::chrono::steady_clock::time_point,
+                                                  SparkCoverage c) {
+            if (c == SparkCoverage::Poll)
+                poll_coverage.store(true, std::memory_order_release);
+        }));
+        ServiceMechanismTestControls c;
+        c.absent_retry = 200ms;
+        REQUIRE(set_service_test_controls_for_test(*mech, std::move(c)));
+        start_mechanism_8985(*mech);
+        if (mech->stats().boot_inert) {
+            deaf_child_report(report_fd, "I\n");
+            mech->stop();
+            FAIL("service mechanism reported inert on the private bus");
+        }
+        REQUIRE(mech->watch(key, absent_unit_params_8985("reopen")).has_value());
+        REQUIRE(eventually([&] { return poll_coverage.load(std::memory_order_acquire); }));
+        REQUIRE(eventually([&] { return reads_healthy_8985(*mech); }));
+        deaf_child_report(report_fd, "R\n");
+    }
+
+    /// True once the daemon's death reads as a lost bus; reports "B".
+    bool await_lost() {
+        const bool lost = eventually(
+            [&] {
+                const auto s = mech->stats();
+                return s.backend_down && s.inert && !s.worker_dead && !s.boot_inert;
+            },
+            10000ms);
+        if (lost)
+            deaf_child_report(report_fd, "B\n");
+        return lost;
+    }
+};
+} // namespace
+
+TEST_CASE(YUZU_SPARK_8985_PACING_CHILD_CASE_NAME, "[.][8985-pacing-child]") {
+    ReopenChild8985 ch;
+    ch.arm_and_report("k-8985-pacing");
+
+    REQUIRE(ch.await_lost());
+    // Settle past one full retry period, so any backstop left over from before the loss has
+    // expired: a tight loop, if there is one, is running by now.
+    std::this_thread::sleep_for(400ms);
+    const auto wall0 = std::chrono::steady_clock::now();
+    const double cpu0 = process_cpu_seconds_8985();
+    std::this_thread::sleep_for(1500ms);
+    const double cpu1 = process_cpu_seconds_8985();
+    const auto wall1 = std::chrono::steady_clock::now();
+    const double wall_s = std::chrono::duration<double>(wall1 - wall0).count();
+    const double ratio = (cpu1 - cpu0) / wall_s;
+    std::fprintf(stderr, "8985 pacing: cpu=%.4f s wall=%.4f s ratio=%.4f\n", cpu1 - cpu0, wall_s,
+                 ratio);
+    std::fflush(stderr);
+    // The bus must have stayed down for the whole window, or the ratio proves nothing.
+    CHECK(ch.mech->stats().backend_down);
+    CHECK(ratio < 0.5); // paced: a handful of failed connects; a tight loop reads about 1.0
+    deaf_child_report(ch.report_fd, ratio < 0.5 ? "K\n" : "S\n");
+
+    ch.mech->stop();
+    deaf_child_report(ch.report_fd, "T\n");
+    expect_all_stats_false_8985(ch.mech->stats());
+}
+
+TEST_CASE(YUZU_SPARK_8985_ZEROUNIT_CHILD_CASE_NAME, "[.][8985-zerounit-child]") {
+    ReopenChild8985 ch;
+    ch.arm_and_report("k-8985-zerounit");
+
+    REQUIRE(ch.await_lost());
+    // Zero units while the bus is down: the re-arm pass after the reopen has nothing to check.
+    ch.mech->unwatch("k-8985-zerounit");
+    // The worker handles the removal on its next wake (the eventfd), long before this ends.
+    std::this_thread::sleep_for(500ms * yuzu::test::kSpinScale);
+    deaf_child_report(ch.report_fd, "U\n");
+
+    // The parent now restarts the daemon on the same socket; the next retry reopens the bus.
+    const bool recovered = eventually(
+        [&] {
+            const auto s = ch.mech->stats();
+            return !s.backend_down && !s.inert;
+        },
+        60000ms);
+    CHECK(recovered);
+    const auto after = ch.mech->stats();
+    CHECK_FALSE(after.worker_dead);
+    CHECK_FALSE(after.boot_inert);
+    CHECK_FALSE(after.stalled);
+    if (recovered)
+        deaf_child_report(ch.report_fd, "C\n");
+
+    ch.mech->stop();
+    deaf_child_report(ch.report_fd, "T\n");
+    expect_all_stats_false_8985(ch.mech->stats());
+}
+
+namespace {
+/// Parent-side rig shared by the reopen cases: a private daemon, the report pipe and the child.
+struct ReopenRig8985 {
+    yuzu::test::TempDir scratch{"yuzu_test_8985_"};
+    std::unique_ptr<PrivateBus> bus;
+    std::string child_log;
+    yuzu::agent::ScopedFd report_r;
+    SpawnedChild child;
+    std::string reports;
+
+    void start(const char* child_case) {
+        const std::string daemon = find_on_path("dbus-daemon");
+        if (daemon.empty())
+            skip_or_fail_dbus("dbus-daemon is not installed: the private-bus reopen case needs it");
+        std::error_code ec;
+        std::filesystem::create_directories(scratch.path, ec);
+        REQUIRE(!ec);
+        bus = std::make_unique<PrivateBus>(scratch.path, daemon);
+        if (!bus->path_fits())
+            skip_or_fail_dbus("the scratch socket path is too long for sockaddr_un: " + bus->sock());
+        child_log = (scratch.path / "child.log").string();
+        REQUIRE(bus->start());
+        int rpipe[2];
+        REQUIRE(::pipe2(rpipe, O_CLOEXEC) == 0);
+        report_r.reset(rpipe[0]);
+        yuzu::agent::ScopedFd report_w{rpipe[1]};
+        child.adopt(spawn_hidden_case(self_exe(), child_case,
+                                      {"DBUS_SYSTEM_BUS_ADDRESS=" + bus->address()},
+                                      report_w.get(), child_log));
+        report_w.reset();
+    }
+
+    /// Reads until `token` shows up or `bound` passes; `reports` accumulates everything read.
+    bool await(char token, std::chrono::milliseconds bound) {
+        reports += read_until(report_r.get(), bound, [&](const std::string& b) {
+            return (reports + b).find(token) != std::string::npos;
+        });
+        return reports.find(token) != std::string::npos;
+    }
+};
+} // namespace
+
+TEST_CASE("Service mechanism (Linux, private bus): a dead bus is retried every absent_retry, not "
+          "in a tight loop (#8985)",
+          "[spark][mechanism][linux][8985][reopen]") {
+    ReopenRig8985 rig;
+    rig.start(YUZU_SPARK_8985_PACING_CHILD_CASE_NAME);
+    REQUIRE(rig.await('R', 15000ms));
+    rig.bus->kill(); // the daemon stays dead for the whole case
+    rig.await('T', 40000ms);
+    int status = 0;
+    const bool exited = yuzu::test::spin_until([&] { return rig.child.try_reap(status); }, 10000ms);
+    INFO("child tokens: " << rig.reports << "\nchild output:\n" << slurp(rig.child_log));
+    CHECK(rig.reports.find('B') != std::string::npos);
+    CHECK(rig.reports.find('K') != std::string::npos); // CPU/wall under 0.5
+    CHECK(rig.reports.find('S') == std::string::npos); // not spinning
+    CHECK(rig.reports.find('T') != std::string::npos);
+    REQUIRE(exited);
+    CHECK(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == 0);
+}
+
+TEST_CASE("Service mechanism (Linux, private bus): a reopen with zero units clears backend_down "
+          "after a bus-level probe and logs the reconnect exactly then (#8985)",
+          "[spark][mechanism][linux][8985][reopen]") {
+    ReopenRig8985 rig;
+    rig.start(YUZU_SPARK_8985_ZEROUNIT_CHILD_CASE_NAME);
+    REQUIRE(rig.await('R', 15000ms));
+    rig.bus->kill();
+    REQUIRE(rig.await('B', 20000ms));
+    REQUIRE(rig.await('U', 20000ms)); // the unit is unwatched while the bus is down
+    // Nothing has reconnected yet: the line must not exist before the daemon is back.
+    const std::string before = slurp(rig.child_log);
+    CHECK(before.find("system bus reconnected") == std::string::npos);
+    REQUIRE(rig.bus->restart());
+    rig.await('T', 70000ms);
+    int status = 0;
+    const bool exited = yuzu::test::spin_until([&] { return rig.child.try_reap(status); }, 10000ms);
+    const std::string log = slurp(rig.child_log);
+    INFO("child tokens: " << rig.reports << "\nchild output:\n" << log);
+    CHECK(rig.reports.find('C') != std::string::npos); // recovered with zero units
+    CHECK(rig.reports.find('T') != std::string::npos);
+    std::size_t lines = 0;
+    for (auto at = log.find("system bus reconnected"); at != std::string::npos;
+         at = log.find("system bus reconnected", at + 1))
+        ++lines;
+    CHECK(lines == 1);
     REQUIRE(exited);
     CHECK(WIFEXITED(status));
     CHECK(WEXITSTATUS(status) == 0);
