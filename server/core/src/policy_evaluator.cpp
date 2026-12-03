@@ -1155,7 +1155,9 @@ void PolicyEvaluator::collect_ready() {
         // read EXCLUDES the Forensics plugins outright (`deny_all()`), so a Forensics row never
         // yields a verdict or a stored copy of its output, whichever way it got here. Policy
         // evaluation does not dispatch such a check at all: every Forensics action carries an
-        // execute gate, so `dispatch_instruction` refuses it and the targets show `blocked`.
+        // execute gate, so `dispatch_instruction` refuses it and the targets show `blocked`,
+        // except the two ungated `interaction` actions: `survey_result` is sent (its row is
+        // excluded here, so it shows `unknown`) and `survey_cancel` is refused as destructive.
         const auto tier = d_.forensics_plugins
                               ? ResponseTierFilter::exclude(*d_.forensics_plugins, authz::deny_all())
                               : ResponseTierFilter::refuse_unwired();
