@@ -5322,9 +5322,10 @@ private:
                                                           std::string_view response) {
                     return store->record_terminal(command_id, response);
                 };
+            auto env = system_bridge_env(std::move(recorder));
+            env.store_reset = kv_store_->moved_aside_at_open();
             session_bridge_ = std::make_unique<SessionBridge>(
-                std::move(listed), std::move(backend), *kv_store_, metrics_,
-                system_bridge_env(std::move(recorder)));
+                std::move(listed), std::move(backend), *kv_store_, metrics_, std::move(env));
             set_session_router(session_bridge_.get());
         } catch (const std::exception& e) {
             spdlog::error("session bridge not started: {}", e.what());

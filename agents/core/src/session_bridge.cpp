@@ -405,6 +405,7 @@ struct SessionBridge::Impl {
 
     // ── Surveys ──
     RouteReply defer(const RouteRequest& request);
+    RouteReply not_found(const stream::Selector& sel) const;
     RouteReply result(const RouteRequest& request);
     RouteReply cancel(const RouteRequest& request);
     std::vector<std::string> replay_rows(std::string_view command_id, bool is_replay_stored);
@@ -1707,6 +1708,18 @@ RouteReply SessionBridge::Impl::defer(const RouteRequest& request) {
     return ok_reply(std::move(lines));
 }
 
+/// A device that holds no such survey. After a store reset it cannot tell one it never held from
+/// one that went with the old store, so the answer keeps its rows and says it is not the whole story.
+RouteReply SessionBridge::Impl::not_found(const stream::Selector& sel) const {
+    auto reply = not_found_reply(sel);
+    if (env.store_reset) {
+        reply.status = YUZU_RESULT_STATUS_CONSTRAINED;
+        reply.completeness = YUZU_RESULT_COMPLETENESS_PARTIAL;
+        reply.provenance = "bridge:store_reset";
+    }
+    return reply;
+}
+
 RouteReply SessionBridge::Impl::result(const RouteRequest& request) {
     const auto sel = stream::parse_selector(request.params);
     if (!sel)
@@ -1716,14 +1729,26 @@ RouteReply SessionBridge::Impl::result(const RouteRequest& request) {
         return store_unavailable_reply();
     const auto* entry = find_entry_locked(*sel);
     if (entry == nullptr)
-        return not_found_reply(*sel);
+        return not_found(*sel);
     const std::string id = entry->id;
     const auto rec = read_record_locked(id);
     if (!rec)
-        return rec.error() == ReadError::absent ? not_found_reply(*sel) : store_unavailable_reply();
+        return rec.error() == ReadError::absent ? not_found(*sel) : store_unavailable_reply();
     if (rec->plugin != request.descriptor->name) // another plugin's survey is not this one's
-        return not_found_reply(*sel);
-    return stream::render_result(*rec, deferred.contains(id) && !open.contains(id), env.wall());
+        return not_found(*sel);
+    auto reply = stream::render_result(*rec, deferred.contains(id) && !open.contains(id), env.wall());
+    // An answer the store has not taken is given to no one yet: the read says it is held, with the
+    // same typed shape as a survey waiting for room.
+    if (reply.provenance.empty()) {
+        const auto held = open.find(id);
+        if (held != open.end() &&
+            std::ranges::any_of(held->second.runs, [](const MemberRun& r) { return r.commit.has_value(); })) {
+            reply.status = YUZU_RESULT_STATUS_CONSTRAINED;
+            reply.completeness = YUZU_RESULT_COMPLETENESS_PARTIAL;
+            reply.provenance = "bridge:answer_held";
+        }
+    }
+    return reply;
 }
 
 RouteReply SessionBridge::Impl::cancel(const RouteRequest& request) {
@@ -1738,14 +1763,14 @@ RouteReply SessionBridge::Impl::cancel(const RouteRequest& request) {
             return store_unavailable_reply();
         const auto* entry = find_entry_locked(*sel);
         if (entry == nullptr)
-            return not_found_reply(*sel);
+            return not_found(*sel);
         const std::string id = entry->id;
         const auto rec = read_record_locked(id);
         if (!rec)
-            return rec.error() == ReadError::absent ? not_found_reply(*sel)
+            return rec.error() == ReadError::absent ? not_found(*sel)
                                                     : store_unavailable_reply();
         if (rec->plugin != request.descriptor->name) // another plugin's survey is not this one's
-            return not_found_reply(*sel);
+            return not_found(*sel);
         const std::int64_t now_w = env.wall();
         stream::Record candidate = *rec;
         // An answer the store has not taken yet is not lost to the cancel: it goes into the same
@@ -1824,6 +1849,9 @@ SessionBridge::SessionBridge(std::vector<BridgePlugin> plugins,
     : impl_{std::make_unique<Impl>(std::move(backend), store, metrics, std::move(env))} {
     for (const auto name : kBridgeEventNames) // every series exists from the start, at zero
         metrics.counter(std::string{kBridgeEventsMetric}, {{"event", std::string{name}}});
+    if (impl_->env.store_reset)
+        spdlog::warn("session bridge: the agent's store was moved aside and started empty at this "
+                     "start; surveys stored before it are no longer on this device");
     wire::Hello hello;
     for (const auto& plugin : plugins) {
         const std::u8string path = plugin.file.path.u8string();

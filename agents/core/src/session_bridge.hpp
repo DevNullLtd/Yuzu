@@ -143,6 +143,9 @@ struct BridgeEnv {
     std::int64_t (*wall)();                           ///< seconds since the Unix epoch
     void (*random)(std::uint8_t* out, std::size_t n); ///< the OS CSPRNG; throws when it cannot
     ClaimRecorder record_claim;
+    /// The agent's store was moved aside and started empty at this start, so a survey stored
+    /// before it is gone from this device: a read that finds none says so (`bridge:store_reset`).
+    bool store_reset{false};
 };
 
 /// The real clocks and the OS CSPRNG.

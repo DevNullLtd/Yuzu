@@ -381,7 +381,10 @@ Other things you may see:
 - `status|suppressed`: Do Not Disturb is on for that device.
 - Nothing comes back for a send that worked: the reader lacks `Forensics:Read` (section 7).
 - `state|not_found` with success from `survey_result`: that device holds no such survey, which is
-  normal in a fleet-wide read.
+  normal in a fleet-wide read. If it comes with a partial marker (`bridge:store_reset`), the agent's
+  store was moved aside when the agent last started: the device cannot tell a survey it never held
+  from one that went with the old store. The marker lasts until the agent next restarts, after which
+  the read is plain `not_found`; the agent's log and the moved-aside file are the lasting record.
 
 Where to look:
 

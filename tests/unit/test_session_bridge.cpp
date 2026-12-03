@@ -369,6 +369,7 @@ struct Harness {
     std::unique_ptr<SessionBridge> bridge;
     ClaimRecorder recorder;
     WriteWatch watch;
+    bool store_reset{false}; ///< read by the next make(): the store was moved aside at that start
 
     /// `prepare` sets the store's fault knobs before the bridge exists (they are not for use while
     /// it runs).
@@ -418,8 +419,10 @@ private:
         auto owned = std::make_unique<FakeBackend>();
         backend = owned.get();
         backend->listing = std::move(listing);
+        auto env = test_env(recorder);
+        env.store_reset = store_reset;
         bridge = std::make_unique<SessionBridge>(fake_plugins(), std::move(owned), store, metrics,
-                                                 test_env(recorder));
+                                                 std::move(env));
     }
 };
 
@@ -1305,6 +1308,43 @@ TEST_CASE("session bridge: result and cancel pick a survey by one selector", "[s
           std::vector<std::string>{"state|not_found"});
 }
 
+TEST_CASE("session bridge: after a store reset a read that finds no survey says it cannot tell why",
+          "[session_bridge][stream]") {
+    Harness h;
+    const std::string unknown(32, 'f');
+    const std::vector<std::string> rows{"stream_id|" + unknown, "state|not_found"};
+    const auto reads = [&] {
+        return std::vector<RouteReply>{h.result_of(unknown), h.cancel_of(unknown)};
+    };
+    SECTION("an ordinary start: plain not_found") {
+        for (const auto& reply : reads()) {
+            CHECK(reply.rc == 0);
+            CHECK(reply.lines == rows);
+            CHECK(reply.status == YUZU_RESULT_STATUS_OK);
+            CHECK(reply.completeness == YUZU_RESULT_COMPLETENESS_FULL);
+            CHECK(reply.provenance.empty());
+        }
+    }
+    SECTION("the store was moved aside at this start: the same rows, but not the whole story") {
+        h.store_reset = true;
+        h.restart();
+        auto replies = reads();
+        replies.push_back(h.result({{"survey_command_id", "no-such-command"}}));
+        for (const auto& reply : replies) {
+            CHECK(reply.rc == 0);
+            CHECK(reply.lines.back() == "state|not_found");
+            CHECK(reply.status == YUZU_RESULT_STATUS_CONSTRAINED);
+            CHECK(reply.completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
+            CHECK(reply.provenance == "bridge:store_reset");
+        }
+        CHECK(replies[0].lines == rows);
+        // A survey the reset store does hold reads as itself.
+        const auto reply = h.result_of(stream_id_in(h.defer()));
+        CHECK(reply.status == YUZU_RESULT_STATUS_OK);
+        CHECK(reply.provenance.empty());
+    }
+}
+
 TEST_CASE("session bridge: a survey outlives its bridge and its command is answered again",
           "[session_bridge][stream]") {
     Harness h;
@@ -1910,7 +1950,11 @@ TEST_CASE("session bridge: an answer the store has not taken is not lost to a ca
     pipe->push(run, wire::Row{"answer|yes"});
     pipe->push(run, wire::StreamEnd{YUZU_COLLECT_DONE});
     REQUIRE(yuzu::test::spin_until([&] { return h.events("store_failed") >= 1; }, kHang));
-    CHECK_FALSE(has_line(h.result_of(id), "answer|yes")); // held, given to no one until it is stored
+    const auto held = h.result_of(id);
+    CHECK_FALSE(has_line(held, "answer|yes")); // held, given to no one until it is stored
+    CHECK(held.status == YUZU_RESULT_STATUS_CONSTRAINED); // but the caller can tell
+    CHECK(held.completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
+    CHECK(held.provenance == "bridge:answer_held");
     fail_streams = false; // the store is back
 
     const auto reply = h.cancel_of(id);
@@ -1918,6 +1962,7 @@ TEST_CASE("session bridge: an answer the store has not taken is not lost to a ca
           std::vector<std::string>{"stream_id|" + id, "state|cancelled", "cancelled_members|1"});
     const auto read = h.result_of(id);
     CHECK(has_line(read, "answer|yes")); // stored with the cancellation, not dropped by it
+    CHECK(read.provenance.empty()); // and no longer held
     CHECK(std::ranges::count(read.lines, "status|answered") == 1);
     CHECK(std::ranges::count(read.lines, "status|cancelled") == 1);
     CHECK(h.events("row_dropped") == 0);

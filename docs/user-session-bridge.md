@@ -201,7 +201,7 @@ A call is a flagged action run now, with no `answer_window_minutes`.
   | Starting the helper | `windows:no_user_sid`, `windows:pipe_setup_failed`, `windows:start_timeout`, `windows:session_task:<deadline_exceeded, call_in_progress or abandoned_call_pending>`, `windows:session_task_missing` (the task is not registered), `windows:session_task_run_failed:<hresult>`, `windows:helper_connect_timeout`, `windows:wrong_session`, `bridge:start_timeout`, `bridge:lock_timeout`, `bridge:peer_timeout`, `bridge:wrong_session`, `bridge:hello_refused`, `bridge:hello_failed`, `bridge:hello_timeout`, `bridge:hello_ack_timeout`, `bridge:plugin_not_loaded` (the helper did not load the plugin the call is for: the plugin file is unreadable by the user, changed since the agent started, or blocked) |
   | During the call | `bridge:send_timeout`, `bridge:call_timeout`, `bridge:released` (the command stream ended while the call waited), `bridge:channel_closed`, `bridge:helper_idle_exit`, `bridge:busy`, `bridge:store_unavailable` (the agent's store could not be read for the call), `bridge:bad_request`, `bridge:not_a_session_action`, `bridge:stopped`, `bridge:plugin_exception` (the plugin threw inside the helper: `status|error|plugin threw exception`), `bridge:error` |
   | The merged answer | `bridge:mixed`, `bridge:output_dropped` |
-  | Surveys | `bridge:store_full`, `bridge:capacity_deferred`, `bridge:rows_limited`, `bridge:bad_route` |
+  | Surveys | `bridge:store_full`, `bridge:capacity_deferred`, `bridge:answer_held` (the store has not yet taken the survey's answer, so it is held in memory), `bridge:store_reset` (the agent's store was moved aside at this start, so a read that finds no survey cannot tell it from one that went with the old store), `bridge:rows_limited`, `bridge:bad_route` |
 
 - **No answer reaches the dedup store.** Bridge output leaves only through the command's output rows;
   nothing is put on the terminal frame, so the command dedup store never holds an answer.
@@ -285,9 +285,15 @@ uses it for its own output. A helper cannot open a member block or name another 
 and `session` are reserved, so it can only speak about its own member.
 
 A device that holds no such survey answers `state|not_found` with `rc` 0, so a fleet read is not a
-wall of failures. A survey waiting for room (section 9) reads `pending` with `CONSTRAINED` +
-`PARTIAL` and provenance `bridge:capacity_deferred`. A survey that lost rows to the row limit reads
-`CONSTRAINED` + `PARTIAL` with `bridge:rows_limited`.
+wall of failures. After a start at which the agent moved its store aside (section 9) the answer keeps
+those rows but is `CONSTRAINED` + `PARTIAL` with provenance `bridge:store_reset`: the device cannot
+tell a survey it never held from one that went with the old store. The marker lasts until the agent
+next restarts, after which the read is plain `not_found`; the agent's log and the moved-aside file
+are the lasting record. A survey waiting for room (section 9) reads `pending` with `CONSTRAINED` +
+`PARTIAL` and provenance `bridge:capacity_deferred`. A survey whose answer the store has not yet
+taken (an outcome held in memory, written again on the backoff schedule) keeps its rows and state
+but reads `CONSTRAINED` + `PARTIAL` with `bridge:answer_held`, until the answer is stored. A survey
+that lost rows to the row limit reads `CONSTRAINED` + `PARTIAL` with `bridge:rows_limited`.
 
 **Cancel: `survey_cancel`.** Selected the same way. Every pending member becomes `cancelled`, the
 record's `cancelled_at` is set, live collectors are told to stop, and their forms close within the
