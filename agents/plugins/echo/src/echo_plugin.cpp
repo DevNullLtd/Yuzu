@@ -13,13 +13,14 @@
  *   query         -- Query events by time range with optional type filter
  *   export        -- Export events as JSON array
  *   snapshot      -- Force an immediate full snapshot (all 4 collectors)
- *   configure     -- Update retention_days, intervals, redaction patterns
+ *   configure     -- Update intervals, redaction patterns
  *
  * Data flow:
  *   trigger fires -> enumerate current state -> load previous state from echo_state
  *   -> compute diff -> insert events -> save current state
  */
 
+#include "echo_wire_scrub.hpp" // scrub identity strings at collection (baseline round-trip)
 #include "echo_capture_status.hpp" // yuzu::echo::collect_or_retain
 #include "echo_collectors.hpp"
 #include "echo_cursor.hpp" // yuzu::echo::CursorSource, make_cursor_sources
@@ -29,8 +30,11 @@
 #include "echo_proc_stream.hpp"
 #include "echo_module_etw.hpp"
 #include "echo_db.hpp"
+#include "echo_fold.hpp" // EchoFold::gc_dictionary
+#include "echo_fold_schema.hpp"
 #include "echo_usage.hpp"
 #include "echo_fleet_snapshot.hpp"
+#include "echo_open_retry.hpp"
 #include "echo_source_health.hpp"
 #include "echo_status_format.hpp"
 #include "echo_netconn.hpp"
@@ -45,6 +49,7 @@
 
 #include <yuzu/agent/network_interfaces.hpp>
 #include <yuzu/agent/process_enum.hpp>
+#include <yuzu/agent/subprocess_runner.hpp> // subprocess_cancel_requested: the agent stop latch
 #include <yuzu/plugin.hpp>
 #include <yuzu/echo_retention_tick.hpp> // kEchoRollupTickSeconds (shared with the data-retention API)
 
@@ -58,7 +63,9 @@
 #include <chrono>
 #include <filesystem>
 #include <format>
+#include <functional>
 #include <iterator>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -102,37 +109,6 @@ int64_t netconn_lookback_seconds(yuzu::echo::EchoDatabase& db) {
 }
 
 // ── State serialization helpers ──────────────────────────────────────────────
-
-json processes_to_json(const std::vector<yuzu::agent::ProcessInfo>& procs) {
-    json arr = json::array();
-    for (const auto& p : procs) {
-        arr.push_back({{"pid", p.pid},
-                       {"ppid", p.ppid},
-                       {"name", p.name},
-                       {"cmdline", p.cmdline},
-                       {"user", p.user}});
-    }
-    return arr;
-}
-
-std::vector<yuzu::agent::ProcessInfo> json_to_processes(const std::string& s) {
-    std::vector<yuzu::agent::ProcessInfo> result;
-    if (s.empty())
-        return result;
-    try {
-        auto arr = json::parse(s);
-        for (const auto& j : arr) {
-            yuzu::agent::ProcessInfo p;
-            p.pid = j.value("pid", 0u);
-            p.ppid = j.value("ppid", 0u);
-            p.name = j.value("name", "");
-            p.cmdline = j.value("cmdline", "");
-            p.user = j.value("user", "");
-            result.push_back(std::move(p));
-        }
-    } catch (...) {}
-    return result;
-}
 
 json connections_to_json(const std::vector<yuzu::echo::NetConnection>& conns) {
     json arr = json::array();
@@ -306,10 +282,13 @@ std::vector<yuzu::echo::ServiceInfo> json_to_services(const std::string& s) {
 json users_to_json(const std::vector<yuzu::echo::UserSession>& users) {
     json arr = json::array();
     for (const auto& u : users) {
-        arr.push_back({{"user", u.user},
-                       {"domain", u.domain},
-                       {"logon_type", u.logon_type},
-                       {"session_id", u.session_id}});
+        json j = {{"user", u.user},
+                  {"domain", u.domain},
+                  {"logon_type", u.logon_type},
+                  {"session_id", u.session_id}};
+        if (u.disconnected)
+            j["disconnected"] = true; // absent = attached: an older baseline reads as attached
+        arr.push_back(std::move(j));
     }
     return arr;
 }
@@ -326,6 +305,7 @@ std::vector<yuzu::echo::UserSession> json_to_users(const std::string& s) {
             u.domain = j.value("domain", "");
             u.logon_type = j.value("logon_type", "");
             u.session_id = j.value("session_id", "");
+            u.disconnected = j.value("disconnected", false);
             result.push_back(std::move(u));
         }
     } catch (...) {}
@@ -341,14 +321,14 @@ std::vector<yuzu::echo::UserSession> json_to_users(const std::string& s) {
 std::vector<std::string> load_redaction_patterns(yuzu::echo::EchoDatabase& db) {
     // The built-in patterns (`kDefaultRedactionPatterns` — password/secret/token/
     // api_key/credential) are the baseline content-protection layer for
-    // process_live, and they MUST always apply: an operator can ADD patterns via
+    // the process tiers, and they MUST always apply: an operator can ADD patterns via
     // configure but can never fully DISABLE redaction. So union the defaults into
     // whatever is stored — fail-closed (fjarvis HIGH). A bare `parse_pattern_config`
     // fallback was fail-OPEN: it returns the safe built-in set only for an empty or
     // non-array value, but a *valid array whose elements all get dropped* (`[]`,
     // `[1,2,3]`, all-over-long, or `["*"]` whose stripped core is empty) returns an
     // EMPTY vector — silently disabling redaction so `password`/`token`/`secret`
-    // land in process_live in plaintext. collect_fast and procperf called this
+    // land in the process tiers in plaintext. collect_fast and procperf called this
     // without the union do_fleet_snapshot already applied; centralising it here
     // closes all three paths at once and removes the divergent local default list.
     // #541 — parse_pattern_config still bounds + sanitises at load (drops
@@ -593,6 +573,14 @@ public:
 
     yuzu::Result<void> init(yuzu::PluginContext& ctx) override {
         plugin_ctx_ = ctx.raw();
+        // The plugin object outlives shutdown (one instance per process), so a re-init starts from
+        // a closed gate and a clean offline state.
+        online_.store(false, std::memory_order_release);
+        {
+            std::lock_guard lock(offline_mu_);
+            offline_ = {};
+        }
+        deadline_hits_ = 0;
 
         // Determine data directory
         auto data_dir = ctx.get_config("agent.data_dir");
@@ -607,18 +595,50 @@ public:
             db_dir = std::string{data_dir};
         }
 
-        auto db_path = std::filesystem::path{db_dir} / "echo.db";
-        db_path_ = db_path;
-        auto result = yuzu::echo::EchoDatabase::open(db_path);
+        db_path_ = std::filesystem::path{db_dir} / "echo.db";
+        // The first attempt is synchronous, so the agent registers only after the migration (the
+        // documented contract); it is bounded by the migration's own deadline. A failure that is
+        // not one of the retried kinds fails the plugin as it always did.
+        auto result = yuzu::echo::EchoDatabase::open(db_path_);
         if (!result) {
             // The ABI carries only the code, so this line is where the cause (a refused planted
             // file, its owner and the remedy; a corrupt-and-unmovable db) reaches the log.
             spdlog::error("ECHO: failed to open db: {}", result.error());
-            return std::unexpected(
-                yuzu::PluginError{1, std::format("ECHO: failed to open db: {}", result.error())});
+            const auto reason = yuzu::echo::classify_open_failure(result.error());
+            if (reason == yuzu::echo::OfflineReason::none) {
+                ctx.storage_delete(yuzu::echo::kStorageOfflineKey);
+                return std::unexpected(yuzu::PluginError{
+                    1, std::format("ECHO: failed to open db: {}", result.error())});
+            }
+            // The v10 roll-up migration failed or lacks the free space it needs. Nothing was
+            // changed. The plugin LOADS, offline, so `echo.status` can say why
+            // (`storage_state|offline|<reason>`); no trigger is registered and nothing collects
+            // until a background retry opens the database (owner ruling 2026-11-16, #7290).
+            if (yuzu::echo::is_deadline_hit(result.error()))
+                ++deadline_hits_;
+            go_offline(reason, result.error(), 1);
+            open_retry_.start([this](unsigned attempt, const std::function<bool()>& cancelled) {
+                return retry_open(attempt, cancelled);
+            });
+            return {};
         }
         db_ = std::make_unique<yuzu::echo::EchoDatabase>(std::move(*result));
+        return start_collection(ctx);
+    }
+
+    // Everything init does once the database is open: health replay, config, triggers, the
+    // collectors and the cursor sources. Runs on the plugin-init thread, or on the retry thread
+    // when the open succeeded late. `online_` is stored LAST (release): init holds no collect_mu_,
+    // so the gate is the only guard between this thread's writes (db_, proc_stream_,
+    // nstat_client_, module_stream_, cursor_sources_, stream_active_, the triggers) and the
+    // dispatch threads that read them. No reader touches any of those before loading online_
+    // (acquire); until then dispatch answers with the offline refusal.
+    yuzu::Result<void> start_collection(yuzu::PluginContext& ctx) {
+        const auto db_dir = db_path_.parent_path();
         reconcile_db_health_publish(ctx); // #1567: replay any unpublished quarantine fact
+        // #3864: a process baseline left by an earlier build holds command lines; rewrite it
+        // before any trigger can run. The result is advisory (logged inside, retried next start).
+        (void)yuzu::echo::scrub_process_baseline(*db_);
 
         // Load config
         int fast_interval = 60;
@@ -756,7 +776,7 @@ public:
                     spdlog::info(
                         "ECHO: boot-backfill already done this boot (agent restart) — skipped");
                 } else {
-                    const auto etl = (std::filesystem::path{db_dir} / "procboot.etl").string();
+                    const auto etl = (db_dir / "procboot.etl").string();
                     std::error_code ec;
                     if (!std::filesystem::exists(etl, ec)) {
                         // Normal on any install without the boot AutoLogger — e.g.
@@ -785,7 +805,7 @@ public:
                             spdlog::info(
                                 "ECHO: boot AutoLogger trace had no pre-session process events");
                             db_->set_config("last_backfill_boot_ts", boot_key);
-                        } else if (db_->insert_process_events(typed)) {
+                        } else if (db_->fold_process_events(typed)) {
                             db_->set_config("last_backfill_boot_ts", boot_key);
                             spdlog::info(
                                 "ECHO: boot-backfilled {} process events from the ETW AutoLogger",
@@ -882,7 +902,7 @@ public:
                     r.snapshot_id = nc_snap;
                 if (nc_rows.empty()) {
                     db_->set_config("netconn_backfill_hwm", std::to_string(plan.hwm));
-                } else if (db_->insert_netconn_events(nc_rows)) {
+                } else if (db_->fold_netconn_events(nc_rows)) {
                     db_->set_config("netconn_backfill_hwm", std::to_string(plan.hwm));
                     spdlog::info("ECHO: netconn backfilled {} pre-Echo connectivity events",
                                  nc_rows.size());
@@ -952,7 +972,7 @@ public:
                            // skip_known_historical: a restart after the commit below failed
                            // re-walks every profile, and the rows the failed pass already wrote
                            // must not be written a second time (the retry path's own insert).
-                           db_->insert_mapdrive_events(typed, std::nullopt,
+                           db_->fold_mapdrive_events(typed, std::nullopt,
                                                        /*skip_known_historical=*/true)) {
                     // §3.8 bounded per-profile retry (related issue #5291): every profile this
                     // pass could not fully resolve (not_found, privilege_missing, mount_failed, a
@@ -1080,11 +1100,28 @@ public:
         std::erase_if(cursor_sources_, [](const auto& s) { return s == nullptr; });
 
         spdlog::info("Echo plugin initialized (fast={}s, slow={}s, db={})", fast_interval,
-                     slow_interval, db_path.string());
+                     slow_interval, db_path_.string());
+        // Leave the offline state and open the dispatch gate, in that order, last. A failed tag
+        // delete never keeps Echo offline: the slow collect replays it (do_collect_slow), because
+        // the heartbeat bridge re-reads the key on every beat and would keep reporting offline.
+        if (!ctx.storage_delete(yuzu::echo::kStorageOfflineKey))
+            spdlog::warn("ECHO: the storage-offline heartbeat tag was not cleared; retried on the "
+                         "slow collect");
+        {
+            std::lock_guard lock(offline_mu_);
+            offline_ = {};
+        }
+        online_.store(true, std::memory_order_release);
         return {};
     }
 
     void shutdown(yuzu::PluginContext& ctx) noexcept override {
+        // FIRST: end the open-retry thread (it cancels a migration in flight). After the join no
+        // other thread writes db_ or the collector members.
+        open_retry_.stop();
+        // Close the dispatch gate before anything below is torn down: a late action answers
+        // "not initialized" instead of reading a collector that is being stopped.
+        online_.store(false, std::memory_order_release);
         ctx.unregister_trigger("echo.fast");
         ctx.unregister_trigger("echo.slow");
         ctx.unregister_trigger("echo.perf");
@@ -1176,7 +1213,7 @@ public:
         // Ask for the rollback FIRST (it is noexcept and logs its own result): the logger and
         // the output sink can throw, and a swallowed throw must not skip the rollback request
         // for a transaction the unwind left open on the shared connection.
-        if (db_)
+        if (online_.load(std::memory_order_acquire) && db_)
             db_->rollback_open_transaction();
         try {
             // what() stays in the log only; the wire line is a fixed token because the text can
@@ -1189,16 +1226,60 @@ public:
         return 1;
     }
 
+    // The database closed at run time (a failed rollback, #8099) while the plugin stays online:
+    // answer the actions that would otherwise report a healthy empty store with the offline error
+    // and tell the caller not to run them. Which actions, and why the others are left alone, is
+    // refused_on_closed_store's contract. Only reads the lock-free liveness probes, so a long
+    // `echo sql` or a rollup holding the database mutex cannot stall a tick here.
+    bool refuse_on_closed_store(yuzu::CommandContext& ctx, std::string_view action) {
+        if (!db_)
+            return false;
+        const auto line = yuzu::echo::format_closed_store_refusal(action, db_->is_open(),
+                                                                 db_->query_engine_available());
+        if (!line)
+            return false;
+        ctx.write_output(*line);
+        return true;
+    }
+
     int execute_dispatch(yuzu::CommandContext& ctx, std::string_view action, yuzu::Params params) {
-        if (!db_) {
+        if (!online_.load(std::memory_order_acquire)) {
+            OfflineState offline;
+            {
+                std::lock_guard lock(offline_mu_);
+                offline = offline_;
+            }
+            if (offline.reason != yuzu::echo::OfflineReason::none) {
+                // Loaded but offline (the open failed and is being retried): `status` explains,
+                // every other action refuses with the same error. `error|` leads, as
+                // format_storage_*_lines pins. While an attempt is running next_attempt is in the
+                // past, so the wait clamps to 0 and line 0 reads "Retrying now." Once the retry
+                // loop has ended (collection failed to start after a late open) there is no next
+                // attempt: no wait, and line 0 asks for a restart.
+                std::optional<std::chrono::seconds> wait;
+                if (offline.retry_scheduled)
+                    wait = std::max(std::chrono::duration_cast<std::chrono::seconds>(
+                                        offline.next_attempt - std::chrono::steady_clock::now()),
+                                    std::chrono::seconds{0});
+                const auto lines = yuzu::echo::format_storage_refused_lines(
+                    offline.reason, offline.detail, wait);
+                for (std::size_t i = 0; i < lines.size(); ++i)
+                    if (i == 0 || action == "status")
+                        ctx.write_output(lines[i]);
+                return 1;
+            }
             ctx.write_output("error|Echo database not initialized");
             return 1;
         }
 
-        if (action == "collect_fast")
-            return do_collect_fast(ctx);
+        // collect_slow first: it reconciles the storage-offline tag, which a closed store still
+        // needs published, and then applies the same closed-store refusal itself.
         if (action == "collect_slow")
             return do_collect_slow(ctx);
+        if (refuse_on_closed_store(ctx, action))
+            return 1;
+        if (action == "collect_fast")
+            return do_collect_fast(ctx);
         if (action == "collect_perf")
             return do_collect_perf(ctx);
         if (action == "collect_software")
@@ -1239,6 +1320,15 @@ public:
         health_.record(registry_name, token, now);
     }
 
+    // Publish (or clear, with nullopt) when a backed-off cursor source is next attempted.
+    void note_next_retry(std::string_view registry_name, std::optional<int64_t> next_attempt_ts) {
+        std::lock_guard lock(health_mu_);
+        if (next_attempt_ts)
+            health_.set_next_retry(registry_name, *next_attempt_ts);
+        else
+            health_.clear_next_retry(registry_name);
+    }
+
     // ── pid -> name map (pid_name_) ───────────────────────────────────────────
     // Callers hold collect_mu_ (init runs before any trigger can fire).
     // `ts` (the event or tick time, epoch seconds) only ages out exited pids at the cap.
@@ -1256,7 +1346,11 @@ public:
             if (pid_name_.size() >= kPidNameCap)
                 pid_name_.clear(); // wholesale flush, as the ETW consumer's cache does
         }
-        pid_name_[pid] = yuzu::echo::PidName{name, 0};
+        // The stream leg's image names are raw OS bytes; this map labels connection rows that
+        // are then diffed and dumped with replace, so keep it well-formed (see echo_wire_scrub.hpp).
+        std::string clean = name;
+        yuzu::echo::scrub_wire_strings(clean);
+        pid_name_[pid] = yuzu::echo::PidName{std::move(clean), 0};
     }
     // A stop never erases: loads and sockets of a just-exited process still resolve inside
     // kPidNameGraceSec, while a reused pid whose start was missed resolves to "" after it.
@@ -1357,16 +1451,145 @@ public:
             spdlog::warn("ECHO: failed to publish db quarantine identity; will retry");
     }
 
+    // Record the offline state (the reason `status` reports and the time of the next attempt), publish
+    // the heartbeat tag the fleet gauge reads, and log one line. `failed_attempts` counts the
+    // attempts that have failed so far (init's own is 1), which also picks the next back-off.
+    // `retry_scheduled` is false only when the retry loop is ending on this failure (collection
+    // failed to start after a late open): `status` then asks for a restart instead of promising a
+    // retry.
+    void go_offline(yuzu::echo::OfflineReason reason, std::string detail, unsigned failed_attempts,
+                    bool retry_scheduled = true) {
+        const auto delay = yuzu::echo::open_retry_delay(failed_attempts);
+        {
+            std::lock_guard lock(offline_mu_);
+            offline_.reason = reason;
+            offline_.detail = detail;
+            offline_.next_attempt = std::chrono::steady_clock::now() + delay;
+            offline_.retry_scheduled = retry_scheduled;
+        }
+        yuzu::PluginContext pctx{plugin_ctx_};
+        if (!pctx.storage_set(yuzu::echo::kStorageOfflineKey, yuzu::echo::offline_reason_token(reason)))
+            spdlog::warn("ECHO: failed to publish the storage-offline heartbeat tag");
+        spdlog::warn("ECHO: storage offline ({}): {}; the open is {}", yuzu::echo::offline_reason_token(reason),
+                     detail,
+                     retry_scheduled ? std::format("retried in {} s", delay.count())
+                                     : std::string{"not retried, restart the agent"});
+    }
+
+    // One background open attempt (the retry thread). Returns true when the loop should end: the
+    // database opened and collection started, or start_collection threw (a second start over a
+    // half-started source set would double-start sources; a restart recovers and `status` says why).
+    bool retry_open(unsigned attempt, const std::function<bool()>& cancelled) {
+        // An earlier attempt assigned db_ and then threw (go_offline allocates inside the catch
+        // handlers below, and the loop counts a throw as a failed attempt). A second open would
+        // assign db_ over collectors that already hold it, so the loop ends here. Test db_, not
+        // online_: the half-started case (db_ set, gate closed) is the one to protect. Only this
+        // thread writes db_ while the loop runs, and shutdown joins the loop before db_.reset().
+        if (db_) {
+            if (!online_.load(std::memory_order_acquire)) {
+                // Without this `status` could keep saying "Retrying now." after the loop has ended.
+                go_offline(yuzu::echo::OfflineReason::open_failed,
+                           "collection start failed after the database opened", attempt,
+                           /*retry_scheduled=*/false);
+            }
+            return true;
+        }
+        yuzu::echo::OfflineReason prior;
+        {
+            std::lock_guard lock(offline_mu_);
+            prior = offline_.reason;
+        }
+        std::error_code ec;
+        const auto file_bytes = std::filesystem::file_size(db_path_, ec);
+        const std::int64_t size = ec ? 0 : static_cast<std::int64_t>(file_bytes);
+        if (prior == yuzu::echo::OfflineReason::free_space && !ec) {
+            // Skip the open while the space is still short: every open runs a whole-file
+            // integrity_check first, which a full-disk agent would repeat for nothing. The need is
+            // the migration's own: twice the file plus its write-ahead log.
+            const auto wal = static_cast<std::uintmax_t>(
+                yuzu::echo::wal_file_bytes(db_path_).value_or(0));
+            std::error_code space_ec;
+            const auto space = std::filesystem::space(db_path_.parent_path(), space_ec);
+            if (!space_ec && yuzu::echo::free_space_still_short(space.available, file_bytes, wal)) {
+                // The figures are this attempt's own, not the first refusal's: the free space
+                // changes between attempts and `status` shows this text.
+                go_offline(yuzu::echo::OfflineReason::free_space,
+                           std::format("{}: {} bytes free, {} needed",
+                                       yuzu::echo::kFreeSpaceRefusalPrefix, space.available,
+                                       2 * file_bytes + wal),
+                           attempt);
+                return false;
+            }
+        }
+
+        yuzu::echo::OpenSeams seams;
+        seams.v10_cancel = cancelled;
+        seams.v10_deadline = std::chrono::duration_cast<std::chrono::milliseconds>(
+            yuzu::echo::v10_migration_deadline(size, deadline_hits_));
+        auto result = yuzu::echo::EchoDatabase::open(db_path_, seams);
+        if (cancelled())
+            return true; // shutting down: drop the result (closing it), start nothing
+        if (!result) {
+            if (yuzu::echo::is_deadline_hit(result.error()))
+                ++deadline_hits_;
+            go_offline(yuzu::echo::retry_failure_reason(result.error()), result.error(), attempt);
+            return false;
+        }
+        db_ = std::make_unique<yuzu::echo::EchoDatabase>(std::move(*result));
+        yuzu::PluginContext pctx{plugin_ctx_};
+        try {
+            if (auto started = start_collection(pctx); !started) {
+                go_offline(yuzu::echo::OfflineReason::open_failed,
+                           "collection start failed after the database opened", attempt,
+                           /*retry_scheduled=*/false);
+                return true;
+            }
+        } catch (const std::exception& e) {
+            go_offline(yuzu::echo::OfflineReason::open_failed,
+                       std::format("collection start failed: {}", e.what()), attempt,
+                       /*retry_scheduled=*/false);
+            return true;
+        } catch (...) {
+            go_offline(yuzu::echo::OfflineReason::open_failed, "collection start failed", attempt,
+                       /*retry_scheduled=*/false);
+            return true;
+        }
+        spdlog::info("ECHO: the database opened on retry {}; Echo is online", attempt - 1);
+        return true;
+    }
+
 private:
     YuzuPluginContext* plugin_ctx_{nullptr};
     std::mutex health_mu_;
     yuzu::echo::SourceHealthLedger health_;
+    // Cursor-driver retry backoff per source (echo_cursor.hpp CursorRetry). Guarded by
+    // collect_mu_: touched by the cursor loop in collect_slow_impl and erased at a cursor
+    // source's enable/disable edge in do_configure.
+    std::map<std::string, yuzu::echo::CursorRetry> cursor_retry_;
     std::atomic<int64_t> procperf_procs_seen_{0};
     // Set when the stream-fallback baseline seed failed: the poll must re-seed
     // (no diff) on the next tick instead of diffing against a stale baseline.
     // Guarded by collect_mu_.
     bool proc_poll_seed_pending_{false};
     std::unique_ptr<yuzu::echo::EchoDatabase> db_;
+    // The dispatch gate. False until start_collection has finished (see the invariant there): while
+    // false every action answers with the offline refusal (or "not initialized") and nothing reads
+    // db_ or a collector member. Stored true (release) exactly once, as start_collection's last
+    // statement.
+    std::atomic<bool> online_{false};
+    // Why the plugin is offline and when the retry thread next tries, for `status`. Guarded by
+    // offline_mu_ (written by init and the retry thread, read by dispatch threads).
+    struct OfflineState {
+        yuzu::echo::OfflineReason reason{yuzu::echo::OfflineReason::none};
+        std::string detail; // the open error's text
+        std::chrono::steady_clock::time_point next_attempt{};
+        bool retry_scheduled{true}; // false: the retry loop has ended; only a restart recovers
+    };
+    std::mutex offline_mu_;
+    OfflineState offline_;
+    // Attempts that ended on the migration deadline; each doubles the next deadline. Touched by init
+    // (before the retry thread starts) and then only by the retry thread.
+    unsigned deadline_hits_{0};
     std::mutex collect_mu_; // Protects the state read-diff-write sequence in collect methods
     // Separate mutex for the software source: its state read-diff-write touches
     // only the "software" KV state (never prev_perf_/prev_proc_/proc_stream_), and
@@ -1481,9 +1704,10 @@ private:
     // kPidNameCap, cleared when the process source is confirmed disabled.
     std::unordered_map<std::uint32_t, yuzu::echo::PidName> pid_name_;
     static constexpr std::size_t kPidNameCap = 65536;
-    // Hourly de-duplication sets (echo_hour_dedup.hpp). Each tick filters against a COPY and
-    // keeps it only once the rows are committed, so a rolled-back tick re-derives the same
-    // rows. Guarded by collect_mu_. The overflow counters mirror the committed sets for status.
+    // Hourly de-duplication sets (echo_hour_dedup.hpp). Each tick filters IN PLACE inside a
+    // BatchScope and keeps the admitted keys only once the rows are committed, so a rolled-back
+    // tick re-derives the same rows. Guarded by collect_mu_. The overflow counters mirror the
+    // committed sets for status.
     yuzu::echo::HourlySeenSet tcp_closing_seen_;
     yuzu::echo::HourlySeenSet module_seen_;
     std::atomic<std::uint64_t> tcp_closing_overflows_{0};
@@ -1501,6 +1725,9 @@ private:
     // keeps the retry at most daily for this process. 0 = none. Written under rollup_mu_, read
     // lock-free by status.
     std::atomic<std::int64_t> vacuum_marker_fallback_{0};
+    // steady_clock tick count of this process's last conversion attempt, 0 = none (see
+    // vacuum_attempted_recently).
+    std::atomic<std::int64_t> vacuum_last_attempt_{0};
 
     // Cursor-model sources (echo_cursor.hpp: power, removable — wave 2). Built
     // once in init() from make_cursor_sources() (empty this wave); NOT a
@@ -1547,7 +1774,7 @@ private:
         // Forensic-pause contract: the ETW collector owns a live session and keeps
         // filling its ring even while the `process` source is disabled. Unlike the
         // poll (which simply doesn't enumerate), the buffered events SURVIVE — so on
-        // the first drain after re-enable they would be persisted into process_live,
+        // the first drain after re-enable they would be folded into the process tiers,
         // capturing exactly the paused window the toggle forbids ("the agent will not
         // STORE what the toggle forbids", as already enforced for boot-backfill).
         // Drain-and-DISCARD each disabled tick so nothing from the paused window is
@@ -1569,8 +1796,8 @@ private:
             const std::string proc_key{yuzu::echo::diff_state_key("process")};
             if (stream_active_) {
                 // Gap-free stream (ETW/Windows or Endpoint Security/macOS)
-                // supersedes the snapshot-diff poll. Same process_live schema +
-                // 'started'/'stopped' so rollups and the $Process_* query surface
+                // supersedes the snapshot-diff poll. Same ProcessEvent shape +
+                // 'started'/'stopped' so the fold and the $Process_* query surface
                 // are unchanged. Names-only (no cmdline — matches the works-council
                 // posture); user resolved at drain (SID on Windows, audit-token uid
                 // on macOS).
@@ -1600,10 +1827,16 @@ private:
                     pe.ppid = e.ppid;
                     pe.name = e.image_name;
                     pe.user = e.user;
+                    // Stream-leg image names/users are raw OS bytes (ETW / ES): well-formed UTF-8 at
+                    // collection, like every other Echo identity string (echo_wire_scrub.hpp).
+                    yuzu::echo::scrub_wire_strings(pe.name);
+                    yuzu::echo::scrub_wire_strings(pe.user);
+                    pe.exit_code = e.exit_code;
+                    pe.parent_name = yuzu::echo::pid_name_lookup(pid_name_, e.ppid, e.ts_unix);
                     typed.push_back(std::move(pe));
                 }
                 if (!typed.empty()) {
-                    if (!db_->insert_process_events(typed)) {
+                    if (!db_->fold_process_events(typed, std::nullopt, ts)) {
                         note_health("process", "insert_failed");
                         spdlog::error("ECHO: process stream insert failed — re-queuing {} events "
                                       "for the next tick",
@@ -1661,6 +1894,7 @@ private:
                     // since the fallback. (Mirrors the poll branch's enumerate +
                     // stabilization-exclusion filter, minus the diff/insert.)
                     auto current = yuzu::agent::enumerate_processes();
+                    yuzu::echo::scrub_wire_strings(current); // baseline round-trips losslessly
                     note_pid_names(current, ts);
                     if (!stab_excl.empty()) {
                         std::erase_if(current, [&](const auto& p) {
@@ -1670,7 +1904,7 @@ private:
                     // Checked (#1654): a failed seed must not be followed by a diff
                     // against a stale/empty baseline (ghost `started` storm), so the
                     // poll re-seeds WITHOUT diffing on the next tick.
-                    if (!db_->set_state(proc_key, processes_to_json(current).dump())) {
+                    if (!db_->set_state(proc_key, yuzu::echo::encode_process_baseline(current))) {
                         spdlog::error("ECHO: process poll-baseline seed failed after stream "
                                       "fallback; will re-seed next tick");
                         ctx.write_output("error|process state_save_failed");
@@ -1682,6 +1916,7 @@ private:
                 // No active stream (poll-only platform, or stream unavailable):
                 // snapshot-diff poll.
                 auto current = yuzu::agent::enumerate_processes();
+                yuzu::echo::scrub_wire_strings(current); // baseline round-trips losslessly
                 // Before the exclusions: a noisy process still names its sockets.
                 note_pid_names(current, ts);
 
@@ -1700,7 +1935,7 @@ private:
                 if (proc_poll_seed_pending_) {
                     // A previous stream-fallback seed failed: re-seed the baseline
                     // without diffing (no ghost `started` for every process).
-                    if (!db_->set_state(proc_key, processes_to_json(current).dump())) {
+                    if (!db_->set_state(proc_key, yuzu::echo::encode_process_baseline(current))) {
                         spdlog::error("ECHO: process poll-baseline re-seed failed");
                         ctx.write_output("error|process state_save_failed");
                         note_health("process", "state_save_failed");
@@ -1710,19 +1945,22 @@ private:
                     note_health("process", "baseline");
                 } else {
                     auto prev_json = db_->get_state(proc_key);
-                    auto previous = json_to_processes(prev_json);
+                    auto previous = yuzu::echo::decode_process_baseline(prev_json);
 
                     auto typed = yuzu::echo::compute_process_events(previous, current, ts, snap_id,
                                                                    redaction);
+                    // The parent's image name, from the pid -> name map filled just above.
+                    for (auto& pe : typed)
+                        pe.parent_name = yuzu::echo::pid_name_lookup(pid_name_, pe.ppid, ts);
                     // Events + baseline commit in ONE transaction (#1654): a failed
                     // baseline save can no longer leave events durable with a stale
                     // baseline that the next tick would re-diff and double-emit.
-                    const std::string state_json = processes_to_json(current).dump();
+                    const std::string state_json = yuzu::echo::encode_process_baseline(current);
                     const bool ok =
                         typed.empty()
                             ? db_->set_state(proc_key, state_json)
-                            : db_->insert_process_events(
-                                  typed, yuzu::echo::StateWrite{proc_key, state_json});
+                            : db_->fold_process_events(
+                                  typed, yuzu::echo::StateWrite{proc_key, state_json}, ts);
                     if (!ok) {
                         const char* tok = typed.empty() ? "state_save_failed" : "insert_failed";
                         spdlog::error("ECHO: process poll {} — nothing persisted, next tick "
@@ -1741,21 +1979,18 @@ private:
             note_health("process", skip_token(process_state));
         }
 
-        // `usage` derived fold (Wave 7 PR7.2b): ONE call, after BOTH process
-        // feeders above have had their chance to insert this tick (the
-        // gap-free stream branch or the snapshot-diff poll branch -- they are
-        // mutually exclusive per tick; the one-time boot-backfill, the third
-        // feeder, always runs at init, strictly before any fast tick can
-        // reach here). Still under collect_mu_ (this whole function runs
-        // under the caller's lock_guard). Gates itself on usage_enabled AND
-        // process_enabled, and on the lifecycle state internally -- a
-        // disabled or not-yet-baselined source is not a failure.
-        if (auto fold = yuzu::echo::usage::run_usage_fold(*db_, ts); !fold.ok) {
+        // `usage` derived fold (Wave 7 PR7.2b): the events themselves were folded into the usage
+        // tables INSIDE the process fold's transaction above (EchoDatabase::fold_process_events
+        // passes usage_fold_in as the fold's `extra`, so the two commit or roll back together).
+        // What is left here is the per-tick sweep with no events: expire and cap the open runs and
+        // advance the anchor, so a run ages out even on a tick with no process event. Still under
+        // collect_mu_. Gates itself on usage_enabled AND process_enabled, and on the lifecycle
+        // state internally -- a disabled or not-yet-baselined source is not a failure.
+        if (auto fold = yuzu::echo::usage::usage_sweep(*db_, ts); !fold) {
             note_health("usage", "insert_failed");
             if (ts - usage_last_fold_warn_ts_ >= 60) {
-                spdlog::warn("ECHO: usage fold failed this tick ({}) -- hwm unchanged, retrying "
-                            "next tick",
-                            fold.error);
+                spdlog::warn("ECHO: usage sweep failed this tick ({}) -- retrying next tick",
+                            fold.error());
                 usage_last_fold_warn_ts_ = ts;
             }
         } else {
@@ -1773,6 +2008,7 @@ private:
             // Label sockets the collector could not name (TIME_WAIT sockets have pid 0 and stay
             // unnamed; the rest resolve through the process source's pid -> name map).
             yuzu::echo::fill_process_names(current, pid_name_, ts);
+            yuzu::echo::scrub_wire_strings(current); // AFTER the fill: baseline round-trips losslessly
 
             // macOS (roadmap 2.2): nstat is the PRIMARY tcp lifecycle source
             // when the plugin's NstatClient is live and system-wide — its
@@ -1806,6 +2042,9 @@ private:
                     // remote_host stays empty: nstat is a lifecycle event stream, not the
                     // DNS-resolving poll (resolve_hostnames), the same simplification the ES
                     // process stream makes for cmdline.
+                    // Closing-state opens follow the poll leg's once-per-hour rule (#6899).
+                    flow_events = yuzu::echo::nstat_dedupe_closing_opens(std::move(flow_events),
+                                                                         tcp_closing_seen_);
                     for (const auto& e : flow_events)
                         typed.push_back(yuzu::echo::network_event_from_nstat_flow(e, snap_id));
                     if (!pending_nstat_evs_.empty()) {
@@ -1816,7 +2055,7 @@ private:
                     }
                     if (typed.empty())
                         return;
-                    if (!db_->insert_network_events(typed)) {
+                    if (!db_->fold_network_events(typed)) {
                         spdlog::error("ECHO: nstat tcp lifecycle insert failed — re-queuing "
                                       "{} events for the next tick",
                                       typed.size());
@@ -1824,9 +2063,15 @@ private:
                         pending_nstat_evs_ = std::move(typed);
                         if (pending_nstat_evs_.size() > kPendingStreamCap) {
                             const auto excess = pending_nstat_evs_.size() - kPendingStreamCap;
-                            pending_nstat_evs_.erase(pending_nstat_evs_.begin(),
-                                                     pending_nstat_evs_.begin() +
-                                                         static_cast<std::ptrdiff_t>(excess));
+                            const auto cut = pending_nstat_evs_.begin() +
+                                             static_cast<std::ptrdiff_t>(excess);
+                            // The rows cut here are never stored: give their hourly keys back
+                            // so the next closing-state sighting this hour is not read as a
+                            // repeat of a row that was lost (the drain admitted them above).
+                            yuzu::echo::nstat_release_closing_keys(
+                                pending_nstat_evs_.data(), pending_nstat_evs_.data() + excess,
+                                tcp_closing_seen_);
+                            pending_nstat_evs_.erase(pending_nstat_evs_.begin(), cut);
                         }
                     } else {
                         total_events += static_cast<int>(typed.size());
@@ -1867,6 +2112,9 @@ private:
                     // already-typed pending_nstat_evs_ from an earlier failed
                     // insert rather than let it sit stuck-forever bounded.
                     nstat_client_->drain(); // discard — untrustworthy bytes
+                    yuzu::echo::nstat_release_closing_keys(
+                        pending_nstat_evs_.data(),
+                        pending_nstat_evs_.data() + pending_nstat_evs_.size(), tcp_closing_seen_);
                     pending_nstat_evs_.clear();
                     spdlog::warn("ECHO: nstat layout mismatch on stream death — discarding "
                                  "the buffered tcp lifecycle ring");
@@ -1918,11 +2166,13 @@ private:
             // back fallback tick must re-prime next tick, not diff a udp-only
             // baseline against the full snapshot (#1654).
 
-            // Filter against a COPY of the closing-socket seen set and keep it only once the rows
-            // commit below, so a rolled-back tick re-derives the same rows.
-            yuzu::echo::HourlySeenSet closing_seen = tcp_closing_seen_;
+            // Filter in place inside a batch: the keys it admits are kept once the rows commit
+            // below and erased if they do not (the scope rolls back on any exit without a
+            // commit, an exception included), so a rolled-back tick re-derives the same rows
+            // without copying the whole set every tick.
+            yuzu::echo::BatchScope tcp_batch{tcp_closing_seen_};
             auto typed = yuzu::echo::compute_network_events(*diff_previous, *diff_current, ts,
-                                                            snap_id, closing_seen);
+                                                            snap_id, tcp_closing_seen_);
 
             // While nstat is primary, persist the udp-only view so the next
             // tick's poll diff stays apples-to-apples (never mistakes
@@ -1930,12 +2180,13 @@ private:
             // otherwise persist the full snapshot as before (the poll owns
             // both protocols). Events + baseline commit in ONE transaction.
             const std::string state_json =
-                connections_to_json(nstat_primary ? *diff_current : current).dump();
+                connections_to_json(nstat_primary ? *diff_current : current).dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
             const bool ok = typed.empty()
                                 ? db_->set_state(net_key, state_json)
-                                : db_->insert_network_events(
+                                : db_->fold_network_events(
                                       typed, yuzu::echo::StateWrite{net_key, state_json});
             if (!ok) {
+                tcp_batch.rollback();
                 const char* tok = typed.empty() ? "state_save_failed" : "insert_failed";
                 spdlog::error("ECHO: network {} — nothing persisted, next tick re-diffs", tok);
                 ctx.write_output(typed.empty() ? "error|network state_save_failed"
@@ -1947,7 +2198,7 @@ private:
                 return 1;
             }
             nstat_tcp_primary_prev_ = nstat_primary;
-            tcp_closing_seen_ = std::move(closing_seen);
+            tcp_batch.commit();
             tcp_closing_overflows_.store(tcp_closing_seen_.overflows(), std::memory_order_relaxed);
             total_events += static_cast<int>(typed.size());
             note_health("tcp", yuzu::echo::tcp_tick_status(nstat_insert_failed, "events_recorded"));
@@ -1968,6 +2219,9 @@ private:
             // an unreadable flag skips the tick via the plain branch below and
             // leaves the ring buffering rather than discarding live lifecycle events.
             nstat_client_->drain();
+            yuzu::echo::nstat_release_closing_keys(
+                pending_nstat_evs_.data(), pending_nstat_evs_.data() + pending_nstat_evs_.size(),
+                tcp_closing_seen_);
             pending_nstat_evs_.clear();
         } else {
             note_health("tcp", skip_token(tcp_state));
@@ -1993,7 +2247,7 @@ private:
                 // committed, so returning 1 here would misreport a healthy cycle
                 // as failed (and suppress the events_recorded line the server
                 // reads for retention-pause detection). Log and skip instead.
-                if (db_->insert_netqual_samples(rows)) {
+                if (db_->fold_netqual_samples(rows)) {
                     total_events += static_cast<int>(rows.size());
                     note_health("netqual", "sample_recorded");
                 } else {
@@ -2021,7 +2275,7 @@ private:
         // partial ARP table must never be diffed against the last COMPLETE
         // snapshot (it would manufacture false appeared/removed forensic
         // events) or replace it as the new baseline -- same
-        // collect-or-retain contract as the service/mapdrive legs below.
+        // collect-or-retain contract as the service/user/mapdrive legs below.
         // arp_pre, when supplied, carries the OUTCOME of a precollection
         // attempt (nullopt if that threw -- do_collect_fast), not just the
         // entries.
@@ -2042,15 +2296,16 @@ private:
                 }
             }
             if (current) {
+                yuzu::echo::scrub_wire_strings(*current); // baseline round-trips losslessly
                 auto previous = json_to_arp(db_->get_state("arp"));
                 auto typed = yuzu::echo::compute_arp_events(previous, *current, ts, snap_id);
                 // Events + baseline in one transaction (#1654); non-fatal, so a
                 // failure emits no `error|` line (the tick's events_recorded
                 // contract holds) and the ledger records the token.
-                const std::string state_json = arp_to_json(*current).dump();
+                const std::string state_json = arp_to_json(*current).dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
                 const bool ok = typed.empty()
                                     ? db_->set_state("arp", state_json)
-                                    : db_->insert_arp_events(
+                                    : db_->fold_arp_events(
                                           typed, yuzu::echo::StateWrite{"arp", state_json});
                 if (ok) {
                     total_events += static_cast<int>(typed.size());
@@ -2073,12 +2328,13 @@ private:
         const auto dns_state = yuzu::echo::source_enabled_state(*db_, "dns");
         if (dns_state.value_or(false)) {
             auto current = dns_pre ? std::move(*dns_pre) : yuzu::echo::enumerate_dns();
+            yuzu::echo::scrub_wire_strings(current); // baseline round-trips losslessly
             auto previous = json_to_dns(db_->get_state("dns"));
             auto typed = yuzu::echo::compute_dns_events(previous, current, ts, snap_id);
-            const std::string state_json = dns_to_json(current).dump();
+            const std::string state_json = dns_to_json(current).dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
             const bool ok = typed.empty()
                                 ? db_->set_state("dns", state_json)
-                                : db_->insert_dns_events(
+                                : db_->fold_dns_events(
                                       typed, yuzu::echo::StateWrite{"dns", state_json});
             if (ok) {
                 total_events += static_cast<int>(typed.size());
@@ -2139,10 +2395,11 @@ private:
                     e.process_name = yuzu::echo::pid_name_lookup(pid_name_, e.pid, e.ts_unix);
             }
             // §5 edge filter: unloads dropped, every risky load kept, other loads once per hour
-            // per (action, loader, module, folder). Filter against a COPY of the seen set and
-            // keep it only once the rows commit, so a failed insert re-filters identically.
-            yuzu::echo::HourlySeenSet module_seen = module_seen_;
-            mevs = yuzu::echo::apply_module_risk_filter(std::move(mevs), module_seen);
+            // per (action, loader, module, folder). Filter in place inside a batch and keep the
+            // admitted keys only once the rows commit, so a failed insert re-filters identically
+            // (the scope rolls back on any exit without a commit, an exception included).
+            yuzu::echo::BatchScope module_batch{module_seen_};
+            mevs = yuzu::echo::apply_module_risk_filter(std::move(mevs), module_seen_);
             std::vector<yuzu::echo::ModuleRow> mrows;
             mrows.reserve(mevs.size());
             for (const auto& e : mevs) {
@@ -2157,14 +2414,21 @@ private:
                 r.signed_state = std::string{yuzu::echo::module_signed_token(e.signed_state)};
                 r.signer = e.signer;
                 r.is_kernel = e.is_kernel;
+                // Module-load identity strings are raw OS bytes (ETW / ES): well-formed UTF-8 at
+                // collection, like every other Echo identity sink (echo_wire_scrub.hpp).
+                yuzu::echo::scrub_wire_strings(r.process_name);
+                yuzu::echo::scrub_wire_strings(r.module_name);
+                yuzu::echo::scrub_wire_strings(r.module_dir);
+                yuzu::echo::scrub_wire_strings(r.signer);
                 mrows.push_back(std::move(r));
             }
             if (!mrows.empty()) {
-                if (!db_->insert_module_events(mrows)) {
+                if (!db_->fold_module_events(mrows)) {
                     // Like netqual, do NOT fail the whole tick (the
                     // other legs already committed). Re-queue the filtered
                     // batch for the next tick, bounded, and log.
                     module_tok = "insert_failed";
+                    module_batch.rollback();
                     spdlog::error("ECHO: module stream insert failed — re-queuing {} events",
                                   mevs.size());
                     pending_module_evs_ = std::move(mevs);
@@ -2176,9 +2440,11 @@ private:
                     }
                 } else {
                     total_events += static_cast<int>(mrows.size());
-                    module_seen_ = std::move(module_seen);
                 }
             }
+            // Keeps the admitted keys on success or an empty batch; after the rollback above the
+            // scope is already closed, so this is a no-op there.
+            module_batch.commit();
             module_overflows_.store(module_seen_.overflows(), std::memory_order_relaxed);
             if (auto d = module_stream_->dropped(); d > last_module_dropped_) {
                 spdlog::warn("ECHO: module stream ring overflow — {} dropped (+{} since last drain)",
@@ -2273,7 +2539,7 @@ private:
     // collect_mu_ (gov UP-6): that mutex also serialises collect_fast/slow and
     // fleet_snapshot, so a slow/hung disk IOCTL under the lock would stall them
     // and the /viz hot path. Only the prev_perf_ read-modify-write needs the
-    // lock; next_snapshot_id is atomic and insert_perf_sample takes its own.
+    // lock; next_snapshot_id is atomic and fold_perf_sample takes its own.
     //
     // A2: the per-app top-N sampler (echo_proc_perf) rides the SAME tick under
     // its OWN `procperf` source toggle — disabling device perf does not kill
@@ -2330,7 +2596,7 @@ private:
                     row.disk_write_lat_us = sample.disk_write_lat_us;
                     row.net_rx_bps = sample.net_rx_bps;
                     row.net_tx_bps = sample.net_tx_bps;
-                    if (!db_->insert_perf_sample(row)) {
+                    if (!db_->fold_perf_sample(row)) {
                         note_health("perf", "insert_failed");
                         ctx.write_output("error|perf insert failed");
                         rc = 1;
@@ -2414,7 +2680,7 @@ private:
             r.is_kthread = s.is_kthread;
             rows.push_back(std::move(r));
         }
-        if (!db_->insert_proc_perf_samples(rows)) {
+        if (!db_->fold_proc_perf_samples(rows)) {
             note_health("procperf", "insert_failed");
             ctx.write_output("error|procperf insert failed");
             return 1;
@@ -2427,8 +2693,8 @@ private:
 
     // ── collect_slow: services + users ────────────────────────────────────────
     // Unlocked implementation -- caller must hold collect_mu_
-    // skipped_sources: see collect_fast_impl's parameter doc above -- service
-    // and mapdrive are BOTH collected entirely inside this function (no
+    // skipped_sources: see collect_fast_impl's parameter doc above -- service,
+    // user and mapdrive are ALL collected entirely inside this function (no
     // outer precollection stage like arp/dns/netqual has), so this is the
     // only place their collect_or_retain skip can be recorded for do_snapshot.
     int collect_slow_impl(yuzu::CommandContext& ctx,
@@ -2460,16 +2726,17 @@ private:
                 note_health("service", "capture_incomplete");
             }
             if (current) {
+                yuzu::echo::scrub_wire_strings(*current); // baseline round-trips losslessly
                 const std::string svc_key{yuzu::echo::diff_state_key("service")}; // #538
                 auto prev_json = db_->get_state(svc_key);
                 auto previous = json_to_services(prev_json);
 
                 auto typed = yuzu::echo::compute_service_events(previous, *current, ts, snap_id);
                 // Events + baseline in ONE transaction (#1654).
-                const std::string state_json = services_to_json(*current).dump();
+                const std::string state_json = services_to_json(*current).dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
                 const bool ok = typed.empty()
                                     ? db_->set_state(svc_key, state_json)
-                                    : db_->insert_service_events(
+                                    : db_->fold_service_events(
                                           typed, yuzu::echo::StateWrite{svc_key, state_json});
                 if (!ok) {
                     const char* tok = typed.empty() ? "state_save_failed" : "insert_failed";
@@ -2489,28 +2756,43 @@ private:
         // User diff
         const auto user_state = yuzu::echo::source_enabled_state(*db_, "user");
         if (user_state.value_or(false)) {
-            const std::string usr_key{yuzu::echo::diff_state_key("user")}; // #538
-            auto current = yuzu::echo::enumerate_users();
-            auto prev_json = db_->get_state(usr_key);
-            auto previous = json_to_users(prev_json);
-
-            auto typed = yuzu::echo::compute_user_events(previous, current, ts, snap_id);
-            // Events + baseline in ONE transaction (#1654).
-            const std::string state_json = users_to_json(current).dump();
-            const bool ok = typed.empty()
-                                ? db_->set_state(usr_key, state_json)
-                                : db_->insert_user_events(
-                                      typed, yuzu::echo::StateWrite{usr_key, state_json});
-            if (!ok) {
-                const char* tok = typed.empty() ? "state_save_failed" : "insert_failed";
-                spdlog::error("ECHO: user {} — nothing persisted, next tick re-diffs", tok);
-                ctx.write_output(typed.empty() ? "error|user state_save_failed"
-                                               : "error|user insert failed");
-                note_health("user", tok);
-                return 1;
+            // enumerate_users() throws when the Windows session read did not answer, failed or
+            // was cut at the cap: same collect-or-retain contract as mapdrive below, so an
+            // unanswered read is never diffed as "everyone logged off".
+            auto res = yuzu::echo::collect_or_retain([] { return yuzu::echo::enumerate_users(); });
+            auto current = std::move(res.current);
+            if (!current) {
+                spdlog::warn("ECHO: user snapshot incomplete ({}) -- retaining baseline",
+                             res.skip_reason);
+                if (skipped_sources)
+                    skipped_sources->push_back("user");
+                note_health("user", "capture_incomplete");
             }
-            total_events += static_cast<int>(typed.size());
-            note_health("user", "events_recorded");
+            if (current) {
+                yuzu::echo::scrub_wire_strings(*current); // baseline round-trips losslessly
+                const std::string usr_key{yuzu::echo::diff_state_key("user")}; // #538
+                auto prev_json = db_->get_state(usr_key);
+                auto previous = json_to_users(prev_json);
+
+                auto typed = yuzu::echo::compute_user_events(previous, *current, ts, snap_id);
+                // Events + baseline in ONE transaction (#1654).
+                const std::string state_json = users_to_json(*current).dump(
+                    -1, ' ', false, nlohmann::json::error_handler_t::replace);
+                const bool ok =
+                    typed.empty()
+                        ? db_->set_state(usr_key, state_json)
+                        : db_->fold_user_events(typed, yuzu::echo::StateWrite{usr_key, state_json});
+                if (!ok) {
+                    const char* tok = typed.empty() ? "state_save_failed" : "insert_failed";
+                    spdlog::error("ECHO: user {} — nothing persisted, next tick re-diffs", tok);
+                    ctx.write_output(typed.empty() ? "error|user state_save_failed"
+                                                   : "error|user insert failed");
+                    note_health("user", tok);
+                    return 1;
+                }
+                total_events += static_cast<int>(typed.size());
+                note_health("user", "events_recorded");
+            }
         } else {
             note_health("user", skip_token(user_state));
         }
@@ -2557,7 +2839,7 @@ private:
                     // so the next tick doesn't re-scan the same empty window.
                     db_->set_config("netconn_backfill_hwm", std::to_string(plan.hwm));
                     note_health("netconn", "events_recorded");
-                } else if (db_->insert_netconn_events(rows)) {
+                } else if (db_->fold_netconn_events(rows)) {
                     db_->set_config("netconn_backfill_hwm", std::to_string(plan.hwm));
                     total_events += static_cast<int>(rows.size());
                     note_health("netconn", "events_recorded");
@@ -2601,13 +2883,14 @@ private:
                 note_health("mapdrive", "capture_incomplete");
             }
             if (current) {
+                yuzu::echo::scrub_wire_strings(*current); // baseline round-trips losslessly
                 const std::string md_key{yuzu::echo::diff_state_key("mapdrive")}; // #538
                 auto previous = json_to_mapdrive(db_->get_state(md_key));
                 auto typed = yuzu::echo::compute_mapdrive_events(previous, *current, ts, snap_id);
-                const std::string state_json = mapdrive_to_json(*current).dump();
+                const std::string state_json = mapdrive_to_json(*current).dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
                 const bool ok = typed.empty()
                                     ? db_->set_state(md_key, state_json)
-                                    : db_->insert_mapdrive_events(
+                                    : db_->fold_mapdrive_events(
                                           typed, yuzu::echo::StateWrite{md_key, state_json});
                 if (ok) {
                     total_events += static_cast<int>(typed.size());
@@ -2630,13 +2913,37 @@ private:
         // `<name>_enabled` the same way every other source above does
         // (registry default via source_enabled -- power/removable default
         // TRUE per the Alex ruling, echo_schema_registry.cpp).
+        // Backoff (CursorRetry): a source whose ticks keep failing is not re-read every tick.
+        // The tick period is read once, outside every catch arm below.
+        const int cursor_tick_s =
+            cursor_sources_.empty()
+                ? 0
+                : yuzu::echo::parse_tick_seconds(db_->get_config("slow_interval_seconds", "300"));
         for (auto& src : cursor_sources_) {
             const std::string src_name = src->name();
             const auto src_state = yuzu::echo::source_enabled_state(*db_, src_name);
             if (!src_state.value_or(false)) {
+                // A pause or a re-enable never inherits a backoff.
+                cursor_retry_.erase(src_name);
+                note_next_retry(src_name, std::nullopt);
                 note_health(src_name, skip_token(src_state));
                 ctx.write_output(
                     std::format("echo|collect_{}|0|{}", src_name, skip_token(src_state)));
+                continue;
+            }
+            auto& retry = cursor_retry_[src_name];
+            // Not-attempted ticks are reported but never recorded in the health ledger:
+            // last_status / last_status_at / consecutive_failures keep describing the last
+            // real attempt, and `<src>_next_retry_at` says when the next one is due.
+            const auto back_off = [&] {
+                retry.note_failure(ts, cursor_tick_s);
+                note_next_retry(src_name, retry.next_attempt_ts);
+            };
+            if (!retry.due(ts)) {
+                if (skipped_sources)
+                    skipped_sources->push_back(src_name);
+                ctx.write_output(std::format("echo|collect_{}|0|{}", src_name,
+                                             yuzu::echo::kCollectStatusRetryBackoff));
                 continue;
             }
             auto cursor_read = db_->get_cursor(src_name);
@@ -2650,6 +2957,7 @@ private:
                 spdlog::warn("ECHO: {} cursor read failed ({}) -- retaining cursor, skipping tick",
                             src_name, cursor_read.error());
                 note_health(src_name, yuzu::echo::kCollectStatusCaptureIncomplete);
+                back_off();
                 if (skipped_sources)
                     skipped_sources->push_back(src_name);
                 // Say so on the collect stream too. do_collect_slow passes
@@ -2669,6 +2977,11 @@ private:
                 // driver only orchestrates the enable gate, cursor load, the
                 // transient-failure skip (rule 1), and the status line.
                 auto result = src->collect(*db_, cursor);
+                // Any tick that returns is a success for backoff purposes, CursorLost
+                // included: the source committed a re-baseline and there is nothing to
+                // re-read (the ledger still counts `cursor_lost` as a failure status).
+                retry.note_success();
+                note_next_retry(src_name, std::nullopt);
                 total_events += static_cast<int>(result.events_emitted);
                 std::string_view token;
                 switch (result.outcome) {
@@ -2697,10 +3010,11 @@ private:
                 // persisted anything on this path, so the cursor stays
                 // exactly as last written -- skip this tick's status/persist
                 // entirely, same collect_or_retain skip-and-retain contract
-                // as service/mapdrive above (echo_capture_status.hpp:187).
+                // as service/user/mapdrive above (echo_capture_status.hpp:187).
                 spdlog::warn("ECHO: {} cursor collect incomplete ({}) -- retaining cursor",
                             src_name, e.what());
                 note_health(src_name, yuzu::echo::kCollectStatusCaptureIncomplete);
+                back_off();
                 if (skipped_sources)
                     skipped_sources->push_back(src_name);
                 // Say so on the collect stream too. do_collect_slow passes
@@ -2733,6 +3047,7 @@ private:
                               "CursorOutcome::CursorLost, never throw",
                               src_name, e.what());
                 note_health(src_name, yuzu::echo::kCollectStatusCaptureIncomplete);
+                back_off();
                 if (skipped_sources)
                     skipped_sources->push_back(src_name);
                 // Say so on the collect stream too. do_collect_slow passes
@@ -2747,6 +3062,7 @@ private:
                 spdlog::error("ECHO: {} cursor collect threw a non-std exception -- source "
                               "skipped this tick", src_name);
                 note_health(src_name, yuzu::echo::kCollectStatusCaptureIncomplete);
+                back_off();
                 if (skipped_sources)
                     skipped_sources->push_back(src_name);
                 // Say so on the collect stream too. do_collect_slow passes
@@ -2863,7 +3179,7 @@ private:
         // skip_known_historical=true: the NOT EXISTS insert makes a repeated attempt over the
         // same identity idempotent, so a retry that re-observes an already-recorded mapping never
         // duplicates it.
-        if (!db_->insert_mapdrive_events(typed, std::nullopt, /*skip_known_historical=*/true)) {
+        if (!db_->fold_mapdrive_events(typed, std::nullopt, /*skip_known_historical=*/true)) {
             spdlog::warn("ECHO: mapdrive backfill retry insert failed — will retry at the next "
                          "due tick");
             return; // claimed state untouched; the retry is idempotent next time
@@ -2896,10 +3212,51 @@ private:
     }
 
     int do_collect_slow(yuzu::CommandContext& ctx) {
+        // Return, never fall through to a reconcile that would read a missing store as closed: a
+        // null db_ (the plugin's EchoDatabase, which a wedge leaves in place) would publish
+        // rollback_wedged. The online_ gate makes this unreachable in a running agent (teardown
+        // stops the triggers before it resets db_); the check is parity with
+        // reconcile_db_health_publish.
+        if (!db_) {
+            ctx.write_output("error|Echo database not initialized");
+            return 1;
+        }
         {
             yuzu::PluginContext pctx{plugin_ctx_};
             reconcile_db_health_publish(pctx);
+            // Reconcile the storage-offline tag with the store, stateless. This tick runs only
+            // past the online_ gate, where go_offline never runs, so the only legitimate value
+            // here is rollback_wedged: the store was closed at run time by a failed rollback and
+            // nothing collects until the agent restarts. Anything else is stale (a previous
+            // run's tag, or a delete that failed when the open recovered) and is cleared.
+            const bool key_present = pctx.storage_exists(yuzu::echo::kStorageOfflineKey);
+            const bool store_open = db_->is_open();
+            switch (yuzu::echo::online_offline_tag_action(
+                store_open, key_present,
+                key_present ? pctx.storage_get(yuzu::echo::kStorageOfflineKey) : std::string{})) {
+            case yuzu::echo::OfflineTagAction::publish_wedged:
+                if (pctx.storage_set(yuzu::echo::kStorageOfflineKey, yuzu::echo::kRollbackWedgedToken))
+                    spdlog::error("ECHO: storage offline (rollback_wedged): the database was closed "
+                                  "after a transaction could not be rolled back; collection and "
+                                  "retention are stopped until the agent restarts");
+                else
+                    spdlog::warn("ECHO: failed to publish the storage-offline heartbeat tag; "
+                                 "retried on the next slow collect");
+                break;
+            case yuzu::echo::OfflineTagAction::clear:
+                if (!pctx.storage_delete(yuzu::echo::kStorageOfflineKey))
+                    spdlog::warn("ECHO: the storage-offline heartbeat tag is still set after "
+                                 "recovery and could not be cleared; retried on the next slow "
+                                 "collect");
+                break;
+            case yuzu::echo::OfflineTagAction::leave:
+                break;
+            }
         }
+        // After the reconcile, so a closed store still publishes its tag; nothing below may run on
+        // it (the mapdrive retry and the collect read every source as unreadable).
+        if (refuse_on_closed_store(ctx, "collect_slow"))
+            return 1;
         // §3.8 bounded mapdrive-backfill retry (related issue #5291): above collect_mu_, same as
         // init()'s call site, so hive I/O never runs under the shared lock. Cheap when nothing is
         // due (phase A's own short lock-and-check) — see retry_pending_mapdrive_backfill's banner.
@@ -2992,7 +3349,7 @@ private:
             // Events + baseline in ONE transaction (#1654).
             const bool ok = result.events.empty()
                                 ? db_->set_state("software", result.new_state_json)
-                                : db_->insert_software_events(
+                                : db_->fold_software_events(
                                       result.events,
                                       yuzu::echo::StateWrite{"software", result.new_state_json});
             if (!ok) {
@@ -3052,12 +3409,14 @@ private:
             const auto q = db_->quarantined_this_open();
             ctx.write_output(yuzu::echo::format_db_health_line(q.has_value(), q ? *q : last_q));
         }
+        for (const auto& line : yuzu::echo::format_schema_status_lines(
+                 db_->schema_version(), db_->warehouse_tables_ok()))
+            ctx.write_output(line);
         auto s = db_->stats();
         ctx.write_output(std::format("record_count|{}", s.record_count));
         ctx.write_output(std::format("oldest_timestamp|{}", s.oldest_timestamp));
         ctx.write_output(std::format("newest_timestamp|{}", s.newest_timestamp));
         ctx.write_output(std::format("db_size_bytes|{}", s.db_size_bytes));
-        ctx.write_output(std::format("retention_days|{}", s.retention_days));
         // Byte budget (db_budget_bytes): db_size_bytes above is used pages + WAL, the figure the
         // budget is enforced against. budget_over_bytes is how far data + WAL sit above it right
         // now (measured here, not cached, so it is true before the first pass too); it can be
@@ -3080,11 +3439,15 @@ private:
                 ctx.write_output("budget_over_bytes|unknown");
             }
             ctx.write_output(std::format(
-                "budget_evicted_raw_rows_total|{}",
-                db_->get_config(std::string{yuzu::echo::kBudgetEvictedRawKey}, "0")));
-            ctx.write_output(std::format(
                 "budget_evicted_hourly_rows_total|{}",
                 db_->get_config(std::string{yuzu::echo::kBudgetEvictedHourlyKey}, "0")));
+            ctx.write_output(std::format("dict_gc_last_ts|{}", db_->get_config("dict_gc_last_ts", "0")));
+            ctx.write_output(std::format("dict_gc_last_attempt_ts|{}",
+                                         db_->get_config("dict_gc_last_attempt_ts", "0")));
+            ctx.write_output(std::format("dict_gc_starved_streak|{}",
+                                         db_->get_config("dict_gc_starved_streak", "0")));
+            ctx.write_output(
+                std::format("dict_gc_starved_total|{}", db_->get_config("dict_gc_starved_total", "0")));
             // incremental: auto_vacuum is on. deferred: a conversion VACUUM was wanted but the
             // volume lacked the free space (or it failed); retried at most daily. none: a file
             // created before auto_vacuum existed that has not needed the conversion yet.
@@ -3099,10 +3462,12 @@ private:
         }
 
         // Per-source enable/disable state (issue #59) plus the operational
-        // surface PR-A (#547) needs: paused_at, live_rows, oldest_ts. Default
+        // surface PR-A (#547) needs: paused_at, rows, oldest_ts. Default
         // = enabled, paused_at = 0, so operators that never call `configure`
-        // see the steady-state behavior. live_rows / oldest_ts are queried
-        // from the per-source `*_live` table; an empty table reports 0 / 0.
+        // see the steady-state behavior. rows / oldest_ts are queried from the source's
+        // FINEST physical tier (the roll-up has no raw table to count): `<src>_hourly_r`, or
+        // `usage_daily` for usage. A bucket is its hour's (day's) start, not an event's own time.
+        // An empty table reports 0 / 0.
         for (const auto& src : yuzu::echo::capture_sources()) {
             std::string enabled_key = std::format("{}_enabled", src.name);
             // Default to the source's declared default so a fresh agent
@@ -3121,27 +3486,48 @@ private:
             auto paused_at_val = db_->get_config(paused_at_key, "0");
             ctx.write_output(std::format("config|{}|{}", paused_at_key, paused_at_val));
 
-            std::string live_table = std::format("{}_live", src.name);
-            auto count_q = db_->execute_query("SELECT COUNT(*) FROM " + live_table, /*max_rows=*/1);
-            int64_t live_rows = 0;
-            if (count_q.has_value() && !count_q->rows.empty()) {
-                try {
-                    live_rows = std::stoll(count_q->rows[0][0]);
-                } catch (...) {}
+            // The source's finest physical tier and its bucket column.
+            std::string tier_table;
+            std::string_view bucket_col = "hour_ts";
+            if (src.name == "usage") {
+                tier_table = "usage_daily";
+                bucket_col = "day_ts";
+            } else if (const auto* fold = yuzu::echo::fold_source(src.name); fold && !fold->tiers.empty()) {
+                tier_table = yuzu::echo::physical_table_name(src.name, fold->tiers.front());
+                bucket_col = yuzu::echo::ts_column_for_suffix(fold->tiers.front());
             }
-            ctx.write_output(std::format("config|{}_live_rows|{}", src.name, live_rows));
-
-            // `ts` is the column name on every `*_live` table per the schema
-            // registry. NULL on empty table → 0 fallback.
-            auto oldest_q =
-                db_->execute_query("SELECT IFNULL(MIN(ts), 0) FROM " + live_table, /*max_rows=*/1);
+            int64_t rows = 0;
             int64_t oldest_ts = 0;
-            if (oldest_q.has_value() && !oldest_q->rows.empty()) {
-                try {
-                    oldest_ts = std::stoll(oldest_q->rows[0][0]);
-                } catch (...) {}
+            if (!tier_table.empty()) {
+                // Two statements, not one: a lone COUNT(*) sums each b-tree page's cell count
+                // without decoding rows and a lone MIN() is one index seek, but the pair in one
+                // SELECT scans the whole index (#7123; measured in docs/echo-implementer.md).
+                const auto scalar = [&](std::string_view expr) -> std::int64_t {
+                    auto q = db_->execute_query(std::format("SELECT {} FROM {}", expr, tier_table),
+                                                /*max_rows=*/1);
+                    if (q.has_value() && !q->rows.empty() && q->rows[0].size() == 1) {
+                        try {
+                            return std::stoll(q->rows[0][0]);
+                        } catch (...) {}
+                    }
+                    return 0;
+                };
+                rows = scalar("COUNT(*)");
+                oldest_ts = scalar(std::format("IFNULL(MIN({}), 0)", bucket_col));
             }
+            ctx.write_output(std::format("config|{}_rows|{}", src.name, rows));
             ctx.write_output(std::format("config|{}_oldest_ts|{}", src.name, oldest_ts));
+            if (src.name == "netqual") {
+                // The per-boot baseline is a plain table beside the roll-up tiers.
+                auto boot_q = db_->execute_query("SELECT COUNT(*) FROM netqual_boot", /*max_rows=*/1);
+                int64_t boot_rows = 0;
+                if (boot_q.has_value() && !boot_q->rows.empty()) {
+                    try {
+                        boot_rows = std::stoll(boot_q->rows[0][0]);
+                    } catch (...) {}
+                }
+                ctx.write_output(std::format("config|netqual_boot_rows|{}", boot_rows));
+            }
         }
         // Retention clock-guard declines, per warehouse table (#2361). The agent
         // has no /metrics endpoint, so this action is the ONLY fleet-readable
@@ -3180,18 +3566,10 @@ private:
             }
             ctx.write_output(std::format("config|usage_lifecycle_state|{}", lifecycle));
         }
-        ctx.write_output(
-            std::format("config|usage_gap_count|{}", db_->get_config("usage_gap_count", "0")));
-        ctx.write_output(std::format("config|usage_gap_lost_events|{}",
-                                     db_->get_config("usage_gap_lost_events", "0")));
-        ctx.write_output(
-            std::format("config|usage_gap_last_ts|{}", db_->get_config("usage_gap_last_ts", "-")));
         ctx.write_output(std::format("config|usage_expiry_declined_count|{}",
                                      db_->get_config("usage_expiry_declined_count", "0")));
         ctx.write_output(std::format("config|usage_coverage_since|{}",
                                      db_->get_config("usage_coverage_since", "-")));
-        ctx.write_output(
-            std::format("config|usage_lag_events|{}", db_->get_config("usage_lag_events", "0")));
 
         // Currently-configured network capture method (defaults to "polling").
         auto net_method = db_->get_config("network_capture_method", "polling");
@@ -3200,7 +3578,7 @@ private:
         // Software source pacing + heartbeat. software_last_run_ts is the wall-clock
         // of the last collect_software tick (0 if it has never run) — the operator's
         // signal that the hourly trigger is alive even on a host with no software
-        // changes (where software_live_rows stays 0).
+        // changes (where software_rows stays 0).
         ctx.write_output(std::format("config|software_interval_seconds|{}",
                                      db_->get_config("software_interval_seconds", "3600")));
         ctx.write_output(std::format("config|software_last_run_ts|{}",
@@ -3280,7 +3658,10 @@ private:
                 {"registry_roots_capped", "0"},        {"registry_etw_events", "0"},
                 {"registry_etw_dropped", "0"},         {"registry_etw_lost", "0"},
                 {"registry_attr_attributed", "0"},     {"registry_attr_ambiguous", "0"},
-                {"registry_attr_none", "0"},
+                {"registry_attr_none", "0"},           {"registry_offline_roots", "0"},
+                {"registry_offline_roots_unreadable", "0"},
+                {"registry_offline_roots_deferred", "0"},
+                {"registry_offline_discovery_incomplete", "0"},
             };
             for (const auto& [key, def] : kRegistryKeys)
                 ctx.write_output(std::format("config|{}|{}", key,
@@ -3400,75 +3781,62 @@ private:
         if (limit <= 0 || limit > 10000)
             limit = 1000;
 
-        // Query typed live tables (replaces legacy tar_events)
-        auto from_s = std::to_string(from);
+        // Query the hourly roll-up views. The raw capture rows these queries once read are not
+        // kept: every row is an hour BUCKET, reported as ts = the bucket's start, action =
+        // 'bucket' and snapshot_id = 0, so the columns keep their old shape. A bucket is in range
+        // when it STARTS at or before `to` and ends after `from`.
+        auto from_s = std::to_string(from - from % 3600);
         auto to_s = std::to_string(to);
         auto lim_s = std::to_string(limit);
-        std::string where = " WHERE ts >= " + from_s + " AND ts <= " + to_s;
+        std::string where = " WHERE hour_ts >= " + from_s + " AND hour_ts <= " + to_s;
         std::string tail = " ORDER BY ts ASC LIMIT " + lim_s;
+        const auto select = [&](std::string_view type, std::string_view view,
+                                std::string_view detail) {
+            return std::format("SELECT hour_ts AS ts, '{}' AS event_type, 'bucket' AS action, "
+                               "0 AS snapshot_id, {} AS detail_json FROM {}",
+                               type, detail, view);
+        };
 
         std::string sql;
         if (type_filter == "process") {
-            sql = "SELECT ts, 'process' AS event_type, action, snapshot_id, "
-                  "'' AS detail_json FROM process_live" +
+            sql = select("process", "process_hourly",
+                         "(name || ' start=' || start_count || ' stop=' || stop_count)") +
                   where + tail;
         } else if (type_filter == "network") {
-            sql = "SELECT ts, 'network' AS event_type, action, snapshot_id, "
-                  "'' AS detail_json FROM tcp_live" +
+            sql = select("network", "tcp_hourly",
+                         "(proto || ' ' || remote_addr || ':' || remote_port)") +
                   where + tail;
         } else if (type_filter == "service") {
-            sql = "SELECT ts, 'service' AS event_type, action, snapshot_id, "
-                  "'' AS detail_json FROM service_live" +
-                  where + tail;
+            sql = select("service", "service_hourly", "name") + where + tail;
         } else if (type_filter == "user") {
-            sql = "SELECT ts, 'user' AS event_type, action, snapshot_id, "
-                  "'' AS detail_json FROM user_live" +
-                  where + tail;
+            sql = select("user", "user_hourly", "(user || '@' || domain)") + where + tail;
         } else if (type_filter == "software") {
-            sql = "SELECT ts, 'software' AS event_type, action, snapshot_id, "
-                  "'' AS detail_json FROM software_live" +
-                  where + tail;
+            sql = select("software", "software_hourly", "name") + where + tail;
         } else if (type_filter == "arp") {
             // ADR-0015. detail_json carries a human summary (ip @ mac [iface]); the
-            // full row is available via echo.sql over $ARP_Live.
-            sql = "SELECT ts, 'arp' AS event_type, action, snapshot_id, "
-                  "(ip_address || ' @ ' || mac_address || ' [' || interface || ']') AS detail_json "
-                  "FROM arp_live" +
+            // full row is available via echo.sql over $ARP_Hourly.
+            sql = select("arp", "arp_hourly",
+                         "(ip_address || ' @ ' || mac_address || ' [' || interface || ']')") +
                   where + tail;
         } else if (type_filter == "dns") {
-            sql = "SELECT ts, 'dns' AS event_type, action, snapshot_id, "
-                  "(name || ' ' || record_type || ' ' || data) AS detail_json "
-                  "FROM dns_live" +
+            sql = select("dns", "dns_hourly", "(name || ' ' || record_type || ' ' || data)") +
                   where + tail;
         } else if (type_filter == "mapdrive") {
-            // §3.8. detail_json is a human summary (direction mount remote [host]
-            // user); the full row (incl. origin/provider) is via echo.sql over
-            // $MapDrive_Live. Includes historical rows (action='historical').
-            sql = "SELECT ts, 'mapdrive' AS event_type, action, snapshot_id, "
-                  "(direction || ' ' || local_mount || ' ' || remote_path || ' [' || "
-                  "remote_host || '] ' || username) AS detail_json "
-                  "FROM mapdrive_live" +
+            // §3.8. detail_json is a human summary (direction mount remote [host]); the full
+            // row (incl. the historical count) is via echo.sql over $MapDrive_Hourly.
+            sql = select("mapdrive", "mapdrive_hourly",
+                         "(direction || ' ' || local_mount || ' ' || remote_path || ' [' || "
+                         "remote_host || ']')") +
                   where + tail;
         } else {
             // No-filter union stays the core event timeline. arp/dns/mapdrive are
             // device-state sources — reachable only via an explicit
             // type filter above or echo.sql, never the default feed.
-            sql = "SELECT * FROM ("
-                  "SELECT ts, 'process' AS event_type, action, snapshot_id, '' AS detail_json FROM "
-                  "process_live" +
-                  where +
-                  " UNION ALL "
-                  "SELECT ts, 'network', action, snapshot_id, '' FROM tcp_live" +
-                  where +
-                  " UNION ALL "
-                  "SELECT ts, 'service', action, snapshot_id, '' FROM service_live" +
-                  where +
-                  " UNION ALL "
-                  "SELECT ts, 'user', action, snapshot_id, '' FROM user_live" +
-                  where +
-                  " UNION ALL "
-                  "SELECT ts, 'software', action, snapshot_id, '' FROM software_live" +
-                  where + ")" + tail;
+            sql = "SELECT * FROM (" + select("process", "process_hourly", "''") + where +
+                  " UNION ALL " + select("network", "tcp_hourly", "''") + where +
+                  " UNION ALL " + select("service", "service_hourly", "''") + where +
+                  " UNION ALL " + select("user", "user_hourly", "''") + where +
+                  " UNION ALL " + select("software", "software_hourly", "''") + where + ")" + tail;
         }
 
         auto query_result = db_->execute_query(sql);
@@ -3516,59 +3884,67 @@ private:
         if (limit <= 0 || limit > 10000)
             limit = 1000;
 
-        // Pick the right live table (HP-5: handle empty filter and unknown types)
+        // Pick the right hourly view (HP-5: handle empty filter and unknown types). Rows are hour
+        // BUCKETS (ts = the bucket's start, action = 'bucket', snapshot_id = 0): the raw capture
+        // rows this once exported are not kept.
         //
-        // For the "no filter" case we have to UNION ALL five tables that do
+        // For the "no filter" case we have to UNION ALL five views that do
         // not share a column count or schema. Project each branch to a
         // uniform shape (source, ts, snapshot_id, action, summary) so the
         // UNION is well-typed and the JSON envelope stays consistent for
         // SIEM ingest. Callers that want per-table fields should pass a
         // type filter.
+        const int64_t from_hour = from - from % 3600;
         std::string sql;
         if (type_filter.empty()) {
             sql = std::format("SELECT * FROM ("
-                              "SELECT 'process' AS source, ts, snapshot_id, action, "
-                              "       (name || '[' || pid || ']') AS summary "
-                              "  FROM process_live WHERE ts >= {} AND ts <= {} UNION ALL "
-                              "SELECT 'network', ts, snapshot_id, action, "
-                              "       (proto || ' ' || local_addr || ':' || local_port) AS summary "
-                              "  FROM tcp_live WHERE ts >= {} AND ts <= {} UNION ALL "
-                              "SELECT 'service', ts, snapshot_id, action, "
-                              "       (name || ' (' || status || ')') AS summary "
-                              "  FROM service_live WHERE ts >= {} AND ts <= {} UNION ALL "
-                              "SELECT 'user', ts, snapshot_id, action, "
-                              "       (user || '@' || COALESCE(domain,'')) AS summary "
-                              "  FROM user_live WHERE ts >= {} AND ts <= {} UNION ALL "
-                              "SELECT 'software', ts, snapshot_id, action, "
-                              "       (name || ' ' || COALESCE(version,'')) AS summary "
-                              "  FROM software_live WHERE ts >= {} AND ts <= {}"
-                              ") ORDER BY ts ASC LIMIT {}",
-                              from, to, from, to, from, to, from, to, from, to, limit);
+                              "SELECT 'process' AS source, hour_ts AS ts, 0 AS snapshot_id, "
+                              "       'bucket' AS action, "
+                              "       (name || ' start=' || start_count || ' stop=' || stop_count) "
+                              "       AS summary "
+                              "  FROM process_hourly WHERE hour_ts >= {0} AND hour_ts <= {1} "
+                              "UNION ALL "
+                              "SELECT 'network', hour_ts, 0, 'bucket', "
+                              "       (proto || ' ' || remote_addr || ':' || remote_port) "
+                              "  FROM tcp_hourly WHERE hour_ts >= {0} AND hour_ts <= {1} "
+                              "UNION ALL "
+                              "SELECT 'service', hour_ts, 0, 'bucket', "
+                              "       (name || ' (' || last_status || ')') "
+                              "  FROM service_hourly WHERE hour_ts >= {0} AND hour_ts <= {1} "
+                              "UNION ALL "
+                              "SELECT 'user', hour_ts, 0, 'bucket', (user || '@' || domain) "
+                              "  FROM user_hourly WHERE hour_ts >= {0} AND hour_ts <= {1} "
+                              "UNION ALL "
+                              "SELECT 'software', hour_ts, 0, 'bucket', (name || ' ' || version) "
+                              "  FROM software_hourly WHERE hour_ts >= {0} AND hour_ts <= {1}"
+                              ") ORDER BY ts ASC LIMIT {2}",
+                              from_hour, to, limit);
         } else {
-            std::string table;
+            std::string view;
             if (type_filter == "process")
-                table = "process_live";
+                view = "process_hourly";
             else if (type_filter == "network")
-                table = "tcp_live";
+                view = "tcp_hourly";
             else if (type_filter == "service")
-                table = "service_live";
+                view = "service_hourly";
             else if (type_filter == "user")
-                table = "user_live";
+                view = "user_hourly";
             else if (type_filter == "software")
-                table = "software_live";
+                view = "software_hourly";
             else if (type_filter == "arp") // ADR-0015
-                table = "arp_live";
+                view = "arp_hourly";
             else if (type_filter == "dns") // ADR-0015
-                table = "dns_live";
+                view = "dns_hourly";
             else if (type_filter == "mapdrive") // §3.8
-                table = "mapdrive_live";
+                view = "mapdrive_hourly";
             else {
                 ctx.write_output(std::format("error|unknown type filter: {}", type_filter));
                 return 1;
             }
-            sql =
-                std::format("SELECT * FROM {} WHERE ts >= {} AND ts <= {} ORDER BY ts ASC LIMIT {}",
-                            table, from, to, limit);
+            sql = std::format("SELECT hour_ts AS ts, 0 AS snapshot_id, 'bucket' AS action, v.* "
+                              "FROM {} v WHERE hour_ts >= {} AND hour_ts <= {} "
+                              "ORDER BY hour_ts ASC LIMIT {}",
+                              view, from_hour, to, limit);
         }
 
         auto query_result = db_->execute_query(sql);
@@ -3586,7 +3962,7 @@ private:
             arr.push_back(std::move(obj));
         }
 
-        ctx.write_output(arr.dump());
+        ctx.write_output(arr.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace));
         return 0;
     }
 
@@ -3598,8 +3974,8 @@ private:
         const bool dns_on = source_enabled(*db_, "dns");
         const bool netqual_on = source_enabled(*db_, "netqual");
         // round 3 (B3-002): names of every enabled source classified
-        // incomplete this pass (arp/service/mapdrive) -- accumulated across
-        // the arp precollection below AND collect_slow_impl's service/
+        // incomplete this pass (arp/service/user/mapdrive) -- accumulated across
+        // the arp precollection below AND collect_slow_impl's service/user/
         // mapdrive legs (collect_fast_impl's arp leg never adds to this: arp
         // is always precollected here, so its own internal else-branch is
         // unreachable for this caller). snapshot_result_line
@@ -3611,7 +3987,7 @@ private:
         // action wrote "echo|snapshot|complete" unconditionally.
         //
         // round 4 (BR4-001): that fix covered only the collect_or_retain /
-        // IncompleteCaptureError skip path (arp/service/mapdrive). An
+        // IncompleteCaptureError skip path (arp/service/user/mapdrive). An
         // ordinary persistence failure inside collect_fast_impl,
         // collect_slow_impl, or do_collect_software (each already writes
         // its own "error|... insert failed" line and returns 1) was still
@@ -3672,7 +4048,7 @@ private:
         // honesty response -- see the comment above skipped_sources.
         //
         // round 5 (adversarial-review finding): by this point skipped_sources
-        // already holds every arp/service/mapdrive name collect_fast_impl /
+        // already holds every arp/service/user/mapdrive name collect_fast_impl /
         // collect_slow_impl pushed for a collect_or_retain skip (each phase
         // rc above stays 0 for that kind of skip -- it's not a persistence
         // failure). Fold that into the honesty decision too, so a snapshot
@@ -3739,32 +4115,19 @@ private:
         std::vector<yuzu::echo::NetConnection> connections;
         if (tcp_on) {
             auto live = yuzu::echo::enumerate_connections();
-            // Widen the snapshot from "currently ESTABLISHED" to "ESTABLISHED
-            // within the rolling window" by joining /proc with Echo's tcp_live
-            // warehouse. A connection that closed 30 minutes ago still
-            // appears with last_seen_seconds_ago>0 so the viz can render it
-            // as a tube. Window default 3600s; operator-tunable via the
-            // fleet_snapshot_window_seconds config (added by echo.configure).
-            int window_seconds = 3600;
-            if (auto cfg = db_->get_config("fleet_snapshot_window_seconds", ""); !cfg.empty()) {
-                try {
-                    window_seconds = std::max(0, std::stoi(cfg));
-                } catch (...) {
-                    // Bad config value — fall back to the default rather
-                    // than fail the whole snapshot.
-                }
-            }
-            std::vector<yuzu::echo::NetworkEvent> recent;
-            if (window_seconds > 0) {
-                auto q = db_->query_recent_tcp_connections(ts - window_seconds);
-                if (q.has_value()) {
-                    recent = std::move(*q);
-                } else {
-                    spdlog::warn("echo.fleet_snapshot: tcp_live query failed: {}", q.error());
-                }
-            }
-            connections = yuzu::echo::merge_live_and_recent_connections(live, recent, ts);
+            // The snapshot is the connections ESTABLISHED right now. It once widened this to
+            // "established within a rolling window" from the raw tcp rows (each 5-tuple, last seen);
+            // the roll-up keeps hourly counts per remote and process, not per socket, so there is
+            // nothing to widen it with and `fleet_snapshot_window_seconds` no longer has an effect.
+            connections = std::move(live);
         }
+        // The snapshot carries identity strings (host name, process names/users/command lines,
+        // socket owners, local addresses) as raw OS bytes: well-formed UTF-8 at collection, like
+        // every other Echo identity sink (echo_wire_scrub.hpp).
+        yuzu::echo::scrub_wire_strings(processes);
+        yuzu::echo::scrub_wire_strings(connections);
+        yuzu::echo::scrub_wire_strings(hostname);
+        yuzu::echo::scrub_wire_strings(local_ips);
 
         // Redaction defaults are now unioned inside load_redaction_patterns (so
         // every collect path — collect_fast, procperf, and this snapshot — is
@@ -3842,7 +4205,10 @@ private:
                 "error|source_not_paused: {} is enabled; disable it before purging", source));
             return 1;
         }
-        auto res = db_->purge_source(source);
+        // The agent's stop latch (raised when the stop is requested, before the agent joins its
+        // command workers) ends the dictionary sweep at its next check; see purge_source.
+        auto res = db_->purge_source(source, yuzu::echo::EchoDatabase::kPurgeDictionaryDeadline,
+                                     yuzu::agent::subprocess_cancel_requested);
         if (!res) {
             ctx.write_output(std::format("error|{}", res.error()));
             return 1;
@@ -3863,13 +4229,29 @@ private:
                 "list; retry the purge (the deletion itself is idempotent and will not repeat)");
             return 1;
         }
-        ctx.write_output(
-            std::format(R"({{"source":"{}","rows_deleted":{},"status":"purged"}})", source, *res));
+        // The rows are gone either way; a dictionary sweep that did not finish leaves the purged
+        // strings on disk until the weekly sweep (or a rerun of this purge), which the reply and
+        // the typed status both say: the command's response record carries what the action
+        // reported, so "purged" alone would overstate it. (The server's `echo.source.purge` audit
+        // row is written at dispatch and carries no reply; only the status enum reaches the
+        // server, the detail text stays in the agent log.)
+        // The same holds for a WAL the final checkpoint could not truncate: the pre-delete page
+        // images of the purged rows stay in the -wal file until a later checkpoint truncates it (a
+        // rerun of this purge does). The dictionary outranks it in the status detail; the reply
+        // carries both flags.
+        if (res->dictionary_pending || res->wal_pending)
+            ctx.set_result_status(YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL,
+                                  res->dictionary_pending ? "echo:purge_dictionary_pending"
+                                                          : "echo:purge_wal_pending");
+        ctx.write_output(std::format(R"({{"source":"{}","rows_deleted":{},"status":"purged",)"
+                                     R"("dictionary_pending":{},"wal_checkpoint_pending":{}}})",
+                                     source, res->rows_deleted,
+                                     res->dictionary_pending ? "true" : "false",
+                                     res->wal_pending ? "true" : "false"));
         return 0;
     }
 
     int do_configure(yuzu::CommandContext& ctx, yuzu::Params params) {
-        auto retention = params.get("retention_days");
         auto fast_interval = params.get("fast_interval");
         auto slow_interval = params.get("slow_interval");
         auto software_interval = params.get("software_interval");
@@ -3884,7 +4266,6 @@ private:
         std::optional<int64_t> budget_bytes;
         int fast_secs = 0;
         int slow_secs = 0;
-        int days = 0;
         // Software interval accepts 0 (disable the trigger) or 300–86400, so it
         // needs a "was it provided" flag distinct from the 0 sentinel.
         int software_secs = 0;
@@ -3916,16 +4297,6 @@ private:
         // the "Phase 2" block below; every path before it only reads + validates.
 
         // ── Phase 1: validate everything (no writes) ─────────────────────────
-        if (!retention.empty()) {
-            try {
-                days = std::stoi(std::string{retention});
-            } catch (...) {}
-            if (days < 1 || days > 365) {
-                ctx.write_output("error|retention_days must be 1-365");
-                return 1;
-            }
-        }
-
         if (!db_budget.empty()) {
             budget_bytes = yuzu::echo::parse_budget_bytes(db_budget);
             if (!budget_bytes) {
@@ -4153,62 +4524,87 @@ private:
         }
 
         // ── Phase 2: persist (every parameter above is already validated) ────
-        if (budget_bytes) {
-            // The only checked write, so it goes FIRST: this control gates deletes, a value that
-            // did not persist must not be reported as applied, and its failure must leave nothing
-            // else half-applied (retention_days below is unchecked and cannot fail the call).
-            if (!db_->set_config(std::string{yuzu::echo::kDbBudgetKey},
-                                 std::to_string(*budget_bytes))) {
-                ctx.write_output("error|db_budget_bytes could not be saved");
-                return 1;
+        // Every write below is checked (#2155). `applied` is the keys that persisted, in order:
+        // exit code and status agree, non-zero = at least one requested change did not persist,
+        // PARTIAL = some did. Nothing applied is the flat error alone.
+        std::vector<std::string> applied;
+        const auto persist = [&](const std::string& key, const std::string& value) {
+            if (!db_->set_config(key, value))
+                return false;
+            applied.push_back(key);
+            changed = true;
+            return true;
+        };
+        const auto fail = [&](const std::string& error_line) {
+            if (!applied.empty()) {
+                ctx.set_result_status(YUZU_RESULT_STATUS_CONSTRAINED,
+                                      YUZU_RESULT_COMPLETENESS_PARTIAL,
+                                      "echo:configure_partial_commit");
+                ctx.write_output(yuzu::echo::format_configure_partial(applied));
             }
+            ctx.write_output(error_line);
+            return 1;
+        };
+        const auto key_failed = [&](const std::string& key) {
+            return fail(std::format("error|{} could not be saved", key));
+        };
+        if (budget_bytes) {
+            // The budget goes FIRST: this control gates deletes, a value that did not persist
+            // must not be reported as applied, and its failure must leave nothing else
+            // half-applied.
+            if (!persist(std::string{yuzu::echo::kDbBudgetKey}, std::to_string(*budget_bytes)))
+                return key_failed(std::string{yuzu::echo::kDbBudgetKey});
             ctx.write_output(std::format("config|db_budget_bytes|{}", *budget_bytes));
-            changed = true;
-        }
-        if (days > 0) {
-            db_->set_config("retention_days", std::string{retention});
-            ctx.write_output(std::format("config|retention_days|{}", retention));
-            changed = true;
         }
         if (fast_secs > 0) {
-            db_->set_config("fast_interval_seconds", std::string{fast_interval});
+            if (!persist("fast_interval_seconds", std::string{fast_interval}))
+                return key_failed("fast_interval_seconds");
             ctx.write_output(std::format("config|fast_interval_seconds|{}", fast_interval));
-            changed = true;
         }
         if (slow_secs > 0) {
-            db_->set_config("slow_interval_seconds", std::string{slow_interval});
+            // A stored back-off deadline was computed from the old tick period. A changed
+            // period ends every back-off, so the next tick retries and the schedule restarts
+            // at the new period (a re-assert of the same value keeps it).
+            if (yuzu::echo::parse_tick_seconds(db_->get_config("slow_interval_seconds", "300")) !=
+                slow_secs) {
+                std::lock_guard lock(collect_mu_);
+                for (const auto& [name, retry] : cursor_retry_)
+                    note_next_retry(name, std::nullopt);
+                cursor_retry_.clear();
+            }
+            if (!persist("slow_interval_seconds", std::string{slow_interval}))
+                return key_failed("slow_interval_seconds");
             ctx.write_output(std::format("config|slow_interval_seconds|{}", slow_interval));
-            changed = true;
         }
         if (software_provided) {
-            db_->set_config("software_interval_seconds", std::to_string(software_secs));
+            if (!persist("software_interval_seconds", std::to_string(software_secs)))
+                return key_failed("software_interval_seconds");
             ctx.write_output(std::format("config|software_interval_seconds|{}", software_secs));
-            changed = true;
         }
         if (netconn_lookback_provided) {
             // Persist the CLAMPED value so the stored config and the echo agree
             // with what the collect legs will actually read (nq_clamp_lookback is
             // applied again on read, defensively). 0 => forward-only.
-            db_->set_config("netconn_lookback_seconds", std::to_string(netconn_lookback_secs));
+            if (!persist("netconn_lookback_seconds", std::to_string(netconn_lookback_secs)))
+                return key_failed("netconn_lookback_seconds");
             ctx.write_output(
                 std::format("config|netconn_lookback_seconds|{}", netconn_lookback_secs));
-            changed = true;
         }
         if (power_lookback_provided) {
-            db_->set_config("power_lookback_seconds", std::to_string(power_lookback_secs));
+            if (!persist("power_lookback_seconds", std::to_string(power_lookback_secs)))
+                return key_failed("power_lookback_seconds");
             ctx.write_output(std::format("config|power_lookback_seconds|{}", power_lookback_secs));
-            changed = true;
         }
         if (removable_lookback_provided) {
-            db_->set_config("removable_lookback_seconds", std::to_string(removable_lookback_secs));
+            if (!persist("removable_lookback_seconds", std::to_string(removable_lookback_secs)))
+                return key_failed("removable_lookback_seconds");
             ctx.write_output(
                 std::format("config|removable_lookback_seconds|{}", removable_lookback_secs));
-            changed = true;
         }
         if (have_redaction) {
-            db_->set_config("redaction_patterns", std::string{redaction});
+            if (!persist("redaction_patterns", std::string{redaction}))
+                return key_failed("redaction_patterns");
             ctx.write_output(std::format("config|redaction_patterns|{}", redaction));
-            changed = true;
         }
         for (const auto& [src_name, v] : source_toggles) {
             bool transition_ok;
@@ -4279,7 +4675,7 @@ private:
                 const bool tcp_prev_enabled = (src_name == "tcp") && cursor_prev_canon == "true";
                 transition_ok = yuzu::echo::apply_source_enabled_transition(*db_, src_name, v,
                                                                            now_epoch_seconds());
-                if (transition_ok && v == "false") {
+                if (transition_ok && yuzu::echo::interval_baseline_reset_due(cursor_prev_canon, v)) {
                     // The interval samplers (perf / procperf) keep their previous
                     // reading in memory, not in a diff-state row, so the
                     // diff_state_key clear inside apply_source_enabled_transition
@@ -4292,7 +4688,11 @@ private:
                     // "re-enabling starts from a clean baseline" promise in
                     // docs/user-manual/echo.md). default-constructed → valid=false,
                     // which derive_sample/derive_proc_samples treat as "no baseline"
-                    // (records nothing on the next tick).
+                    // (records nothing on the next tick). The same reset covers
+                    // recovery from a corrupt ("errored") flag (#1624): a skipped
+                    // tick leaves the reading untouched, so the first tick after
+                    // the recovery would otherwise diff against the pre-error
+                    // reading and record the errored interval's activity.
                     if (src_name == "perf")
                         prev_perf_ = yuzu::echo::PerfCounters{};
                     else if (src_name == "procperf")
@@ -4310,6 +4710,11 @@ private:
                 if (transition_ok && src_name == "tcp" && nstat_client_ &&
                     (v == "true") != tcp_prev_enabled) {
                     nstat_client_->drain();
+                    // The backlog rows are dropped unstored: give their hourly keys
+                    // back (the drain's own events were never admitted).
+                    yuzu::echo::nstat_release_closing_keys(
+                        pending_nstat_evs_.data(),
+                        pending_nstat_evs_.data() + pending_nstat_evs_.size(), tcp_closing_seen_);
                     pending_nstat_evs_.clear();
                 }
                 // Cursor-model sources (echo_cursor.hpp, P-002): forward the
@@ -4345,6 +4750,12 @@ private:
                             // outcome, and it is logged loudly because a source
                             // that throws here has an un-honoured P-002 contract.
                             try {
+                                // A real enable/disable edge ends any retry backoff, as
+                                // the collect-time disabled gate does: a pause shorter than
+                                // one slow tick never reaches that gate, and the next
+                                // enable must not inherit the old backoff.
+                                cursor_retry_.erase(src_name);
+                                note_next_retry(src_name, std::nullopt);
                                 cs->on_enabled_changed(v == "true");
                             } catch (const std::exception& e) {
                                 spdlog::error("ECHO: {} on_enabled_changed threw ({}) -- the "
@@ -4366,12 +4777,12 @@ private:
                 // is one transaction, so a failure leaves the source in its previous
                 // state. This is an apply-time I/O failure (a busy DB), not a
                 // validation failure -- Phase 1 already validated every parameter.
-                ctx.write_output(std::format(
+                return fail(std::format(
                     "error|{}_enabled transition failed: could not persist (database busy); "
                     "source left in its previous state",
                     src_name));
-                return 1;
             }
+            applied.push_back(src_name + "_enabled");
             ctx.write_output(std::format("config|{}_enabled|{}", src_name, v));
             // Consent clarity (#1831 review): enabling procperf does more than
             // collect on-device — the top-N per-app names + versions feed the
@@ -4402,14 +4813,14 @@ private:
                                 "implemented; collector will continue polling",
                                 net_method));
             }
-            db_->set_config("network_capture_method", net_method);
+            if (!persist("network_capture_method", net_method))
+                return key_failed("network_capture_method");
             ctx.write_output(std::format("config|network_capture_method|{}", net_method));
-            changed = true;
         }
         if (have_excl) {
-            db_->set_config("process_stabilization_exclusions", std::string{excl_param});
+            if (!persist("process_stabilization_exclusions", std::string{excl_param}))
+                return key_failed("process_stabilization_exclusions");
             ctx.write_output(std::format("config|process_stabilization_exclusions|{}", excl_param));
-            changed = true;
         }
 
         // Phase 1 returns early on any invalid parameter, so reaching here with
@@ -4460,27 +4871,26 @@ private:
         return 0;
     }
 
-    // ── rollup action (aggregation engine) ───────────────────────────────────
+    // ── rollup action (retention, byte budget, dictionary sweep) ─────────────
 
     int do_rollup(yuzu::CommandContext& ctx) {
-        // No collect_mu_ needed — rollup operates on aggregate tables, not live-state diffs.
+        // No collect_mu_ needed — rollup operates on the roll-up tiers, not live-state diffs.
         // The SQLite-level mutex (db_->mu_) provides thread safety for individual
         // statements. It does NOT cover run_retention's in-memory clock-guard
         // state, which spans many statements - rollup_mu_ does (#2361), and it
         // keeps the trigger tick and a manual `echo rollup` from interleaving.
         std::lock_guard rollup_lock(rollup_mu_);
         auto ts = now_epoch_seconds();
-        // Ordering is load-bearing and unchanged: aggregation runs BEFORE
-        // retention so each tier consumes the tier below it before retention can
-        // delete from it.
-        int total = yuzu::echo::run_aggregation(*db_, ts);
 
+        // There is no aggregation pass: the fold writes every tier as events arrive. What this
+        // action does is prune by age, prune by size, and sweep the string dictionary.
+        //
         // Retention's clock guard has a verdict on `ts`: a fresh decline (a big wall-clock step,
         // an implausible or ahead-of-clock anchor) or a failed read means this pass's clock
-        // cannot be trusted to delete anything. Every budget floor derives from the same `ts`
-        // and aggregation has just stamped its marks with it, so a clock the guard refused must
-        // not drive eviction either. Same semantics as retention: a FRESH anomaly declines the
-        // pass; a suppressed repeat is paced and drains on a later pass.
+        // cannot be trusted to delete anything. Every budget floor derives from the same `ts`,
+        // so a clock the guard refused must not drive eviction either. Same semantics as
+        // retention: a FRESH anomaly declines the pass; a suppressed repeat is paced and drains
+        // on a later pass.
         const std::int64_t guard_before = yuzu::echo::retention_clock_events(retention_guard_);
         yuzu::echo::run_retention(*db_, ts, retention_guard_);
         if (yuzu::echo::retention_clock_events(retention_guard_) > guard_before) {
@@ -4496,12 +4906,71 @@ private:
             spdlog::warn("ECHO: byte budget pass skipped: the retention clock guard refused this "
                          "pass's clock reading");
         } else {
-            // Then the byte budget, the one-off VACUUM gate and file hygiene: eviction takes only
-            // rows aggregation has already summarised, so it must follow it.
+            // Then the byte budget, the one-off VACUUM gate and file hygiene.
             enforce_budget(ts, /*maintenance_pass=*/true);
         }
-        ctx.write_output(std::format("echo|rollup|{}|rows_aggregated", total));
+        // After the budget: eviction and retention are what create orphaned strings.
+        run_dictionary_gc(ts);
+        // `rows_aggregated` is kept for the reply shape (a stored client parses it): the roll-up
+        // has no aggregation pass, so it is always 0.
+        ctx.write_output("echo|rollup|0|rows_aggregated");
         return 0;
+    }
+
+    // The dictionary sweep: weekly (dict_gc_plan). A pass whose live-set scan outruns its deadline
+    // deletes nothing, is counted in `dict_gc_starved_total`, and is retried a day later with a
+    // doubled deadline (2, 4, then 8 s; the PR 2 measurement: the scan alone took about 1.6 s of
+    // the 2 s at 3.92 M roll-up rows), so a starved database neither holds the database lock on
+    // every maintenance pass nor stays starved forever. Both markers are durable; a crash between
+    // the sweep and the marker writes repeats one attempt. The caller holds rollup_mu_.
+    void run_dictionary_gc(std::int64_t now_ts) {
+        // A stored integer; unset or unparsable reads as 0.
+        const auto read_i64 = [this](const char* key) -> std::int64_t {
+            const auto text = db_->get_config(key, "0");
+            std::int64_t v = 0;
+            const auto [p, ec] = std::from_chars(text.data(), text.data() + text.size(), v);
+            return ec == std::errc{} && p == text.data() + text.size() ? v : 0;
+        };
+        const std::int64_t streak = read_i64("dict_gc_starved_streak");
+        const auto plan = yuzu::echo::dict_gc_plan(now_ts, read_i64("dict_gc_last_ts"),
+                                                   read_i64("dict_gc_last_attempt_ts"), streak);
+        if (!plan.due)
+            return;
+        // The agent's stop latch ends the sweep at its next check, so a stop never waits out the
+        // 8 s ladder rung while this holds rollup_mu_.
+        const auto swept = db_->fold().gc_dictionary(
+            *db_, yuzu::echo::EchoFold::Clock::now() + plan.deadline,
+            yuzu::agent::subprocess_cancel_requested);
+        if (!swept) {
+            spdlog::warn("ECHO: dictionary sweep failed: {}", swept.error());
+            return;
+        }
+        if (!swept->live_set_built) {
+            // A scan the stop ended was not starved: no count, no attempt stamp, no streak bump.
+            if (yuzu::agent::subprocess_cancel_requested())
+                return;
+            const auto total = std::to_string(read_i64("dict_gc_starved_total") + 1);
+            db_->set_config("dict_gc_starved_total", total);
+            // A clock at or before the epoch cannot be stored as a marker (it reads as unset), so
+            // the streak stays 0 and the pass behaves as it did before the ladder: the done
+            // marker below is guarded the same way.
+            if (now_ts > 0) {
+                db_->set_config("dict_gc_last_attempt_ts", std::to_string(now_ts));
+                db_->set_config("dict_gc_starved_streak", std::to_string(streak + 1));
+            }
+            spdlog::warn("ECHO: the dictionary sweep's scan did not finish inside its {} s deadline "
+                         "(starved {} time(s)); retrying in a day with a longer deadline",
+                         plan.deadline.count(), total);
+            return;
+        }
+        if (streak > 0)
+            db_->set_config("dict_gc_starved_streak", "0");
+        if (swept->deleted > 0)
+            spdlog::info("ECHO: dictionary sweep removed {} unreferenced strings", swept->deleted);
+        // Done for the week only when nothing is left to delete; a deadline hit mid-delete leaves
+        // orphans, so the next pass continues.
+        if (!swept->deadline_hit && now_ts > 0)
+            db_->set_config("dict_gc_last_ts", std::to_string(now_ts));
     }
 
     // ── byte budget: eviction, VACUUM gate, file hygiene ─────────────────────
@@ -4521,12 +4990,20 @@ private:
     void enforce_budget(std::int64_t now_ts, bool maintenance_pass) {
         // Tri-state: an unreadable budget is NOT the default. Falling back to 250 MiB would
         // delete down to a smaller target than the operator configured.
-        const auto configured = yuzu::echo::budget_from_config(
-            db_->try_get_config(std::string{yuzu::echo::kDbBudgetKey}));
+        const auto stored = db_->try_get_config(std::string{yuzu::echo::kDbBudgetKey});
+        const auto configured = yuzu::echo::budget_from_config(stored);
         if (!configured) {
             set_budget_catch_up({});
-            spdlog::warn("ECHO: db_budget_bytes could not be read; the byte budget pass was "
-                         "skipped and is retried at the next pass");
+            // A PRESENT value that is not a usable budget (damaged or edited outside the plugin)
+            // is unknown too, never the default: deleting down to 250 MiB would undo a budget the
+            // operator raised (#6900). Say which it is.
+            if (yuzu::echo::budget_setting_invalid(stored))
+                spdlog::warn("ECHO: the stored db_budget_bytes is not a valid budget; the byte "
+                             "budget pass was skipped. Re-set it with `echo.configure "
+                             "db_budget_bytes=<bytes>`");
+            else
+                spdlog::warn("ECHO: db_budget_bytes could not be read; the byte budget pass was "
+                             "skipped and is retried at the next pass");
             return;
         }
         const std::int64_t budget = *configured;
@@ -4540,19 +5017,16 @@ private:
         // to evict, carrying the clock reading this pass ran with (a slice re-arms with the same
         // one). A failed pass is retried by the next maintenance pass, not hammered.
         set_budget_catch_up(yuzu::echo::budget_catch_up_after(res, target, now_ts));
-        const std::int64_t evicted = res.evicted_raw + res.evicted_hourly;
+        const std::int64_t evicted = res.evicted_hourly;
         if (evicted > 0) {
-            spdlog::info("ECHO: byte budget evicted {} raw capture rows and {} hourly rows "
-                         "(data {} bytes, target {})",
-                         res.evicted_raw, res.evicted_hourly, res.data_bytes_after, target);
+            spdlog::info("ECHO: byte budget evicted {} hourly rows (data {} bytes, target {})",
+                         res.evicted_hourly, res.data_bytes_after, target);
         }
         if (maintenance_pass && res.exhausted) {
             spdlog::warn("ECHO: echo.db data ({} bytes) is above its {} byte target and nothing "
-                         "more is eligible to evict (newest 24 h of raw capture rows, raw "
-                         "capture rows the first summary tier or the usage fold has not yet "
-                         "read, hourly rows under 48 h (5 d for procperf), daily and monthly "
-                         "rows, the usage tables, paused or errored sources and sources "
-                         "without a summary tier are never evicted)",
+                         "more is eligible to evict (hourly rows under 48 h (5 d for procperf), "
+                         "daily and monthly rows, the usage tables, netqual_boot and paused "
+                         "sources (and errored sources that were paused) are never evicted)",
                          res.data_bytes_after, target);
         }
 
@@ -4600,10 +5074,37 @@ private:
 
     // Persist the deferral time. A write that fails keeps an in-memory copy so a database that
     // cannot store the marker still retries at most daily within this process.
+    //
+    // A reading at or below zero (a dead-CMOS clock, #6889 B6) cannot be stored as a marker: the
+    // reader treats a non-positive marker as "absent". Storing it would silently lift the daily
+    // bound, so it is not stored; the in-process attempt limiter below holds the bound instead.
     void set_deferred_marker(std::int64_t value) {
+        if (value <= 0)
+            return;
         const bool stored = db_->set_config(std::string{yuzu::echo::kAutoVacuumDeferredKey},
                                             std::to_string(value));
         vacuum_marker_fallback_.store(stored ? 0 : value, std::memory_order_relaxed);
+    }
+
+    // A conversion succeeded: the marker reads 0 ("none") again, and the in-memory copy goes with it.
+    void clear_deferred_marker() {
+        db_->set_config(std::string{yuzu::echo::kAutoVacuumDeferredKey}, "0");
+        vacuum_marker_fallback_.store(0, std::memory_order_relaxed);
+    }
+
+    // True when a conversion attempt was made less than a day ago BY THIS PROCESS, on the steady
+    // clock. The persisted marker bounds attempts across restarts but only works while the wall
+    // clock is positive; this bounds them within a process whatever the wall clock says.
+    bool vacuum_attempted_recently() {
+        const auto last = vacuum_last_attempt_.load(std::memory_order_relaxed);
+        if (last == 0)
+            return false;
+        const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+        return std::chrono::nanoseconds(now - last) < std::chrono::hours(24);
+    }
+    void note_vacuum_attempt() {
+        vacuum_last_attempt_.store(std::chrono::steady_clock::now().time_since_epoch().count(),
+                                   std::memory_order_relaxed);
     }
 
     // The one-off conversion of a pre-existing database to incremental auto_vacuum. Never at
@@ -4630,9 +5131,18 @@ private:
                : static_cast<std::int64_t>(std::min<std::uintmax_t>(
                      space.available, static_cast<std::uintmax_t>(INT64_MAX)));
 
-        switch (yuzu::echo::vacuum_decision(sb.auto_vacuum, sb.data_bytes(), target,
-                                            sb.freelist_bytes(), sb.file_bytes(), free_disk,
-                                            deferred_at, now_ts, eviction_exhausted)) {
+        if (vacuum_attempted_recently())
+            return;
+        switch (yuzu::echo::vacuum_decision(yuzu::echo::VacuumInputs{
+            .auto_vacuum = sb.auto_vacuum,
+            .data_bytes = sb.data_bytes(),
+            .target_bytes = target,
+            .freelist_bytes = sb.freelist_bytes(),
+            .file_bytes = sb.file_bytes(),
+            .free_disk_bytes = free_disk,
+            .deferred_at = deferred_at,
+            .now = now_ts,
+            .eviction_exhausted = eviction_exhausted})) {
         case yuzu::echo::VacuumAction::kSkip:
             break;
         case yuzu::echo::VacuumAction::kDefer:
@@ -4640,6 +5150,7 @@ private:
                          "free on its volume, {} needed; retrying within a day",
                          free_disk, 2 * sb.data_bytes());
             set_deferred_marker(now_ts);
+            note_vacuum_attempt();
             break;
         case yuzu::echo::VacuumAction::kRun: {
             spdlog::info("ECHO: converting echo.db to incremental auto_vacuum (one-off VACUUM; "
@@ -4647,6 +5158,7 @@ private:
             // The attempt is recorded BEFORE the VACUUM and cleared on success, so a crash or a
             // watchdog kill mid-VACUUM bounds the repeat to daily instead of every boot.
             set_deferred_marker(now_ts);
+            note_vacuum_attempt();
             const auto started = std::chrono::steady_clock::now();
             const bool converted = db_->vacuum_to_incremental();
             const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -4654,7 +5166,7 @@ private:
                                 .count();
             const auto after = db_->storage_bytes();
             if (converted) {
-                set_deferred_marker(0);
+                clear_deferred_marker();
                 spdlog::info("ECHO: auto_vacuum conversion finished in {} ms (used {} -> {} "
                              "bytes, file {} -> {} bytes)",
                              ms, sb.data_bytes(), after.data_bytes(), sb.file_bytes(),
@@ -4672,10 +5184,12 @@ private:
     // One more bounded eviction slice per fast tick while a pass has left the database over
     // target. try_lock only: it never waits on a maintenance pass, and a pass that is running
     // already does the same work. Called with collect_mu_ RELEASED, so rollup_mu_ is never
-    // taken inside it. The slice runs with the clock reading the arming pass was admitted with,
-    // not a fresh one: it has no retention-guard contact of its own, so a clock that stepped
-    // forward since would widen every floor unchecked. The next maintenance pass admits (or
-    // refuses, and clears the latch) a new reading.
+    // taken inside it. The slice runs with the clock reading the arming pass was admitted with:
+    // it has no retention-guard contact of its own, so a clock that stepped forward since would
+    // widen every floor unchecked. It also reads a FRESH clock, but only to refuse: a wall clock
+    // that has stepped BACKWARD below the admitted reading puts that reading's floors above rows
+    // written since the step, so the drain is disarmed (budget_slice_clock, #6889 review B1). The
+    // next maintenance pass admits (or refuses, and clears the latch) a new reading.
     void run_budget_catch_up() {
         if (!budget_catch_up_.load(std::memory_order_relaxed))
             return;
@@ -4683,8 +5197,15 @@ private:
         // db_ is reset under rollup_mu_ in shutdown(), so it is checked under the lock.
         if (!lock.owns_lock() || !db_ || !budget_catch_up_.load(std::memory_order_relaxed))
             return;
-        enforce_budget(budget_catch_up_now_.load(std::memory_order_relaxed),
-                       /*maintenance_pass=*/false);
+        const yuzu::echo::BudgetCatchUp armed{true, budget_catch_up_now_.load(std::memory_order_relaxed)};
+        const auto clock = yuzu::echo::budget_slice_clock(armed, now_epoch_seconds());
+        if (!clock) {
+            set_budget_catch_up({});
+            spdlog::warn("ECHO: byte budget catch-up disarmed: the wall clock stepped back below the "
+                         "reading the drain was admitted with; the next maintenance pass decides");
+            return;
+        }
+        enforce_budget(*clock, /*maintenance_pass=*/false);
     }
 
     // ── sql action (warehouse query engine) ──────────────────────────────────
@@ -4729,6 +5250,10 @@ private:
         ctx.write_output(std::format("__total__|{}", result.rows.size()));
         return 0;
     }
+
+    // Declared LAST so it is destroyed first: its destructor joins the retry thread, which uses
+    // the members above.
+    yuzu::echo::OpenRetryLoop open_retry_;
 };
 
 YUZU_PLUGIN_EXPORT(EchoPlugin)

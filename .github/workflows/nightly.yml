@@ -34,7 +34,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  VCPKG_COMMIT: "4b77da7fed37817f124936239197833469f1b9a8"
+  VCPKG_COMMIT: "9eec002df1cd109f8f104cd966a763daf9751489"
   VCPKG_BINARY_SOURCES: "default"
   CCACHE_MAXSIZE: "30G"
   CCACHE_COMPRESS: "true"
@@ -243,6 +243,13 @@ jobs:
       # step as ci.yml's linux job. Required since #1320 PR 1 (SOFT_EXIT=1):
       # a missing Postgres fails the job here, before the test step.
       - name: Ensure Postgres (server tests)
+        # The script bounds its per-job container restart itself; this bounds
+        # the rest (docker inspect/start/run and the image pull have no limit).
+        timeout-minutes: 15
+        env:
+          # Kill switch for the per-job restart: repository variable
+          # YUZU_CI_PG_RESTART_PER_JOB=0 (docs/ci-architecture.md).
+          YUZU_CI_PG_RESTART_PER_JOB_VAR: ${{ vars.YUZU_CI_PG_RESTART_PER_JOB }}
         run: bash scripts/ci/ensure-postgres.sh
 
       - name: Test
@@ -294,7 +301,16 @@ jobs:
     # label guarantees the gcc-15 toolchain (Shulgi 24.04 can't build it).
     runs-on: [self-hosted, Linux, X64, yuzu-bigtam-linux]
     # 60->75: see the sanitize-asan job's identical comment above (#4018 hardening).
-    timeout-minutes: 75
+    # 75->105 (#8946): the first nightly on the 0.16.0 code (main 4becdfabf0, run
+    # 46158801699) used 68.7 of these 75 minutes and still lost pg shard A to its
+    # per-test timeout. On a cold cache the x64-linux-tsan vcpkg step alone is ~20
+    # minutes and the build ~14, the test phase is now bounded by the slowest test
+    # at the 3x multiplier below (pg shards 700 s x 3 = 2100 s = 35 minutes; the
+    # 720 s image vulnerability gate 2160 s), and
+    # the gdb capture on a red run took 11.5 minutes (it is capped at 15). 105
+    # leaves room for all of them, so a red run still uploads its logs instead of
+    # being cancelled mid-capture.
+    timeout-minutes: 105
     env:
       # TSan suppressions are COMPILED INTO the test binaries
       # (tests/unit/test_runner_main.cpp, __tsan_default_suppressions, #1611);
@@ -420,13 +436,36 @@ jobs:
       # Postgres for server tests (ADR-0006 decision 8, #1318) — same
       # idempotent docker-container step as ci.yml's linux job.
       - name: Ensure Postgres (server tests)
+        # The script bounds its per-job container restart itself; this bounds
+        # the rest (docker inspect/start/run and the image pull have no limit).
+        timeout-minutes: 15
+        env:
+          # Kill switch for the per-job restart: repository variable
+          # YUZU_CI_PG_RESTART_PER_JOB=0 (docs/ci-architecture.md).
+          YUZU_CI_PG_RESTART_PER_JOB_VAR: ${{ vars.YUZU_CI_PG_RESTART_PER_JOB }}
         run: bash scripts/ci/ensure-postgres.sh
 
       - name: Test
         id: test
         env:
           LD_PRELOAD: ${{ runner.temp }}/libgai_sync_shim.so
-        # --timeout-multiplier 2: see the asan Test step (#2092 shard budgets).
+          # #2181: the boot-window SIGTERM fuzz entry (tests/meson.build) only gives
+          # #2181 evidence under TSan. On the unfixed code TSan reported the race in
+          # ~1% of launches (5/480, uniform mode; the kvstore-mode rate was not
+          # measured). If that rate holds in both modes, 30 iterations x 2 modes = 60
+          # launches catch a regression in ~45% of runs (~84% over three runs).
+          # Runtime ~265 s (60 x ~4.4 s); keep it well inside the entry's meson
+          # timeout x this step's --timeout-multiplier.
+          YUZU_BOOT_SIGTERM_FUZZ_ITERS: "30"
+        # --timeout-multiplier 3 (was 2; the #2092 shard budgets, see the asan Test
+        # step, are sized for uninstrumented runs). TSan is the slowest leg: on the
+        # 0.16.0 code (#8946, run 46158801699) pg shard A timed out at 1401.6 s
+        # against 700 s x 2, and shards C, F and I finished at 1303 s, 1134 s and
+        # 1125 s, 80% to 93% of the old limit. At 3x the limit is 2100 s, so
+        # shards C, F and I sit at about 62% or less of it (shard A's real time is
+        # unknown: it was killed at 1401.6 s). A hung shard is still killed,
+        # only 700 s later. The pg shard count stays at the maintainer cap
+        # of 14 (tests/meson.build), so the headroom comes from the multiplier.
         # YUZU_TEST_PROGRESS (governance follow-up, #4153 round 4): see the asan Test
         # step's comment - same rationale, same absolute-path requirement.
         run: |
@@ -434,7 +473,7 @@ jobs:
           export YUZU_TEST_PROGRESS_FILE="$GITHUB_WORKSPACE/build-linux-tsan/meson-logs/progress.log"
           mkdir -p "$(dirname "$YUZU_TEST_PROGRESS_FILE")"
           rm -f "$YUZU_TEST_PROGRESS_FILE"
-          meson test -C build-linux-tsan --timeout-multiplier 2 --print-errorlogs
+          meson test -C build-linux-tsan --timeout-multiplier 3 --print-errorlogs
 
       - name: Capture stack trace under gdb (#438 diagnostic)
         # With the gai_sync_shim active, the originally-documented #438
@@ -520,7 +559,7 @@ jobs:
   # Linux TSan job above (+ the fake-mechanism cross-platform tests) carries
   # the data-race half of the coverage.
   #
-  # Agent-only (build_server=false): the spark mechanisms are entirely
+  # Agent-only (the server is off on Windows, ADR-0035): the spark mechanisms are entirely
   # agent-side, and skipping the server halves build time + sidesteps
   # ASan-vs-static-grpc-stack link unknowns for a component this job doesn't
   # need to touch.
@@ -617,7 +656,7 @@ jobs:
       - name: Assert runner disk (>= 45 GB free)
         run: |
           # This is a THIRD persistent build tree (build-windows-asan/) next
-          # to ci.yml's build-windows-{debug,release}/ on the same shared,
+          # to ci.yml's build-windows-agent-{debug,release}/ on the same shared,
           # persistent, clean:false Wee Tam disk, on top of the shared
           # vcpkg_installed/ and ccache trees — fail fast rather than hitting
           # "no space left on device" 30-80 minutes into a 90-minute run.
@@ -648,9 +687,12 @@ jobs:
           VCPKG_DEFAULT_BINARY_CACHE: ${{ runner.tool_cache }}/yuzu-vcpkg-binary-cache-windows
         run: |
           mkdir -p "$VCPKG_DEFAULT_BINARY_CACHE"
+          # Agent-only vcpkg profile (ADR-0035 step 3), the same as ci.yml's
+          # Windows leg: both reuse a runner's persistent vcpkg_installed tree.
           "$GITHUB_WORKSPACE/vcpkg/vcpkg.exe" install \
             --triplet x64-windows \
-            --x-manifest-root="$GITHUB_WORKSPACE"
+            --x-manifest-root="$GITHUB_WORKSPACE" \
+            --x-no-default-features --x-feature=tests
 
       - name: Configure (Meson + ASan)
         env:
@@ -665,7 +707,6 @@ jobs:
           meson setup $reconfig build-windows-asan \
             --buildtype=debugoptimized \
             -Dcmake_prefix_path="$GITHUB_WORKSPACE/vcpkg_installed/x64-windows" \
-            -Dbuild_server=false \
             -Dbuild_tests=true \
             -Db_sanitize=address \
             -Dcpp_args="-D_DISABLE_STRING_ANNOTATION -D_DISABLE_VECTOR_ANNOTATION"
@@ -867,6 +908,13 @@ jobs:
       # Postgres for server tests (ADR-0006 decision 8, #1318) — same
       # idempotent docker-container step as ci.yml's linux job.
       - name: Ensure Postgres (server tests)
+        # The script bounds its per-job container restart itself; this bounds
+        # the rest (docker inspect/start/run and the image pull have no limit).
+        timeout-minutes: 15
+        env:
+          # Kill switch for the per-job restart: repository variable
+          # YUZU_CI_PG_RESTART_PER_JOB=0 (docs/ci-architecture.md).
+          YUZU_CI_PG_RESTART_PER_JOB_VAR: ${{ vars.YUZU_CI_PG_RESTART_PER_JOB }}
         run: bash scripts/ci/ensure-postgres.sh
 
       - name: Test
@@ -888,18 +936,23 @@ jobs:
           # --gcov-ignore-parse-errors=negative_hits.warn: tests/unit/test_metrics_perf.cpp
           # runs hot concurrent writer loops that cause gcov's branch counters to race into
           # negative values. gcovr's own error message suggests this flag.
+          # suspicious_hits: gcov can report an implausibly large count on a hot inline helper
+          # (agents/shared/sha256.hpp rotr, GCC bug 68080), and gcovr then exits 64 and writes no
+          # report (dispatch 46208956312). gcovr appends repeated --gcov-ignore-parse-errors values.
+          # No --branches: gcovr 8.7 removed it (unrecognized argument; the XML and HTML
+          # reports carry branch data without it), as scripts/test/coverage-gate.sh notes.
           gcovr --root . \
             --filter 'server/' --filter 'agents/' --filter 'sdk/' --filter 'tests/' \
             --exclude '.*\.pb\.(h|cc)$' \
-            --branches \
             --gcov-ignore-parse-errors=negative_hits.warn \
+            --gcov-ignore-parse-errors=suspicious_hits.warn_once_per_file \
             --xml -o build-linux-coverage/coverage.xml
           mkdir -p build-linux-coverage/coverage-html
           gcovr --root . \
             --filter 'server/' --filter 'agents/' --filter 'sdk/' --filter 'tests/' \
             --exclude '.*\.pb\.(h|cc)$' \
-            --branches \
             --gcov-ignore-parse-errors=negative_hits.warn \
+            --gcov-ignore-parse-errors=suspicious_hits.warn_once_per_file \
             --html --html-details -o build-linux-coverage/coverage-html/index.html
 
       - name: Upload coverage to Codecov

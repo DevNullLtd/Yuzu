@@ -368,6 +368,21 @@ TEST_CASE("reviews routes: campaign success audits access_review.get with the id
     CHECK(h.last_get_id == "abc123");
 }
 
+TEST_CASE("reviews routes: the signed-in reviewer gets no controls on a user grant that names them",
+          "[access-reviews][routes][4752]") {
+    Harness h; // the session user is "rev"
+    h.wire();
+    auto own = one_campaign("abc123").attestations[0];
+    own.principal_id = "rev";
+    auto v = one_campaign("abc123");
+    v.attestations.push_back(own);
+    h.get_result = v;
+    const auto res = h.get(std::string(kCampaign) + "?id=abc123");
+    REQUIRE(res);
+    CHECK(count_of(res->body, "data-act=\"ar-attest\"") == 1); // alice's row only
+    CHECK(count_of(res->body, "Another reviewer must decide") == 1);
+}
+
 TEST_CASE("reviews routes: grants audits access_review.exported with format=view and the stamp",
           "[access-reviews][routes]") {
     Harness h;
@@ -385,7 +400,25 @@ TEST_CASE("reviews routes: grants audits access_review.exported with format=view
     CHECK(h.audits[0].result == "success");
     CHECK(h.audits[0].tt == "AccessReview");
     CHECK(h.audits[0].ti.empty());
-    CHECK(h.audits[0].detail == "format=view rows=3 rbac_enforcement=disabled");
+    CHECK(h.audits[0].detail == "format=view rows=3 rbac_enforcement=disabled group_scoped_rows=0");
+}
+
+// #6969 B12 (Access page site): `rows` counts EXPORT ROWS and `group_scoped_rows` those at group
+// scope, so the second is never more than the first.
+TEST_CASE("reviews routes: the grants audit counts the group-scoped rows (#6969 B12)",
+          "[access-reviews][routes][6969]") {
+    Harness h;
+    h.wire();
+    access_reviews::GrantsView g;
+    g.rbac_enforcement = "enabled";
+    g.rows.resize(3);
+    g.rows[1].scope_group_id = "grp-1";
+    g.rows[2].scope_group_id = "grp-2";
+    h.grants_result = g;
+    const auto res = h.get(kGrants);
+    REQUIRE(res);
+    REQUIRE(h.audits.size() == 1);
+    CHECK(h.audits[0].detail == "format=view rows=3 rbac_enforcement=enabled group_scoped_rows=2");
 }
 
 TEST_CASE("reviews routes: a dropped or throwing audit write sets Sec-Audit-Failed once and still renders",

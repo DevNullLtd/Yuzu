@@ -23,8 +23,9 @@ exact partitioning of the real case population — against the compiled
 binary, not against a remembered snapshot.
 
 Runs as its own meson test() entry (suite: ['server', 'server-checks'] —
-the second label is what lets the Windows non-pg Test step's
-assert-suite-cover.py select it), NOT inside the cheap flake-retry selftest
+the second label let the Windows non-pg Test step's assert-suite-cover.py
+select it until ADR-0035 made that leg agent-only; Linux selects it by name
+in its non-pg server invocation), NOT inside the cheap flake-retry selftest
 (suite: 'docs'): it needs the real yuzu_server_tests binary built, which
 the docs suite deliberately does not depend on. No Postgres connection
 needed — --list-tests only enumerates registered TEST_CASE macros, it
@@ -52,8 +53,11 @@ fixtures and asserts nothing about real shard state, so it is harmless to
 leave in place while this checker itself is being fixed or reverted.
 
 AGENT FAMILY (`--family agent`, #5073): the same check_partition() set-math also
-proves the agent unit-test suite's three tag-partitioned shards ('agent unit
-tests shard A..C', suite label `agent-shard`) partition the reference spec
+proves the agent unit-test suite's five tag-partitioned shards ('agent unit
+tests shard A..E', suite label `agent-shard`; D is the dedicated [7877] shard,
+#8852, and E the dedicated [f2sentinel] shard, #7877 F2, both carved before A,
+so the checker keys on suite membership and never on a shard letter or count)
+partition the reference spec
 `~[.]~[tsan-heavy]~[flaky-4086]` exactly against the real `yuzu_agent_tests`
 binary. The default family stays `server`, so the existing meson invocation of
 this script ('server pg shard partition invariant') is unchanged. The agent

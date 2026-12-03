@@ -84,9 +84,11 @@ enum class KvRename { Renamed, NotFound, Conflict, Error };
 
 /// The storage contract GuardianLifecycleJournal requires: the 8 KvStore methods it
 /// calls, with signatures identical to KvStore's own. This is a NARROW seam (#4153),
-/// not a general KvStore abstraction - it exists solely so the journal's concurrency
+/// not a general KvStore abstraction - it exists so the journal's concurrency
 /// checkpoints can run against an in-memory test double instead of real SQLite I/O.
-/// Production always constructs the journal with a real KvStore.
+/// Production always constructs the journal with a real KvStore. A second consumer is
+/// the Guardian boot-epoch claim (guardian_boot_epoch.hpp), which uses only get_entry, set
+/// and pragma_synchronous.
 ///
 /// Contract every implementation MUST keep - the journal's multi-caller safety
 /// argument (see guardian_lifecycle_journal.hpp's CONCURRENCY block) rests on it:
@@ -96,7 +98,7 @@ enum class KvRename { Renamed, NotFound, Conflict, Error };
 ///     internal state, and releases its lock before returning;
 ///   * a call never invokes a callback, blocks on another participant, or calls
 ///     back into the journal while holding its lock.
-/// A future second consumer of this interface must not weaken any of the three.
+/// A further consumer of this interface must not weaken any of the three.
 class YUZU_EXPORT IJournalStore {
 public:
     virtual ~IJournalStore() = default;
@@ -130,10 +132,53 @@ public:
      * Open (or create) the KV store database at the given path.
      * Sets WAL mode and installs the busy handler with its initial budget
      * (kKvStoreBusyTimeout, 5 s). See set_busy_timeout().
+     *
+     * On Windows the four files (kv_store.db, -wal, -shm, -journal) carry the owner-only protected
+     * DACL (SYSTEM, Administrators, the agent's account), created or re-applied on every open.
+     * That protection, and the rule below that a store which is not ours is never read, are best
+     * effort: a DACL that cannot be applied, or an owner that cannot be read, is logged and the
+     * file is used as it is, and if the DACL cannot be built the owner and hard-link checks are
+     * skipped and nothing is moved.
+     *
+     * A kv_store.db that is owned by another account, has a second hard link, or answers access
+     * denied to every open that would show its owner (usually its permissions deny the agent
+     * account; a security product or a pending delete can answer the same) is NOT read: it is
+     * moved aside to kv_store.db.planted-<epoch>[-n] (error log; the agent never removes an
+     * aside store) and the store opens
+     * EMPTY. It is moved only after a file just created beside it reads back as the agent's own,
+     * so on a volume that cannot say who owns a file nothing is moved. The open fails, with the
+     * file, the reason and the remedy in the error, when that file cannot be moved aside (the
+     * account may not delete it, or another process holds it open).
+     *
+     * A name that answers access denied is moved only when a regular file is there, and only by
+     * the first check: otherwise, and when a later check of the same open gets that answer, the
+     * open fails with a refusal that names it. The open also fails when kv_store.db cannot be
+     * opened to check it for any other reason (nothing beside it is changed), and when a sidecar
+     * that fails the owner or link test is beside an existing kv_store.db whose owner was not
+     * read and that has no second hard link found (the sidecar is left in place).
+     *
+     * Sidecars. Beside the agent's own kv_store.db a planted one is replaced. A sidecar the agent
+     * cannot examine is replaced, like any other sidecar that is not the agent's own. An entry
+     * that cannot be removed fails the open with a refusal that names it. A kv_store.db that is
+     * moved aside takes its sidecars with it, not judged first and never read: one that is not
+     * empty and cannot be moved stops the whole move, and what had moved is moved back (if that
+     * undo cannot finish, the warnings say where each file is). A move can succeed and the open
+     * still fail afterwards: for a foreign-owned or hard-linked kv_store.db, for example,
+     * beside an empty planted sidecar that cannot be removed. A -wal or -journal with data that a
+     * stopped move left beside no kv_store.db fails the open and is not removed. For this a
+     * kv_store.db whose kind or size cannot be read counts as an empty one, and the error then
+     * says that the read failed, gives the error number and names no sidecar.
+     *
+     * A sharing violation, a busy database or any other failure never moves a file. Other
+     * platforms are unchanged.
      */
     static std::expected<KvStore, KvStoreError> open(const std::filesystem::path& db_path);
 
     ~KvStore();
+
+    /// True when THIS open moved a kv_store.db aside and opened an empty store (Windows only,
+    /// always false elsewhere). The agent reports it as the yuzu.kv_store_reset heartbeat tag.
+    [[nodiscard]] bool moved_aside_at_open() const noexcept { return moved_aside_at_open_; }
 
     KvStore(KvStore&& other) noexcept;
     KvStore& operator=(KvStore&& other) noexcept;
@@ -150,8 +195,17 @@ public:
     /** Delete a key. Returns true on success (even if key did not exist). */
     bool del(std::string_view plugin, std::string_view key);
 
-    /** Check if a key exists. Returns true if present. */
+    /** Check if a key exists. Returns true if present. A store that cannot answer (closed
+     *  handle, prepare or step failure incl. SQLITE_BUSY) reads as false: this fail-OPEN
+     *  form is for callers that can live with that. A caller for whom "cannot tell" must not
+     *  read as "absent" uses exists_checked(). */
     bool exists(std::string_view plugin, std::string_view key);
+
+    /** Tri-state exists: true / false when the store answered, std::nullopt when it could not
+     *  (closed handle, prepare failure, or a step that is neither a row nor done -- SQLITE_BUSY
+     *  after the busy budget included). This is what the plugin C ABI's
+     *  yuzu_ctx_storage_exists maps to its documented negative-on-error return. */
+    [[nodiscard]] std::optional<bool> exists_checked(std::string_view plugin, std::string_view key);
 
     /** List all keys for a plugin matching the given prefix. */
     std::vector<std::string> list(std::string_view plugin, std::string_view prefix);
@@ -232,8 +286,10 @@ public:
      * Re-key every row of plugin `from` to plugin `to` in ONE transaction: copy with
      * INSERT OR IGNORE (a key already present under `to` keeps its value), then delete the
      * `from` rows. All-or-nothing; true when the move committed (including "nothing to
-     * move"), false on error. Upgrade-window step for the tar -> echo rename, removed with
-     * the other legacy-name shims.
+     * move", which is decided by a read that takes no write lock), false on error or on a
+     * refused call: `from` or `to` empty, `from == to`, or either name starting with `__`
+     * (the agent-owned namespaces). Used by the tar -> echo rename; kept while a pre-rename
+     * install can still exist.
      */
     [[nodiscard]] bool rename_plugin(std::string_view from, std::string_view to);
 
@@ -248,8 +304,9 @@ public:
     /**
      * The effective `PRAGMA synchronous` level (0=OFF, 1=NORMAL, 2=FULL,
      * 3=EXTRA), or -1 on error. The journal's power-loss-durability claim wants
-     * FULL; the caller SOFT-warns on anything less (never a hard abort - config
-     * drift must not kill an agent).
+     * FULL; the journal SOFT-warns on anything less (never a hard abort - config
+     * drift must not kill an agent). The Guardian boot-epoch claim is stricter: it
+     * REFUSES a level below FULL and treats an unreadable (-1) pragma as a failed read.
      */
     [[nodiscard]] int pragma_synchronous() override;
 
@@ -326,10 +383,11 @@ private:
     /// The busy handler's context (kv_store.cpp). Heap-owned: SQLite keeps this raw pointer for
     /// the life of the connection and KvStore itself IS moved (open() returns by value, agent.cpp
     /// moves it into place), so a context at a member address would dangle after the move.
-    KvStore(sqlite3* db, std::unique_ptr<KvBusyState> busy);
+    KvStore(sqlite3* db, std::unique_ptr<KvBusyState> busy, bool moved_aside_at_open);
 
     sqlite3* db_{nullptr};
     std::unique_ptr<KvBusyState> busy_;
+    bool moved_aside_at_open_{false};
     /// Every public method except open() takes this through CallLock (kv_store.cpp), never a bare
     /// lock_guard, so the busy handler's wait chain restarts on every call.
     std::mutex mu_;

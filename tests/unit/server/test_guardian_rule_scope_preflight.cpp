@@ -125,7 +125,9 @@ TEST_CASE("preflight_rule_scopes: every non-Unresolvable error kind aborts",
     for (const auto kind : {ScopeEvalError::Kind::StoreDegraded,
                             ScopeEvalError::Kind::PrincipalUnresolved,
                             ScopeEvalError::Kind::OwnerCheckFailed,
-                            ScopeEvalError::Kind::PresenceDegraded}) {
+                            ScopeEvalError::Kind::PresenceDegraded,
+                            ScopeEvalError::Kind::ResultSetUnusable,
+                            ScopeEvalError::Kind::ResultSetUnusablePermanent}) {
         const std::vector<Row> rules{{"ostype == \"linux\""}};
         auto out = preflight_rule_scopes(rules, [&](const yuzu::scope::Expression&) -> Members {
             return std::unexpected(ScopeEvalError{kind, "x"});
@@ -184,7 +186,7 @@ TEST_CASE("guardian_push_fn_ resolves rule scopes through the preflight before a
 
     CHECK(body.find("value_or(std::vector<std::string>{})") == std::string::npos);
     const auto pre = body.find("guardian::preflight_rule_scopes(");
-    const auto build = body.find("guardian::build_agent_push(");
+    const auto build = body.find("guardian::build_operator_push(");
     const auto send = body.find("send_system_reserved(");
     REQUIRE(pre != std::string::npos);
     REQUIRE(build != std::string::npos);

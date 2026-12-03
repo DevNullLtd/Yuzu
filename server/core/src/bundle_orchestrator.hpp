@@ -140,11 +140,19 @@ public:
     /// `derive_dispatch_caller`/`caller_fn` every other surface uses) before
     /// calling this method; they must pass them through rather than let this
     /// method drop them on the floor.
+    ///
+    /// #9162: `service_scoped` is the same kind of pass-through, for a caller that is a
+    /// SERVICE-SCOPED API token. The chokepoint's permission binders hold a step to the
+    /// ITServiceOwner ceiling when `DispatchCaller::service_scoped` is set (the chokepoint decides
+    /// the pair on the minter's grant and cannot see the token). The default is `false` only so
+    /// tests and a session-less caller need not spell it; BOTH production wrappers (REST and MCP
+    /// `execute_bundle`) pass the real value, and a new wrapper that omits it re-opens the gap.
     DispatchResult dispatch(const std::string& agent_id, const std::vector<BundleStepSpec>& steps,
                             const std::string& principal, const AuditSink& audit,
                             const yuzu::server::authz::VisibleSet& exec_visible = {},
                             bool principal_is_admin = false,
-                            ApprovalProvenance approval_provenance = ApprovalProvenance::None);
+                            ApprovalProvenance approval_provenance = ApprovalProvenance::None,
+                            bool service_scoped = false);
 
     /// Collate the bundle's responses. Returns `unexpected(kNotFoundOrDenied)`
     /// when the correlation id is unknown/expired OR not owned by `principal`

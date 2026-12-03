@@ -172,6 +172,16 @@ governed path already uses (`auth::effective_role`). `principal_role` (string)
 is left untouched — it feeds the scope-ladder audit callbacks and changing its
 meaning would corrupt audit rows.
 
+**Later field (#9162).** `DispatchCaller::service_scoped` (true for a service-scoped
+API token's session) joins these two as a field the orchestrator must thread to every
+step. It is not an approval field and only narrows: the permission binder adds the
+ITServiceOwner ceiling for a flagged caller, so a bundle step cannot exceed the token's
+ceiling on its minter's grant. It is stamped by `derive_dispatch_caller`, so every
+session-derived caller carries it; MCP `quarantine_caller` stamps it from the session's
+`token_scope_service`, while the other hand-built callers (the REST `caller_from_session`
+helpers, `DeploymentRoutes::caller_from_session`) do not, and a NEW construction site that
+rebuilds a caller for a session must carry it.
+
 **F-fix (security, Decision 5 requirement 1) — provenance is typed, not a bare
 bool.** The original `bool approval_satisfied` would read, on a deployment
 dispatch, as "this dispatch is provably covered by an existing approval
@@ -200,7 +210,22 @@ diff against a documented list, not a silent addition:
    ticket, `= None` on a direct `auto` fire (the only non-MCP ticket-redemption
    loop).
 2. MCP supervised-tier `execute_instruction` / `quarantine_device` callers —
-   `= Ticket`, set only post-`consume_ticket`.
+   `= Ticket`, set only post-`consume_ticket`. **Amended (file_search PR):** the
+   `execute_instruction` handler ALONE also stamps `Ticket` when
+   `approval_covers_continuation` is true — an already-spent ticket accepted for
+   one continuation slice of a READ whose catalogue row declares a continuation
+   parameter (`approval_continuation.hpp`). The pair dispatched is still the one a
+   human approved: the ticket's subject is the canonical arguments minus the
+   continuation parameter, so a different root, pattern, action or target set
+   matches no ticket; the cover requires the same principal who submitted and
+   consumed the ticket, a window of 24 hours from its first use that also ends with the
+   approval's own 7-day lifetime (whichever comes first), an UNBOUND ticket
+   reviewed by someone other than its submitter (`ApprovalManager::
+   covers_continuation`, one read-only lookup), and a row that is `ReadOnly`/`None`
+   and gated `None` or `AdminOrApproval` (a mutating or `AlwaysApproval` row is
+   never covered). Nothing is consumed on such a call, and the flag is deliberately
+   not `approval_ticket_just_consumed`, so the burned-approval counter never sees
+   it. No other stamping site reads the new flag, and the list stays closed.
 3. `DeploymentEngine` / `DeploymentRoutes` content_dist dispatches — `=
    GovernedPipeline` (Decision 5).
 

@@ -6,6 +6,7 @@
 #include "pg/pg_pool.hpp"
 #include "pg/pg_raii.hpp"
 
+#include "../scoped_env.hpp"
 #include "../test_helpers.hpp"
 #include "../test_log_capture.hpp"
 
@@ -128,6 +129,164 @@ TEST_CASE("PgPool acquire and release", "[pg][pool]") {
         auto lease = pool.acquire();
         REQUIRE(static_cast<bool>(lease));
         CHECK(PQtransactionStatus(lease.get()) == PQTRANS_IDLE);
+    }
+}
+
+namespace {
+
+std::string show_setting(PgPool& pool, const char* name) {
+    auto lease = pool.acquire();
+    if (!lease)
+        return "no lease";
+    PgResult r{PQexec(lease.get(), (std::string("SHOW ") + name).c_str())};
+    return r.status() == PGRES_TUPLES_OK && PQntuples(r.get()) == 1 ? PQgetvalue(r.get(), 0, 0) : "?";
+}
+
+} // namespace
+
+// A DSN `options` that sets OTHER settings used to switch the pool's two timeouts off, so a store on such a
+// DSN waited on a lock or a statement for as long as the holder cared to (chaos run 8, #8842). The pool now
+// puts its timeouts FIRST and the operator's `options` text AFTER them, unparsed: the server keeps the last
+// value of a setting, so the operator's own timeout wins in any spelling and nothing is guessed from names.
+// Kills: skipping the timeouts when `options` is set, dropping or reordering the operator's text, a trailing
+// space (a pooler refuses it), a name
+// check that mistakes a lookalike (`deadlock_timeout`, `application_name=lock_timeout_x`) for the setting,
+// and a merge that loses a trailing backslash or the hyphen spelling.
+TEST_CASE("PgPool: merge_pool_timeout_options puts the pool's timeouts first and the operator's text last",
+          "[pool][options-merge]") {
+    using yuzu::server::pg::merge_pool_timeout_options;
+    // No operator text: exactly the pool's two settings and NO trailing space (PgBouncer refuses one).
+    CHECK(merge_pool_timeout_options(30000, 10000, "") == "-c statement_timeout=30000 -c lock_timeout=10000");
+    CHECK(merge_pool_timeout_options(30000, 10000, "-c search_path=a") ==
+          "-c statement_timeout=30000 -c lock_timeout=10000 -c search_path=a");
+    CHECK(merge_pool_timeout_options(0, 10000, "-c x=y") == "-c lock_timeout=10000 -c x=y");
+    CHECK(merge_pool_timeout_options(30000, 0, "") == "-c statement_timeout=30000");
+    // Both off: nothing to add, so the caller passes no `options` keyword and the operator's text stands.
+    CHECK(merge_pool_timeout_options(0, 0, "-c x=y").empty());
+    // A trailing backslash stays the last character of the operator's own text and swallows nothing.
+    CHECK(merge_pool_timeout_options(30000, 10000, "-c application_name=x\\") ==
+          "-c statement_timeout=30000 -c lock_timeout=10000 -c application_name=x\\");
+    CHECK_FALSE(merge_pool_timeout_options(30000, 10000, "").ends_with(' '));
+    CHECK_FALSE(merge_pool_timeout_options(30000, 10000, "-c x=y").ends_with(' '));
+}
+
+// The leader elector's dedicated connection opens through `connect_dedicated_with_timeouts`, so the timeouts it
+// is bounded by are read back here on the very connection type it uses (the elector's own backend cannot be
+// read from outside). Kills: an elector connect that skips the merge (a plain PQconnectdb applies only the DSN's
+// own options), and a merge that loses the operator's text.
+TEST_CASE("connect_dedicated_with_timeouts: the dedicated connection carries the timeouts and the operator's options",
+          "[pg][pool][options-merge]") {
+    YUZU_REQUIRE_PG_DB(db);
+    using yuzu::server::pg::connect_dedicated_with_timeouts;
+    const auto show = [](yuzu::server::pg::PgConn& c, const char* name) {
+        PgResult r{PQexec(c.get(), (std::string("SHOW ") + name).c_str())};
+        return r.status() == PGRES_TUPLES_OK && PQntuples(r.get()) == 1 ? std::string(PQgetvalue(r.get(), 0, 0))
+                                                                         : std::string("?");
+    };
+    SECTION("a plain DSN gets both timeouts") {
+        auto c = connect_dedicated_with_timeouts(db.dsn(), 30000, 10000);
+        REQUIRE(PQstatus(c.get()) == CONNECTION_OK);
+        CHECK(show(c, "statement_timeout") == "30s");
+        CHECK(show(c, "lock_timeout") == "10s");
+    }
+    SECTION("a DSN with other options keeps them and gets both timeouts") {
+        auto c = connect_dedicated_with_timeouts(db.dsn() + " options='-c application_name=dedicated_probe'", 30000, 10000);
+        REQUIRE(PQstatus(c.get()) == CONNECTION_OK);
+        CHECK(show(c, "application_name") == "dedicated_probe");
+        CHECK(show(c, "statement_timeout") == "30s");
+        CHECK(show(c, "lock_timeout") == "10s");
+    }
+    SECTION("an operator-named timeout wins, also as 0") {
+        auto c = connect_dedicated_with_timeouts(db.dsn() + " options='-c lock_timeout=0 --statement-timeout=2500'", 30000, 10000);
+        REQUIRE(PQstatus(c.get()) == CONNECTION_OK);
+        CHECK(show(c, "lock_timeout") == "0");
+        CHECK(show(c, "statement_timeout") == "2500ms");
+    }
+    SECTION("PGOPTIONS counts") {
+        yuzu::test::ScopedEnv env{"PGOPTIONS", "-c application_name=dedicated_env"};
+        auto c = connect_dedicated_with_timeouts(db.dsn(), 30000, 10000);
+        REQUIRE(PQstatus(c.get()) == CONNECTION_OK);
+        CHECK(show(c, "application_name") == "dedicated_env");
+        CHECK(show(c, "lock_timeout") == "10s");
+    }
+}
+
+TEST_CASE("PgPool: a DSN options string keeps its own settings and still gets the pool's timeouts",
+          "[pg][pool][options-merge]") {
+    YUZU_REQUIRE_PG_DB(db);
+    const auto pool_with = [&](const std::string& dsn) {
+        return PgPool{{.conninfo = dsn, .size = 2, .statement_timeout_ms = 7000, .lock_timeout_ms = 3000}};
+    };
+    SECTION("other settings in options: both pool timeouts apply, the operator's setting survives") {
+        auto pool = pool_with(db.dsn() + " options='-c application_name=pool_merge_test'");
+        REQUIRE(pool.valid());
+        CHECK(show_setting(pool, "application_name") == "pool_merge_test");
+        CHECK(show_setting(pool, "statement_timeout") == "7s");
+        CHECK(show_setting(pool, "lock_timeout") == "3s");
+    }
+    SECTION("a timeout the operator names wins, the other stays the pool's") {
+        auto pool = pool_with(db.dsn() + " options='-c lock_timeout=2500 -c application_name=pool_merge_test'");
+        REQUIRE(pool.valid());
+        CHECK(show_setting(pool, "lock_timeout") == "2500ms");
+        CHECK(show_setting(pool, "statement_timeout") == "7s");
+        CHECK(show_setting(pool, "application_name") == "pool_merge_test");
+    }
+    SECTION("an operator who named a timeout as 0 keeps it") {
+        auto pool = pool_with(db.dsn() + " options='-c statement_timeout=0 -c lock_timeout=0'");
+        REQUIRE(pool.valid());
+        CHECK(show_setting(pool, "statement_timeout") == "0");
+        CHECK(show_setting(pool, "lock_timeout") == "0");
+    }
+    SECTION("the long and hyphen spellings and any letter case count as the operator's setting") {
+        auto pool = pool_with(db.dsn() + " options='--lock-timeout=0 -c STATEMENT_TIMEOUT=2500'");
+        REQUIRE(pool.valid());
+        CHECK(show_setting(pool, "lock_timeout") == "0");
+        CHECK(show_setting(pool, "statement_timeout") == "2500ms");
+    }
+    SECTION("a lookalike name is not the operator's timeout and does not suppress the pool's") {
+        auto pool = pool_with(db.dsn() + " options='-c deadlock_timeout=2s -c application_name=lock_timeout_probe'");
+        REQUIRE(pool.valid());
+        CHECK(show_setting(pool, "lock_timeout") == "3s");
+        CHECK(show_setting(pool, "statement_timeout") == "7s");
+        CHECK(show_setting(pool, "deadlock_timeout") == "2s");
+        CHECK(show_setting(pool, "application_name") == "lock_timeout_probe");
+    }
+    SECTION("options ending in a backslash still connect, with the timeouts applied") {
+        auto pool = pool_with(db.dsn() + " options='-c application_name=pool_bs\\\\'");
+        REQUIRE(pool.valid());
+        CHECK(show_setting(pool, "lock_timeout") == "3s");
+        CHECK(show_setting(pool, "statement_timeout") == "7s");
+    }
+    SECTION("an escaped space in a value survives") {
+        auto pool = pool_with(db.dsn() + " options='-c application_name=pool\\\\ merge'");
+        REQUIRE(pool.valid());
+        CHECK(show_setting(pool, "application_name") == "pool merge");
+        CHECK(show_setting(pool, "lock_timeout") == "3s");
+    }
+    SECTION("PGOPTIONS counts the same way") {
+        yuzu::test::ScopedEnv env{"PGOPTIONS", "-c application_name=pool_env_test"};
+        auto pool = pool_with(db.dsn());
+        REQUIRE(pool.valid());
+        CHECK(show_setting(pool, "application_name") == "pool_env_test");
+        CHECK(show_setting(pool, "statement_timeout") == "7s");
+        CHECK(show_setting(pool, "lock_timeout") == "3s");
+    }
+    SECTION("a URI options parameter is carried over too") {
+        const std::string uri = db.dsn();
+        if (uri.rfind("postgresql://", 0) == 0 || uri.rfind("postgres://", 0) == 0) {
+            const std::string sep = uri.find('?') == std::string::npos ? "?" : "&";
+            auto pool = pool_with(uri + sep + "options=-c%20application_name%3Dpool_uri_test");
+            REQUIRE(pool.valid());
+            CHECK(show_setting(pool, "application_name") == "pool_uri_test");
+            CHECK(show_setting(pool, "lock_timeout") == "3s");
+            CHECK(show_setting(pool, "statement_timeout") == "7s");
+        }
+    }
+    SECTION("no options at all: the pool's timeouts only") {
+        auto pool = pool_with(db.dsn());
+        REQUIRE(pool.valid());
+        CHECK(show_setting(pool, "statement_timeout") == "7s");
+        CHECK(show_setting(pool, "lock_timeout") == "3s");
     }
 }
 
@@ -457,12 +616,15 @@ TEST_CASE("PgPool logs a connect failure's libpq text on one line",
     cap.stop();
     CHECK_FALSE(static_cast<bool>(lease));
 
-    // Precondition: the raw libpq text the pool reports ends in a newline, so without the wrap
-    // that newline would add a second physical line and the line-count check below would fail.
-    // The tab check at the end is a bonus where libpq adds a tab-indented hint; it is not
-    // required to have fired.
+    // F56: the pool reports a FIXED cause, never libpq's raw text (which quotes the parsed
+    // host/port/dbname and can carry part of a URI password). One line, no DSN fragment.
     const std::string raw = pool.last_error();
-    REQUIRE(raw.find('\n') != std::string::npos);
+    REQUIRE_FALSE(raw.empty());
+    CHECK(raw.find('\n') == std::string::npos);
+    CHECK(raw.find("yuzu_test_pg_") == std::string::npos);
+    // The log line carries that same fixed cause and nothing of the socket path.
+    CHECK(cap.text().find(raw) != std::string::npos);
+    CHECK(cap.text().find("yuzu_test_pg_") == std::string::npos);
 
     const std::string text = cap.text();
     const std::string marker = "PgPool: connection attempt failed:";

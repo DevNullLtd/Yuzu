@@ -71,7 +71,7 @@
  * flag is read and written only under registry_mu_ (evaluate_key's commit retries staging;
  * attach_core and every withdrawal stage the generation's committed hash before it is replaced
  * or dropped, attach_core reads staging again after the withdrawal, and
- * stage_unstaged_baselines() stages what is left once more when the engine stops).
+ * stage_unstaged_baselines() stages what is left on each engine stop() call).
  *
  * Rung 3 builds this against FAKE seams (IStateReader, ISparkBackend). The real
  * platform readers are rung 5; the convergence scheduler that also drives
@@ -81,7 +81,9 @@
 
 #include <yuzu/plugin.h>        // YUZU_EXPORT
 #include <yuzu/agent/spark.hpp> // SparkSpec, SparkEvent, SparkType, ServiceRunState
+#include <yuzu/agent/guardian_rebuild_tally.hpp> // GuardianRebuildReason (#5719)
 
+#include "guardian_emit_seq.hpp"    // GuardianEmitSeqSource (UP-14)
 #include "guardian_io_executor.hpp" // GuardianIoExecutor, IoClass (#2233 item 3)
 #include "guardian_journal_format.hpp" // JournalRecord + caps (item 7 PR-Ag)
 #include "guardian_outbox.hpp"
@@ -99,6 +101,7 @@
 #include <exception>
 #include <expected>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -344,6 +347,13 @@ public:
         /// Checked on every Unknown pass regardless of reason or enqueue outcome
         /// (#2992). 0 disables the elapsed-time demotion arm.
         std::uint64_t pending_demote_ms{120'000};
+        /// UP-14: the engine-owned emit ordinal this runtime stamps OutboxEntry::seq /
+        /// boot_epoch from, shared with the legacy sink executor so one sequence covers both
+        /// emit paths. Null means a private epoch-0 source: seq is still drawn (the cross-lane
+        /// hold needs it nonzero) but no ordering pair reaches the wire. A shared_ptr, not a
+        /// pointer to an engine member: the runtime outlives the engine's stack frame via
+        /// the detached SparkEngine handler.
+        std::shared_ptr<GuardianEmitSeqSource> emit_seq_source;
     };
 
     /// The runtime OWNS the reader and backend (shared_ptr): a queued handler that
@@ -427,7 +437,29 @@ public:
     /// when attach_rule re-observes it. A kept rule whose key is faulted (reported, or found so
     /// by the backend health check) or dead is detached as well, so a key shared by several rules
     /// is torn down and re-armed rather than rejoined by each of them.
-    void detach_rules_except(const std::set<std::string, std::less<>>& keep);
+    /// #5719: the kept rules this call detaches because their key's faulted bit was set (reported
+    /// by the mechanism, or found Faulted, Dead or unreadable by the backend health sweep it runs
+    /// first), one entry per such rule (a key shared by several kept rules yields one entry per
+    /// sibling), each with `why` = the cause recorded for the key (PerKey::unhealthy_why, else
+    /// KeyFaulted). Rules omitted from `keep` are NOT listed (they are not "kept"), and a healthy
+    /// kept rule is not listed. Built under the same registry_mu_ hold as the detach (not
+    /// pre-reserved); detach_all() discards it. It exists because, after this call, the
+    /// kept rule's own attach sees EITHER KeyBusy (an io-class key whose disarm claim is still
+    /// queued) OR FirstAttach (an inline type, or a disarm that already completed), never the
+    /// key's cause: the return value is the only place the cause survives. A caller on the engine
+    /// apply thread should prefer it over the reason attach_rule reports for these rules, but
+    /// only for an attach that targets the entry's `key` (see ForcedRebuild).
+    /// `key` is the spark key the rule was mapped to when the teardown inspected it (the key
+    /// whose fault `why` records). A caller applying `why` to the rule's NEXT attach must do so
+    /// only when that attach targets the same key: a rule kept on a faulted key and retargeted
+    /// to another key in the same push is a first attach of the new key, not a rebuild for the
+    /// old key's cause.
+    struct ForcedRebuild {
+        std::string rule_id;
+        GuardianRebuildReason why{GuardianRebuildReason::None};
+        std::string key;
+    };
+    [[nodiscard]] std::vector<ForcedRebuild> detach_rules_except(const std::set<std::string, std::less<>>& keep);
 
     /// The queued-handler body: resolve `ev.key` to its rules and run one
     /// evaluate_key(Event) pass. Safe to call on a detached thread post-shutdown
@@ -649,11 +681,12 @@ public:
     /// GuardianEngine::stop() calls it after the drain worker has joined and before its final
     /// persist pass: a stop withdraws no rule, so the withdrawal staging would never run and the
     /// capture would die with the process. Not gated on stopping_ (like snapshot_staged_baselines);
-    /// an entry that cannot be staged again is counted by stage_baseline_locked and the capture is
-    /// then lost to this process. Idempotent: a staged generation's flag is cleared, and a
-    /// failed one stays flagged, so a repeated call retries it. Returns how many captures are
-    /// STILL unstaged afterwards (the engine logs a non-zero count: the drop counter dies with
-    /// the process). May throw only from the lock itself; the engine firewalls it.
+    /// an entry that cannot be staged again is counted by stage_baseline_locked, stays flagged
+    /// for the next call, and is lost to this process if no later call stages it. The engine
+    /// calls this on every stop() (#5641). Idempotent: a staged generation's flag is cleared,
+    /// and a failed one stays flagged, so a repeated call retries it. Returns how many captures
+    /// are STILL unstaged afterwards (the engine logs a non-zero count, once: the drop counter
+    /// dies with the process). May throw only from the lock itself; the engine firewalls it.
     [[nodiscard]] std::size_t stage_unstaged_baselines();
     /// TEST-ONLY: whether stopping_ was already set when the last stage_unstaged_baselines() ran
     /// (1 yes, 0 no, -1 it has not run). Pins the sweep AFTER the runtime's begin_stop(): moved
@@ -713,6 +746,32 @@ public:
     [[nodiscard]] std::shared_ptr<const std::atomic<std::uint64_t>> staged_baseline_drops_source()
         const noexcept {
         return staged_baseline_drops_;
+    }
+    /// #5605: the live size of the staging map (staged_baselines_.size()), mirrored into an
+    /// atomic so the heartbeat can read it with no lock. It is a CURRENT count of captures
+    /// staged and not yet erased after their KV write, not a pass-end count. Shared so a reader
+    /// (the persister) outlives this object safely. Set once at construction, never reseated.
+    [[nodiscard]] std::shared_ptr<const std::atomic<std::uint64_t>> staged_baseline_count_source()
+        const noexcept {
+        return staged_baseline_count_;
+    }
+    /// TEST-ONLY: the mirror's current value, for asserting mirror == staged_baselines_.size()
+    /// after every staging operation (the invariant the counted self-heal also enforces).
+    [[nodiscard]] std::uint64_t staged_baseline_count_mirror_for_test() const noexcept {
+        return staged_baseline_count_->load(std::memory_order_relaxed);
+    }
+    /// TEST-ONLY: how many times a read site found the mirror different from the map's real size
+    /// and repaired it (store(size())). Always 0 unless a future write site forgets the mirror;
+    /// never exposed on the wire.
+    [[nodiscard]] std::uint64_t staged_baseline_mirror_resyncs_for_test() const noexcept {
+        return staged_baseline_mirror_resyncs_.load(std::memory_order_relaxed);
+    }
+    /// TEST-ONLY: overwrite the mirror (under registry_mu_) with a value that disagrees with the
+    /// map, to drive the self-heal in snapshot_staged_baselines() and
+    /// erase_staged_baselines_if_unchanged().
+    void skew_staged_baseline_mirror_for_test(std::uint64_t value) {
+        std::lock_guard<std::mutex> lk{registry_mu_};
+        staged_baseline_count_->store(value, std::memory_order_relaxed);
     }
     /// Repeat Unknown evaluations whose guard.unhealthy was edge-suppressed (M1): a rule
     /// stuck errored is re-evaluated every convergence tick to catch recovery, but only the
@@ -837,6 +896,49 @@ public:
     [[nodiscard]] std::uint64_t claim_drain_failures() const noexcept {
         return claim_drain_failures_.load(std::memory_order_relaxed);
     }
+    /// #5719 item 4: times probe_key_health's backend-health query threw. Effect: that attach
+    /// found the key's health unknown, so it did NOT skip: the rule was rebuilt (torn down and
+    /// re-armed) although it may have been healthy and unchanged, and it is tallied as
+    /// health_unknown on the full_sync rebuild line. Read by tests only: no log, heartbeat or
+    /// export reads it, so a swallowed failure is counted here but not visible to an operator.
+    /// probe_key_health is called only from attach_core, which the engine reaches only on the
+    /// Spark path (prefer_spark_ true), so this stays zero while prefer_spark_ is false.
+    /// Lock-free relaxed read.
+    [[nodiscard]] std::uint64_t health_probe_failures() const noexcept {
+        return health_probe_failures_.load(std::memory_order_relaxed);
+    }
+    /// #5719 item 4: times sweep_key_health could not take its snapshot of the armed keys (an
+    /// allocation failure). Effect: the sweep was skipped for that ONE call and nothing else
+    /// changed. From the convergence scheduler's poll backstop (revalidate_subscriptions, which
+    /// the engine starts only while prefer_spark_ is true) it means a Dead key was not reported on
+    /// that tick; from a full_sync's scoped detach (detach_rules_except runs the sweep whenever
+    /// the push carries a rule) it means the kept rules' faulted bits were not refreshed from the
+    /// backend for that push, so a key that was already deaf was not torn down by it. A later
+    /// full_sync or poll tick repairs it. Unlike health_probe_failures, the scoped-detach call
+    /// site IS reached with prefer_spark_ false (the runtime is wired regardless of it), but no
+    /// key is armed on the Spark path then, so the snapshot is of an empty registry and
+    /// allocates nothing: the counter is zero in practice. Read by tests only (no log, heartbeat
+    /// or export). Lock-free relaxed read.
+    [[nodiscard]] std::uint64_t sweep_snapshot_failures() const noexcept {
+        return sweep_snapshot_failures_.load(std::memory_order_relaxed);
+    }
+    /// #5719 item 4: times sweep_key_health's backend-health query threw for one key, counted once
+    /// per throwing key per sweep (the sweep still visits the other keys). Effect: that key was
+    /// treated as unhealthy by the scoped detach (so its rules were torn down and re-armed for
+    /// that push) or ignored by the poll backstop (it was not reported dead on that tick), for
+    /// that one sweep. The sweep runs in production full_syncs that carry rules, but over an
+    /// empty key registry while prefer_spark_ is false, so there is no query to throw and the
+    /// counter is zero for that reason. Read by tests only (no log, heartbeat or export).
+    /// Lock-free relaxed read.
+    [[nodiscard]] std::uint64_t sweep_health_query_failures() const noexcept {
+        return sweep_health_query_failures_.load(std::memory_order_relaxed);
+    }
+    /// TEST-ONLY (#5719): make the next sweep_key_health snapshot throw bad_alloc inside its try
+    /// (consumed once, after the registry_mu_ lock_guard and before the reserve). Distinct from fail_next_snapshot_for_test (baseline
+    /// staging). No production caller.
+    void fail_next_sweep_snapshot_for_test() noexcept {
+        fail_next_sweep_snapshot_.store(true, std::memory_order_relaxed);
+    }
     /// Test seam: claims currently queued on `key` (0 when the key has no entry).
     [[nodiscard]] std::size_t claim_queue_depth_for_test(const std::string& key) const;
     /// Test seam (R5.7): {detach_epoch_, gen_counter_} snapshot, registry_mu_
@@ -919,6 +1021,15 @@ public:
     /// Dispatching-window race deterministically. Set before triggering the
     /// dispatch; consumed (moved out, resetting to empty) under registry_mu_.
     void set_dispatch_entry_hook_for_test(std::function<void()> hook);
+    /// #5719 test seam: fires at most once, in attach_rule(NonWaiting), after attach_core()
+    /// returned Pending and before that function re-inspects its claim (an attach that returns
+    /// Armed, Failed or Reobserved earlier leaves it set). The hook runs with
+    /// registry_mu_ RELEASED (the one acquisition the re-inspection needs is dropped and retaken
+    /// around it, so an empty hook costs production nothing). A hook that waits for the claim to
+    /// settle makes the re-inspection deterministically take its Armed return, the "completion
+    /// preceded resumption" case that no timing-free test could otherwise force. Set before the
+    /// attach; consumed (moved out) under registry_mu_.
+    void set_attach_resume_hook_for_test(std::function<void()> hook);
     /// R5.2 drain fault seam (C2/K5): a point is consumed once, the next time execution
     /// reaches its call site; it is not tied to one entry point. Points 1, 2, 4, 5, 8 and
     /// 12 are in on_arm_complete. Points 3, 6 and 7 are in publish_arm_verdicts_locked,
@@ -1148,10 +1259,30 @@ public:
     /// rules is still returned (the read cost is per-key, so the non-demoted sibling
     /// already pays it).
     [[nodiscard]] std::vector<std::string> keys_with_pending_initial() const;
+    /// #5718: Armed keys that carry at least one rule owed a forced verdict
+    /// (RuleGeneration::force_verdict set and not yet deferred), in key-map order, at most
+    /// `max_keys` of them. Under registry_mu_ only; it counts only a rule's current active
+    /// generation and never takes outbox_mu_. A rule whose forced pass was rejected at the
+    /// outbox (force_verdict_deferred) is not counted, so a full outbox costs one priority-lane
+    /// read per request, never one per sweep; such a rule is served by passes that run for other
+    /// reasons (its type lane, an Event pass, a pass for a sibling). A key holding one deferred
+    /// and one non-deferred forced rule is still returned. Production passes no argument.
+    [[nodiscard]] std::vector<std::string> keys_with_forced_verdict(
+        std::size_t max_keys = std::numeric_limits<std::size_t>::max()) const;
+    /// #5718 test seam: the two forced-verdict bits of a committed rule, or nullopt when the
+    /// rule has no committed generation.
+    struct ForceVerdictState {
+        bool forced{false};
+        bool deferred{false};
+    };
+    [[nodiscard]] std::optional<ForceVerdictState> force_verdict_state_for_test(
+        const std::string& rule_id) const;
     /// Install a waker the runtime invokes (OUTSIDE its lock) whenever a rule is
     /// newly attached with a pending initial eval, so the scheduler can service
-    /// it immediately rather than waiting a full cadence. Pass {} to clear (the
-    /// scheduler clears it before it tears down).
+    /// it immediately rather than waiting a full cadence. #5718: it is also invoked, outside
+    /// the lock, when an Armed skip sets a forced-verdict bit (VerdictResync::Yes), so the
+    /// scheduler's priority sweep reads keys_with_forced_verdict() promptly. Pass {} to clear
+    /// (the scheduler clears it before it tears down).
     void set_pending_initial_waker(std::function<void()> waker);
     /// Test seam: a copy of the currently-installed waker, to exercise the
     /// copied-waker-outlives-scheduler lifetime path.
@@ -1244,6 +1375,17 @@ private:
         /// stages it, and the engine's stop() sweeps what is left; the baseline keeps detecting
         /// drift meanwhile instead of being re-captured.
         bool baseline_unstaged{false};
+        /// #5718: a fresh verdict is owed for this generation (set by an Armed skip under
+        /// VerdictResync::Yes). registry_mu_-guarded and runtime-owned, like baseline_unstaged:
+        /// RuleEvalState is documented as mutated only under the key's eval_mu and is shared
+        /// evaluator code, so it does not learn runtime concerns. Read and cleared only in
+        /// evaluate_key's commit section; dies with its generation (a rebuild or a detach).
+        bool force_verdict{false};
+        /// #5718: a forced pass for this generation was rejected at the outbox, so the rule has
+        /// used its one priority-lane attempt for the current request and leaves
+        /// keys_with_forced_verdict(). force_verdict stays set; a pass that runs for another
+        /// reason still serves it. Cleared with force_verdict, or by a new request (a new SET).
+        bool force_verdict_deferred{false};
     };
 
     /// M1 item (b) bookkeeping for one rule_id still awaiting its first Known eval.
@@ -1285,6 +1427,18 @@ private:
         /// reuse_existing_locked and detach_rules_except. A key torn down and re-armed gets a
         /// fresh PerKey that starts clear: the skip decision does not rely on the bit alone.
         bool faulted{false};
+        /// #5719: why `faulted` was recorded; None while the key is healthy (registry_mu_-guarded).
+        /// Written at exactly the three `faulted` write sites: on_subscription_faulted (the event
+        /// edge, authoritative: KeyFaulted when set, None when cleared), and sweep_key_health and
+        /// the attach_core probe repair (only while None: the FIRST cause wins; the sweep maps
+        /// Faulted to KeyFaulted, Dead to KeyDead and an unreadable answer to HealthUnknown, the
+        /// probe repair writes KeyFaulted). Read by reuse_existing_locked and
+        /// detach_rules_except. Written only under registry_mu_ (never mtx_), from those three
+        /// sites. One of them, on_subscription_faulted, runs on the SparkEngine consumer thread
+        /// (SparkEngine::consumer_loop, through on_event); the sweep runs on the engine apply
+        /// thread (detach_rules_except) or the convergence scheduler's priority lane, and the
+        /// probe repair on the thread that is attaching.
+        GuardianRebuildReason unhealthy_why{GuardianRebuildReason::None};
     };
 
     /// rung 9c R5.2: the per-key claim/queue state machine (replaces #2233 item 3's
@@ -1525,6 +1679,12 @@ private:
         /// #4415: set only by the reuse_existing_locked() skip (state Armed or Reobserved);
         /// the retained-wedge re-observation paths leave it false.
         bool skipped{false};
+        /// #5719: why attach_core did NOT skip (None on a skip, a Failed result and the
+        /// retained-wedge re-observation that runs before reuse_existing_locked).
+        GuardianRebuildReason rebuild_reason{GuardianRebuildReason::None};
+        /// #5718: set only by an Armed skip taken under VerdictResync::Yes, after the
+        /// forced-verdict bit was set on the committed generation.
+        bool verdict_forced{false};
     };
 
 public:
@@ -1532,6 +1692,18 @@ public:
     /// non-waiting attach_rule() overload below - a distinct type, not an easily
     /// missed boolean, so a call site cannot silently pick the wrong overload.
     struct NonWaiting {};
+
+    /// #5718: whether an attach that reuses a healthy, unchanged committed rule (the #4415 Armed
+    /// skip) also marks it owed a fresh verdict. Yes comes only from a push carrying
+    /// emit_verdicts; every other caller passes No (the default), which leaves the skip exactly
+    /// as it was. A bool-backed enum so it cannot be confused with emit_compliant_edge.
+    /// Yes marks only a LIVE generation whose emit_compliant_edge is true: one that cannot emit
+    /// a compliant verdict is left unmarked (verdict_forced=false), because a forced pass over it,
+    /// when it reads compliant, yields no verdict-bearing entry and would consume the request
+    /// having emitted nothing. Refusing to mark such a rule also withholds a drift re-emit,
+    /// deliberately: decide_emit gates only the compliant edge, so a forced pass over a DRIFTED
+    /// generation would still emit drift.detected, but production always passes true.
+    enum class VerdictResync : bool { No, Yes };
 
     /// An OBSERVATION handle onto a claim the non-waiting attach_rule() overload
     /// returned as Accepted (Astra opine review, Blocker 1: "The receipt should be
@@ -1580,11 +1752,15 @@ public:
         CallbackAdopt,   ///< on_arm_complete: a retained wedge's late success adopted (PR-5d)
     };
 
-    /// registry_mu_ taken internally (short critical section, allocation-free). A
+    /// registry_mu_ taken internally (short critical section, allocation-free while
+    /// no test hook is set; a set receipt-read hook is moved out under that lock and
+    /// run after it is released, see set_receipt_read_hook_for_test()). A
     /// default-constructed (empty) receipt reports Failed - there is nothing to
-    /// observe.
+    /// observe (and consumes no hook).
     ReceiptStatus receipt_status(const ArmReceipt& receipt) const;
-    /// Convenience: receipt_status(receipt) != ReceiptStatus::Pending.
+    /// Convenience: receipt_status(receipt) != ReceiptStatus::Pending. Reads through
+    /// receipt_status(), so it consumes the receipt-read test hook the same way
+    /// (ReceiptReadSite::Status).
     bool is_terminal(const ArmReceipt& receipt) const;
 
     /// rung 9c PR-5e (#4221 - adversarial-review-class finding,
@@ -1620,6 +1796,9 @@ public:
         bool wedge_eligible{false};
         bool compensation_pending{false};
     };
+    /// Like receipt_status(), a set receipt-read hook is moved out under the lock and
+    /// run after it is released (ReceiptReadSite::StatusWedgeAware); the returned value
+    /// is the one read before the hook ran.
     [[nodiscard]] WedgeAwareStatus receipt_status_wedge_aware(const ArmReceipt& receipt) const;
     /// rung 9c PR-5d (concern 2, arm-recovery): true iff `receipt`'s own claim has
     /// been ADOPTED - i.e. rules_ currently carries a live generation for that
@@ -1638,7 +1817,9 @@ public:
     /// accessor stays live standalone API, currently with no production caller.
     /// False for a default-constructed / empty receipt (nothing to recover) and
     /// false for any receipt whose claim was never adopted. registry_mu_ taken
-    /// internally.
+    /// internally; a set receipt-read hook is moved out under it and run after it is
+    /// released (ReceiptReadSite::Recovered), the returned value being the one read
+    /// before the hook ran.
     [[nodiscard]] bool receipt_recovered(const ArmReceipt& receipt) const;
 
     /// rung 9c PR-5e (#4221), reframed by #5459 (option D): true iff `receipt`'s own
@@ -1712,7 +1893,9 @@ public:
     /// reachable). `Blocking` covers every other case: an empty receipt, a claim
     /// neither recovered nor currently wedge-eligible (settled to a genuine
     /// refusal/rejection/withdrawal, or already popped by a resolution nobody
-    /// adopted). registry_mu_ taken ONCE, internally; never mutates state.
+    /// adopted). registry_mu_ taken ONCE, internally; never mutates runtime state (it
+    /// may move out the test hook, see set_receipt_read_hook_for_test(), and run it
+    /// after the lock is released, the returned value being the one read before it ran).
     ///
     /// #5459 (option D): `CompensationPending` is the #4472 case that used to read as
     /// Blocking - the claim is still the key's Dispatched front with a compensating
@@ -1723,6 +1906,49 @@ public:
     /// Blocking.
     enum class RecoveryStatus { Recovered, WedgeEligible, CompensationPending, Blocking };
     [[nodiscard]] RecoveryStatus receipt_recovery_status(const ArmReceipt& receipt) const;
+
+    /// #5550 test seam: which hooked receipt accessor reported to the receipt-read hook.
+    /// receipt_wedge_k_eligible() is deliberately not hooked; is_terminal() reports
+    /// through receipt_status() as Status.
+    enum class ReceiptReadSite { RecoveryStatus, Recovered, Status, StatusWedgeAware };
+    /// #5550 test seam (AC4): fires at most once, in the first call of a hooked receipt
+    /// accessor (receipt_recovery_status, receipt_recovered, receipt_status,
+    /// receipt_status_wedge_aware) made with a non-empty receipt after the set (an empty
+    /// receipt reads nothing and consumes nothing). It runs on the thread that made the
+    /// consuming call (not necessarily the test's), after the read was taken and
+    /// registry_mu_ RELEASED, before the accessor returns; the returned value is the one
+    /// read before the hook ran, never re-read. It runs with whatever locks the caller
+    /// holds (the engine's mtx_ on the tick) and with registry_mu_ already released, so it
+    /// must not call the ledger or the engine or wait on anything that needs the engine's
+    /// mtx_; it may call non-receipt runtime accessors that take registry_mu_ briefly
+    /// (rule_count(), claim_queue_depth_for_test()).
+    ///
+    /// A hook must not throw. If one does, the exception propagates out of the accessor
+    /// to its caller, the hook is already consumed and registry_mu_ is already released
+    /// (the [5550seamcontract] case pins exactly that, at the runtime level only). Under the
+    /// engine's mtx_ it is unsupported: the only production callers of the hooked
+    /// accessors are GuardianArmAckLedger::drain_locked() and decide_retry(), neither
+    /// catches, and the engine's handling of that exception is outside this seam's
+    /// contract. On the heartbeat tick the exception leaves drain_locked() and is
+    /// caught by journal_maintenance_tick(), which counts it in ack_maint_exceptions_,
+    /// first consumes the failures the drain had already committed (the arm-failure
+    /// count and the boot-origin flag), and then ends that tick's ack work (no
+    /// can_advance() check, no generation publish); receipts drained before the
+    /// throwing one stay fully accounted, and the throwing one is untouched and is
+    /// read again on the next tick. On a push, decide_retry() runs under mtx_ inside
+    /// apply_rules() before the begin_*_application() call, so the unwind guard that
+    /// latches an application is not yet armed and the ledger is unchanged; the
+    /// exception leaves apply_rules() and dispatch() and the agent's __guard__ command
+    /// handler answers FAILURE. Neither path is exercised by a test: this is read from
+    /// the code. A call of ANY hooked accessor by the test itself between arming and
+    /// the operation consumes the hook. Empty by default; no production caller of this
+    /// setter. Cost when unset: two empty
+    /// std::function tests (one on the member under the lock, one on the local after the
+    /// unlock) and no allocation. Same consume-once, lock-released contract as
+    /// set_attach_resume_hook_for_test(). Set before the operation; stored and consumed
+    /// (moved out) under registry_mu_. A previously set callable is destroyed after
+    /// registry_mu_ is released.
+    void set_receipt_read_hook_for_test(std::function<void(ReceiptReadSite)> hook);
 
     enum class ArmOutcomeKind { Armed, Accepted };
     /// The non-waiting attach_rule() overload's success result. Never encodes
@@ -1736,6 +1962,17 @@ public:
         /// #4415: true iff reuse_existing_locked() skipped this push (a healthy, unchanged
         /// committed rule, or an identical live arm already in flight); no teardown, no new claim.
         bool skipped{false};
+        /// #5719: why this attach was not skipped (None on a skip, a failure and a wedge
+        /// re-observation); see GuardianRebuildReason and reuse_existing_locked.
+        GuardianRebuildReason rebuild_reason{GuardianRebuildReason::None};
+        /// #5718: true iff this call was an Armed skip under VerdictResync::Yes and marked the
+        /// committed generation owed a fresh verdict. False for every other outcome, including
+        /// a Reobserved skip (the in-flight arm seeds pending_initial itself when it commits)
+        /// and an Armed skip over a live generation with emit_compliant_edge == false (when it
+        /// reads compliant a forced pass yields no verdict-bearing entry, so no bit is set and the
+        /// request is never consumed silently; a drift re-emit is withheld too, deliberately: the
+        /// combination is unreachable in production, which always passes true).
+        bool verdict_forced{false};
     };
 
     /// rung 9c PR-5c round 2 (#4221, UP-1 residual): the non-waiting attach_rule()
@@ -1776,9 +2013,13 @@ public:
     /// std::string, specifically so that caller can distinguish a refusal that
     /// preserved rule_id's prior state from one that already tore it down - see
     /// ArmError's own doc comment.
+    ///
+    /// #5718: `resync` is defaulted so every existing caller keeps compiling unchanged; only
+    /// GuardianEngine::reconcile_rule_locked passes Yes, for a push carrying emit_verdicts.
     std::expected<ArmOutcome, ArmError> attach_rule(NonWaiting, std::string rule_id,
                                                      SparkSpec spec, RuleAssertion assertion,
-                                                     bool emit_compliant_edge);
+                                                     bool emit_compliant_edge,
+                                                     VerdictResync resync = VerdictResync::No);
 
     /// rung 9c PR-2 Unit 2 (Astra opine review Blocker 2 / coordinator ruling
     /// 2026-09-12): registry-locked expiry transition, callable directly - nobody is
@@ -2000,9 +2241,16 @@ private:
     /// leave the caller's rollback guard looking at a still-null slot on exactly that
     /// throw path, recreating #3831 one level up. The caller (attach_rule()) alone
     /// owns claim_rollback's scope and commit point.
+    ///
+    /// #5718: with `resync == Yes`, an Armed skip (reuse_existing_locked's committed skip, and
+    /// no other outcome) sets RuleGeneration::force_verdict on the COMMITTED generation, never
+    /// on the freshly built pushed one, which the skip discards, and only when that generation's
+    /// emit_compliant_edge is true (otherwise nothing is marked and verdict_forced is false). The
+    /// pending-initial waker is copied before any mutation and, after registry_mu_ is released,
+    /// invoked only when a rule was marked.
     AttachCoreResult attach_core(const std::string& key, std::string rule_id, SparkSpec spec,
                                  RuleAssertion assertion, bool emit_compliant_edge,
-                                 std::shared_ptr<KeyClaim>& arm_claim);
+                                 VerdictResync resync, std::shared_ptr<KeyClaim>& arm_claim);
 
     /// #4415: the backend's own answer to "is this key's subscription healthy", read by
     /// probe_key_health() with registry_mu_ RELEASED and carried into the locked skip decision.
@@ -2015,7 +2263,10 @@ private:
     /// copy keys_[key]'s subscription id, releases it, then asks the backend (the engine's own
     /// state, the authority a lost Faulted event cannot corrupt). nullopt when there is nothing
     /// committed to probe (stopping, no such rule or key, a claim on the key) or the backend
-    /// threw; the caller then does not skip. Must not be called with registry_mu_ held.
+    /// threw; the caller then does not skip. #5719: reuse_existing_locked reads a nullopt probe on
+    /// the committed path as HealthUnknown (a first attach and a claimed key never reach that term:
+    /// they are decided by the claims and no-committed-entry steps first). Must not be called with
+    /// registry_mu_ held.
     [[nodiscard]] std::optional<KeyHealthProbe>
     probe_key_health(const std::string& key, const std::string& rule_id);
 
@@ -2030,15 +2281,40 @@ private:
     /// #4415: the skip decision, called from attach_core() under registry_mu_ and before
     /// anything is mutated. Returns Armed (a healthy committed rule whose pushed content is
     /// identical: the existing generation, no receipt) or Reobserved (a live in-flight or
-    /// queued same-rule claim whose content is identical: that claim), else nullopt and the
-    /// caller rebuilds as before. A skip is a claim that the rule is healthy, so a rule that is
-    /// in an Unknown episode, whose key the mechanism reported faulted (the recorded bit, or
-    /// `probe` not Healthy or taken against another subscription), whose key still has any claim
-    /// other than this rule's own identical live arm (the Reobserved case), whose baseline
-    /// differs, or that has a retained wedge never reaches it (the wedge has its own
-    /// Reobserved path in attach_core). `probe` is required for the Armed skip: a null one
+    /// queued same-rule claim whose content is identical: that claim), else the reason it did
+    /// not skip (#5719) and the caller rebuilds as before. A skip is a claim that the rule is
+    /// healthy, so a rule that is in an Unknown episode, whose key the mechanism reported faulted
+    /// (the recorded bit, or `probe` not Healthy or taken against another subscription), whose
+    /// key still has any claim other than this rule's own identical live arm (the Reobserved
+    /// case), whose baseline differs, or that has a retained wedge never reaches it (the wedge has
+    /// its own Reobserved path in attach_core). `probe` is required for the Armed skip: a null one
     /// means health is unknown, which is not healthy. Reads only; may not throw.
-    [[nodiscard]] std::optional<AttachCoreResult>
+    ///
+    /// #5719 reason semantics. The error is the FIRST rebuild condition that holds, evaluated in
+    /// the order below, which is the precedence documented in guardian_rebuild_tally.hpp. It is
+    /// the code's order, not the declaration order of GuardianRebuildReason (the health terms in
+    /// step 3 are tested in a different sequence from the enum):
+    ///   1. the key has any claim: this rule's own live arm with identical content is the
+    ///      Reobserved success; this rule's own live arm with other content, spec or ownership is
+    ///      ContentChanged; any other claim (another rule's arm, a disarm, a parked or retained
+    ///      head) is KeyBusy;
+    ///   2. no committed rules_ entry for the rule or keys_ entry for the key, or a committed
+    ///      rule whose live arm is mapped to a different key (a retarget onto a key another rule
+    ///      holds; decided before the health and content terms): FirstAttach;
+    ///   3. committed path, health before content: the recorded faulted bit (PerKey::unhealthy_why, KeyFaulted
+    ///      when none was recorded), an absent probe (HealthUnknown), a probe of another
+    ///      subscription (SubscriptionReplaced), a Dead probe (KeyDead), any other non-Healthy
+    ///      probe (KeyFaulted), an Unknown evaluation episode (UnknownEpisode);
+    ///   4. content: a changed content id (ContentChanged), then FileHashEquals' empty
+    ///      (BaselineEmpty) or differing (BaselineDiffers) pushed hash;
+    ///   5. defensive invariants (inactive generation, spec mismatch, an index that does not own
+    ///      the generation although it maps the rule to this key, or has no mapping for it):
+    ///      Other, unreachable through the public API.
+    /// Health outranks content only on the committed path (steps 3 and 4); step 1 comes first, so
+    /// a changed-content rule that still has its own arm in flight is ContentChanged even when
+    /// the key is unhealthy. The reason only labels conditions that already rebuilt; it never
+    /// decides skip versus rebuild. It is never None.
+    [[nodiscard]] std::expected<AttachCoreResult, GuardianRebuildReason>
     reuse_existing_locked(const std::string& key, const std::string& rule_id,
                           const SparkSpec& spec, const RuleGeneration& pushed,
                           const std::optional<KeyHealthProbe>& probe) const noexcept;
@@ -2096,6 +2372,14 @@ private:
 
     /// registry_mu_ held. Exact generation ownership, including unpublished commits.
     [[nodiscard]] bool generation_committed_locked(const KeyClaim& claim) const noexcept;
+
+    /// registry_mu_ held. The body of receipt_recovery_status() after its empty-receipt
+    /// check: Recovered first, then the wedge episode, then Blocking.
+    [[nodiscard]] RecoveryStatus recovery_status_locked(const std::shared_ptr<KeyClaim>& claim) const noexcept;
+
+    /// registry_mu_ held. Moves the receipt-read test hook out (and resets it) so the
+    /// caller can run it after releasing the lock; empty when none is set.
+    [[nodiscard]] std::function<void(ReceiptReadSite)> take_receipt_read_hook_locked() const;
     /// registry_mu_ held. W0 excludes rg shared with a committed generation.
     [[nodiscard]] bool is_wedge_candidate_locked(const KeyClaim& claim) const noexcept;
     /// registry_mu_ held. nullopt selects all rules; except preserves one claim.
@@ -2718,9 +3002,28 @@ private:
     /// construction (never reseated) so GuardianBaselinePersister can read it without any lock.
     std::shared_ptr<std::atomic<std::uint64_t>> staged_baseline_drops_ =
         std::make_shared<std::atomic<std::uint64_t>>(0);
+    /// #5605: mirror of staged_baselines_.size(). Written ONLY under registry_mu_, by
+    /// store(staged_baselines_.size()) at the two sites that change the size (the emplace in
+    /// stage_baseline_locked and the erase loop in erase_staged_baselines_if_unchanged), so it
+    /// cannot drift if a future site is instrumented only once. If a future write site still
+    /// forgets it, the two read sites that hold the lock (snapshot_staged_baselines and
+    /// erase_staged_baselines_if_unchanged) repair the mismatch with store(size()) and count it
+    /// in staged_baseline_mirror_resyncs_ (one log line, never an abort; the repair is the same
+    /// in every build type). Read lock-free through staged_baseline_count_source() by
+    /// GuardianBaselinePersister. Set once at construction, never reseated.
+    std::shared_ptr<std::atomic<std::uint64_t>> staged_baseline_count_ =
+        std::make_shared<std::atomic<std::uint64_t>>(0);
+    /// #5605: repaired mirror/map mismatches (see staged_baseline_count_). Written under
+    /// registry_mu_; a relaxed atomic so a test accessor can read it without the lock. The log
+    /// line is emitted only on the 0 -> 1 transition.
+    mutable std::atomic<std::uint64_t> staged_baseline_mirror_resyncs_{0};
+    /// registry_mu_ held. If the mirror disagrees with staged_baselines_.size(), repair it
+    /// (store(size())), count it and log once. Never throws, never aborts.
+    void resync_staged_baseline_mirror_locked() const noexcept;
     std::atomic<int> fail_next_stage_baseline_{0}; ///< TEST-ONLY allocation-failure seam (count)
     mutable std::atomic<bool> fail_next_snapshot_{false}; ///< TEST-ONLY snapshot-throw seam
     std::atomic<bool> fail_next_unstaged_sweep_{false}; ///< TEST-ONLY sweep-throw seam
+    std::atomic<bool> fail_next_sweep_snapshot_{false}; ///< TEST-ONLY, see fail_next_sweep_snapshot_for_test()
     std::atomic<bool> fail_next_inherit_copy_{false};     ///< TEST-ONLY attach_core copy seam
     /// TEST-ONLY: see unstaged_sweep_stopping_for_test().
     std::atomic<int> unstaged_sweep_stopping_for_test_{-1};
@@ -2970,12 +3273,18 @@ private:
     std::atomic<std::uint64_t> disarm_retained_{0};       ///< R5.2: disarm claims retained after an admission refusal
     std::atomic<std::uint64_t> claims_dropped_at_stop_{0}; ///< R5.2: queued claims dropped by begin_stop / Stopped
     std::atomic<std::uint64_t> claim_drain_failures_{0};  ///< R5.2: on_arm_complete firewall fired
+    std::atomic<std::uint64_t> health_probe_failures_{0};        ///< #5719: probe_key_health catch
+    std::atomic<std::uint64_t> sweep_snapshot_failures_{0};      ///< #5719: sweep_key_health snapshot catch
+    std::atomic<std::uint64_t> sweep_health_query_failures_{0};  ///< #5719: sweep_key_health per-key catch
     std::atomic<std::uint64_t> detach_claim_failures_{0}; ///< R5.2: detach_rule_locked rollback / last resort fired
     std::atomic<std::uint64_t> dead_subscription_disarms_skipped_{0}; ///< cs-1: Disarm claims completed for an id already reported dead
     std::atomic<std::uint64_t> claim_index_release_failures_{0}; ///< r3 C2/C3: contained remove_rule throw
     std::atomic<std::uint64_t> detach_sweep_left_residue_{0}; ///< PR-5a #4221 cs-103: last-on-key sweep left the fifo non-empty (a retained owner tombstone; see detach_sweep_left_residue())
     std::function<void()> drain_gap_hook_for_test_; ///< registry_mu_-guarded; see the setter
     std::function<void()> dispatch_entry_hook_for_test_; ///< registry_mu_-guarded; see the setter
+    std::function<void()> attach_resume_hook_for_test_; ///< registry_mu_-guarded; see the setter
+    /// registry_mu_-guarded; see the setter. mutable: the hooked accessors are const.
+    mutable std::function<void(ReceiptReadSite)> receipt_read_hook_for_test_;
     std::atomic<int> drain_fault_point_for_test_{0};  ///< see the setter
     std::atomic<bool> detach_fault_for_test_{false};  ///< see the setter
     std::atomic<std::uint64_t> tombstones_released_by_reaper_{0}; ///< #5322: runtime-only, incremented by reap_stranded_claims_locked
@@ -3012,16 +3321,30 @@ private:
     mutable std::mutex outbox_mu_;
     GuardianOutbox outbox_;
     GuardianLifecycleLog lifecycle_log_; ///< capacity set in the ctor init list (see the .cpp)
-    /// #3972: last OutboxEntry::seq handed out; ONE counter for both logs so seq orders
-    /// entries across lanes. outbox_mu_-guarded (stamped at the same instant as the enqueue).
-    std::uint64_t outbox_seq_{0};
-    /// Stamp `e.seq = ++outbox_seq_`. Called (outbox_mu_ held) immediately before EVERY
-    /// production enqueue into outbox_ / lifecycle_log_: enqueue_lifecycle_locked (armed +
-    /// disarm), evaluate_key and on_subscription_faulted (enqueue_all, each element, in vector
-    /// order), try_page_batch (each element actually enqueued). A new enqueue site MUST call
-    /// it, or its entries are seq 0 = exempt from the ordering guarantee (the tripwire test
-    /// in test_guardian_spark_runtime.cpp covers the five existing sites).
-    void stamp_seq_locked(OutboxEntry& e) noexcept { e.seq = ++outbox_seq_; }
+    /// #3972 / UP-14: the emit-order source; ONE sequence for both logs (and, when the engine
+    /// injects its own, for the legacy sink executor too) so seq orders entries across lanes
+    /// and across emit paths. Never null: the ctor substitutes a private epoch-0 source when
+    /// Config carries none. draw() is atomic, but every call here is made under outbox_mu_ at
+    /// the same instant as the enqueue, so seq order IS queue order.
+    std::shared_ptr<GuardianEmitSeqSource> src_;
+    /// Stamp `e.seq = src_->draw()` and `e.boot_epoch`. Called (outbox_mu_ held) immediately
+    /// before EVERY production enqueue into outbox_ / lifecycle_log_: enqueue_lifecycle_locked
+    /// (armed + disarm), evaluate_key and on_subscription_faulted (enqueue_all, each element,
+    /// in vector order), try_page_batch (each element actually enqueued). A new enqueue site
+    /// MUST call it, or its entries are seq 0 = exempt from the ordering guarantee (the
+    /// tripwire test in test_guardian_spark_runtime.cpp covers the five existing sites).
+    ///
+    /// `wire_ordered` is false ONLY for the journal-replay page-time stamp: a replayed record
+    /// was produced in an earlier boot (or earlier in this one), and its production-time seq
+    /// is not journalled, so the freshly drawn seq is a hold key and nothing more. It keeps
+    /// the entry's seq nonzero (the cross-lane hold fails open on 0) but leaves boot_epoch 0
+    /// so guardian_outbox_entry_to_event puts NO pair on the wire. The discriminator is this
+    /// argument, never OutboxEntry::journal_batch_key: backfill_batch_provenance sets that on
+    /// LIVE window entries too.
+    void stamp_seq_locked(OutboxEntry& e, bool wire_ordered = true) noexcept {
+        e.seq = src_->draw();
+        e.boot_epoch = wire_ordered ? src_->boot_epoch : 0;
+    }
     /// Durable-journal staging: built + validated records awaiting persist. Bounded
     /// (kMaxPendingJournalRecords), reserved ONCE in the ctor, drop-oldest on overflow.
     /// outbox_mu_-guarded (co-located with lifecycle_log_). Mutated by the engine's
@@ -3031,7 +3354,7 @@ private:
     std::vector<std::shared_ptr<JournalRecord>> pending_journal_;
     std::atomic<std::uint64_t> journal_stage_dropped_{0};  ///< overflow drop-oldest (disk-full backpressure)
     std::atomic<std::uint64_t> journal_stage_failures_{0}; ///< disarm record un-buildable post-teardown
-    std::atomic<std::uint64_t> journal_field_rejected_{0}; ///< NUL/oversized/non-UTF-8 field kept out
+    std::atomic<std::uint64_t> journal_field_rejected_{0}; ///< NUL/oversized/non-UTF-8/empty rule_id
     std::atomic<std::uint64_t> journal_clock_rejected_{0}; ///< skewed clock (secs<=0) kept out (rev-4.1 #2)
     /// #2233 item 7: incremented each time enqueue_lifecycle_locked's log-once branch
     /// actually calls spdlog::warn (see lifecycle_backpressure_log_fires_for_test()).

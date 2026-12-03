@@ -29,6 +29,8 @@
 #include "command_capability.hpp" // PR6.0b: CommandCapability / ClassificationError — ClassifyFn's return type
 #include "forensics_visibility.hpp" // ForensicsVisibilityFn (#4990)
 #include "dispatch_caller.hpp" // PLAN-006: DispatchCaller — the principal threaded to dispatch_fn
+#include "echo_source_action_rules.hpp" // EchoActionCooldown: the repeat bound on Echo purge/re-enable
+#include "scoped_gate_outcome.hpp"      // ScopedPermFn's return type: the gate's refusal class
 
 namespace yuzu::server {
 
@@ -72,7 +74,13 @@ public:
         const httplib::Request&, httplib::Response&)>;
     using PermFn = std::function<bool(const httplib::Request&, httplib::Response&,
                                       const std::string&, const std::string&)>;
-    using AuditFn = std::function<void(const httplib::Request&, const std::string&,
+    /// Writes one audit row; returns the persist outcome (true == stored, or audit-off).
+    /// #3619: `bool`, never `void` -- a void sink cannot tell a stored row from a lost one.
+    /// Handlers never call it (or `persist_audit_fn_`) directly: each row goes through
+    /// `audit_attempted`, `audit_or_flag`, or the shared `emit_forensics_read_audit` (#4990), all
+    /// of which pass the sink to the `rest_audit.hpp` kernel (pinned by
+    /// tests/test_dashboard_audit_checked_lexical.py).
+    using AuditFn = std::function<bool(const httplib::Request&, const std::string&,
                                        const std::string&, const std::string&,
                                        const std::string&, const std::string&)>;
 
@@ -171,11 +179,15 @@ public:
         csrf_trusted_origins_ = std::move(origins);
     }
 
-    /// ADR-0033 section 9 ("no audit row, no mutation") for the expression-targeted Send
-    /// (`scope_expression` on POST /api/dashboard/execute): the SAME audit sink as `AuditFn`
-    /// but returning the persist outcome, so the route can write an `attempted` row BEFORE
-    /// dispatch and refuse (503) when it is not stored. Unset = the expression path fails
-    /// CLOSED (503), never "dispatch without evidence". Set before `register_routes`.
+    /// ADR-0033 section 9 ("no audit row, no mutation"): the SAME audit sink as `AuditFn`. Two
+    /// uses. (1) The `attempted` row a mutation writes BEFORE it acts (`audit_attempted`): every
+    /// console send on POST /api/dashboard/execute, POST /api/dashboard/group-from-results, and
+    /// the Echo re-enable and purge fragments (#3619; the expression-targeted send was first).
+    /// Unset here, those mutations fail CLOSED (503), never "act without evidence". (2) The
+    /// #4990 `response.forensics.read` row on /fragments/results (`emit_forensics_read_audit`),
+    /// a read that is set-and-proceed: unset, that row is skipped as audit-off. Set before
+    /// `register_routes`: handlers read the member on every request, so a later set would race
+    /// the request threads.
     using PersistAuditFn = std::function<bool(const httplib::Request&, const std::string&,
                                               const std::string&, const std::string&,
                                               const std::string&, const std::string&)>;
@@ -199,6 +211,25 @@ public:
                                            const std::string& securable_type,
                                            const std::string& operation)>;
     void set_fleet_read_fn(FleetReadFn fn) { fleet_read_fn_ = std::move(fn); }
+
+    /// #2540 - the per-device scoped-permission chokepoint, backing the Echo purge and re-enable
+    /// fragment POSTs so they authorize exactly like the REST purge twin: one probe of the
+    /// handler's own (securable, operation) pair on the posted device, asked again after the
+    /// `attempted` audit row. It is those handlers' SOLE authorization gate (never stacked with
+    /// `perm_fn_`). Same signature as `RestApiV1::ScopedGateFn`; server.cpp wires the SAME
+    /// `scoped_gate_fn` lambda into both. It returns the gate's refusal class and the handlers
+    /// admit ONLY on `== ScopedGateOutcome::Admitted`: a denial collapses to the 404 body, while
+    /// an authorization that could not be evaluated (the gate answered 503, or a read it depends
+    /// on failed) answers 503. It writes its own refusal and `auth.scoped_permission_required`
+    /// audit row into the Response it is handed, so the handlers feed it a throwaway. FAIL CLOSED
+    /// when unset: both POSTs answer 503 and dispatch nothing. Same setter idiom as
+    /// `set_fleet_read_fn`: set before `register_routes`.
+    using ScopedPermFn =
+        std::function<ScopedGateOutcome(const httplib::Request&, httplib::Response&,
+                                        const std::string& securable_type,
+                                        const std::string& operation,
+                                        const std::string& agent_id)>;
+    void set_scoped_perm_fn(ScopedPermFn fn) { scoped_perm_fn_ = std::move(fn); }
 
     /// #4990 - the Forensics plugin set the stored-response read tier excludes
     /// (`ServerImpl::forensics_plugin_set_`, borrowed: it outlives this object). Same setter idiom
@@ -281,11 +312,10 @@ public:
     /// When `true` (the REST/MCP twins), `extra_scope` (= `gate.scope`, the
     /// ADR-0017-authorized set) is the SOLE filter — `visible_set` is skipped
     /// entirely, matching the two device pickers' identical fix
-    /// (`EchoTreeRoutes::all_devices_fn_`). Default `false` preserves the HTML
-    /// fragment caller's existing membership-only behavior unchanged (it has
-    /// no `fleet_read_fn_` gate to defer to yet — out of scope this round,
-    /// same recorded exception as the two un-migrated device-picker
-    /// fragments).
+    /// (`EchoTreeRoutes::all_devices_fn_`). Default `false` keeps the
+    /// membership-only behavior for a caller with no gate scope to defer to;
+    /// the HTML frame (#2540) now gates on `fleet_read_fn_` and passes
+    /// `true` like its REST twin.
     EchoRetentionPausedScan
     gather_echo_retention_paused(const std::string& username,
                                 const authz::VisibleSet& extra_scope = std::nullopt,
@@ -310,11 +340,34 @@ private:
     /// `keep_visible`. Filters-only requests do not call it (their path is unchanged).
     bool admit_search_read(const httplib::Request& req, httplib::Response& res) const;
 
+    /// #3619 / ADR-0033 section 9, "no audit row, no mutation": writes the `attempted` row
+    /// through `persist_audit_fn_` BEFORE a mutation (a console send, a group materialisation,
+    /// an Echo re-enable or purge). Call it after every refusal, so a rejected request burns no
+    /// row. When the row is not stored -- the store refused it, the sink threw, or the sink is
+    /// unwired (fail CLOSED) -- answers 503 with `Sec-Audit-Failed: true`, @p refusal_html as
+    /// the body and, when @p toast is non-null, an HX-Trigger toast (for hx-swap="none" forms,
+    /// which never show a body), and returns false: the caller returns without mutating.
+    [[nodiscard]] bool audit_attempted(const httplib::Request& req, httplib::Response& res,
+                                       const std::string& action, const std::string& target_type,
+                                       const std::string& target_id, const std::string& detail_text,
+                                       const std::string& refusal_html,
+                                       const char* toast = nullptr) const;
+
+    /// #3619: every other row (outcome, refusal, scope narrowing, read-class send). Writes it
+    /// through `audit_fn_` and, when it is not stored, marks the response
+    /// `Sec-Audit-Failed: true`. Never changes the status or body: the request's own answer
+    /// stands (set-and-proceed, the dashboard HTML posture in rest_audit.hpp).
+    void audit_or_flag(const httplib::Request& req, httplib::Response& res,
+                       const std::string& action, const std::string& result,
+                       const std::string& target_type, const std::string& target_id,
+                       const std::string& detail_text) const;
+
     std::vector<std::string> csrf_trusted_origins_;
     PersistAuditFn persist_audit_fn_;
     AuthFn auth_fn_;
     PermFn perm_fn_;
     FleetReadFn fleet_read_fn_;
+    ScopedPermFn scoped_perm_fn_; // #2540 - see set_scoped_perm_fn
     AuditFn audit_fn_;
     ResponseStore* response_store_{nullptr};
     const ForensicsPluginSet* forensics_plugins_{nullptr}; // #4990 - see set_forensics_plugin_set
@@ -480,8 +533,14 @@ private:
     /// output for `<source>_enabled=false` rows, and renders an HTML table
     /// body fragment. The username + visibility filter close the
     /// Gate 2 cross-operator data-leak finding.
+    ///
+    /// `gate_scope` is the `fleet_read_fn_` gate's authoritative scope (#2540), the SOLE row
+    /// filter exactly as on the REST twin; the default (nullopt, unfiltered) is for the unit
+    /// seam only.
     std::string render_echo_retention_paused(const std::string& username, bool can_execute,
-                                            bool can_delete) const;
+                                            bool can_delete,
+                                            const authz::VisibleSet& gate_scope = std::nullopt,
+                                            bool scope_is_authoritative = false) const;
 
     /// Parse f_* filter params from request into FacetFilter vector.
     std::vector<FacetFilter> parse_filters(const httplib::Request& req,
@@ -507,6 +566,10 @@ private:
     mutable std::mutex echo_scan_mu_;
     std::unordered_map<std::string, EchoScanState> echo_scans_by_user_;
     static constexpr std::size_t kEchoScanStateCap = 256;
+
+    // The repeat bound on the Echo purge and re-enable POSTs (one dispatch per action, device and
+    // source per 30 s); per server process, see its class comment.
+    echo_source::EchoActionCooldown echo_action_cooldown_;
 
     // Unit-test seam (#562): render_echo_retention_paused and its inputs
     // (response_store_, mgmt_group_store_, echo_scans_by_user_) are private, and

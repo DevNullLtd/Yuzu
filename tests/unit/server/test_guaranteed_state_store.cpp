@@ -2539,8 +2539,7 @@ TEST_CASE("GuaranteedStateStore: insert_events batch projects only observations"
 
 TEST_CASE("GuaranteedStateStore: batch ingest never pollutes the census with the sentinel",
           "[pg][guaranteed_state_store][events][dex][security]") {
-    // Adversarial-review F1: the batch insert_events path (the preferred gRPC
-    // GuaranteedStatePush ingest) must apply the SAME sentinel guard as the
+    // Adversarial-review F1: the batch insert_events path (no production caller today) must apply the SAME sentinel guard as the
     // single-row path — a batch carrying rule_id="__observation__" with a
     // census-mapping event_type (drift.detected) must NOT mint a phantom
     // (agent, __observation__) census row (§24). Enforce server-side, never trust
@@ -3334,6 +3333,7 @@ TEST_CASE("GuaranteedStateStore: overview aggregations", "[pg][guaranteed_state_
                   std::string ts) {
         auto e = make_event(std::move(id), std::move(rule), std::move(agent), "high", std::move(ts));
         e.event_type = std::move(type);
+        e.agent_ns = yuzu::test::iso8601_to_ns(e.timestamp);
         return e;
     };
     // Insertion order == rowid order, so the LAST event per (agent,rule) is "latest".
@@ -3380,6 +3380,7 @@ TEST_CASE("GuaranteedStateStore: per-(agent,rule) compliance census (Slice B)",
                   std::string ts) {
         auto e = make_event(std::move(id), std::move(rule), std::move(agent), "high", std::move(ts));
         e.event_type = std::move(type);
+        e.agent_ns = yuzu::test::iso8601_to_ns(e.timestamp);
         return e;
     };
     // agent_rule_statuses is now type-distinguishable (ADR-0038 catastrophic-
@@ -3463,8 +3464,9 @@ TEST_CASE("GuaranteedStateStore: guard.errored maps to the errored census state 
           "[pg][guaranteed_state_store][census]") {
     // guard.errored is the #2818 spark subscription-death detach lifecycle event. It
     // must set the per-(agent, rule) census state to "errored" exactly as
-    // guard.unhealthy does. The upsert is ordered by updated_at with `>=` (equal
-    // timestamps overwrite), so D4 characterises that existing tie behaviour.
+    // guard.unhealthy does. The census is ordered by the (key, ingest_seq) tuple, with the agent
+    // stamp as the key (equal timestamps overwrite), so D4 characterises that existing tie
+    // behaviour.
     YUZU_REQUIRE_PG_DB_TPL(db, guardianstate_tpl);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};
     GuaranteedStateStore store{pool, /*retention_days=*/30};
@@ -3474,6 +3476,7 @@ TEST_CASE("GuaranteedStateStore: guard.errored maps to the errored census state 
                   std::string ts) {
         auto e = make_event(std::move(id), std::move(rule), std::move(agent), "high", std::move(ts));
         e.event_type = std::move(type);
+        e.agent_ns = yuzu::test::iso8601_to_ns(e.timestamp);
         return e;
     };
     auto census = [&] {
@@ -3502,7 +3505,8 @@ TEST_CASE("GuaranteedStateStore: guard.errored maps to the errored census state 
         REQUIRE(store.insert_event(ev("d3b", "r1", "a1", "guard.errored", "2026-06-04T10:01:00Z")));
         CHECK(census()[{"a1", "r1"}] == "compliant");
     }
-    SECTION("D4: equal timestamps, distinct event ids: the later arrival wins (existing >=)") {
+    SECTION("D4: equal timestamps, distinct event ids: the later arrival wins (and the pair is "
+            "flagged, #5690)") {
         REQUIRE(store.insert_event(ev("d4a", "r1", "a1", "guard.compliant", "2026-06-04T10:00:00Z")));
         REQUIRE(store.insert_event(ev("d4b", "r1", "a1", "guard.errored", "2026-06-04T10:00:00Z")));
         CHECK(census()[{"a1", "r1"}] == "errored");
@@ -3512,9 +3516,10 @@ TEST_CASE("GuaranteedStateStore: guard.errored maps to the errored census state 
         CHECK(census()[{"a1", "r2"}] == "compliant");
     }
     SECTION("D5: an exact redelivery of the errored event never reaches the census write") {
-        // Equal timestamps (compliant arrives after errored, so it wins the >= tie): had the
-        // redelivery reached the upsert, the tie would flip the row to errored, so the final
-        // census assertion can observe a reached census write.
+        // Equal timestamps (compliant arrives after errored, so it wins the same-key tie by
+        // arrival, and the pair is flagged, #5690): had the redelivery reached the upsert, the tie
+        // would flip the row to errored, so the final census assertion can observe a reached census
+        // write.
         const auto errored = ev("d5x", "r1", "a1", "guard.errored", "2026-06-04T10:00:00Z");
         CHECK(store.insert_event_classified(errored).outcome == EventInsertOutcome::Inserted);
         REQUIRE(store.insert_event(ev("d5y", "r1", "a1", "guard.compliant", "2026-06-04T10:00:00Z")));
@@ -3727,7 +3732,7 @@ TEST_CASE("GuaranteedStateStore: a census write for a deleted rule keeps the eve
     }
 }
 
-TEST_CASE("GuaranteedStateStore: a failed census write keeps the event, is counted once, and "
+TEST_CASE("GuaranteedStateStore: a failed census write keeps a single event, is counted once, and "
           "leaves the old census row and the transaction intact",
           "[pg][guaranteed_state_store][events][census]") {
     YUZU_REQUIRE_PG_DB_TPL(db, guardianstate_tpl);
@@ -3758,17 +3763,18 @@ TEST_CASE("GuaranteedStateStore: a failed census write keeps the event, is count
               "2026-04-19T12:10:00Z");
     }
 
-    SECTION("batch: rows before and after the failed one still land") {
+    SECTION("batch: a failed census write rolls the whole batch back") {
+        // The batch path records no pending evidence, so it never stores an event whose census
+        // write failed: the rows before and after the failed one are rolled back with it.
         auto n = store.insert_events({make_event("b1", "r1", "agent-B", "high", "2026-04-19T12:01:00Z"),
                                       make_drift("b2", "r1", "agent-A", "2026-04-19T12:06:00Z"),
                                       make_event("b3", "r1", "agent-C", "high", "2026-04-19T12:02:00Z")});
-        REQUIRE(n.has_value());
-        CHECK(*n == 3);
-        CHECK(store.event_count() == 4);
+        REQUIRE_FALSE(n.has_value());
+        CHECK(n.error().find("batch rolled back") != std::string::npos);
+        CHECK(store.event_count() == 1);
         CHECK(store.census_proj_failures_total() == 1);
         CHECK(census_state(db.dsn(), "agent-A", "r1") == "compliant");
-        CHECK(census_state(db.dsn(), "agent-B", "r1") == "compliant");
-        CHECK(census_state(db.dsn(), "agent-C", "r1") == "compliant");
+        CHECK(census_count(db.dsn()) == "1"); // agent-B's row from b1 was rolled back; agent-C never ran
     }
 }
 
@@ -3869,7 +3875,7 @@ TEST_CASE("GuaranteedStateStore: migration v3 deletes orphan census rows and add
     GuaranteedStateStore store(pool);
     REQUIRE(store.is_open());
     CHECK(query_scalar(db.dsn(), "SELECT version FROM public.schema_meta "
-                                 "WHERE store = 'guaranteed_state_store'") == "3");
+                                 "WHERE store = 'guaranteed_state_store'") == "5");
     CHECK(census_count(db.dsn()) == "1");
     CHECK(census_state(db.dsn(), "agent-A", "r1") == "compliant");
     CHECK(query_scalar(db.dsn(), "SELECT confdeltype FROM pg_constraint WHERE conname = "
@@ -4006,4 +4012,297 @@ TEST_CASE("GuaranteedStateStore: columns a later schema version adds do not stop
     PgPool pool{{.conninfo = db.dsn(), .size = 2}};
     GuaranteedStateStore store(pool);
     CHECK(store.is_open());
+}
+
+// ── #5718: census pins for the resync emit_verdicts push ─────────────────────────────────────
+//
+// A census resync makes each agent send a fresh, stamped verdict (guard.compliant or
+// drift.detected) for every healthy rule, with a higher pair in the agent's current epoch than
+// any verdict it sent before. These cases pin what the server's census does with such an
+// event. They PASS on the tree that introduced them: they are characterisation pins of the
+// comparator (YUZU_CENSUS_PAIR_APPLY_ and YUZU_AGENT_ORDER_MODE_ in guaranteed_state_store.cpp),
+// written so a later change to it cannot silently break the resync, not red-first tests of new
+// server behaviour. The server is not changed by #5718.
+//
+// Each case asserts the whole row (state, order_uncertain flag and the stored pair), never only
+// that a row exists. Needs Postgres: with YUZU_TEST_POSTGRES_DSN unset each case reports SKIPPED
+// through `YUZU_REQUIRE_PG_DB_TPL` (a visible skip, not a pass), so a run without it proves
+// nothing (the evidence step must show them run and none skipped).
+//
+// Two more cases at the end pin the same-state resync, the verdict the runbook's verify step
+// reads: a resync verdict equal in state to the row it replaces still applies at a higher pair,
+// and `updated_at` advances.
+
+namespace {
+
+constexpr std::int64_t kResyncBase = 1'700'000'000'000'000'000LL; // a plausible receipt instant, ns
+constexpr std::int64_t kResyncSec = 1'000'000'000LL;
+
+// A census-bearing event for agent "a" stamped `ts_s` seconds after kResyncBase and received at
+// the same instant, so the receipt skew bound never caps the stamp. epoch 0 = an unpaired event.
+GuaranteedStateEventRow resync_event(const std::string& id, const std::string& rule,
+                                     const char* type, std::int64_t ts_s, std::int64_t epoch,
+                                     std::int64_t seq) {
+    GuaranteedStateEventRow e = make_event(id, rule, "a", "high", "2026-04-19T12:00:00Z");
+    e.event_type = type;
+    e.agent_ns = kResyncBase + ts_s * kResyncSec;
+    e.received_ns = kResyncBase + ts_s * kResyncSec;
+    if (epoch != 0) {
+        e.boot_epoch = epoch;
+        e.emit_seq = seq;
+    }
+    return e;
+}
+
+// "<verdict initial> <F when order_uncertain, else -> <epoch>/<emit_seq>" of the census row of
+// agent "a" and the rule ("-/-" = an unpaired verdict), or "absent" when the row does not exist.
+std::string resync_row(const std::string& dsn, const std::string& rule) {
+    const std::string v = query_scalar(
+        dsn, "SELECT upper(left(state, 1)) || ' ' || CASE WHEN order_uncertain THEN 'F' ELSE '-' "
+             "END || ' ' || COALESCE(boot_epoch::text, '-') || '/' || COALESCE(emit_seq::text, "
+             "'-') FROM guaranteed_state_store.guardian_agent_rule_status WHERE agent_id = 'a' "
+             "AND rule_id = '" + rule + "'");
+    return v.empty() ? "absent" : v;
+}
+
+// Models the server's census state being lost while the agent keeps running: the census row goes,
+// and optionally the agent's pair clock with it (a database restored from before the agent first
+// reported).
+void lose_census_state(const std::string& dsn, const std::string& rule, bool also_pair_clock) {
+    exec_sql(dsn, "DELETE FROM guaranteed_state_store.guardian_agent_rule_status WHERE agent_id = "
+                  "'a' AND rule_id = '" + rule + "'");
+    if (also_pair_clock)
+        exec_sql(dsn, "DELETE FROM guaranteed_state_store.guardian_agent_order WHERE agent_id = "
+                      "'a'");
+}
+
+} // namespace
+
+TEST_CASE("GuaranteedStateStore #5718: a lost census row is written again by a paired "
+          "guard.compliant with a higher pair",
+          "[pg][guaranteed_state_store][db][census][5718]") {
+    for (const bool also_pair_clock : {false, true}) {
+        INFO("pair clock lost too: " << also_pair_clock);
+        YUZU_REQUIRE_PG_DB_TPL(db, guardianstate_tpl);
+        PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+        GuaranteedStateStore store(pool);
+        REQUIRE(store.is_open());
+        create_rules(store, {"r1"});
+
+        // The verdict the server held before the loss: drifted at pair 5/1.
+        REQUIRE(store.insert_event_classified(resync_event("e1", "r1", "drift.detected", 1, 5, 1))
+                    .outcome == EventInsertOutcome::Inserted);
+        REQUIRE(resync_row(db.dsn(), "r1") == "D - 5/1");
+
+        lose_census_state(db.dsn(), "r1", also_pair_clock);
+        REQUIRE(resync_row(db.dsn(), "r1") == "absent");
+
+        // The resync verdict: the same epoch, a higher sequence.
+        REQUIRE(store.insert_event_classified(resync_event("e2", "r1", "guard.compliant", 2, 5, 2))
+                    .outcome == EventInsertOutcome::Inserted);
+        CHECK(resync_row(db.dsn(), "r1") == "C - 5/2");
+    }
+}
+
+TEST_CASE("GuaranteedStateStore #5718: a lost census row is written again by a paired "
+          "drift.detected with a higher pair",
+          "[pg][guaranteed_state_store][db][census][5718]") {
+    for (const bool also_pair_clock : {false, true}) {
+        INFO("pair clock lost too: " << also_pair_clock);
+        YUZU_REQUIRE_PG_DB_TPL(db, guardianstate_tpl);
+        PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+        GuaranteedStateStore store(pool);
+        REQUIRE(store.is_open());
+        create_rules(store, {"r1"});
+
+        REQUIRE(store.insert_event_classified(resync_event("e1", "r1", "guard.compliant", 1, 5, 1))
+                    .outcome == EventInsertOutcome::Inserted);
+        REQUIRE(resync_row(db.dsn(), "r1") == "C - 5/1");
+
+        lose_census_state(db.dsn(), "r1", also_pair_clock);
+        REQUIRE(resync_row(db.dsn(), "r1") == "absent");
+
+        REQUIRE(store.insert_event_classified(resync_event("e2", "r1", "drift.detected", 2, 5, 2))
+                    .outcome == EventInsertOutcome::Inserted);
+        CHECK(resync_row(db.dsn(), "r1") == "D - 5/2");
+    }
+}
+
+TEST_CASE("GuaranteedStateStore #5718: a row holding an older pair of the same epoch and the "
+          "opposite verdict is replaced by the resync verdict",
+          "[pg][guaranteed_state_store][db][census][5718]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, guardianstate_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    GuaranteedStateStore store(pool);
+    REQUIRE(store.is_open());
+    create_rules(store, {"r1"});
+
+    // Drifted at 5/1, then compliant at 5/2, then drifted again at 5/3: each is the opposite
+    // verdict of the row it replaces and carries the next sequence of the same epoch.
+    REQUIRE(store.insert_event_classified(resync_event("e1", "r1", "drift.detected", 1, 5, 1))
+                .outcome == EventInsertOutcome::Inserted);
+    REQUIRE(resync_row(db.dsn(), "r1") == "D - 5/1");
+    REQUIRE(store.insert_event_classified(resync_event("e2", "r1", "guard.compliant", 2, 5, 2))
+                .outcome == EventInsertOutcome::Inserted);
+    CHECK(resync_row(db.dsn(), "r1") == "C - 5/2");
+    REQUIRE(store.insert_event_classified(resync_event("e3", "r1", "drift.detected", 3, 5, 3))
+                .outcome == EventInsertOutcome::Inserted);
+    CHECK(resync_row(db.dsn(), "r1") == "D - 5/3");
+}
+
+TEST_CASE("GuaranteedStateStore #5718: a row of an older epoch is replaced by a verdict of a "
+          "higher epoch, whatever its sequence",
+          "[pg][guaranteed_state_store][db][census][5718]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, guardianstate_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    GuaranteedStateStore store(pool);
+    REQUIRE(store.is_open());
+    create_rules(store, {"r1"});
+
+    REQUIRE(store.insert_event_classified(resync_event("e1", "r1", "drift.detected", 1, 5, 90))
+                .outcome == EventInsertOutcome::Inserted);
+    REQUIRE(resync_row(db.dsn(), "r1") == "D - 5/90");
+    // The agent restarted: epoch 6, sequence restarts at 1, far below the old row's 90.
+    REQUIRE(store.insert_event_classified(resync_event("e2", "r1", "guard.compliant", 2, 6, 1))
+                .outcome == EventInsertOutcome::Inserted);
+    CHECK(resync_row(db.dsn(), "r1") == "C - 6/1");
+}
+
+TEST_CASE("GuaranteedStateStore #5718: a straggler below the row's sequence in the same epoch "
+          "is refused and the row is flagged",
+          "[pg][guaranteed_state_store][db][census][5718]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, guardianstate_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    GuaranteedStateStore store(pool);
+    REQUIRE(store.is_open());
+    create_rules(store, {"r1"});
+
+    REQUIRE(store.insert_event_classified(resync_event("e1", "r1", "guard.compliant", 1, 5, 5))
+                .outcome == EventInsertOutcome::Inserted);
+    REQUIRE(resync_row(db.dsn(), "r1") == "C - 5/5");
+    // An older verdict (sequence 3) arriving after sequence 5, while the agent's pair clock is
+    // fresh: it must not replace the newer verdict, and the row says its order is in doubt.
+    REQUIRE(store.insert_event_classified(resync_event("e2", "r1", "drift.detected", 2, 5, 3))
+                .outcome == EventInsertOutcome::Inserted);
+    CHECK(resync_row(db.dsn(), "r1") == "C F 5/5");
+}
+
+TEST_CASE("GuaranteedStateStore #5718: an unpaired event over a fresh paired row is held, not "
+          "applied (the epoch-0 limit)",
+          "[pg][guaranteed_state_store][db][census][5718]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, guardianstate_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    GuaranteedStateStore store(pool);
+    REQUIRE(store.is_open());
+    create_rules(store, {"r1"});
+
+    REQUIRE(store.insert_event_classified(resync_event("e1", "r1", "guard.compliant", 1, 5, 2))
+                .outcome == EventInsertOutcome::Inserted);
+    REQUIRE(resync_row(db.dsn(), "r1") == "C - 5/2");
+    // The same agent, a moment later, sends a drift verdict with no pair (epoch 0). While the
+    // agent's pair clock is fresh the paired verdict stands. A resync verdict that arrived
+    // unpaired could therefore not replace a fresh paired row.
+    REQUIRE(store.insert_event_classified(resync_event("e2", "r1", "drift.detected", 2, 0, 0))
+                .outcome == EventInsertOutcome::Inserted);
+    CHECK(resync_row(db.dsn(), "r1") == "C F 5/2");
+}
+
+// The runbook's verify step reads `updated_at`: a healthy rule whose resync verdict says the same
+// thing as the row (compliant over compliant, drifted over drifted) must still be applied at a
+// higher pair, or the row would never show that the agent answered. YUZU_CENSUS_PAIR_APPLY_ has
+// no state-equality term, so it is. An equal or lower pair of the same state is refused.
+namespace {
+
+// The stored `updated_at` text of the census row of agent "a" and the rule.
+std::string resync_updated_at(const std::string& dsn, const std::string& rule) {
+    return query_scalar(dsn, "SELECT updated_at FROM "
+                             "guaranteed_state_store.guardian_agent_rule_status WHERE agent_id = "
+                             "'a' AND rule_id = '" + rule + "'");
+}
+
+GuaranteedStateEventRow resync_event_at(const std::string& id, const std::string& rule,
+                                        const char* type, std::int64_t ts_s, std::int64_t epoch,
+                                        std::int64_t seq, const char* iso) {
+    GuaranteedStateEventRow e = resync_event(id, rule, type, ts_s, epoch, seq);
+    e.timestamp = iso;
+    return e;
+}
+
+} // namespace
+
+TEST_CASE("GuaranteedStateStore #5718: a same-state resync verdict at a higher pair is applied "
+          "and updated_at advances; an equal or lower pair of the same state is refused",
+          "[pg][guaranteed_state_store][db][census][5718]") {
+    struct Variant {
+        const char* type;
+        const char* state_initial;
+    };
+    for (const Variant v : {Variant{"guard.compliant", "C"}, Variant{"drift.detected", "D"}}) {
+        INFO("verdict: " << v.type);
+        YUZU_REQUIRE_PG_DB_TPL(db, guardianstate_tpl);
+        PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+        GuaranteedStateStore store(pool);
+        REQUIRE(store.is_open());
+        create_rules(store, {"r1"});
+        const std::string tag = v.state_initial;
+
+        // The row already holds this verdict at pair 5/2.
+        REQUIRE(store.insert_event_classified(
+                            resync_event_at("e1", "r1", v.type, 2, 5, 2, "2026-04-19T12:00:00Z"))
+                    .outcome == EventInsertOutcome::Inserted);
+        REQUIRE(resync_row(db.dsn(), "r1") == tag + " - 5/2");
+        const std::string t0 = resync_updated_at(db.dsn(), "r1");
+        REQUIRE(t0 == "2026-04-19T12:00:00Z");
+
+        // Control: the same verdict at a LOWER pair (5/1) is a straggler. Refused: the pair and
+        // updated_at stay, and the row says its order is in doubt.
+        REQUIRE(store.insert_event_classified(
+                            resync_event_at("e2", "r1", v.type, 3, 5, 1, "2026-04-19T12:05:00Z"))
+                    .outcome == EventInsertOutcome::Inserted);
+        CHECK(resync_row(db.dsn(), "r1") == tag + " F 5/2");
+        CHECK(resync_updated_at(db.dsn(), "r1") == t0);
+
+        // Control: the same verdict at an EQUAL pair (5/2) from a different event is refused:
+        // the pair and updated_at stay.
+        REQUIRE(store.insert_event_classified(
+                            resync_event_at("e3", "r1", v.type, 4, 5, 2, "2026-04-19T12:06:00Z"))
+                    .outcome == EventInsertOutcome::Inserted);
+        CHECK(resync_row(db.dsn(), "r1").substr(0, 1) == tag);
+        CHECK(resync_row(db.dsn(), "r1").substr(4) == "5/2");
+        CHECK(resync_updated_at(db.dsn(), "r1") == t0);
+
+        // The resync verdict: the same state at a HIGHER pair (5/3) in the same epoch. Applied:
+        // the pair moves and updated_at advances to the new event's time. The state is unchanged.
+        REQUIRE(store.insert_event_classified(
+                            resync_event_at("e4", "r1", v.type, 5, 5, 3, "2026-04-19T12:10:00Z"))
+                    .outcome == EventInsertOutcome::Inserted);
+        CHECK(resync_row(db.dsn(), "r1").substr(0, 1) == tag);
+        CHECK(resync_row(db.dsn(), "r1").substr(4) == "5/3");
+        CHECK(resync_updated_at(db.dsn(), "r1") == "2026-04-19T12:10:00Z");
+    }
+}
+
+TEST_CASE("GuaranteedStateStore #5718: a same-state resync verdict of a higher epoch is applied "
+          "and updated_at advances",
+          "[pg][guaranteed_state_store][db][census][5718]") {
+    for (const char* type : {"guard.compliant", "drift.detected"}) {
+        INFO("verdict: " << type);
+        YUZU_REQUIRE_PG_DB_TPL(db, guardianstate_tpl);
+        PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+        GuaranteedStateStore store(pool);
+        REQUIRE(store.is_open());
+        create_rules(store, {"r1"});
+        const std::string tag = std::string(1, type[0] == 'g' ? 'C' : 'D');
+
+        REQUIRE(store.insert_event_classified(
+                            resync_event_at("e1", "r1", type, 1, 5, 90, "2026-04-19T12:00:00Z"))
+                    .outcome == EventInsertOutcome::Inserted);
+        REQUIRE(resync_row(db.dsn(), "r1") == tag + " - 5/90");
+        // The agent restarted (epoch 6, sequence 1) and its resync repeats the same verdict.
+        REQUIRE(store.insert_event_classified(
+                            resync_event_at("e2", "r1", type, 2, 6, 1, "2026-04-19T12:10:00Z"))
+                    .outcome == EventInsertOutcome::Inserted);
+        CHECK(resync_row(db.dsn(), "r1") == tag + " - 6/1");
+        CHECK(resync_updated_at(db.dsn(), "r1") == "2026-04-19T12:10:00Z");
+    }
 }

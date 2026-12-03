@@ -12,6 +12,7 @@
 #include <yuzu/protective_actions.hpp>
 
 #include "authz_model.hpp"
+#include "dispatch_denial.hpp"
 #include "dispatch_target_shape.hpp"
 
 /// @file dispatch_confined_arms.hpp
@@ -58,7 +59,7 @@
 /// likely to reach a quarantined agent if this gate were route-scoped instead
 /// of chokepoint-scoped, because it is the one path that was never filtered
 /// by anything else. `ContainmentGate::enforced == false` is a pure no-op —
-/// reserved for the quarantine plugin's OWN control channel, so lifting a
+/// reserved for the firewall plugin's containment actions, so lifting a
 /// quarantine can never be blocked by the quarantine it is lifting.
 namespace yuzu::server {
 
@@ -124,6 +125,10 @@ struct ConfinedDispatchSink {
     /// path instead of silently skipping this check: fail-closed on missing
     /// wiring, never fail-open into a stale fast path.
     std::function<bool(const std::vector<std::string>& candidates)> presence_widens;
+    /// #2673: true when `known_agent_ids` may be missing devices because the cross-replica
+    /// presence directory could not be read. A broadcast then reports a partial list: it is
+    /// never "zero targets", and its run cannot read `succeeded`. Unset = complete.
+    std::function<bool()> membership_degraded;
 };
 
 /// Targets the CALLER has already resolved. Each arm reads only its own field;
@@ -179,7 +184,7 @@ struct ContainmentGate {
 
     /// Containment off for this dispatch — a pure no-op on every arm,
     /// INCLUDING the unfiltered broadcast fast path. Reserved for the
-    /// quarantine plugin's OWN control channel (`is_quarantine_control_plugin`):
+    /// firewall plugin's containment actions (`is_firewall_control_plugin`):
     /// release must never be blocked by the containment it is lifting.
     [[nodiscard]] static ContainmentGate exempt_control_plugin() {
         return ContainmentGate{false, false, {}};
@@ -194,7 +199,7 @@ struct ContainmentGate {
     }
 
     /// False disables containment entirely for this dispatch. Reserved for the
-    /// quarantine plugin's own control channel — see `exempt_control_plugin()`.
+    /// firewall plugin's containment actions — see `exempt_control_plugin()`.
     bool enforced;
     /// True means the containment READ degraded past its bounded-staleness
     /// budget, or the store is durably unavailable — reach NOBODY on every
@@ -222,6 +227,9 @@ struct ContainmentGate {
 /// multiplicity; nothing downstream assumes uniqueness.
 struct ArmDispatchResult {
     int sent = 0;
+    /// #2673: a broadcast whose device list may be incomplete (see
+    /// `ConfinedDispatchSink::membership_degraded`).
+    bool membership_partial = false;
     /// The ids withheld, for the audit rows that name a device. **Empty on a
     /// fail-closed denial** — see `denied_quarantined_count`.
     std::vector<std::string> denied_quarantined;
@@ -244,7 +252,8 @@ struct ArmDispatchResult {
     /// comment and the #881 "ONE store operation per dispatch" discipline),
     /// so it only COLLECTS the ids; `wire_and_dispatch_confined` is the seam
     /// that built `claim_fn` in the first place and is where the release
-    /// actually happens. Populated only for the Group/Scope/Ids arms — the
+    /// actually happens. Populated for the Group/Scope/Ids arms, and for a
+    /// Broadcast that collects its targets — the
     /// only arms `claim_fn` is ever applied to (ADR-1007: Broadcast/None are
     /// a documented non-goal).
     std::vector<std::string> not_sent;
@@ -291,6 +300,15 @@ struct ArmDispatchResult {
     /// because it re-drives the STABLE command_id (dedup-absorbed), not a
     /// fresh one.
     bool route_unreadable = false;
+    /// #2673: how many targets this arm was meant to reach: the candidates inside the caller's
+    /// visible set, counted before containment, the per-OS switch and plugin presence. Unset for
+    /// a present-EMPTY visible set: that deny-all is also what a failed or unwired visibility
+    /// derivation yields (ADR-0033 §2), so it must never be reported as "no targets".
+    std::optional<std::size_t> intended_count{0};
+    /// #2673: the same targets by id, and those whose send was accepted (for a gateway agent,
+    /// queued). Filled only when `collect_targets` was asked for.
+    std::vector<std::string> intended;
+    std::vector<std::string> contacted;
 };
 
 /// Outcome of `resolve_and_dispatch_confined` (dispatch_scope_ladder.hpp) --
@@ -376,12 +394,50 @@ struct ConfinedDispatchOutcome {
     /// branches below (`dispatch_confined_arms` never calls
     /// `prepare_route_fallback` for Broadcast/None).
     bool route_unreadable = false;
+    /// #7114: set ONLY by `ServerImpl::dispatch_confined` when
+    /// `build_classified_command` refused the pair (unclassified, ambiguous,
+    /// anonymous operator, forbidden, approval required, kill switched) BEFORE
+    /// any targeting; a denial never reaches an agent, so `sent` is 0. Carried
+    /// so a surface that reports a zero-reach can name the real cause instead of
+    /// folding it into "the agent is not connected". Every zero-reach consumer
+    /// that names a cause must handle it: the shared `classify_zero_reach` ranks
+    /// it first (`ZeroReachCause::Denied`). Of the five hand-copied legacy
+    /// cascades, three (mcp_server.cpp, command_routes.cpp, server.cpp legacy
+    /// forward) run an authorize dry run before dispatching, so a denial there
+    /// is only a race and they are left on their existing order;
+    /// workflow_routes.cpp's legacy execute runs no dry run and still folds a
+    /// denial into its generic no-agents answer (it re-decides its route gate
+    /// and the definition's approval mode after its execution row, #7110, but
+    /// reads no cause); dashboard_routes.cpp runs no dry run, so all five of
+    /// its readers check this field before their cascade: the execute console,
+    /// the Echo re-enable and purge arms, the echo-execute (SQL) arm and the
+    /// echo.status scan. echo_tree_routes.cpp's capture-sources push reads it too
+    /// (a `dispatch_denied` failure row, and the batch stops); its read dispatches,
+    /// dex_routes.cpp, device_routes.cpp and the REST result-set producers still
+    /// fold a denial into no-agents.
+    std::optional<detail::DispatchDenial> denied;
+    /// #2673: `ArmDispatchResult::intended_count`, plus any concurrency-skipped target. Unset
+    /// when no target list was resolved (a denial, an aborted or unparseable scope, a refusal
+    /// before targeting): unset is never "zero targets".
+    std::optional<std::size_t> intended_count;
+    /// #2673: the target list could not be read (a store degrade), so nobody was resolved.
+    /// Distinct from a resolved list that was empty.
+    bool resolution_failed = false;
+    /// #2673: filled only when target collection was asked for.
+    std::vector<std::string> intended;
+    std::vector<std::string> contacted;
+    /// #2673: intended targets skipped because another run holds their per-device slot.
+    std::vector<std::string> concurrency_skipped;
+    /// #2673: the target record write failed (the caller counts it).
+    bool targets_record_failed = false;
+    /// #2673: `ArmDispatchResult::membership_partial`.
+    bool membership_partial = false;
 };
 
 // The closed quarantine-control predicate lives in the shared pure header so the
 // agent dispatch gate, which follows, consumes the identical set; re-exported
 // here so existing server-side callers and tests compile unchanged.
-using yuzu::protective::is_quarantine_control_plugin;
+using yuzu::protective::is_firewall_control_plugin;
 
 /// The bounded-staleness budget (#881 spec item 6): a `nullopt` read served
 /// from the last-known-good snapshot is trusted only while the snapshot is
@@ -452,10 +508,18 @@ inline constexpr std::array<std::string_view, 4> kQuarantineGateOutcomes{
 ///     quarantine-gated, same as echo_fleet_snapshot. Three operator surfaces use it:
 ///     `POST /api/v1/hardware/{id}/sync` reaches ONE agent (gated on
 ///     Execution:Execute for that device), and `POST /api/v1/hardware/sync` plus the MCP tool
-///     `sync_hardware_software` reach up to 500 on this server process under ONE command id
-///     (gated by the type-level Execution:Execute check, a per-operator cooldown and a single
-///     in-flight run, with WHO IS REACHED decided here by `dispatch_system_reserved_ids`, the
-///     caller's visible-set intersection taken at send time); the 500-target cap is the Runner's.
+///     `sync_hardware_software` reach the devices they name on this server process under ONE
+///     command id (gated by the type-level Execution:Execute check, a confirmation for a whole group
+///     or the fleet, the fleet-administrator rule for the fleet, a per-key cooldown and the
+///     Runner's paced admission, with WHO IS REACHED decided here by
+///     `dispatch_system_reserved_ids`, the caller's visible-set intersection taken at send time);
+///     the pacing, which spreads the agents' reports, is the Runner's.
+///   - `inventory_settings_push` delivers the effective software collection
+///     settings (`__sync__.settings`, SAM-39) to an agent whose heartbeat reports a
+///     different version. System-initiated and heartbeat-driven only: no operator
+///     reaches it. It carries a bounded document (interval, window, zone and six
+///     collector switches) that changes how the agent schedules its own inventory
+///     collection, nothing else. Not quarantine-gated, same as the other pushes.
 ///   - `guardian_push_rules` delivers Guardian baseline rules the agent may
 ///     ENFORCE, and is therefore the one exempt channel that mutates the
 ///     endpoint. It is NOT arbitrary command execution: the assertion
@@ -473,6 +537,7 @@ enum class SystemReservedPush {
     guardian_push_rules,
     asset_tags_sync,
     inventory_sync_now,
+    inventory_settings_push,
 };
 
 /// Label for one enumerator. A switch with no `default:` so a new enumerator
@@ -488,6 +553,8 @@ system_reserved_push_label(SystemReservedPush push) {
         return "asset_tags.sync";
     case SystemReservedPush::inventory_sync_now:
         return "__sync__.now";
+    case SystemReservedPush::inventory_settings_push:
+        return "__sync__.settings";
     }
     return "unknown"; // unreachable while the switch stays exhaustive
 }
@@ -495,9 +562,10 @@ system_reserved_push_label(SystemReservedPush push) {
 /// Every enumerator, so the boot pre-seed cannot fall out of step with the
 /// call sites — same reason `kQuarantineGateOutcomes` exists. An internal push
 /// that has never fired must read as zero, not as an absent series.
-inline constexpr std::array<SystemReservedPush, 4> kSystemReservedPushes{
+inline constexpr std::array<SystemReservedPush, 5> kSystemReservedPushes{
     SystemReservedPush::echo_fleet_snapshot, SystemReservedPush::guardian_push_rules,
-    SystemReservedPush::asset_tags_sync, SystemReservedPush::inventory_sync_now};
+    SystemReservedPush::asset_tags_sync, SystemReservedPush::inventory_sync_now,
+    SystemReservedPush::inventory_settings_push};
 
 /// The two outcomes a system-reserved push can have at the registry seam.
 /// `sent` means `AgentRegistry::send_to` accepted the frame (for a
@@ -610,11 +678,11 @@ struct QuarantineDegradationResult {
     std::string_view plugin, std::string_view action, bool fail_closed_regardless,
     const std::optional<std::unordered_set<std::string>>& fresh_read,
     QuarantineSnapshot& snapshot /*in/out*/, std::chrono::steady_clock::time_point now) {
-    // The quarantine plugin's own control channel is the ONE exemption:
+    // The firewall plugin's four containment actions are the ONE exemption:
     // release must never be blocked by the containment it is lifting. Decided
     // WITHOUT needing a store read, so a store outage cannot strand a
-    // quarantined host by blocking its own unquarantine.
-    if (is_quarantine_control_plugin(plugin, action))
+    // quarantined host by blocking its own release.
+    if (is_firewall_control_plugin(plugin, action))
         return QuarantineDegradationResult{.gate = ContainmentGate::exempt_control_plugin(),
                                            .refreshed_snapshot = std::nullopt,
                                            .outcome = kQuarantineGateOutcomeExempt};
@@ -670,8 +738,21 @@ dispatch_confined_arms(DispatchArm arm, const ConfinedDispatchTargets& targets,
                        const authz::VisibleSet& exec_visible, bool broadcast_on_none,
                        const ContainmentGate& gate, const ConfinedDispatchSink& sink,
                        const std::unordered_set<std::string>& plugin_missing = {},
-                       const std::unordered_set<std::string>& os_kill_switched = {}) {
+                       const std::unordered_set<std::string>& os_kill_switched = {},
+                       bool collect_targets = false) {
     ArmDispatchResult result;
+
+    // #2673: the two points every arm reports through, so no arm can count one and miss the other.
+    const auto note_intended = [&](const std::string& aid) {
+        ++*result.intended_count;
+        if (collect_targets)
+            result.intended.push_back(aid);
+    };
+    const auto note_sent = [&](const std::string& aid) {
+        ++result.sent;
+        if (collect_targets)
+            result.contacted.push_back(aid);
+    };
 
     // #881: the ONE per-id containment check every arm applies AFTER the
     // #1788 visible-set intersection and BEFORE the send. `!gate.enforced` is
@@ -720,8 +801,10 @@ dispatch_confined_arms(DispatchArm arm, const ConfinedDispatchTargets& targets,
     // #3424/#3511: the plugin-presence sibling of `contained` above, same
     // shape -- checked AFTER containment (a quarantined+absent agent reports
     // quarantined, not absent) and BEFORE the send. No fail-closed mode: the
-    // registry read behind `plugin_missing` is an in-memory snapshot with no
-    // degraded state to fail closed against, unlike the quarantine store.
+    // local part of `plugin_missing` is an in-memory snapshot, and its
+    // cross-replica part (a presence read confirmed against the route
+    // directory) fails OPEN on any degradation -- an agent is then simply not
+    // withheld -- unlike the quarantine store.
     const auto plugin_absent = [&](const std::string& aid) -> bool {
         if (!plugin_missing.contains(aid))
             return false;
@@ -761,7 +844,7 @@ dispatch_confined_arms(DispatchArm arm, const ConfinedDispatchTargets& targets,
     // already forces, trading the single-snapshot send for a per-id one on
     // exactly the dispatches where it matters, never on the common case where
     // every agent has the plugin.
-    const auto confined_broadcast = [&]() -> int {
+    const auto confined_broadcast = [&]() {
         // HA WS-5 (ADR-2002 §7a): `known_agent_ids()` can now include
         // presence-only (remote) ids, so the fast path below — which walks
         // ONLY local sessions via `send_to_all_unfiltered` and has no per-id
@@ -774,10 +857,15 @@ dispatch_confined_arms(DispatchArm arm, const ConfinedDispatchTargets& targets,
         // field) is treated as "presence widens" (true), so a genuinely
         // non-empty fleet always falls through to the filtered path below.
         auto candidates = authz::filter_to_scope(sink.known_agent_ids(), exec_visible);
+        result.membership_partial = sink.membership_degraded && sink.membership_degraded();
         const bool widened = sink.presence_widens ? sink.presence_widens(candidates) : true;
-        if (!exec_visible && !gate.enforced && plugin_missing.empty() &&
-            os_kill_switched.empty() && !widened)
-            return sink.send_to_all_unfiltered();
+        // #2673: the fast path names no ids, so a dispatch collecting its targets walks them.
+        if (!collect_targets && !exec_visible && !gate.enforced && plugin_missing.empty() &&
+            os_kill_switched.empty() && !widened) {
+            result.intended_count = candidates.size();
+            result.sent = sink.send_to_all_unfiltered();
+            return;
+        }
         // WS-4 4.2b Task C: same batched-before-the-walk shape Group/Scope/Ids
         // already use — Broadcast/None previously skipped this call on the
         // (pre-WS-5) assumption that a broadcast candidate is always locally
@@ -785,11 +873,15 @@ dispatch_confined_arms(DispatchArm arm, const ConfinedDispatchTargets& targets,
         // return a presence-only id (see the sink field's own doc comment).
         if (sink.prepare_route_fallback)
             result.route_unreadable = sink.prepare_route_fallback(candidates);
-        int n = 0;
-        for (const auto& aid : candidates)
-            if (!contained(aid) && !os_killed(aid) && !plugin_absent(aid) && sink.send_to(aid))
-                ++n;
-        return n;
+        for (const auto& aid : candidates) {
+            note_intended(aid);
+            if (contained(aid) || os_killed(aid) || plugin_absent(aid))
+                continue;
+            if (sink.send_to(aid))
+                note_sent(aid);
+            else if (collect_targets)
+                result.not_sent.push_back(aid);
+        }
     };
 
     switch (arm) {
@@ -802,10 +894,13 @@ dispatch_confined_arms(DispatchArm arm, const ConfinedDispatchTargets& targets,
             if (sink.prepare_route_fallback)
                 result.route_unreadable = sink.prepare_route_fallback(*targets.group_members);
             for (const auto& aid : *targets.group_members) {
-                if (!authz::in_scope(exec_visible, aid) || contained(aid) || os_killed(aid) || plugin_absent(aid))
+                if (!authz::in_scope(exec_visible, aid))
+                    continue;
+                note_intended(aid);
+                if (contained(aid) || os_killed(aid) || plugin_absent(aid))
                     continue;
                 if (sink.send_to(aid))
-                    ++result.sent;
+                    note_sent(aid);
                 else
                     result.not_sent.push_back(aid);
             }
@@ -824,10 +919,11 @@ dispatch_confined_arms(DispatchArm arm, const ConfinedDispatchTargets& targets,
             if (sink.prepare_route_fallback)
                 result.route_unreadable = sink.prepare_route_fallback(*targets.scope_matched);
             for (const auto& aid : authz::filter_to_scope(*targets.scope_matched, exec_visible)) {
+                note_intended(aid);
                 if (contained(aid) || os_killed(aid) || plugin_absent(aid))
                     continue;
                 if (sink.send_to(aid))
-                    ++result.sent;
+                    note_sent(aid);
                 else
                     result.not_sent.push_back(aid);
             }
@@ -838,11 +934,17 @@ dispatch_confined_arms(DispatchArm arm, const ConfinedDispatchTargets& targets,
             // WS-4 4.2b Task C: same shape as Group/Scope above.
             if (sink.prepare_route_fallback)
                 result.route_unreadable = sink.prepare_route_fallback(*targets.agent_ids);
-            for (const auto& aid : authz::filter_to_scope(*targets.agent_ids, exec_visible)) {
+            // #2673: an id named twice is one device: sent once and counted once.
+            const auto listed = authz::filter_to_scope(*targets.agent_ids, exec_visible);
+            std::unordered_set<std::string_view> seen;
+            for (const auto& aid : listed) {
+                if (!seen.insert(aid).second)
+                    continue;
+                note_intended(aid);
                 if (contained(aid) || os_killed(aid) || plugin_absent(aid))
                     continue;
                 if (sink.send_to(aid))
-                    ++result.sent;
+                    note_sent(aid);
                 else
                     result.not_sent.push_back(aid);
             }
@@ -851,16 +953,21 @@ dispatch_confined_arms(DispatchArm arm, const ConfinedDispatchTargets& targets,
     case DispatchArm::Broadcast:
         // Asked for by its published name (`__all__`) — still narrowed, and
         // still gated: this is the unfiltered fast path's only other caller.
-        result.sent = confined_broadcast();
+        confined_broadcast();
         break;
     case DispatchArm::None:
         // No target named at all. The caller decides what that MEANS; when it
         // means "reach nobody" the caller also owns the counter/log, because
         // there is no `req` here and background runners call this too.
         if (broadcast_on_none)
-            result.sent = confined_broadcast();
+            confined_broadcast();
         break;
     }
+    // A partial list with nobody on it is "could not tell", not "nobody".
+    if (result.membership_partial && result.intended_count && *result.intended_count == 0)
+        result.intended_count.reset();
+    if (exec_visible && exec_visible->empty())
+        result.intended_count.reset();
     return result;
 }
 
@@ -882,7 +989,8 @@ dispatch_confined_arms(DispatchArm arm, const ConfinedDispatchTargets& targets,
 [[nodiscard]] inline ArmDispatchResult
 dispatch_system_reserved_ids(const std::vector<std::string>& ids,
                              const authz::VisibleSet& exec_visible,
-                             std::function<bool(const std::string&)> send_to) {
+                             std::function<bool(const std::string&)> send_to,
+                             bool collect_targets = false) {
     ConfinedDispatchSink sink;
     sink.send_to = std::move(send_to);
     sink.send_to_all_unfiltered = [] { return 0; }; // never used: only the Ids arm runs
@@ -892,7 +1000,7 @@ dispatch_system_reserved_ids(const std::vector<std::string>& ids,
     targets.agent_ids = &ids;
     return dispatch_confined_arms(DispatchArm::Ids, targets, exec_visible,
                                   /*broadcast_on_none=*/false, ContainmentGate::exempt_control_plugin(),
-                                  sink);
+                                  sink, {}, {}, collect_targets);
 }
 
 } // namespace yuzu::server

@@ -1,18 +1,25 @@
 name: Docs Lint
 
 # Lightweight hygiene checks for the changelog (and docs). The `changelog-order`
-# job publishes the **required** "CHANGELOG order" status check, so this
+# job publishes the **required** "CHANGELOG order" status check (it aggregates
+# the three `docs-lint-*` shard jobs, see the comment above them), so this
 # workflow must run on EVERY pull request to main/dev. A `paths:` filter here
 # was the bug: a PR that didn't touch CHANGELOG.md never reported the required
 # check and got wedged forever on a status that never arrived (the
 # path-filtered-required-check trap). The changelog jobs are fast and
 # dependency-light — no build, no vcpkg, no caches — so running them
-# unconditionally is cheap. Three jobs are the exception, and each is a separate
-# job for the same reason: an outage must red only the check named for it, never
-# the dependency-free changelog jobs. `prometheus-rules` reaches TWO registries:
-# a digest-pinned Prometheus image from Docker Hub and a hash-pinned PyYAML from
+# unconditionally is cheap. Three job groups are the exception (the Prometheus
+# jobs, `definition-descriptions`, `cbom-schema`), each separate for the same
+# reason: an outage must red only the check named for it, never
+# the dependency-free changelog jobs. The Prometheus jobs (`prometheus-rules`
+# and the slice and sweep jobs it aggregates) reach TWO registries: a
+# digest-pinned Prometheus image from Docker Hub and a hash-pinned PyYAML from
 # PyPI. `definition-descriptions` reaches one, a hash-pinned PyYAML from PyPI.
 # `cbom-schema` reaches one too, a hash-pinned jsonschema from PyPI.
+# `execution-owner-key-selftest` is split off for run time, not for a registry: its
+# half minute of CPU must not eat into the required check's budget. It is advisory (only
+# "CHANGELOG order" is required here, and the owner may add it to branch protection); the
+# same self-test also gates through the meson `docs` suite on the required Linux leg.
 on:
   # No paths filter: the required CHANGELOG-order status must report on every
   # PR. push fires only on mainline branches so a feature/fix branch with an
@@ -31,8 +38,19 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  changelog-order:
-    name: CHANGELOG order
+  # The required "CHANGELOG order" check is the AGGREGATOR job `changelog-order`
+  # at the end of this group. Its gates run in the three `docs-lint-*` shards
+  # below, in parallel; the aggregator goes green only when every shard
+  # succeeded, so each gate still blocks merge exactly as when they shared one
+  # job. The shards exist for run time: run one after another, the gates came to
+  # about 260s of a 300s budget and timed out once runners slowed. A NEW gate goes
+  # into a shard (and a new shard into the aggregator's `needs:`), never into
+  # the aggregator itself. Each shard checks out full history (fetch-depth 0):
+  # several gates read it (the personal-data ratchet's merge-base, the
+  # governance-ledger and docs-drift self-tests, whats-new). Steps have no `if:`, so
+  # a red step stops only its own shard; the other shards still report.
+  docs-lint-changelog-docs:
+    name: Docs lint (changelog and docs hygiene)
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -62,6 +80,125 @@ jobs:
       - name: Gateway peer restart-advice lint
         run: python3 -I tests/test_gateway_peer_restart_advice_lint.py
 
+      # #2146: the workflow-execute zero-reach status list is named in the REST and MCP manuals, and
+      # no source or manual claims an absent command_id proves a step was never sent.
+      - name: Workflow execute docs gate (#2146)
+        run: python3 -I tests/test_workflow_execute_docs_lexical.py
+
+      # Personal-data guard: no real home paths, SIDs, tailnet IPs, MACs, private
+      # keys, consumer e-mail or tracked session artifacts in this PUBLIC repo.
+      # Pre-existing hits live in scripts/ci/personal-data-baseline.json (counts
+      # only); new hits fail, the baseline may only shrink (--ratchet, merge-base vs
+      # origin/dev, hence fetch-depth 0). See docs/plugin-readme-standard.md rule 5.
+      - name: Personal-data guard
+        # Ratchet against the PR's own target (a hotfix to main compares with main).
+        env:
+          PDG_BASE: origin/${{ github.base_ref || 'dev' }}
+        run: python3 -I scripts/ci/check-personal-data.py --strict-baseline --ratchet
+
+      - name: Personal-data guard self-test
+        run: python3 -I tests/test_check_personal_data_selftest.py
+
+      # Governance-ledger linter self-test. NOTE: the linter itself
+      # (scripts/ci/check-governance-ledger.py) is DELIBERATELY NOT run as a CI
+      # gate over governance.d/ — calibration showed most historical
+      # fragments predate its strict self-consistency rules, so it is an
+      # ADVISORY author-side pre-push check (the /governance skill runs it on
+      # the current run's fragment). Only this self-test runs in CI, to keep the
+      # tool's own discrimination logic from silently rotting — deterministic,
+      # synthetic input, touches no real ledger. Stdlib only.
+      - name: Governance-ledger linter self-test
+        run: python3 tests/test_governance_ledger_check_selftest.py
+
+      # RBAC doc/seed parity (#480): docs/user-manual/rbac.md's four tables
+      # (system roles, securable types, operations, the authorization-topology
+      # floor) are hand-maintained copies of arrays in rbac_store.cpp and
+      # authz_topology_floor.hpp. Nothing checked the copies still matched, and
+      # by the time PR #4776 audited them the doc was 15 securable types, one
+      # role and five floor entries behind — each drift arriving through a
+      # reviewed PR. Set-equality, so a failure names the entry rather than the
+      # count. Stdlib only, parses source text, needs no build.
+      - name: RBAC doc/seed parity
+        run: python3 tests/test_rbac_doc_counts.py
+
+      # The /swagger page's renderer runs under node against a fake DOM. The meson entry
+      # skips without node, so run it here on the hosted image and fail rather than skip
+      # if node is missing.
+      - name: Swagger page behaviour
+        run: |
+          node --version
+          YUZU_REQUIRE_NODE=1 python3 tests/test_swagger_page_behaviour.py
+
+      # The executions drawer's live-update functions run under node against a fake DOM. The
+      # meson entry skips without node, so run it here too and fail rather than skip.
+      - name: Executions drawer script behaviour
+        run: |
+          node --version
+          YUZU_REQUIRE_NODE=1 python3 tests/test_exec_drawer_behaviour.py
+
+      # OpenAPI authoring: a dev-side author adding an operation to rest_api_v1.cpp meets the C++
+      # completeness tests one kind of mistake per full Linux build (no operationId, then the
+      # checksum pin, then an untyped success response outside kUntyped). This lexical twin reports
+      # all of them at once, plus the 15,000-byte literal segment ceiling, with no build. Stdlib
+      # only; also registered in tests/meson.build for local `meson test --suite docs` parity.
+      - name: OpenAPI operation authoring (operationId, pin, typed responses)
+        run: python3 -I tests/test_openapi_operation_authoring.py
+
+      # Changelog promote --append (#5221): folds post-promotion hotfix
+      # fragments into an already-promoted release section. Stdlib only.
+      - name: Changelog promote --append
+        run: python3 tests/test_assemble_changelog_append.py
+
+      # scripts/whats-new.py: collated "what changed since my last pull" view
+      # (version bumps + changelog.d fragments). Builds a throwaway git repo.
+      - name: What's-new script
+        run: python3 tests/test_whats_new.py
+
+      # The Windows agent zip and installer ship the Visual C++ runtime
+      # app-local (deploy/packaging/windows/stage-msvc-runtime.ps1), and
+      # release.yml's build-windows checks every shipped binary's DLL imports
+      # against both payloads (scripts/ci/check-windows-payload-imports.py)
+      # before ISCC runs. Behavioural over synthetic PE images, the staging
+      # script under pwsh, and lexical wiring pins with mutants.
+      - name: Windows payload import closure
+        env:
+          # The runner image ships pwsh: require it so the staging-script
+          # behaviour cannot skip silently.
+          YUZU_REQUIRE_PWSH_TEST: '1'
+        run: python3 -I tests/test_windows_payload_imports.py
+
+      # A "keep both sides" conflict resolution can leave two rows for one plugin
+      # in the OS capability matrix, which plugin_doc_gen.py --check does not see.
+      # Also fails on leftover conflict markers.
+      - name: Matrix duplicate-row and conflict-marker lint
+        run: python3 -I tests/test_matrix_duplicate_rows.py
+
+      # Code-to-docs fact parity (docs/docs-drift-gate.md): every /api/vN/
+      # route, MCP tool and server/agent CLI flag is named in the user manual,
+      # ratcheted against a by-name baseline that only
+      # shrinks. Reuses check-api-parity.py's extractors; also self-checks
+      # the doc-coupling manifest that doc-coupling.yml's touch rule reads.
+      # Hosted in a shard of the required check so drift blocks merge, and LAST
+      # in that shard so a drift failure cannot hide a later step's result (the
+      # steps above have no `if:`, so a red step stops the shard).
+      - name: Docs drift gate (fact parity)
+        run: python3 -I scripts/ci/check-docs-drift.py
+
+      - name: Docs drift gate self-test
+        run: python3 -I tests/test_docs_drift_selftest.py
+
+  docs-lint-wiring-tripwires:
+    name: Docs lint (wiring tripwires)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # Full history: the personal-data guard's baseline ratchet needs
+          # `git merge-base origin/dev HEAD`.
+          fetch-depth: 0
+
       # ADR-0032 sequencing-interlock merge-gate (WS-0). No engine-path code may
       # merge until the unconditional set (a)-(d)+(h) lands. Governance runs from
       # the author's working tree, so a stale branch can silently run the old
@@ -89,6 +226,27 @@ jobs:
       - name: Response store read tripwire self-test (#4990)
         run: python3 -I tests/test_response_store_read_tripwire_selftest.py
 
+      # The stored rows of the file_search plugin stay in the existing Forensics read tier through one
+      # catalogue flag: no second tier, no new audit verb, the flag and the plugin name confined to a
+      # pinned handful of files. The self-test deletes each required statement in memory and proves the
+      # gate names it.
+      - name: File search read tier tripwire
+        run: python3 -I tests/test_file_search_read_tier_tripwire.py
+
+      - name: File search read tier tripwire self-test
+        run: python3 -I tests/test_file_search_read_tier_tripwire.py --selftest
+
+      # The file_search plugin sources spell no call that reads a matched file's bytes, writes, syncs
+      # or creates a file (the pinned spellings are listed in the script's docstring), and the
+      # one-approval cover of a multi-slice read keeps its single production caller (the MCP
+      # execute_instruction arm). The self-test appends each forbidden spelling and deletes each
+      # required statement in memory and proves the gate names it.
+      - name: File search source tripwire
+        run: python3 -I tests/test_file_search_source_tripwire.py
+
+      - name: File search source tripwire self-test
+        run: python3 -I tests/test_file_search_source_tripwire.py --selftest
+
       # #4990: server.cpp keeps wiring the Forensics plugin set and the visibility resolver into
       # every surface that reads stored responses. A route class built without them fails closed
       # and would silently lose Forensics rows for every caller, so no unit test notices a
@@ -100,19 +258,92 @@ jobs:
       - name: Forensics tier wiring gate self-test (#4990)
         run: python3 -I tests/test_forensics_tier_wiring_lexical_selftest.py
 
-      # Personal-data guard: no real home paths, SIDs, tailnet IPs, MACs, private
-      # keys, consumer e-mail or tracked session artifacts in this PUBLIC repo.
-      # Pre-existing hits live in scripts/ci/personal-data-baseline.json (counts
-      # only); new hits fail, the baseline may only shrink (--ratchet, merge-base vs
-      # origin/dev, hence fetch-depth 0). See docs/plugin-readme-standard.md rule 5.
-      - name: Personal-data guard
-        # Ratchet against the PR's own target (a hotfix to main compares with main).
-        env:
-          PDG_BASE: origin/${{ github.base_ref || 'dev' }}
-        run: python3 -I scripts/ci/check-personal-data.py --strict-baseline --ratchet
+      # G01: server.cpp keeps handing the policy evaluator its capability registry (an evaluator
+      # without one refuses every dispatch, so a dropped line stops every policy and no unit test
+      # notices) and policy_evaluator.cpp keeps one dispatch site behind the refusal seam. The
+      # self-test mutates each required statement in memory and proves the gate names it.
+      - name: Policy dispatch wiring gate (G01)
+        run: python3 -I tests/test_policy_dispatch_wiring_lexical.py
 
-      - name: Personal-data guard self-test
-        run: python3 -I tests/test_check_personal_data_selftest.py
+      - name: Policy dispatch wiring gate self-test (G01)
+        run: python3 -I tests/test_policy_dispatch_wiring_lexical_selftest.py
+
+      # WP01: the agent re-registration proof gate stays wired into the direct and gateway ingest
+      # paths (unit tests use fake hooks, so a deleted wiring line would leave them green).
+      - name: Re-registration gate wiring gate (WP01)
+        run: python3 -I tests/test_reregistration_gate_wiring_lexical.py
+
+      - name: Re-registration gate wiring gate self-test (WP01)
+        run: python3 -I tests/test_reregistration_gate_wiring_lexical_selftest.py
+
+      - name: Re-registration refusal literal drift gate (WP01)
+        run: python3 -I tests/test_reregistration_refusal_literal_lexical.py
+
+      # #5557: ownership-based execution admission is keyed on ExecutionOwnerKey, never a
+      # service-scoped session's username, and neither list gate hands a service-scoped session
+      # unrestricted authority. Best-effort lexical (not a control-flow proof): the dispatched_by
+      # uses, scope constructions, scope arguments, predicate calls, mutation requests, raw-username
+      # guards and gate refusals are frozen exact sets. Its self-test, which mutates the sources in
+      # memory and proves every mutation is caught, runs in the separate `execution-owner-key-selftest`
+      # job below: it costs about half a minute of CPU, and this shard feeds the required check
+      # under a five minute budget.
+      - name: Execution owner key tripwire (#5557)
+        run: python3 -I tests/test_execution_owner_key_tripwire.py
+
+      # WP13 (agent privilege and trust): installer file capabilities (none set, any found are
+      # stripped, --check status), plugin-allowlist refusal wiring, no brew as root, no task port
+      # (process_introspect), /proc refusal status.
+      - name: WP13 agent privilege lint
+        run: |
+          python3 -I tests/test_plugin_allowlist_wiring_lexical.py
+          python3 -I tests/test_installed_apps_no_brew_lexical.py
+          python3 -I tests/test_pkg_inventory_no_brew_lexical.py
+          python3 -I tests/test_process_introspect_no_task_port_lexical.py
+          python3 -I tests/test_agent_installer_no_file_caps.py
+          python3 -I tests/test_proc_access_status_lexical.py
+          python3 -I tests/cpp_lex_helper.py
+          python3 -I tests/test_echo_module_signing_wiring_lexical.py
+          python3 -I tests/test_services_readback_wiring_lexical.py
+
+      # #2146: server.cpp wires the service-token ceiling function onto the REST live read, the MCP
+      # get_device_live tool and the dashboard "Get live info" route, and each handler decides it
+      # before its first dispatch (no unit test builds ServerImpl). Its self-test mutates the real
+      # sources in memory (about ten seconds of CPU).
+      - name: Live service-token ceiling wiring gate (#2146)
+        run: python3 -I tests/test_live_service_ceiling_wiring_lexical.py
+
+      # #9162: the bundle surfaces hold a service-scoped token to its ceiling per step through
+      # DispatchCaller::service_scoped (stamped, threaded by the orchestrator, read by the two
+      # server.cpp binders); no unit test builds ServerImpl, so this pins the wiring. Its self-test
+      # mutates the real sources in memory.
+      - name: Bundle service-token ceiling wiring gate (#9162)
+        run: python3 -I tests/test_bundle_service_ceiling_wiring_lexical.py
+
+      # The one set_known_plugins(...) line in server.cpp bounds the yuzu_fleet_plugin_init_failed
+      # label; no unit test builds ServerImpl, so dropping it leaves every test green.
+      - name: Plugin init failed wiring gate
+        run: python3 -I tests/test_plugin_init_failed_wiring_lexical.py
+
+      - name: Plugin init failed wiring gate self-test
+        run: python3 -I tests/test_plugin_init_failed_wiring_lexical_selftest.py
+
+      # Every path-like agent.* key agent.cpp publishes to plugins is classified as reserved (the
+      # filesystem plugin refuses it) or allow-listed with a reason.
+      - name: Agent reserved path keys gate
+        run: python3 -I tests/test_agent_reserved_path_keys.py
+
+      # WP13c/C-2: the root macOS agent must never exec a user-owned Homebrew `brew`.
+      - name: vuln_scan no-brew gate (WP13c)
+        run: python3 -I tests/test_vuln_scan_no_brew_lexical.py
+
+      - name: vuln_scan no-brew gate self-test (WP13c)
+        run: python3 -I tests/test_vuln_scan_no_brew_lexical_selftest.py
+
+      # WP11: endpoint-derived plugin result rows (processes, procfetch, wmi, filesystem,
+      # installed_apps, network_config proxy_address/bypass) are built by the neutralising
+      # formatters at every call site. Best-effort lexical tripwire, self-checked in memory.
+      - name: Plugin row formatters wiring gate (WP11)
+        run: python3 -I tests/test_plugin_row_formatters_wiring_lexical.py
 
       # #1611: keeps the compiled-in TSan suppression in
       # tests/unit/test_runner_main.cpp honest — fails if any first-party code
@@ -129,6 +360,13 @@ jobs:
       - name: RBAC cross-schema query-owner seam (ADR-0012 s3)
         run: python3 tests/test_rbac_query_owner_seam.py
 
+      # #7223: the durable-session account gate keeps its wiring shape (one soft-delete literal,
+      # the owner's session generation bump, the mode ternary, the gate position, the cache
+      # epoch guard and increment). Also registered in tests/meson.build for local
+      # `meson test --suite docs` parity.
+      - name: Session account gate wiring (#7223)
+        run: python3 -I tests/test_session_account_gate_wiring.py
+
       # #4665: the shared golden fixture (tests/unit/fixtures/spark/arm_committed_line.json)
       # still round-trips through the #3990 driver's real T2_RE, and the driver's evidence
       # regexes still refuse a forged rule-id/Spark-key free-text injection. Also registered
@@ -142,6 +380,12 @@ jobs:
       # `meson test --suite docs` parity.
       - name: Guardian/Spark log-injection tripwire (#4665)
         run: python3 tests/test_guardian_spark_log_injection_tripwire.py
+
+      # filesystem.exists must refuse a network/device path up front and never fall back to the
+      # raw caller path (the refusal is Windows-only code, so this pins the shape on every host).
+      # Also registered in tests/meson.build for local `meson test --suite docs` parity.
+      - name: filesystem exists has no raw-path fallback
+        run: python3 tests/test_filesystem_exists_no_raw_fallback_lexical.py
 
       # Per-family seam-enforcement scaffold (ADR-0031 migration step 3, WS-A4
       # item 1): a family's presentation/handler TUs must not reach a store
@@ -187,27 +431,17 @@ jobs:
           YUZU_REQUIRE_TOOLCHAIN: "1"
         run: python3 tests/test_core_presentation_link_selftest.py
 
-      # Governance-ledger linter self-test. NOTE: the linter itself
-      # (scripts/ci/check-governance-ledger.py) is DELIBERATELY NOT run as a CI
-      # gate over governance.d/ — calibration showed most historical
-      # fragments predate its strict self-consistency rules, so it is an
-      # ADVISORY author-side pre-push check (the /governance skill runs it on
-      # the current run's fragment). Only this self-test runs in CI, to keep the
-      # tool's own discrimination logic from silently rotting — deterministic,
-      # synthetic input, touches no real ledger. Stdlib only.
-      - name: Governance-ledger linter self-test
-        run: python3 tests/test_governance_ledger_check_selftest.py
-
-      # RBAC doc/seed parity (#480): docs/user-manual/rbac.md's four tables
-      # (system roles, securable types, operations, the authorization-topology
-      # floor) are hand-maintained copies of arrays in rbac_store.cpp and
-      # authz_topology_floor.hpp. Nothing checked the copies still matched, and
-      # by the time PR #4776 audited them the doc was 15 securable types, one
-      # role and five floor entries behind — each drift arriving through a
-      # reviewed PR. Set-equality, so a failure names the entry rather than the
-      # count. Stdlib only, parses source text, needs no build.
-      - name: RBAC doc/seed parity
-        run: python3 tests/test_rbac_doc_counts.py
+  docs-lint-release-packaging:
+    name: Docs lint (release and packaging)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # Full history: the personal-data guard's baseline ratchet needs
+          # `git merge-base origin/dev HEAD`.
+          fetch-depth: 0
 
       # Gateway image guards (#2150). The abi-guard in Dockerfile.gateway's
       # runtime stage once shipped failing OPEN (`apk version -t` prints
@@ -218,13 +452,16 @@ jobs:
       # Docker.
       - name: Gateway image abi-guard
         run: python3 tests/test_gateway_abi_guard.py
+
       # #6711: the gateway image is amd64-only; the lint that keeps its pinned
       # builder index honest, run against fixture indexes (the registry read is
       # in docker-healthcheck-invariants.yml).
       - name: Gateway base index lint
         run: python3 tests/test_gateway_base_index.py
+
       - name: QA-stack gateway crash signatures
         run: python3 tests/test_qa_stack_crash_pat.py
+
       # #5420: the Compose Wizard's generated composes keep /etc/yuzu/certs
       # writable and persistent in every mode. The test drives generate.js under
       # node, which the self-hosted docs-suite runners may lack (the meson entry
@@ -235,19 +472,6 @@ jobs:
           node --version
           YUZU_REQUIRE_NODE=1 python3 tests/test_compose_wizard.py
 
-      # The /swagger page's renderer runs under node against a fake DOM. The meson entry
-      # skips without node, so run it here on the hosted image and fail rather than skip
-      # if node is missing.
-      - name: Swagger page behaviour
-        run: |
-          node --version
-          YUZU_REQUIRE_NODE=1 python3 tests/test_swagger_page_behaviour.py
-
-      # Changelog promote --append (#5221): folds post-promotion hotfix
-      # fragments into an already-promoted release section. Stdlib only.
-      - name: Changelog promote --append
-        run: python3 tests/test_assemble_changelog_append.py
-
       # Windows agent installer trust-anchor lockdown (#5196). The .iss is
       # compiled only by release.yml, never on a PR; this lints its source
       # text (no /T on the icacls grant, a Constrained-Language-safe exact
@@ -255,6 +479,21 @@ jobs:
       # escaping) and mutation-tests itself. Stdlib only.
       - name: Agent installer trust-anchor ACL lint
         run: python3 tests/test_agent_installer_acl_lint.py
+
+      # Every plugin the root meson.build builds has a Source line in the
+      # Windows agent installer (yuzu-agent.iss) or a recorded
+      # `; plugin-not-installed:` exclusion (#4867). The release zip takes
+      # plugins by glob, so a missing line ships in the zip and silently not
+      # in the installer. Mutation-tests itself. Stdlib only.
+      - name: Agent installer plugin coverage lint
+        run: python3 -I tests/test_agent_installer_plugin_coverage_lint.py
+
+      # Every plugin the root meson.build builds appends its library to
+      # yuzu_plugin_libs, and the Windows deploy_dlls target depends on that
+      # list, so it never copies a plugin DLL that is still being linked
+      # (#8926). Mutation-tests itself. Stdlib only.
+      - name: deploy_dlls plugin depends lint
+        run: python3 -I tests/test_deploy_dlls_plugin_depends_lint.py
 
       # Gateway scrape (#5695): every shipped Prometheus config, and every
       # compose stack that runs a Prometheus next to a gateway, scrapes the
@@ -268,19 +507,105 @@ jobs:
       - name: Release artifact gate
         run: python3 tests/test_check_release_artifacts.py
 
-      # Code-to-docs fact parity (docs/docs-drift-gate.md): every /api/vN/
-      # route, MCP tool and server/agent CLI flag is named in the user manual,
-      # ratcheted against a by-name baseline that only
-      # shrinks. Reuses check-api-parity.py's extractors; also self-checks
-      # the doc-coupling manifest that doc-coupling.yml's touch rule reads.
-      # Hosted in this required job so drift blocks merge, and LAST in it so a
-      # drift failure cannot hide a later step's result (the steps above have
-      # no `if:`, so a red step stops the job).
-      - name: Docs drift gate (fact parity)
-        run: python3 -I scripts/ci/check-docs-drift.py
+      # Per-artifact SBOMs (supply-chain S8): scripts/ci/artifact-sbom.py
+      # describes one shipped file with its vcpkg closure (agent or server),
+      # never test or helper ports, and its `check` refuses a checkout-scale
+      # SBOM, one listing a checkout/build/test-tree path and one whose artifact
+      # hash differs; its `augment` adds yuzu-server's vendored components to a
+      # server image's syft scan (trimmed real scans in
+      # tests/fixtures/image-sbom/) and leaves an agent image's scan
+      # unchanged. syft, pkgutil and rpm2cpio are stubbed. Stdlib only (the `cbom-schema` job
+      # runs it again with jsonschema, validating the SBOMs).
+      - name: Per-artifact SBOM generator
+        run: python3 -I tests/test_artifact_sbom.py
 
-      - name: Docs drift gate self-test
-        run: python3 -I tests/test_docs_drift_selftest.py
+      # The third-party components compiled into yuzu-server (web assets and
+      # the QR-code library) that the server SBOMs list come from
+      # server/core/vendored-components.json. Fails when a file under
+      # server/core/vendor/ or server/core/static/ (or the htmx literals in
+      # static_js_bundle.cpp) is added or changed without a matching entry, or
+      # a NOTICE records a hash or licence the manifest does not. Stdlib only.
+      - name: Vendored components manifest
+        run: python3 -I tests/test_vendored_components.py
+
+      # Agent-only Windows and macOS releases (ADR-0035 ladder step 2): no
+      # server build or server installer in release.yml's Windows/macOS jobs,
+      # no old archive name, and one set of archive names across release.yml,
+      # check-release-artifacts.sh and build-agent-bundle.sh. Mutation-tests
+      # itself. Stdlib only.
+      - name: Agent-only release lint
+        env:
+          # The runner image ships pwsh and the system PyYAML: require them so
+          # the behavioural server-DLL refusal test cannot skip silently.
+          YUZU_REQUIRE_PWSH_TEST: '1'
+        run: python3 -I tests/test_release_agent_only.py
+
+      # docker/metadata-action latest flavor (#9074): every metadata-action step
+      # in every workflow and composite action sets `flavor: latest=false`, so
+      # the explicit raw rule stays the one source of :latest (v0.16.0 run
+      # 46326352497 failed on a duplicate). Runs a mutation self-test. Parses
+      # with the runner image's system PyYAML (python3-yaml), required here so
+      # the lint cannot skip (exit 77) in this job. The hash-pinned
+      # `pip install --user` used by other jobs in this file cannot serve this
+      # step: `python3 -I` ignores the user site. If the image ever drops
+      # python3-yaml, this step fails with "PyYAML is not installed" (exit 1).
+      - name: Metadata-action latest flavor lint
+        env:
+          YUZU_REQUIRE_PYYAML: '1'
+        run: python3 -I tests/test_metadata_action_flavor.py
+
+      # Agent-bundle release verification (#7529): build-agent-bundle.sh
+      # verifies SHA256SUMS' cosign signature (exact identity per signing era)
+      # before use and matches each file to its own line. Offline: stub gh and
+      # cosign, asserts cosign's argv; mutation-tests itself. Stdlib only.
+      - name: Agent bundle release verification
+        run: python3 -I tests/test_build_agent_bundle_verify.py
+
+      # The `server` feature option (ADR-0035 ladder step 3): lexical pins on
+      # meson.options and meson.build's guard, with a mutation self-test. The
+      # behavioural half (a real configure for Windows/macOS/Linux targets)
+      # skips here, where meson is not installed, and runs in `meson test
+      # --suite docs`.
+      - name: Server feature option lint
+        run: python3 -I tests/test_server_feature_option.py
+
+      # Security dependency pins: every vcpkg.json `overrides` entry has a row
+      # (what it fixes, when to delete it) in docs/build-guide.md "Security
+      # dependency pins", and every row an entry. Mutation-tests itself.
+      # Stdlib only.
+      - name: vcpkg overrides documented
+        run: python3 -I tests/test_vcpkg_overrides_documented.py
+
+      # Every SHA-256 a vendored *-NOTICE.txt under server/core/{static,vendor}
+      # records is the hash of the file it names (a same-size vendor edit keeps
+      # test_static_js_bundle.cpp's byte pin green). Mutation-tests itself on a
+      # scratch copy. Stdlib only.
+      - name: Vendored NOTICE hashes
+        run: python3 -I tests/test_vendored_notice_hashes.py
+
+  changelog-order:
+    name: CHANGELOG order
+    needs: [docs-lint-changelog-docs, docs-lint-wiring-tripwires, docs-lint-release-packaging]
+    # always(): a failed or cancelled shard must turn THIS required check red,
+    # not leave it skipped (a skipped required check counts as passing).
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Require every docs-lint shard to have succeeded
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          python3 -I -c '
+          import json, os, sys
+          needs = json.loads(os.environ["NEEDS_JSON"])
+          bad = {k: v["result"] for k, v in needs.items() if v["result"] != "success"}
+          if not needs or len(needs) != 3:
+              sys.exit(f"expected 3 shards, got {sorted(needs)}")
+          for k, r in sorted(bad.items()):
+              print(f"::error::{k} finished {r}")
+          sys.exit(1 if bad else 0)
+          '
 
   # Plugin README touch rule (docs/plugin-readme-standard.md rule 7): a change
   # under agents/plugins/<x>/src/** must also change agents/plugins/<x>/README.md
@@ -300,29 +625,34 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
+      # Depth 2: the base is the merge commit's FIRST PARENT, which must be in
+      # the checkout (see the step below).
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 2
           persist-credentials: false
 
       - name: Enforce README touch rule
         env:
           EVENT_NAME: ${{ github.event_name }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PR_BODY: ${{ github.event.pull_request.body }}
         run: |
           set -euo pipefail
           case "$EVENT_NAME" in
-            pull_request) BASE="$BASE_SHA" ;;
-            *)            echo "Unmodelled event '$EVENT_NAME' -- nothing to compare, skipping."; exit 0 ;;
+            pull_request) ;;
+            *) echo "Unmodelled event '$EVENT_NAME' -- nothing to compare, skipping."; exit 0 ;;
           esac
-          if [ -z "$BASE" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ]; then
-            echo "Base commit unavailable -- cannot diff, skipping (the docs suite still byte-checks the fences)."
-            exit 0
-          fi
-          # A two-tree diff needs only the base commit itself, not the whole
-          # history (the changelog-fragments job above does the same).
-          git fetch --depth=1 origin "$BASE"
+          # The base is the merge commit's first parent (the target-branch tip
+          # GitHub merged this PR onto), never the event's base.sha, which can
+          # lag that tip and then blames this PR for the target branch's own
+          # changes (#8235). The helper fails closed unless HEAD is the merge of
+          # this PR's head; see its header. doc-coupling.yml takes the same base.
+          # The changelog-fragments job below still diffs from base.sha: a
+          # release promote landing in between reads as an allowed promote there.
+          bash scripts/ci/pr-merge-parent.sh --selftest
+          BASE="$(bash scripts/ci/pr-merge-parent.sh "$HEAD_SHA" "$PR_HEAD_SHA")"
           printf '%s' "${PR_BODY:-}" > "$RUNNER_TEMP/pr-body.txt"
           scripts/ci/check-plugin-readme-touch.sh "$BASE" "$HEAD_SHA" "$RUNNER_TEMP/pr-body.txt"
 
@@ -358,8 +688,10 @@ jobs:
   # (tests/fixtures/cyclonedx/golden/, kept byte-equal to cbom_json by
   # test_crypto_cbom.cpp) against the vendored official schema. jsonschema is
   # hash-pinned in requirements-ci.txt. YUZU_REQUIRE_JSONSCHEMA=1 turns the
-  # test's local skip-without-jsonschema into a hard failure here. Its own job
-  # for the same PyPI-outage reason as definition-descriptions below.
+  # test's local skip-without-jsonschema into a hard failure here. The job also
+  # schema-validates the per-artifact SBOMs tests/test_artifact_sbom.py
+  # generates (CycloneDX 1.7 and SPDX 2.3). Its own job for the same
+  # PyPI-outage reason as definition-descriptions below.
   cbom-schema:
     name: CBOM schema
     runs-on: ubuntu-24.04
@@ -378,6 +710,36 @@ jobs:
         env:
           YUZU_REQUIRE_JSONSCHEMA: "1"
         run: python3 tests/test_cbom_schema.py
+
+      # The per-artifact SBOM suite again (docs-lint's "Per-artifact SBOM
+      # generator" step runs it without jsonschema), here validating every SBOM
+      # its tests generate (syft stubbed) against the vendored CycloneDX 1.7 and
+      # SPDX 2.3 schemas (tests/fixtures/cyclonedx, tests/fixtures/spdx).
+      # YUZU_REQUIRE_JSONSCHEMA=1 makes a missing jsonschema a failure. No -I:
+      # jsonschema is in the user site the step above installs into.
+      - name: Validate generated SBOMs against CycloneDX 1.7 and SPDX 2.3
+        env:
+          YUZU_REQUIRE_JSONSCHEMA: "1"
+        run: python3 tests/test_artifact_sbom.py
+
+  # #5557: the self-test of the execution owner key tripwire that `docs-lint-wiring-tripwires` runs. It mutates
+  # the server sources in memory and proves each mutation is caught. ITS OWN JOB, deliberately,
+  # for a different reason than the three above: it needs no registry, but it costs about half a
+  # minute of CPU (more on a hosted runner), which does not belong in the required "CHANGELOG
+  # order" check's shard budgets. Stdlib only, no build, no checkout history. The tripwire
+  # itself stays in `docs-lint-wiring-tripwires`, where it is cheap. Also registered in tests/meson.build
+  # for local `meson test --suite docs` parity.
+  execution-owner-key-selftest:
+    name: Execution owner key tripwire self-test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Execution owner key tripwire self-test (#5557)
+        run: python3 -I tests/test_execution_owner_key_tripwire_selftest.py
 
   # Definition-description lint: shipped definitions (content/definitions and
   # content/packs, as embed_content.py walks them) must carry
@@ -414,10 +776,12 @@ jobs:
   # the parse gate; `test rules` is the behaviour gate, and it is the one that
   # would have caught it.
   #
-  # ITS OWN JOB, deliberately. This step pulls a container — the only Docker Hub
-  # dependency in THIS workflow (other workflows have their own: pre-release.yml
-  # runs distro images) — so a registry outage or an anonymous-pull rate limit
-  # fails THIS check, under a name that says what actually broke, instead of
+  # THEIR OWN JOBS, deliberately. They pull a container, the only Docker Hub
+  # dependency in THIS workflow. Since the slice split it is pulled once per
+  # slice leg and once by the sweep job: five anonymous pulls per run instead
+  # of one. (Other workflows have their own Docker dependencies; pre-release.yml
+  # runs distro images.) So a registry outage or an anonymous-pull rate limit
+  # fails THESE checks, under names that say what actually broke, instead of
   # failing a required check called "CHANGELOG order" on a PR that never touched
   # an alert rule. (A workflow-level `paths:` filter would be the wrong fix: a
   # required check that is skipped rather than run never reports — the
@@ -436,38 +800,58 @@ jobs:
   # put Docker Hub on all three (#2553).
   #
   # Runs on every PR rather than only rule changes: the rules and the code that
-  # feeds them drift apart from either side, and the whole run is a few seconds
-  # plus an image pull.
-  prometheus-rules:
-    name: Prometheus alert rules
+  # feeds them drift apart from either side.
+  #
+  # THE SHIPPED SUITE RUNS AS A MATRIX OF SLICES, one hosted runner each, and
+  # the `prometheus-rules` job below turns their reports back into one verdict.
+  # On a single 4-vCPU runner the slowest of the script's four parallel
+  # `promtool test rules` shards took about 150 s against its 240 s per-call
+  # limit, and a slow hosted runner pushed every shard past it: the job timed
+  # out on about 7% of runs in late November 2026, with the suite at 572 cases
+  # (213 on 2026-10-25). Each leg now runs every 4th case (`--slice I/N`),
+  # still as four local shards, so a shard handles about 36 cases instead of
+  # 143. Cases differ widely in cost (a few simulate 25-48 hours) and the cut
+  # is by case position, not cost: the costliest of the 16 shards holds about
+  # 13% of the evaluation work against 29% before, so the slowest call drops
+  # by roughly 2.2x, not 4x. In CI a `test rules` call past half its limit
+  # raises a warning annotation; when that appears, add slices. This
+  # follows the docs-lint shards above (split for run time, joined by
+  # an aggregator) with one difference that needs the verifier: the legs split
+  # ONE test file, so no single leg sees the whole suite, and a leg that never
+  # ran would otherwise leave a green aggregate. `--verify-slices` requires a
+  # report from every slice 1..N for this commit, the slices' cases to cover
+  # every case in the file, and at least one leg's canary to have reddened
+  # (see run_promtool_tests.py's module docstring). A leg's own check can be
+  # green while its canary stayed green (the cases that catch the mutation may
+  # sit in another slice), so ONLY the aggregate "Prometheus alert rules" check
+  # is evidence about the suite: never make the per-slice checks required on
+  # their own. Its verdict line in the job log (and the run summary) is the
+  # retained record; the leg reports are short-lived artifacts that feed it.
+  #
+  # THE SLICE COUNT LIVES IN TWO PLACES ON PURPOSE, and the verifier checks
+  # they agree: the matrix list below (each leg passes `strategy.job-total` as
+  # N) and `PROMTOOL_SLICES` in the aggregator. A leg dropped from the list, a
+  # number listed twice or a list longer than PROMTOOL_SLICES each fail the
+  # aggregate; deriving both from one value would let a dropped leg shrink the
+  # expectation to match. To change N, change both. The legs are independent
+  # (`fail-fast: false`) so one red leg does not hide the others' results.
+  #
+  # Per-leg timeout, sized like the earlier single job to the WORST-CASE sum of
+  # the documented per-call ceilings, not the typical run (about 2 minutes,
+  # mostly two ~40 s test calls). The script's own docker-path ceiling is
+  # unchanged at ~1665 s: the pull ladder and daemon probe (~225 s) plus two
+  # full gates at 120 + 240 + 240 + 120 = 720 s each (run_promtool_tests.py,
+  # pull_with_retry()'s comment). Slicing cuts the typical run, not a ceiling.
+  # 35 minutes (2100 s) leaves ~435 s, a ~1.26x margin, the ratio the 45 -> 55
+  # step for #7191 kept. Re-derive it if a call limit or a gate changes.
+  prometheus-rules-slice:
+    name: Prometheus alert rules (slice ${{ matrix.slice }} of ${{ strategy.job-total }})
     runs-on: ubuntu-24.04
-    # 30 -> 45 for #2340 PR-4: marker-extraction added a SECOND full gate()
-    # to step 1 (the shipped RULES/TESTS pair, then the extracted
-    # yuzu-guardian-journal group - CH-2 + CH-5-PROM), each up to 4x120s
-    # (check + test + the canary's own test + check) = 480s worst case. The
-    # budget fits the WORST-CASE SUM of both steps' own documented ceilings,
-    # not their typical runtime - the same methodology
-    # run_promtool_tests.py's pull_with_retry() uses for its own ladder
-    # ("THE LADDER MUST FIT INSIDE THE TIMEOUTS THAT ENCLOSE IT"). Step 1's
-    # own comment now states ~1185s worst case (pull ladder + daemon probe,
-    # ~225s, plus TWO full gates at 480s each) - an earlier version of that
-    # comment stated ~465-495s, counting only one gate's check+test and
-    # omitting its own canary's two calls; corrected in the same change that
-    # added the second gate. Step 2: its own pull_with_retry ladder (~195s,
-    # same shared function) plus 6 sequential measure() calls at 30s+90s each
-    # = ~720s, totalling ~915s. Sum: ~2100s (35 min). 40 minutes would leave
-    # only ~300s over that sum - thinner than the ~600s the chosen value
-    # keeps, and closer to the ~150s margin the rung B 10->20 derivation
-    # deliberately kept than is comfortable - so 45 minutes (2700s), a ~1.29x
-    # margin matching the prior 1800/1410 ratio. Sizing to the TYPICAL
-    # combined runtime measured locally is what the original 10->15 bump did,
-    # and is exactly the gap that let step 2 ship with a per-call ceiling the
-    # job budget could not actually survive. A THIRD sweep scenario grows
-    # step 2 by another ~360s, or a THIRD gate on step 1 adds another ~480s:
-    # re-derive this number in that PR, don't inherit it (see the warning
-    # next to `SCENARIO_ALERTS` in `blind_band_sweep.py`, and
-    # run_promtool_tests.py's own pull_with_retry() comment).
-    timeout-minutes: 45
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        slice: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -491,23 +875,146 @@ jobs:
             python3 -m pip install --user --break-system-packages \
               --disable-pip-version-check --require-hashes -r requirements-ci.txt
 
-      - name: Validate and unit-test alert rules (promtool)
+      - name: Validate and unit-test alert rules (promtool, one slice)
         env:
           # Makes the pinned image mandatory for this job: the script's opt-in
           # takes precedence over any promtool that happens to be on PATH.
           YUZU_TEST_ENABLE_PROMTOOL_DOCKER: "1"
-        run: python3 tests/prometheus/run_promtool_tests.py
+          SLICE: ${{ matrix.slice }}/${{ strategy.job-total }}
+        run: |
+          python3 tests/prometheus/run_promtool_tests.py \
+            --slice "$SLICE" --report "$RUNNER_TEMP/promtool-slice/slice.json"
 
-      # #2854 rung B: the coverage-manifest gate. Distinct from the step above -
-      # `run_promtool_tests.py` proves the shipped rules parse and behave per
-      # `tests/prometheus/yuzu-alerts.test.yml`'s hand-written cases;
-      # `blind_band_sweep.py --check` proves the audit-retention alert family's
-      # measured COVERAGE across a swept range of restart cadences has not
-      # silently widened relative to the committed
-      # `tests/prometheus/blind_band_manifest.json`. Same opt-in, same pinned
-      # image (imported from the script above, not a second copy), same
-      # ubuntu-24.04 runner already carrying the PyYAML install above it.
+      # Written only when both gates passed, so an uploaded report means a green
+      # leg. A failed leg uploads nothing, and on "re-run failed jobs" the
+      # aggregator downloads the latest artifact of each name, so the passing
+      # legs' earlier reports are reused; `overwrite` covers "re-run all jobs".
+      # 7 days, not the minimum: a "re-run failed jobs" after the passing legs'
+      # reports expire fails the aggregate (their slices read as unreported) -
+      # use "re-run all jobs" then. The artifacts are not the retained evidence;
+      # the aggregator's verdict line in its log is.
+      - name: Upload the slice report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: promtool-slice-${{ matrix.slice }}
+          path: ${{ runner.temp }}/promtool-slice/slice.json
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+
+  # #2854 rung B: the coverage-manifest gate, its own job since the slice split
+  # (it had shared the single job above, after the harness). Distinct from the
+  # slices: `run_promtool_tests.py` proves the shipped rules parse and behave
+  # per `tests/prometheus/yuzu-alerts.test.yml`'s hand-written cases;
+  # `blind_band_sweep.py --check` proves the audit-retention alert family's
+  # measured COVERAGE across a swept range of restart cadences has not silently
+  # widened relative to the committed `tests/prometheus/blind_band_manifest.json`.
+  # Same opt-in, same pinned image (imported from run_promtool_tests.py, not a
+  # second copy). Timeout: the sweep's own worst-case ceiling is ~945 s (its
+  # 195 s pull ladder, a 30 s daemon probe and 6 x (30 s check + 90 s test);
+  # see tests/meson.build's entry for it); 20 minutes (1200 s) is a ~1.27x
+  # margin, and it typically takes under a minute.
+  prometheus-rules-sweep:
+    name: Prometheus alert coverage manifest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Same hash-pinned PyYAML install as the slice legs, for the same reason.
+      - name: Install PyYAML
+        run: |
+          python3 -c "import yaml" 2>/dev/null || \
+            python3 -m pip install --user --break-system-packages \
+              --disable-pip-version-check --require-hashes -r requirements-ci.txt
+
       - name: Audit-retention alert coverage manifest (promtool)
         env:
           YUZU_TEST_ENABLE_PROMTOOL_DOCKER: "1"
         run: python3 tests/prometheus/blind_band_sweep.py --check
+
+  # The published "Prometheus alert rules" check (job ID kept as
+  # `prometheus-rules`, so every reference to that job still names the check).
+  # always(): a failed or cancelled leg must turn THIS check red, not leave it
+  # skipped. It runs no promtool: it checks every leg and the sweep succeeded,
+  # then that the legs' reports add up to the whole suite.
+  prometheus-rules:
+    name: Prometheus alert rules
+    needs: [prometheus-rules-slice, prometheus-rules-sweep]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      # How many slice legs the verifier expects. Must equal the length of
+      # `prometheus-rules-slice`'s matrix list; see the comment above that job.
+      PROMTOOL_SLICES: "4"
+    steps:
+      - name: Require every slice and the sweep to have succeeded
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          python3 -I -c '
+          import json, os, sys
+          needs = json.loads(os.environ["NEEDS_JSON"])
+          want = {"prometheus-rules-slice", "prometheus-rules-sweep"}
+          if set(needs) != want:
+              sys.exit(f"expected needs {sorted(want)}, got {sorted(needs)}")
+          bad = {k: v["result"] for k, v in needs.items() if v["result"] != "success"}
+          where = {"prometheus-rules-slice": "at least one of the checks named "
+                   "\"Prometheus alert rules (slice N of M)\" did not pass; open "
+                   "those checks to see which",
+                   "prometheus-rules-sweep": "see the \"Prometheus alert coverage "
+                   "manifest\" check"}
+          for k, r in sorted(bad.items()):
+              print(f"::error::{k} finished {r}: {where[k]}. \"cancelled\" can "
+                    f"mean a leg hit its timeout-minutes; \"Re-run failed jobs\" "
+                    f"re-runs only the legs that failed")
+          sys.exit(1 if bad else 0)
+          '
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The verifier counts the test file's cases itself (strict, so PyYAML is
+      # required) rather than trusting a count from a leg.
+      - name: Install PyYAML
+        run: |
+          python3 -c "import yaml" 2>/dev/null || \
+            python3 -m pip install --user --break-system-packages \
+              --disable-pip-version-check --require-hashes -r requirements-ci.txt
+
+      - name: Download the slice reports
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: promtool-slice-*
+          path: ${{ runner.temp }}/promtool-slices
+          merge-multiple: false
+
+      # With more than one artifact matched (normally all N >= 2), each
+      # downloads into its own promtool-slice-<n>/ directory as slice.json.
+      # With exactly one (a late "re-run failed jobs" after the other legs'
+      # reports expired), download-artifact puts its file directly in `path`,
+      # so take that too. Gather them flat under distinct names for the
+      # verifier, which refuses anything in its directory that is not a report
+      # (each report names its own slice). A directory without slice.json is
+      # skipped, so the verifier names that slice as unreported instead of the
+      # step dying on a `cp` error.
+      - name: Verify the slices covered the whole suite
+        run: |
+          set -euo pipefail
+          src="$RUNNER_TEMP/promtool-slices"
+          dst="$RUNNER_TEMP/promtool-slice-reports"
+          mkdir -p "$dst"
+          if [ -f "$src/slice.json" ]; then
+            cp "$src/slice.json" "$dst/promtool-slice-single.json"
+          fi
+          for d in "$src"/promtool-slice-*/; do
+            [ -f "$d/slice.json" ] || continue
+            n="$(basename "$d")"
+            cp "$d/slice.json" "$dst/$n.json"
+          done
+          python3 tests/prometheus/run_promtool_tests.py \
+            --verify-slices "$dst" --slices "$PROMTOOL_SLICES"

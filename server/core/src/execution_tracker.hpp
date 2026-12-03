@@ -26,15 +26,23 @@
 /// Wave-4 SQLite components — `InstructionDbPool` is deleted once this
 /// store moves.
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <expected>
+#include <functional>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
+#include "recount_coalescer.hpp"
+#include "dispatch_position.hpp"    // DispatchPosition (#3678)
 #include "response_provenance.hpp" // CommandRecord
+
+struct pg_conn; // libpq's PGconn
 
 namespace yuzu::server::pg {
 class PgPool;
@@ -72,13 +80,128 @@ struct Execution {
     /// behind `perm_fn(req, res, "Execution", "Read")` before serializing to
     /// any caller (mirrors mcp_server.cpp:get_execution_status).
     std::string last_error_detail;
+    /// #2673: write-only on create. How long dispatched targets may stay silent before the
+    /// server marks them `timed_out`; 0 means the default. Never below
+    /// `kMinResponseWindowSecs`.
+    int64_t response_window_s{0};
+    /// #2673: write-only on create. Set by a caller whose dispatch will record this run's
+    /// targets; until the whole list is recorded the run cannot finish `succeeded`.
+    bool expects_targets{false};
+    /// #2673: parts of a recorded run that are not device answers. Filled only by the software
+    /// sync status read; unset for every other read and for an unrecorded run.
+    struct Unanswered {
+        int64_t failed{0}; ///< device answers that were not a success
+        int64_t timed_out{0};
+        int64_t not_delivered{0};
+        int64_t unknown{0};
+        int64_t not_reached{0}; ///< offline, not sent or withheld
+    };
+    std::optional<Unanswered> unanswered;
+};
+
+/// #2673: the response window used when a run names none.
+inline constexpr int64_t kDefaultResponseWindowSecs = 300;
+/// #2673: the floor under every response window. A live agent sends a `running` keepalive for
+/// each in-flight command every 300 s (agent.cpp), so a shorter window would time out work that
+/// is still running; this leaves room for one late or lost keepalive.
+inline constexpr int64_t kMinResponseWindowSecs = 660;
+
+/// #2673: what dispatch did with one intended target. Only `Contacted` means the send accepted
+/// the frame (for a gateway-routed agent, queued for the gateway, not delivered).
+enum class TargetDisposition {
+    Contacted,
+    Offline,
+    NotSent,
+    Quarantined,
+    PluginAbsent,
+    OsKillSwitched,
+    ConcurrencySkipped,
+    Withheld,
+};
+
+/// The stored token of a disposition.
+[[nodiscard]] inline const char* to_token(TargetDisposition d) {
+    switch (d) {
+    case TargetDisposition::Contacted:
+        return "contacted";
+    case TargetDisposition::Offline:
+        return "offline";
+    case TargetDisposition::NotSent:
+        return "not_sent";
+    case TargetDisposition::Quarantined:
+        return "quarantined";
+    case TargetDisposition::PluginAbsent:
+        return "plugin_absent";
+    case TargetDisposition::OsKillSwitched:
+        return "os_kill_switched";
+    case TargetDisposition::ConcurrencySkipped:
+        return "concurrency_skipped";
+    case TargetDisposition::Withheld:
+        return "withheld";
+    }
+    return "withheld";
+}
+
+struct DispatchTarget {
+    std::string agent_id;
+    TargetDisposition disposition{TargetDisposition::Contacted};
+};
+
+/// #2673: per-run coverage counts. When `recorded` is false the counts are unknown, not zero.
+/// `intended = contacted + offline + not_sent + withheld` and `contacted = responded + failed +
+/// timed_out + not_delivered + unknown + pending`; `late` (an answer that arrived after the
+/// server gave up) is a subset of `timed_out + unknown`.
+struct ExecutionCoverage {
+    bool recorded{false};
+    /// True when the target set came from a filter or broadcast, which see only connected agents.
+    bool connected_only{false};
+    int64_t intended{0};
+    int64_t contacted{0};
+    int64_t responded{0}; ///< answered successfully
+    int64_t failed{0};    ///< answered with failure, timeout or rejected
+    int64_t timed_out{0}; ///< the server recorded no result before its deadline
+    int64_t not_delivered{0}; ///< the server or gateway reported it could not deliver the command
+    int64_t unknown{0};       ///< delivery or the answer is not known
+    /// The part of `unknown` a gateway-made frame reported (it counts as a response, as such a
+    /// frame always has). Not served: only used to derive `agents_responded`.
+    int64_t undetermined{0};
+    int64_t offline{0};
+    int64_t not_sent{0};
+    int64_t withheld{0}; ///< quarantine, plugin absent, per-OS switch, concurrency or gate
+    int64_t pending{0};
+    int64_t late{0};
+    int64_t deadline_at{0};
+};
+
+/// #2673: one `sweep_response_deadlines` pass.
+struct ResponseDeadlineSweepOutcome {
+    struct Run {
+        std::string execution_id;
+        int64_t timed_out{0};
+        int64_t unknown{0};
+        std::string finished_status; ///< empty when the run is still running
+    };
+    int64_t timed_out_targets{0};
+    int64_t unknown_targets{0};
+    std::vector<Run> runs; ///< runs this pass changed, in the order swept
+    std::vector<std::string> execution_ids; ///< the ids of `runs`
+    /// Runs whose transaction was reported failed: rolled back, or stored with only the
+    /// commit acknowledgement lost (#3844).
+    int64_t failed_runs{0};
+    bool held{false}; ///< expiry held back after missed passes, a restart or a clock change
+    bool skipped{false};       ///< another replica held the sweep lock
+    bool clock_anomaly{false}; ///< declined on an implausible database clock reading
+    bool capped{false};        ///< the pass left eligible runs: limit, time budget or stop
 };
 
 struct ExecutionQuery {
     std::string definition_id;
     std::string status;
     /// #1634: restricts to executions dispatched by this exact principal.
-    /// Empty (the default) is unrestricted. Used by MCP `list_executions`
+    /// Empty (the default) is unrestricted. The value is the ExecutionOwnerKey-derived key
+    /// (`owner_only_filter`, `execution_scope_rules.hpp`), never a raw session `username`:
+    /// a service-scoped session's key is EMPTY, which here would mean "no filter", so such a
+    /// session is admitted through `ExecutionListScope` instead. Used by MCP `list_executions`
     /// for a management-group-confined caller — executions carry no single
     /// `agent_id` to filter by (they fan out to many), so "own dispatches
     /// only" is the cheap, provably-safe confinement until a real per-row
@@ -112,13 +235,17 @@ struct ExecutionQuery {
 /// `visible_agents` empty means "visible to nobody" (every row excluded),
 /// matching `response_store.cpp`'s `append_scope_clause` engaged-empty
 /// convention. This is a plain data type with no authz dependency — the
-/// route layer derives it from `authz::VisibleSet`/the session username.
+/// route layer derives it with `confined_list_scope` (`execution_scope_rules.hpp`) from
+/// `authz::VisibleSet` and the session's `ExecutionOwnerKey`: `owner` is that key, EMPTY
+/// for a service-scoped session (whose `username` is its minting account), so such a
+/// session is admitted only through `visible_agents`.
 struct ExecutionListScope {
     std::string owner;
     std::vector<std::string> visible_agents;
 };
-/// `nullopt` = unrestricted (TOP, no pushdown) — every existing caller of
-/// `query_executions`/`query_executions_checked`'s default keeps this.
+/// `nullopt` = unrestricted (TOP, no pushdown). `query_executions` keeps it;
+/// `query_executions_checked` takes the scope as a REQUIRED argument (#5557), so an omitted
+/// scope is a compile error.
 using ExecutionScope = std::optional<ExecutionListScope>;
 
 struct ExecutionSummary {
@@ -147,6 +274,15 @@ struct AgentExecStatus {
     /// sdk/include/yuzu/plugin.h). 0 (PLUGIN_RESULT_UNDECLARED) for legacy
     /// rows and for any response whose plugin never reported a typed status.
     int plugin_result_status{0};
+    /// True when the frame this status came from was NOT kept by the response store (an ingest-time
+    /// failure, or a cap refusal of a non-terminal frame). Written in the same upsert as the
+    /// status and STICKY: the stored value is the OR of every write, so no later write clears it.
+    /// Not part of the event payload.
+    bool response_dropped{false};
+    /// #2673: non-empty when the server or gateway made this status up: `not_delivered` (the
+    /// command certainly never arrived) or `undetermined` (it may have). It is not the device's
+    /// answer, a later answer from the device replaces it. Not part of the event payload.
+    std::string server_outcome;
 };
 
 // ── Execution statistics (capability 1.9) ────────────────────────────
@@ -341,7 +477,7 @@ public:
 
     /// ADR-1007 — optional observability sink for the per-device
     /// concurrency-claim path (skip counts, force-releases) and, since #3834,
-    /// the read-degrade counter of the five `_checked` readers
+    /// the read-degrade counter of the six `_checked` readers and `overlay_server_outcomes`
     /// (`yuzu_server_execution_tracker_read_degrade_total{method,reason}`).
     /// nullptr (the default) means no metrics — matches every sibling store's
     /// `set_metrics` idiom (a post-construction setter, not a constructor
@@ -350,7 +486,7 @@ public:
     void set_metrics(yuzu::MetricsRegistry* m) noexcept { metrics_ = m; }
 
     /// #3834 — register (describe) and pre-seed to 0 every `(method, reason)` series of
-    /// `yuzu_server_execution_tracker_read_degrade_total` (5 methods x 3 reasons = 15), so a healthy
+    /// `yuzu_server_execution_tracker_read_degrade_total` (7 methods x 3 reasons = 21), so a healthy
     /// store reads "wired, nothing degraded" on a dashboard instead of "series absent" and
     /// `increase()` has a baseline (docs/observability-conventions.md). The label sets live in
     /// `execution_tracker.cpp`, and the constants the emit sites use are indexed out of the very
@@ -358,9 +494,11 @@ public:
     /// site uses those constants (a convention: `note_read_degrade` accepts any string). Call once
     /// at boot, next to `set_metrics()`. Static: it needs no store.
     ///
-    /// The five readers it covers: `query_executions_checked`, `get_execution_checked`,
-    /// `get_agent_statuses_checked`, `get_agent_statuses_for_executions_checked`,
-    /// `get_children_checked`. The counter is bumped INSIDE those bodies, so the unchecked wrappers
+    /// The seven readers it covers: `get_coverage_checked`, `query_executions_checked`,
+    /// `get_execution_checked`, `get_agent_statuses_checked`,
+    /// `get_agent_statuses_for_executions_checked`, `get_children_checked` and
+    /// `overlay_server_outcomes`.
+    /// The counter is bumped INSIDE those bodies, so the unchecked wrappers
     /// that delegate to them (`query_executions`, `get_agent_statuses`,
     /// `get_agent_statuses_for_executions`, `get_children`) are counted too; the unchecked
     /// `get_execution()` has its own body and is NOT counted. A success-empty read (including an
@@ -383,8 +521,7 @@ public:
     /// `ExecutionQuery::dispatched_by`'s doc comment above rejects (one
     /// statement, planner-optimizable to a semi-join).
     std::optional<std::vector<Execution>>
-    query_executions_checked(const ExecutionQuery& q = {},
-                             const ExecutionScope& scope = std::nullopt) const;
+    query_executions_checked(const ExecutionQuery& q, const ExecutionScope& scope) const;
     std::optional<Execution> get_execution(const std::string& id) const;
     /// #3789: degrade-distinguishable twin of `get_execution`. That method
     /// collapses "row absent" and "read degraded" to the same `nullopt`
@@ -398,6 +535,12 @@ public:
     [[nodiscard]] std::expected<std::optional<Execution>, std::string>
     get_execution_checked(const std::string& id) const;
     ExecutionSummary get_summary(const std::string& id) const;
+    /// Agents of `execution_id` whose response the response store did not fully keep (their status
+    /// row says `response_dropped`: a terminal answer or a streamed frame is missing). Their answer
+    /// is missing from every stored-response read, so a consumer building membership from stored
+    /// rows must treat each as unanswered. `nullopt` when the count could not be read (store not
+    /// open, no connection, query failure): the caller must not read that as zero.
+    [[nodiscard]] std::optional<int64_t> count_response_dropped(const std::string& execution_id) const;
     std::vector<AgentExecStatus> get_agent_statuses(const std::string& execution_id) const;
     /// #1634 (Doomgoose review finding, important) — degrade-distinguishable
     /// twin of `get_agent_statuses`, for the #1634 visibility/audit call
@@ -500,9 +643,72 @@ public:
     /// not re-reduce a value equal to the persisted text, so a caller that passes raw Forensics
     /// text publishes it to the outbox and the bus on its first write. A lexical gate
     /// (`tests/test_forensics_tier_wiring_lexical.py`) pins exactly one caller; a second caller
-    /// needs a reviewed edit there.
-    void update_agent_status(const std::string& execution_id, const AgentExecStatus& status);
+    /// needs a reviewed edit there. True when the status row was written (false when the tracker
+    /// is closed or the upsert failed twice).
+    bool update_agent_status(const std::string& execution_id, const AgentExecStatus& status);
     void refresh_counts(const std::string& execution_id);
+
+    /// #2673: say that a dispatch for this running run is about to send. Until
+    /// `record_dispatch_targets` completes, the run cannot finish `succeeded`, and it has a
+    /// deadline so the sweep can end it. Called again before the earlier send's list was saved,
+    /// it marks the run's list incomplete for good. False when nothing was announced: a store
+    /// failure, no such run, or a run that is no longer running. For a run that tracks targets
+    /// and is no longer running it also marks the list incomplete, before the caller sends.
+    [[nodiscard]] bool mark_targets_expected(const std::string& execution_id);
+
+    /// #2673: record who one dispatch was meant for and what happened to each, and set the run's
+    /// response deadline from the database clock. May be called more than once per run (batches,
+    /// redrive): a later call can raise a target to `contacted`, never lower it. `complete`
+    /// false (the caller knows the list may be partial) leaves the run unable to read
+    /// `succeeded`. A run with no execution row (the side-channel correlation ids) is a
+    /// successful no-op. Does NOT write `agents_targeted`. False on a store failure, in which
+    /// case nothing was recorded.
+    [[nodiscard]] bool record_dispatch_targets(const std::string& execution_id,
+                                               const std::vector<DispatchTarget>& targets,
+                                               bool connected_only, bool complete = true);
+
+    /// #2673: a send announced by `mark_targets_expected` returned normally having sent nothing
+    /// and named nobody (an unreadable or empty target list), so there is no list to save. Not
+    /// for a send that threw. False on a store failure.
+    [[nodiscard]] bool close_empty_attempt(const std::string& execution_id);
+
+    /// #2673: a send's device list was not saved. Sticky: the run cannot read `succeeded`. For
+    /// the caller that makes the run able to finish, to store BEFORE it does so (the send's own
+    /// announcement may have failed too). False on a store failure.
+    [[nodiscard]] bool mark_targets_incomplete(const std::string& execution_id);
+
+    /// #2673: a dispatch for this run could not store its command correlation record, so its
+    /// replies cannot be matched: targets still silent at the deadline read `unknown`.
+    void mark_correlation_lost(const std::string& execution_id);
+
+    /// #2673: for COUNTING only, add the outcomes the server decided itself (`timed_out`,
+    /// `unknown`) to the agent rows of the named runs: an existing row of that agent takes the
+    /// outcome's status (a late answer counts for nothing), and an agent with no row gains one.
+    /// A caller must decide visibility from the rows BEFORE this. False on a store failure.
+    /// `visible_agents` engaged limits the read to those agents (applied in SQL).
+    [[nodiscard]] bool overlay_server_outcomes(
+        std::unordered_map<std::string, std::vector<AgentExecStatus>>& by_execution,
+        const std::vector<std::string>& execution_ids,
+        const std::optional<std::vector<std::string>>& visible_agents = std::nullopt) const;
+    /// The one-run form.
+    [[nodiscard]] bool overlay_server_outcomes(
+        const std::string& execution_id, std::vector<AgentExecStatus>& statuses,
+        const std::optional<std::vector<std::string>>& visible_agents = std::nullopt) const;
+
+    /// #2673: coverage counts for one run. With `visible_agents` engaged, only those agents are
+    /// counted (applied in SQL; engaged-empty counts nobody). `nullopt` on a store failure, which
+    /// a caller must not read as zero. An unknown run reads `recorded=false`.
+    [[nodiscard]] std::optional<ExecutionCoverage> get_coverage_checked(
+        const std::string& execution_id,
+        const std::optional<std::vector<std::string>>& visible_agents = std::nullopt) const;
+
+    /// #2673: give contacted targets that stayed silent past their run's deadline a final
+    /// outcome (`timed_out`, or `unknown`), then recount and finish those runs, one
+    /// transaction per run. Replica-safe (advisory try-lock), database-clock driven, capped per
+    /// pass, and held back after missed passes; see docs/clock-guarded-retention.md.
+    /// `should_stop` is asked between runs.
+    [[nodiscard]] std::expected<ResponseDeadlineSweepOutcome, std::string>
+    sweep_response_deadlines(const std::function<bool()>& should_stop = {});
 
     /// PR 2: set agents_targeted post-creation. Used by the workflow execute
     /// handler which now creates the execution row BEFORE dispatch (to thread
@@ -518,13 +724,33 @@ public:
     /// return would reintroduce the exact bug this fix closes.
     [[nodiscard]] bool set_agents_targeted(const std::string& execution_id, int agents_targeted);
 
+    /// LEGACY rerun (`/api/executions/{id}/rerun`). Reads the original with the UNCHECKED
+    /// `get_execution` / `get_agent_statuses`, so a degraded store collapses into "original
+    /// execution not found" (and `failed_only` into a zero-device record). That behaviour is
+    /// kept for the legacy handler, whose text the source tripwires pin; every NEW caller uses
+    /// `create_rerun_checked`, which cannot mask a storage fault.
     std::expected<std::string, std::string> create_rerun(const std::string& original_id,
                                                          const std::string& user, bool failed_only);
 
+    /// Why `create_rerun_checked` produced no record. A closed enum, so a caller maps it with a
+    /// `switch` rather than by comparing error text.
+    enum class RerunError {
+        kOriginalNotFound, ///< the original was read successfully and does not exist.
+        kStoreDegraded,    ///< the original (or, for `failed_only`, its agent rows) could not be
+                           ///< READ: pool exhausted, tracker not open, query failed. Unknown
+                           ///< whether the original exists; nothing was written.
+        kWriteFailed,      ///< the reads succeeded but inserting the new record failed.
+    };
+    /// Same record `create_rerun` creates, but every read goes through the degrade-aware
+    /// `get_execution_checked` / `get_agent_statuses_checked`, so an unreadable store is
+    /// `kStoreDegraded`, never a not-found and never a silently zero-sized `failed_only` record.
+    [[nodiscard]] std::expected<std::string, RerunError>
+    create_rerun_checked(const std::string& original_id, const std::string& user, bool failed_only);
+
     /// Returns false on a pool/query failure (governance PR review,
-    /// 2026-08-31) — the execution was NOT actually cancelled; callers must
-    /// not report success (an audit "success" row or an HTTP 200) on a
-    /// false return. `[[nodiscard]]` for the same reason as
+    /// 2026-08-31): the cancel is not confirmed (it may have applied if only the
+    /// COMMIT acknowledgement was lost). Callers must not report success (an
+    /// audit "success" row or an HTTP 200) on a false return. `[[nodiscard]]` for the same reason as
     /// `set_agents_targeted` above.
     ///
     /// `false` conflates two different facts: a real pool/statement failure,
@@ -540,7 +766,8 @@ public:
     enum class MarkCancelledOutcome {
         kCancelled, ///< a running row transitioned to cancelled.
         kNoOp,      ///< unknown id, or already terminal — nothing to do, not a failure.
-        kFailed,    ///< pool exhaustion or a failed statement; NOT actually cancelled.
+        kFailed,    ///< pool exhaustion, a failed statement or an unacknowledged COMMIT (which
+                    ///< may have cancelled the row); never report it as cancelled.
     };
     /// Same transaction/guard as `mark_cancelled`, but reports which of the
     /// three outcomes actually happened instead of collapsing two of them to
@@ -622,6 +849,30 @@ public:
     [[nodiscard]] bool record_command_dispatch(
         const std::string& command_id, const std::string& plugin, const std::string& execution_id,
         std::optional<std::chrono::milliseconds> lease_timeout = std::nullopt);
+
+    /// #3678: the two counters the WS-3 command outbox measures its redelivery horizon on
+    /// (`dispatch_position.hpp`): the SHARED `dispatch_seq` (advanced once per recorded dispatch
+    /// call; common to every replica) and this process's own count of dispatches whose record was
+    /// NOT written (`note_unrecorded_dispatch`). They are returned separately because they are on
+    /// different scales: only readings taken by the SAME process can be differenced on the local
+    /// term. The shared term can move BACKWARD on a restore or a lost-WAL failover, and the outbox
+    /// dead-letters on that.
+    ///
+    /// Returns nullopt when the store is closed or the read degraded. NEVER treat nullopt as zero:
+    /// the outbox refuses to send on an unreadable position. Failures on a replica other than the
+    /// one reading, or in an earlier process lifetime of the same one, are not counted (that is
+    /// the first of several under-count cases): see `common/include/yuzu/command_replay_horizon.hpp`.
+    [[nodiscard]] std::optional<DispatchPosition> current_dispatch_position() const;
+
+    /// #3678: count one dispatch whose `record_command_dispatch` write did not happen -- failed,
+    /// refused, or skipped by a tripped `DispatchRecordLatch`. The command was still sent, so it
+    /// may have consumed an agent dedup-ring slot. (A dispatch made while NO tracker is wired is
+    /// not counted: there is nothing to count into, and the outbox's reader is then unreadable, so
+    /// the outbox holds.) Lock-free; called from the dispatch path. Over-counting is the safe
+    /// direction.
+    void note_unrecorded_dispatch() noexcept {
+        unrecorded_dispatches_.fetch_add(1, std::memory_order_relaxed);
+    }
 
     /// Resolves a previously recorded dispatch. Returns nullopt for an unknown command id (a
     /// forged or never-issued id, a failed record write, a reaped record) AND for a degraded read;
@@ -867,27 +1118,49 @@ public:
     /// HA WS-2a-2 (ADR-2002 §5) cross-replica event delivery — ONE poll pass.
     /// Reads the durably-SETTLED tail of `event_outbox` that ORIGINATED on OTHER
     /// replicas and re-publishes each event onto THIS replica's in-memory
-    /// `ExecutionEventBus`, under its durable global `event_id` — so a live SSE
-    /// subscriber on this replica sees events produced on any replica. Meant to
-    /// be called on a tight cadence (~2s) from the maint thread; it is the SOLE
-    /// caller, so the in-memory cursor below needs no lock.
+    /// `ExecutionEventBus` (which assigns its own per-channel id) — so a live SSE
+    /// subscriber on this replica sees events produced on any replica. It also
+    /// publishes some of this replica's OWN events from a transaction whose COMMIT
+    /// was reported failed (which ones: `publish_unconfirmed_commits`). It counts each event it
+    /// publishes in `yuzu_exec_outbox_poll_published_total`. Meant to be called on a tight
+    /// cadence (~2s) from the maint thread; it is the SOLE caller, so the
+    /// in-memory cursor below needs no lock.
     ///
-    /// Cursor: an in-memory xid8 HORIZON (`poll_horizon_`), init'd on the first
-    /// pass to the current all-committed xmin (skipping all pre-boot history — a
-    /// reconnecting subscriber replays history from the durable outbox by
-    /// execution_id, a SEPARATE path, not this live poll). Each pass reads
-    /// `w_xid IN [horizon, xmin)` skip-own, ORDER BY (w_xid, event_id), and
-    /// advances the horizon to xmin. See the DERIVATION at the definition for why
-    /// the xmin horizon — not a bare `event_id` cursor nor an `(w_xid,event_id)`
-    /// keyset — is the loss-free cursor (endorsed by the 2026-09-02 architect
-    /// review), and why the batch cap is a hard compile-time floor.
+    /// Cursor: an in-memory xid8 HORIZON (`poll_horizon_`), set at construction
+    /// to the then all-committed xmin (or on the first pass if that read failed),
+    /// skipping earlier history. Each pass reads `w_xid IN [horizon, xmin)`
+    /// skip-own, ORDER BY (w_xid, event_id), and advances the horizon to xmin. If
+    /// the database's xmin is below the horizon (a lossy failover or restore), the
+    /// horizon moves down to it and the poll does not go back for earlier rows. After a
+    /// change of database history, rows at or above it can still arrive again or late
+    /// (see FAILOVER / RESTORE at the definition).
+    /// See the DERIVATION at the definition for why the xmin horizon — not a bare
+    /// `event_id` cursor nor an `(w_xid,event_id)` keyset — is the loss-free
+    /// cursor, and why the batch cap is a compile-time floor.
     ///
-    /// Returns the count of events re-published this pass (0 on an empty window /
-    /// no bus attached / closed store / the first init pass), or `unexpected` on
-    /// a pool-acquire timeout or query failure — a failure does NOT advance the
-    /// horizon, so the window is re-read next pass (a duplicate, never a gap;
-    /// ADR-2002 §5 is at-least-once). The caller counts a degrade metric.
+    /// Returns the count of events re-published this pass: the late send's count plus the
+    /// window's (so a pass with an empty window can return a positive count; 0 when neither
+    /// published anything, and 0 with no bus attached / closed store / the first init pass), or
+    /// `unexpected` on a failed connection or query. A failed window read does NOT advance the
+    /// horizon, so the window is re-read next pass (a duplicate, not a gap, unless the
+    /// failures outlast the outbox's 24 h retention). One gap remains: if the
+    /// construction-time cursor read failed, rows that settle before a later first-pass read
+    /// succeeds are never delivered. A failed late publish is returned too, but only after
+    /// the window has been delivered; its commits stay remembered. The caller counts a
+    /// degrade metric.
     [[nodiscard]] std::expected<int, std::string> poll_event_outbox_once();
+
+    /// Test seam: the next `n` outbox transactions that commit are reported as failed,
+    /// as when the COMMIT acknowledgement is lost. Exact only while one thread writes.
+    void report_commits_as_failed_for_test(int n) noexcept { commit_failures_to_report_ = n; }
+    /// Test seam: remember `xid` (xid8 as decimal text) as an unconfirmed commit. Does not
+    /// apply the size bound.
+    void remember_unconfirmed_xid_for_test(std::string xid) {
+        std::lock_guard lock(unconfirmed_mu_);
+        unconfirmed_xids_.push_back(std::move(xid));
+    }
+    /// Test seam: place the poll cursor (xid8 as decimal text). Polling thread only.
+    void set_poll_horizon_for_test(std::string horizon) { poll_horizon_ = std::move(horizon); }
 
     /// #4982 Part B — recovers an execution row permanently wedged at
     /// `status='running'`, `agents_targeted=0`: Part 1
@@ -1011,7 +1284,41 @@ private:
     /// abandon (row-lock contention) or a lease-acquire failure; `true`
     /// otherwise, including the ordinary "nothing changed" case. See
     /// `refresh_counts`'s retry-and-log wrapper for why this is split out.
-    bool refresh_counts_once(const std::string& execution_id);
+    bool refresh_counts_once(const std::string& execution_id,
+                             const std::vector<std::string>* only_agents);
+    /// `refresh_counts` with the retry. `only_agents` non-null settles early target rows for
+    /// those agents only (the per-reply path); null checks the whole run.
+    void refresh_counts_retrying(const std::string& execution_id,
+                                 const std::vector<std::string>* only_agents);
+    /// The per-reply recount, coalesced per run (see the definition).
+    void recount_after_reply(const std::string& execution_id, const std::string& agent_id);
+    RecountCoalescer recounts_;
+    /// Events a recount appended to the outbox, to publish in-process after commit (defined in
+    /// the .cpp, which keeps the JSON type out of this header).
+    struct RefreshEvents;
+    /// The recount, terminal transition and outbox appends on the CALLER's transaction,
+    /// which must be a `with_outbox_txn` body: `outbox_xid` is its argument.
+    /// (`pg_conn` is libpq's `PGconn`, named by its struct tag to keep libpq out of here.)
+    bool refresh_counts_in_txn(pg_conn* conn, const std::string& execution_id,
+                               RefreshEvents& events, std::string& outbox_xid,
+                               const std::vector<std::string>* only_agents = nullptr,
+                               bool force_incomplete = false);
+    /// A final status write failed twice: remembered so the sweep says `unknown`.
+    void note_lost_reply(const std::string& execution_id, const std::string& agent_id);
+    /// Targets of a recorded run whose outcome is final and not `success`; -1 when the run is
+    /// not recorded (count agent rows instead), nullopt on a store failure.
+    [[nodiscard]] std::optional<int>
+    count_unsuccessful_targets(const std::string& execution_id) const;
+    void forget_lost_replies(const std::string& execution_id);
+    /// Guards the three members below.
+    std::mutex lost_replies_mu_;
+    std::unordered_map<std::string, std::unordered_set<std::string>> lost_replies_;
+    std::size_t lost_reply_agents_{0};
+    /// Runs whose sweep transaction failed, with the order of their last attempt: swept after
+    /// the others, least recently attempted first, until one succeeds.
+    std::unordered_map<std::string, std::uint64_t> failed_sweeps_;
+    std::uint64_t sweep_attempt_{0};
+    void publish_refresh_events(const std::string& execution_id, const RefreshEvents& events);
 
     /// One attempt at `update_agent_status`'s upsert + agent-transition SSE
     /// publish. Returns `nullopt` on a lease-acquire failure or a query
@@ -1050,12 +1357,33 @@ private:
     // keeps the libpq `PGconn` type out of this header). Its contract and the
     // ID-ORDERING note for future consumers live at its definition.
 
+    /// How every transaction that appends to `event_outbox` is meant to run (by convention;
+    /// nothing enforces it). `body` hands its outbox_xid argument to every append. If the body
+    /// succeeded but the transaction is reported failed, the COMMIT may still have landed and
+    /// the writer will not publish: the xid is remembered for `publish_unconfirmed_commits`.
+    bool with_outbox_txn(const std::function<bool(pg_conn*, std::string& outbox_xid)>& body);
+    /// For remembered xids that have settled (committed or rolled back): publishes their
+    /// completion events, without run counts, and any device's own final result the
+    /// database still stores for an unfinished run, then forgets those xids. It reads on its
+    /// own pool lease and publishes after returning it, so the caller must hold none.
+    std::expected<int, std::string> publish_unconfirmed_commits();
+    /// Counts one event published by the poll.
+    void note_published();
+    /// Guards `unconfirmed_xids_`: writers add and evict, the poll thread removes settled ones.
+    std::mutex unconfirmed_mu_;
+    std::vector<std::string> unconfirmed_xids_;
+    std::atomic<int> commit_failures_to_report_{0}; // test seam
+
     pg::PgPool& pool_;
     bool open_{false};
+    /// #3678: dispatches this process sent without a recorded `dispatch_seq` advance (see
+    /// `note_unrecorded_dispatch`). Process-local on purpose: it exists only for the failure case
+    /// where the shared database cannot be written.
+    std::atomic<std::int64_t> unrecorded_dispatches_{0};
     /// HA WS-2a-2: this process's outbox instance identity (a boot-time random
     /// hex string). Stamped as `origin_replica` on every durable append so the
     /// cross-replica poll loop can SKIP this replica's own rows (already
-    /// published in-process) and re-publish only other replicas' events. A
+    /// published in-process; the exception is `publish_unconfirmed_commits`). A
     /// LOCAL per-process id, deliberately NOT the cluster/node identity WS-3/WS-4
     /// will introduce (fenced leader epoch, gateway routing) — those are a
     /// broader concern and this may fold into them later. Empty only if secure

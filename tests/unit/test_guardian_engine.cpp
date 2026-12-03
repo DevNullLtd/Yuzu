@@ -26,6 +26,7 @@
 #include "agent.grpc.pb.h"
 #include "guaranteed_state.pb.h"
 #include "guardian_arm_heartbeat.hpp" // GuardianArmStats complete type (rung 9c PR-3)
+#include "guardian_boot_epoch.hpp"    // claim_guardian_boot_epoch, kGuardianBootEpochKey (UP-14)
 #include "guardian_legacy_sink_executor.hpp" // LegacySendOutcome (EventSink's return type, #4783)
 
 #include "test_helpers.hpp"
@@ -295,6 +296,38 @@ TEST_CASE("full_sync clears the prior rule set but PRESERVES a persisted baselin
     // The rule cache itself IS cleared by full_sync, unaffected by this change —
     // only baseline: keys are exempted from the sweep.
     CHECK_FALSE(f.kv->exists(GuardianEngine::kv_namespace(), "rule:r1"));
+}
+
+TEST_CASE("full_sync PRESERVES the persisted boot-epoch claim (meta:boot_epoch)",
+          "[guardian][engine][full_sync][emit_seq]") {
+    // UP-14: the epoch lives in the engine's own namespace beside the rule: keys. full_sync's
+    // sweep is rule-prefix scoped; a sweep that took it would reset every later boot's floor
+    // to the wall-clock term alone, which a backward clock step can then undercut.
+    GuardianFixture f;
+    const auto claim = yuzu::agent::claim_guardian_boot_epoch(f.kv.get(), 1'790'000'000);
+    REQUIRE(claim.boot_epoch != 0);
+    // Same namespace as the rule: keys, which is the premise of this test.
+    REQUIRE(GuardianEngine::kv_namespace() == yuzu::agent::kGuardianBootEpochNamespace);
+    const std::string expected = std::to_string(claim.boot_epoch);
+    const auto epoch_row = [&] {
+        return f.kv->get_entry(yuzu::agent::kGuardianBootEpochNamespace,
+                               yuzu::agent::kGuardianBootEpochKey);
+    };
+    REQUIRE(epoch_row().has_value());
+    REQUIRE(epoch_row()->has_value());
+    REQUIRE(**epoch_row() == expected);
+
+    f.engine->apply_rules(
+        GuardianFixture::make_push({GuardianFixture::make_rule("r1", "r1")}, /*full_sync=*/true));
+    REQUIRE(f.kv->exists(GuardianEngine::kv_namespace(), "rule:r1"));
+    f.engine->apply_rules(GuardianFixture::make_push({GuardianFixture::make_rule("other", "other")},
+                                                     /*full_sync=*/true));
+    // The sweep did run (r1 is gone) ...
+    CHECK_FALSE(f.kv->exists(GuardianEngine::kv_namespace(), "rule:r1"));
+    // ... and left the epoch row alone, byte for byte.
+    REQUIRE(epoch_row().has_value());
+    REQUIRE(epoch_row()->has_value());
+    CHECK(**epoch_row() == expected);
 }
 
 TEST_CASE("a full_sync that DOES re-arm the baselined rule seeds it from the persisted "
@@ -1887,4 +1920,74 @@ TEST_CASE("GuardianEngine #5513: a non-std::exception throw at boot is contained
     // reached after r2 threw), which holds on every host.
     if (const auto armed = b.engine->armed_guard_count(); armed != 0)
         CHECK(armed == 2);
+}
+
+// #5718 A3.9. The legacy path (prefer_spark=false, the production default) ignores emit_verdicts.
+//
+// Legacy File and Registry guards do not arm off Windows. The Linux legacy Service guard (systemd)
+// does arm and re-emits drift, but never emits guard.compliant (systemd_decide_emit returns
+// CompliantSilent). Legacy re-emission of a compliant verdict is Windows-only and is a code-read
+// claim, not measured here.
+//
+// So this case does not claim to observe a re-emitted verdict. What it pins is the structure the
+// flag must not change: a delta push re-arms the rule (the legacy arm withdraws and rebuilds on
+// ANY push), observed through the config-build step that runs on every OS (the persisted baseline
+// seed is read again at each arm, so a baseline changed between the pushes shows in
+// last_file_expected_hash_for_test). The flagged and the unflagged delta must leave identical
+// observables, and the flagged one must log `marked=0, path=legacy` with no mark.
+TEST_CASE("GuardianEngine #5718: on the legacy path a flagged delta re-arms exactly as an unflagged "
+          "one, marks nothing and logs path=legacy",
+          "[guardian][engine][baseline][5718]") {
+    const std::string first(64, 'a');
+    const std::string second(64, 'b');
+    const auto run = [&](bool flagged) {
+        GuardianFixture f;
+        REQUIRE_FALSE(f.engine->prefer_spark()); // the premise: the legacy path
+        const auto write_baseline = [&f](const std::string& hash) {
+            nlohmann::json j;
+            j["schema"] = 1;
+            j["fingerprint"] = "file-hash-equals|/tmp/x";
+            j["hash"] = hash;
+            REQUIRE(f.kv->set(GuardianEngine::kv_namespace(), "baseline:r1", j.dump()));
+        };
+        write_baseline(first);
+        {
+            gpb::GuaranteedStatePush p = GuardianFixture::make_push(
+                {GuardianFixture::make_file_hash_rule("r1", "/tmp/x")}, /*full_sync=*/true);
+            auto dr = yuzu::agent::guardian_dispatch_push_bytes_for_test(*f.engine, p.SerializeAsString());
+            REQUIRE(dr.exit_code == 0);
+        }
+        REQUIRE(f.engine->last_file_expected_hash_for_test() == first); // armed once, seeded
+        REQUIRE(f.engine->census_resync_line_count_for_test() == 0);
+        write_baseline(second); // only a re-arm can read this
+
+        gpb::GuaranteedStatePush p = GuardianFixture::make_push(
+            {GuardianFixture::make_file_hash_rule("r1", "/tmp/x")}, /*full_sync=*/false);
+        p.set_emit_verdicts(flagged);
+        auto dr = yuzu::agent::guardian_dispatch_push_bytes_for_test(*f.engine, p.SerializeAsString());
+        REQUIRE(dr.exit_code == 0);
+        struct Seen {
+            std::string seed;
+            std::size_t marked;
+            std::uint64_t lines;
+            std::string line;
+            std::size_t rules;
+        };
+        return Seen{f.engine->last_file_expected_hash_for_test(),
+                    f.engine->last_verdict_resync_marked_for_test(),
+                    f.engine->census_resync_line_count_for_test(),
+                    f.engine->last_census_resync_line_for_test(), f.engine->rule_count()};
+    };
+
+    const auto flagged = run(true);
+    const auto unflagged = run(false);
+    CHECK(flagged.seed == second);   // the legacy arm ran again and re-read the seed
+    CHECK(unflagged.seed == second); // identical to the unflagged push
+    CHECK(flagged.rules == unflagged.rules);
+    CHECK(flagged.marked == 0);
+    CHECK(flagged.lines == 1);
+    CHECK(flagged.line == "Guardian: census resync requested (marked=0, full_sync=false, path=legacy)");
+    CHECK(unflagged.marked == 0);
+    CHECK(unflagged.lines == 0);
+    CHECK(unflagged.line.empty());
 }

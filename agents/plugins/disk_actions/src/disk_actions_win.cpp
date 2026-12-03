@@ -58,11 +58,10 @@
  * suppresses the session-0 hard-error dialog that would otherwise block on a
  * not-ready volume. Neither bounds a driver that never returns.
  *
- * This is a PLATFORM GAP, not an omission here: agents/shared/bounded_wait.hpp
- * bounds waits on futures and processes, and there is no in-tree precedent for
- * bounding an ioctl/DeviceIoControl/IOKit call. Inventing a one-off here --
- * abandoning a detached thread mid-ioctl on a device handle -- is materially
- * riskier than the wedge it would paper over. Filed rather than improvised.
+ * Nothing in tree cancels an ioctl/DeviceIoControl/IOKit call. hardware.disks
+ * bounds the WAIT on its identity read (agents/shared/bounded_wait.hpp, a
+ * detached worker that owns its handle) because the daily sync calls it; this
+ * leg does not yet (#3925).
  */
 
 #if defined(_WIN32)
@@ -84,18 +83,23 @@
 #include <nvme.h>
 #endif
 
+#include <win_storage_identity.hpp>
 #include <win_str.hpp>
+#include <wmi_bounded.hpp>
 
 #include "disk_actions_legs.hpp"
 #include "disk_actions_parsers.hpp"
+#include "disk_actions_partitions.hpp"
 #include <planned_leg.hpp>
 
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <format>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace yuzu::disk_actions {
@@ -123,48 +127,6 @@ private:
     DWORD prev_ = 0;
 };
 
-/// RAII owner for a device/volume HANDLE.
-///
-/// MOVABLE, not copyable, and the move operations are DECLARED rather than
-/// defaulted for a reason: declaring the copy constructor (even as deleted)
-/// suppresses the implicit move constructor, so a factory returning one of
-/// these by value fails to compile with "attempting to reference a deleted
-/// function". That is exactly what happened -- `open_physical_drive` was
-/// changed to return by value and the whole TU is `#if defined(_WIN32)`, so no
-/// macOS build compiled a line of it and only the Windows CI leg caught it.
-///
-/// A HANDLE is a VALUE, not a refcount: the moved-from object must be left
-/// holding INVALID_HANDLE_VALUE so exactly one owner ever closes it. This is
-/// the same reasoning that makes ScopedFd's same-identity early return correct
-/// while ScopedCFRef's would be a leak -- do not "harmonise" them.
-class ScopedFileHandle {
-public:
-    explicit ScopedFileHandle(HANDLE h) noexcept : h_(h) {}
-    ~ScopedFileHandle() {
-        if (valid()) ::CloseHandle(h_);
-    }
-    ScopedFileHandle(const ScopedFileHandle&) = delete;
-    ScopedFileHandle& operator=(const ScopedFileHandle&) = delete;
-    ScopedFileHandle(ScopedFileHandle&& other) noexcept : h_(other.h_) {
-        other.h_ = INVALID_HANDLE_VALUE; // sole ownership transfers
-    }
-    ScopedFileHandle& operator=(ScopedFileHandle&& other) noexcept {
-        if (this != &other) {
-            if (valid()) ::CloseHandle(h_);
-            h_ = other.h_;
-            other.h_ = INVALID_HANDLE_VALUE;
-        }
-        return *this;
-    }
-    [[nodiscard]] HANDLE get() const noexcept { return h_; }
-    [[nodiscard]] bool valid() const noexcept {
-        return h_ != nullptr && h_ != INVALID_HANDLE_VALUE;
-    }
-
-private:
-    HANDLE h_ = INVALID_HANDLE_VALUE;
-};
-
 /// RAII owner for a FindFirstVolumeW search handle (FindVolumeClose, a
 /// different API from CloseHandle).
 class ScopedVolumeFindHandle {
@@ -184,112 +146,16 @@ private:
     HANDLE h_ = INVALID_HANDLE_VALUE;
 };
 
-constexpr int kMaxPhysicalDrives = 64; // bounds the probe walk; see emit_smart
+using yuzu::win::kMaxPhysicalDrives; // bounds the probe walk; see emit_smart
 
-/// Open \\.\PhysicalDriveN with ZERO access rights. See negative (1) in the
-/// file banner: this is what an unprivileged service account may do, and it is
-/// sufficient for every IOCTL this file issues.
-///
-/// `err` receives the failing GetLastError() and is meaningful only when the
-/// returned handle is invalid. It is captured HERE, immediately after
-/// CreateFileW, because this function destroys a heap-allocated std::wstring
-/// on the way out; that free can overwrite the thread's last error before the
-/// caller ever reads it. The caller's classification depends on the exact code
-/// -- ERROR_FILE_NOT_FOUND is the normal terminator on roughly 62 of 64
-/// iterations, so a clobbered value would misclassify a HEALTHY host as a
-/// degraded one.
-ScopedFileHandle open_physical_drive(int index, DWORD& err) {
-    err = 0;
-    const std::wstring path = L"\\\\.\\PhysicalDrive" + std::to_wstring(index);
-    ScopedFileHandle h{::CreateFileW(path.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                                     nullptr, OPEN_EXISTING, 0, nullptr)};
-    if (!h.valid()) err = ::GetLastError();
-    return h;
-}
-
-Bus bus_from_storage_type(STORAGE_BUS_TYPE t) {
-    switch (t) {
-    case BusTypeNvme:  return Bus::Nvme;
-    case BusTypeSata:
-    case BusTypeAta:   return Bus::Sata;
-    case BusTypeUsb:   return Bus::Usb;
-    case BusTypeSas:   return Bus::Sas;
-    case BusTypeVirtual:
-    case BusTypeFileBackedVirtual: return Bus::Virtual;
-    default: return Bus::Unknown;
-    }
-}
-
-/// A counted, offset-based field from STORAGE_DEVICE_DESCRIPTOR. The offsets
-/// are device-supplied, so every one is bounds-checked against the returned
-/// byte count before it is dereferenced -- this is untrusted data shaped by
-/// firmware, not by us.
-std::string descriptor_field(const BYTE* buf, DWORD returned, DWORD offset) {
-    if (offset == 0 || offset >= returned) return {};
-    const char* p = reinterpret_cast<const char*>(buf) + offset;
-    const std::size_t max = static_cast<std::size_t>(returned - offset);
-    const std::size_t len = ::strnlen(p, max); // never runs past the reply
-    std::string out(p, len);
-    while (!out.empty() && (out.back() == ' ' || out.back() == '\t')) out.pop_back();
-    return out;
-}
-
-struct DriveIdentity {
-    std::string model;
-    Bus bus{Bus::Unknown};
-    Media media{Media::Unknown};
-};
-
-/// `err` receives the failing GetLastError() and is meaningful only when this
-/// returns nullopt. It is captured HERE, at the syscall, because by the time
-/// the caller formats its row the thread's last-error has already been
-/// overwritten by the intervening calls -- the row used to print a stale code.
-std::optional<DriveIdentity> query_identity(HANDLE h, DWORD& err) {
-    err = 0;
-    STORAGE_PROPERTY_QUERY q{};
-    q.PropertyId = StorageDeviceProperty;
-    q.QueryType = PropertyStandardQuery;
-    // alignas: this byte array is read back through a STORAGE_DEVICE_DESCRIPTOR*
-    // below. std::array<BYTE,N> carries only BYTE alignment, so the cast would
-    // otherwise rest on incidental placement rather than a stated precondition
-    // (adversarial review 2026-09-04; a MinGW probe found the buffers aligned in
-    // practice, which is exactly the kind of accident that stops being true on
-    // another supported compiler).
-    alignas(STORAGE_DEVICE_DESCRIPTOR) std::array<BYTE, 1024> buf{};
-    DWORD returned = 0;
-    if (!::DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY, &q, sizeof q, buf.data(),
-                           static_cast<DWORD>(buf.size()), &returned, nullptr)) {
-        err = ::GetLastError();
-        return std::nullopt;
-    }
-    if (returned < sizeof(STORAGE_DEVICE_DESCRIPTOR)) {
-        err = ERROR_INVALID_DATA; // answered, but with less than the descriptor
-        return std::nullopt;
-    }
-
-    const auto* d = reinterpret_cast<const STORAGE_DEVICE_DESCRIPTOR*>(buf.data());
-    DriveIdentity id;
-    id.bus = bus_from_storage_type(d->BusType);
-    std::string product = descriptor_field(buf.data(), returned, d->ProductIdOffset);
-    std::string vendor = descriptor_field(buf.data(), returned, d->VendorIdOffset);
-    // NVMe puts the whole name in ProductId and leaves VendorId empty; SATA
-    // often splits it. Join only when both are present, so a model never gains
-    // a stray leading space.
-    id.model = vendor.empty() ? product : (product.empty() ? vendor : vendor + " " + product);
-
-    // Seek penalty is a separate query and its absence is not a failure -- a
-    // device that will not answer is `unknown`, never guessed as either.
-    STORAGE_PROPERTY_QUERY sq{};
-    sq.PropertyId = StorageDeviceSeekPenaltyProperty;
-    sq.QueryType = PropertyStandardQuery;
-    DEVICE_SEEK_PENALTY_DESCRIPTOR sp{};
-    DWORD sr = 0;
-    if (::DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY, &sq, sizeof sq, &sp, sizeof sp, &sr,
-                          nullptr) &&
-        sr >= sizeof sp)
-        id.media = sp.IncursSeekPenalty ? Media::Hdd : Media::Ssd;
-    return id;
-}
+// disk_actions_legs.hpp maps plain integers so every host can test it; these pin them to the SDK.
+static_assert(bus_from_storage_type(BusTypeNvme) == Bus::Nvme);
+static_assert(bus_from_storage_type(BusTypeSata) == Bus::Sata);
+static_assert(bus_from_storage_type(BusTypeAta) == Bus::Sata);
+static_assert(bus_from_storage_type(BusTypeUsb) == Bus::Usb);
+static_assert(bus_from_storage_type(BusTypeSas) == Bus::Sas);
+static_assert(bus_from_storage_type(BusTypeVirtual) == Bus::Virtual);
+static_assert(bus_from_storage_type(BusTypeFileBackedVirtual) == Bus::Virtual);
 
 #if defined(YUZU_DISKACTIONS_HAVE_NVME)
 /// NVMe SMART / Health Information log page 0x02. Byte offsets are from the
@@ -350,7 +216,7 @@ std::optional<NvmeHealth> query_nvme_health(HANDLE h) {
     psd->ProtocolDataOffset = sizeof(STORAGE_PROTOCOL_SPECIFIC_DATA);
     psd->ProtocolDataLength = kNvmeLogPageBytes;
 
-    // alignas: same reason as query_identity's buffer -- this is read back
+    // alignas: same reason as query_storage_identity's buffer -- this is read back
     // through a STORAGE_PROTOCOL_DATA_DESCRIPTOR*.
     alignas(STORAGE_PROTOCOL_DATA_DESCRIPTOR)
         std::array<BYTE, sizeof(STORAGE_PROTOCOL_DATA_DESCRIPTOR) + kNvmeLogPageBytes> out{};
@@ -441,7 +307,7 @@ int emit_smart(yuzu::CommandContext& ctx) {
     int trailing_absent = 0;
     for (int i = 0; i < kMaxPhysicalDrives; ++i) {
         DWORD open_err = 0;
-        auto h = open_physical_drive(i, open_err);
+        auto h = yuzu::win::open_physical_drive(i, open_err);
         if (!h.valid()) {
             if (open_err == ERROR_FILE_NOT_FOUND || open_err == ERROR_PATH_NOT_FOUND) {
                 ++trailing_absent;
@@ -460,7 +326,7 @@ int emit_smart(yuzu::CommandContext& ctx) {
 
         const std::string device = "PhysicalDrive" + std::to_string(i);
         DWORD identity_err = 0;
-        const auto id = query_identity(h.get(), identity_err);
+        const auto id = yuzu::win::query_storage_identity(h.get(), identity_err);
         if (!id) {
             // The row alone is not enough: leaving the typed seam UNDECLARED
             // here reports a clean OK while a drive's identity is missing --
@@ -474,13 +340,15 @@ int emit_smart(yuzu::CommandContext& ctx) {
             continue;
         }
 
+        const Bus bus = bus_from_storage_type(static_cast<std::uint32_t>(id->bus_type));
+        const Media media = media_from_seek_penalty(id->seek_penalty);
         Health health = Health::Unknown;
         std::optional<std::uint8_t> pct_used;
         std::optional<std::uint8_t> spare;
         std::string detail = "-";
 
 #if defined(YUZU_DISKACTIONS_HAVE_NVME)
-        if (id->bus == Bus::Nvme) {
+        if (bus == Bus::Nvme) {
             if (const auto nh = query_nvme_health(h.get())) {
                 health = health_from_verdict(nvme_verdict(nh->critical_warning));
                 pct_used = nh->percentage_used;
@@ -511,7 +379,7 @@ int emit_smart(yuzu::CommandContext& ctx) {
         detail = "built without the NVMe SDK header; health is not read";
 #endif
 
-        write_smart_row(ctx, device, id->model.empty() ? "-" : id->model, id->bus, id->media,
+        write_smart_row(ctx, device, id->model.empty() ? "-" : id->model, bus, media,
                         health, pct_used, spare, detail);
         any_row = true;
     }
@@ -718,8 +586,9 @@ int emit_volumes(yuzu::CommandContext& ctx) {
         std::optional<std::uint64_t> total;
         std::wstring root = vol;
         if (!root.empty() && root.back() == L'\\') root.pop_back();
-        ScopedFileHandle vh{::CreateFileW(root.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                                          nullptr, OPEN_EXISTING, 0, nullptr)};
+        yuzu::win::ScopedFileHandle vh{::CreateFileW(root.c_str(), 0,
+                                                     FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                                                     OPEN_EXISTING, 0, nullptr)};
         if (vh.valid()) {
             // A spanned or striped volume touches several drives, so the reply
             // is variable-length; size it for a generous extent count rather
@@ -867,11 +736,126 @@ int emit_volumes(yuzu::CommandContext& ctx) {
     return 0;
 }
 
-// PLANNED (partitions/topology): one `status|<action>|unsupported|windows:planned` row until
-// H.5 (partitions; topology stays planned until a Windows source is ruled) lands. The shared
-// reporter owns the grammar (agents/shared/planned_leg.hpp).
+// partitions: Win32_DiskPartition (rows) + Win32_LogicalDiskToPartition (drive letters), with a
+// Win32_LogicalDisk cross-check on those letters, all through the bounded WMI helper
+// (agents/shared/wmi_bounded.hpp). Each call has a deadline, so none can wedge the daily-sync
+// thread indefinitely (the sync-thread boundedness rule in
+// docs/adr/0016-agent-daily-sync-framework.md; the DeviceIoControl-based `volumes` leg is the one
+// still withheld there, #3925). The pure layer (disk_actions_partitions.hpp) owns the row grammar,
+// the outcome contract and the Level -> typed-status mapping; this function owns the queries,
+// applying that status, and the rule that no exception crosses the plugin ABI (the SDK trampoline
+// has no catch).
+//
+// All three classes live in root\cimv2, which grants Authenticated Users local access; the leg was
+// measured under a non-admin NT SERVICE virtual account (README: "Windows partitions").
+//
+// `topology` stays planned: no Windows source has been ruled for it.
+namespace {
+
+// classify_wmi_error_token spells wmi_bounded's stage prefixes as literals (it must stay
+// OS-header-free); pin them so a renamed prefix fails the Windows build instead of silently
+// misclassifying a stage (mirrors firmware_posture_win.cpp and app_control_win.cpp).
+static_assert(std::string_view{yuzu::shared::wmi::error_tokens::kWmiConnectFailedPrefix} ==
+                      "wmi_connect_failed_" &&
+                  std::string_view{yuzu::shared::wmi::error_tokens::kWmiQueryFailedPrefix} ==
+                      "wmi_query_failed_" &&
+                  std::string_view{yuzu::shared::wmi::error_tokens::kWmiNextFailedPrefix} ==
+                      "wmi_next_failed_",
+              "classify_wmi_error_token's stage prefixes must match wmi_bounded.hpp's error_tokens");
+
+// Larger than the device-record ceiling for the kind (192 partition rows, device_ci_kinds.hpp):
+// the writer trims to its own cap, and a host past this many partitions reports row_cap.
+constexpr std::size_t kPartitionRowCap = 256;
+
+// A handful of rows is expected, so the enumeration stage is bounded at 15 s rather than the
+// helper's 60 s (the connect stage keeps the helper's own max-wait bound; it has no millisecond
+// knob), so this is bounded, not instantaneous. Three queries run back to back on the sync thread
+// (the later two only when the earlier answered).
+constexpr std::uint64_t kPartitionEnumerationDeadlineMs = 15000;
+
+partitions::QueryOutcome run_partition_query(const wchar_t* wql) {
+    yuzu::shared::wmi::BoundedQueryOptions opts;
+    opts.row_cap = kPartitionRowCap;
+    opts.enumeration_deadline_ms = kPartitionEnumerationDeadlineMs;
+    auto r = yuzu::shared::wmi::run_bounded_wmi_query(L"ROOT\\CIMV2", wql, opts);
+    partitions::QueryOutcome out;
+    out.rows = std::move(r.rows);
+    out.truncated = r.truncated;
+    out.rows_before_error = r.rows_before_error;
+    if (r.error)
+        out.error = *r.error;
+    return out;
+}
+
+/// Apply the report to the context. The typed status goes FIRST and in its own guard: if a later
+/// write throws, the result already says what kind of read this was (an UNDECLARED status would be
+/// derived as a clean success from rc 0). `wrote_any` flips once the first line is out.
+void report_partitions(yuzu::CommandContext& ctx, const partitions::Report& rep, bool& wrote_any) {
+    const partitions::TypedStatus typed = partitions::typed_status(rep.level);
+    if (typed.declare) {
+        // The typed seam transmits the short provenance token (the reason text goes to spdlog).
+        const std::string_view provenance = rep.reason.empty() ? std::string_view{"windows:partitions"}
+                                                               : std::string_view{rep.reason};
+        switch (typed.status) {
+        case YUZU_RESULT_STATUS_PERMISSION_DENIED:
+            mark_result_denied(ctx, provenance, "the partition query was refused");
+            break;
+        case YUZU_RESULT_STATUS_UNAVAILABLE:
+            mark_result_unavailable(ctx, provenance,
+                                    "WMI reports the partition class missing (a damaged repository)");
+            break;
+        default:
+            mark_result_partial(ctx, provenance);
+            break;
+        }
+    }
+    ctx.write_output(rep.status_row);
+    wrote_any = true;
+    for (const std::string& row : rep.data_rows)
+        ctx.write_output(row);
+}
+
+} // namespace
+
 int emit_partitions(yuzu::CommandContext& ctx) {
-    return yuzu::shared::report_planned(ctx, "partitions");
+    bool wrote_any = false;
+    try {
+        const auto parts =
+            run_partition_query(L"SELECT DeviceID, DiskIndex, Index, Size, Type FROM Win32_DiskPartition");
+        // Each later query runs only if the one before it answered: its result would not be used
+        // otherwise, and a second failing call just spends the sync thread's time. The local
+        // fixed-disk drive letters are the cross-check on the association (see build_report).
+        partitions::QueryOutcome links;
+        std::optional<partitions::QueryOutcome> disks; // nullopt = cross-check not run
+        if (parts.error.empty())
+            links = run_partition_query(L"SELECT Antecedent, Dependent FROM Win32_LogicalDiskToPartition");
+        if (parts.error.empty() && links.error.empty())
+            disks = run_partition_query(L"SELECT DeviceID, DriveType FROM Win32_LogicalDisk WHERE DriveType = 3");
+        report_partitions(ctx, partitions::build_report(parts, links, disks), wrote_any);
+    } catch (...) {
+        // Reached only by an allocation failure or a bug. The section must still say it failed:
+        // an exception here would unwind through the plugin trampoline, which does not catch.
+        // The typed status FIRST and straight through the SDK (no logging before it: a formatting
+        // allocation that throws would skip it, and an UNDECLARED result with rc 0 is derived as a
+        // clean success), then the log line, then -- only if no line is out yet, so a section never
+        // carries two status rows -- the row. Each step has its own guard.
+        try {
+            ctx.set_result_status(YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL,
+                                  "windows:partitions:internal_error");
+        } catch (...) {
+        }
+        try {
+            spdlog::warn("disk_actions: degraded read (windows:partitions:internal_error)");
+        } catch (...) {
+        }
+        if (!wrote_any) {
+            try {
+                ctx.write_output("status|partitions|constrained|windows:partitions:internal_error");
+            } catch (...) {
+            }
+        }
+    }
+    return 0;
 }
 
 int emit_topology(yuzu::CommandContext& ctx) {

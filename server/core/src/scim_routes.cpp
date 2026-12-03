@@ -185,15 +185,16 @@ void bump_provenance_denied(auth::AuthManager* auth_mgr) {
         m->counter("yuzu_scim_provenance_denied_total").increment();
 }
 
-/// #6836: bumped on the three arms where an AuthDB read FAILED (a store fault, not a refusal) and
-/// the request is answered with a retryable 503 or, for the revive arm, would have been: the
-/// provenance read of `provenance_ok`, the role read of `deprovision_role_ok`, and the role
-/// re-check of a POST revive. `guard` is one of `kScimGuardStoreUnavailableGuards`
-/// (scim_routes.hpp; server.cpp pre-seeds exactly that set to 0 at boot); it carries no username or scim_id. This is the
-/// signal `YuzuScimGuardStoreUnavailable` keys on: unlike the audit row (written to the same store
-/// that is failing) it survives an outage, and it is deliberately NOT
-/// `yuzu_scim_provenance_denied_total`, which means "SCIM tried to touch an account it does not
-/// own".
+/// #6836 / #6835: bumped wherever a store read FAILED (a store fault, not a refusal) and the
+/// request was answered with a retryable 503 (for the revive arm: after the guarded undo): the
+/// provenance read of `provenance_ok`, the role read of `deprovision_role_ok` and of a POST
+/// revive (#6836), the SCIM token check `require_bearer` (guard "bearer") and the User / Group
+/// lookups (guard "resource", #6835). `guard` is one of `kScimGuardStoreUnavailableGuards`
+/// (scim_routes.hpp; server.cpp pre-seeds exactly that set to 0 at boot); it carries no username
+/// or scim_id. This is the signal `YuzuScimGuardStoreUnavailable` keys on: unlike an audit row
+/// (written to the same store that is failing) it survives an outage, and it is deliberately NOT
+/// `yuzu_scim_provenance_denied_total` or `yuzu_scim_auth_failures_total`, which mean "SCIM tried
+/// to touch an account it does not own" and "a token was compared and rejected".
 void bump_guard_store_unavailable(auth::AuthManager* auth_mgr, std::string_view guard) {
     if (!auth_mgr)
         return;
@@ -538,6 +539,38 @@ void send_scim_unavailable(httplib::Response& res, std::string_view detail) {
     res.set_content(scim::error(503, detail).dump(), kScimJson);
 }
 
+/// #6835: a read of the SCIM store FAILED (lease timeout or query error) where the caller was
+/// about to answer 404 / 409 or skip a check on the strength of "not found". Answers the
+/// retryable 503, logs at ERROR with the call site and the target id (CWE-117 neutralised), and
+/// counts `yuzu_scim_guard_store_unavailable_total{guard="resource"}`.
+///
+/// AUDIT POLICY: a MUTATING request (`audit_action` set: POST/PUT/PATCH/DELETE) is audited under
+/// its own verb with result `failure` and detail `store_unavailable: lookup (<site>)`, like the
+/// #6836 guards: it is a mutation attempt that did not run, and for a deprovision the row is the
+/// only per-resource evidence that the IdP's first attempt was deferred. The row is best-effort
+/// (the audit store is usually the same database that just failed). A read-only GET passes
+/// `audit_action == nullptr`: it has no audit verb of its own, and a row per polled GET would
+/// trip `YuzuScimAuditWriteFailures` ("a committed mutation lost its evidence") for requests that
+/// changed nothing; its trail is the log line and the counter. The caller must
+/// `record_request(..., 503)` and return. There are deliberately NO default arguments for the
+/// audit triple: a forgotten argument must be a compile error, never a silently unaudited
+/// mutation.
+void respond_store_read_unavailable(auth::AuthManager* auth_mgr, AuditStore* audit_store,
+                                    const httplib::Request& req, httplib::Response& res,
+                                    std::string_view site, const char* audit_action,
+                                    const std::string& target_id,
+                                    const std::string& target_type) {
+    spdlog::error("ScimRoutes: {} (target '{}') - SCIM store unavailable; answering 503, not a "
+                  "404/409",
+                  site, ::yuzu::log_token(target_id));
+    bump_guard_store_unavailable(auth_mgr, kScimGuardResource);
+    send_scim_unavailable(res, "temporarily unable to read the SCIM store (store unavailable); "
+                               "retry");
+    if (audit_action)
+        audit(auth_mgr, audit_store, req, audit_action, "failure", target_id,
+              "store_unavailable: lookup (" + std::string(site) + ")", target_type);
+}
+
 /// BEST-EFFORT early refusal for a deactivation site, run BEFORE any linked credential is
 /// revoked. Returns true when it refused (409 `mutability` already sent, audited, counted,
 /// escalated); false to proceed. Advisory only: `AuthManager::would_strand_last_administrator`
@@ -596,7 +629,7 @@ AccountRemoval remove_account_or_respond(const DeprovisionCtx& ctx, auth::AuthMa
     case auth::RemoveUserOutcome::NotFound:
         spdlog::info("SCIM: '{}' (scim_id={}) was already inactive at the guarded deactivation; "
                      "treating the deprovision as converged",
-                     username, scim_id);
+                     ::yuzu::log_key_token(username), scim_id);
         return AccountRemoval::Done;
     case auth::RemoveUserOutcome::LastAdministratorRefused: {
         send_scim_error(res, 409,
@@ -618,7 +651,7 @@ AccountRemoval remove_account_or_respond(const DeprovisionCtx& ctx, auth::AuthMa
         spdlog::error("ScimRoutes: '{}' (scim_id={}) was deactivated but its durable session wipe "
                       "failed; answering 500. The account is deactivated and a retry of this "
                       "request is not promised to repeat the wipe (#5214)",
-                      username, scim_id);
+                      ::yuzu::log_key_token(username), scim_id);
         send_scim_error(res, 500, "failed to deactivate the underlying account");
         audit(auth_mgr, audit_store, req, failure_audit_action, "failure", scim_id,
               "account deactivated; durable session wipe failed; " + revoke_detail);
@@ -628,7 +661,7 @@ AccountRemoval remove_account_or_respond(const DeprovisionCtx& ctx, auth::AuthMa
     }
     spdlog::error("ScimRoutes: AuthManager::remove_user_checked failed for '{}' (scim_id={}); "
                   "answering 503, the linked credentials were already revoked",
-                  username, scim_id);
+                  ::yuzu::log_key_token(username), scim_id);
     send_scim_unavailable(res, "temporarily unable to deactivate the underlying account "
                                "(authorization store unavailable; the account state may be "
                                "indeterminate); retry");
@@ -677,7 +710,7 @@ bool compensate_created_account(auth::AuthManager* auth_mgr, AuditStore* audit_s
     }
     spdlog::critical("SCIM: compensation for '{}' ({}) did NOT complete ({}); the account is left "
                      "{} and needs operator attention",
-                     username, reason, why, state);
+                     ::yuzu::log_key_token(username), reason, why, state);
     audit(auth_mgr, audit_store, req, "scim.user.compensation_failed", "failure", username,
           std::string("reason=") + reason + " outcome=" + why);
     bump_compensation_failed(auth_mgr, why);
@@ -809,11 +842,14 @@ std::vector<std::string> fold_group_member_ops(const std::vector<std::string>& c
 /// Bearer gate shared by every /scim/v2/* route. Reads ONLY the
 /// `Authorization: Bearer <token>` header (no cookie/CSRF — there is no
 /// session on this surface) and validates it against ScimStore's hashed
-/// token(s). On failure, sends 401 + WWW-Authenticate + a SCIM error body,
+/// token(s). On a rejected token, sends 401 + WWW-Authenticate + a SCIM error body,
 /// audits `scim.auth.denied` + bumps `yuzu_scim_auth_failures_total`
 /// (M-BEARER-AUDIT — a rejected bearer against a surface that can
 /// provision/deprovision operator accounts is a credential-guess/replay
 /// signal), and returns false so the caller can bail out of the handler.
+/// #6835: if the token store itself FAILED (the token was never compared) it sends the
+/// retryable 503 instead and writes neither credential-failure signal: those two now mean "a
+/// token was actually compared and rejected".
 bool require_bearer(ScimStore* scim_store, auth::AuthManager* auth_mgr, AuditStore* audit_store,
                     const httplib::Request& req, httplib::Response& res) {
     constexpr std::string_view kPrefix = "Bearer ";
@@ -822,8 +858,28 @@ bool require_bearer(ScimStore* scim_store, auth::AuthManager* auth_mgr, AuditSto
         h.size() > kPrefix.size() && h.compare(0, kPrefix.size(), kPrefix) == 0) {
         token = h.substr(kPrefix.size());
     }
-    if (!scim_store || !scim_store->is_open() || token.empty() ||
-        !scim_store->validate_token(token)) {
+    // #6835: a store FAULT while checking the token is not a credential failure. A 401 here tells
+    // the IdP its token is bad (Okta / Entra / OneLogin may pause or quarantine provisioning), and
+    // would count as a credential-guess signal (`scim.auth.denied`, `yuzu_scim_auth_failures_total`)
+    // for what is an outage. The credential was NOT checked: answer the retryable 503 and leave
+    // the credential-failure signals alone. A null / closed store and an empty token stay 401.
+    ScimStore::TokenCheck token_check = ScimStore::TokenCheck::Invalid;
+    if (scim_store && scim_store->is_open() && !token.empty())
+        token_check = scim_store->validate_token_checked(token);
+    if (token_check == ScimStore::TokenCheck::Unavailable) {
+        // One line per minute at ERROR (the rest at debug): this branch is reachable by an
+        // unauthenticated flood during an outage. The counter below stays exact.
+        if (refusal_log_throttle().should_warn("bearer:store_unavailable"))
+            spdlog::error("ScimRoutes: bearer validation - SCIM token store unavailable; "
+                          "answering 503, not a credential failure (401)");
+        else
+            spdlog::debug("ScimRoutes: bearer validation - SCIM token store unavailable (503)");
+        bump_guard_store_unavailable(auth_mgr, kScimGuardBearer);
+        send_scim_unavailable(res, "temporarily unable to authenticate the request (store "
+                                   "unavailable); retry");
+        return false;
+    }
+    if (token_check != ScimStore::TokenCheck::Valid) {
         res.status = 401;
         res.set_header("WWW-Authenticate", "Bearer");
         res.set_content(scim::error(401, "invalid or missing bearer token").dump(), kScimJson);
@@ -870,7 +926,7 @@ bool require_bearer(ScimStore* scim_store, auth::AuthManager* auth_mgr, AuditSto
         // prove we provisioned.
         spdlog::error("ScimRoutes: provenance check unavailable (no AuthDB) — refusing "
                      "mutation of '{}'",
-                     username);
+                     ::yuzu::log_key_token(username));
         send_scim_error(res, 404, "resource not found");
         audit(auth_mgr, audit_store, req, "scim.user.provenance_denied", "denied", scim_id,
              "no AuthDB configured");
@@ -892,7 +948,7 @@ bool require_bearer(ScimStore* scim_store, auth::AuthManager* auth_mgr, AuditSto
     if (!source || *source != kProvisioningSourceScim) {
         spdlog::warn("SCIM: refusing to mutate account '{}' (scim_id={}) — "
                     "provisioning_source is not 'scim' (this account was not created by SCIM)",
-                    username, scim_id);
+                    ::yuzu::log_key_token(username), scim_id);
         send_scim_error(res, 404, "resource not found");
         audit(auth_mgr, audit_store, req, "scim.user.provenance_denied", "denied", scim_id,
              "provisioning_source is not 'scim' for username=" + username);
@@ -995,7 +1051,7 @@ db_authoritative_role_checked(auth::AuthManager* auth_mgr, const std::string& us
                     "could not be authoritatively determined (an operator may have elevated "
                     "this account outside SCIM's ownership, or the account has no active "
                     "row)",
-                    username, scim_id);
+                    ::yuzu::log_key_token(username), scim_id);
         send_scim_error(res, 404, "resource not found");
         audit(auth_mgr, audit_store, req, "scim.user.provenance_denied", "denied", scim_id,
              "role is not 'user' (or undetermined) for username=" + username);
@@ -1168,7 +1224,7 @@ RecomputeOutcome recompute_scim_user_role(ScimStore* scim_store, auth::AuthManag
     if (!source || *source != kProvisioningSourceScim) {
         spdlog::warn("SCIM: recompute_scim_user_role refusing to touch '{}' (scim_id={}) — "
                     "provisioning_source is not 'scim' (a Group referenced a non-SCIM account)",
-                    resource->username, user_scim_id);
+                    ::yuzu::log_key_token(resource->username), user_scim_id);
         // Metric-only signal (Minor #2, reviewer-adjudicated): this IS a
         // provenance-based skip, so it reuses the same counter every other
         // provenance refusal on this surface bumps. Deliberately NOT an
@@ -1277,7 +1333,7 @@ RecomputeOutcome recompute_scim_user_role(ScimStore* scim_store, auth::AuthManag
         const bool role_unknown = outcome == auth::UpdateRoleOutcome::StoreFailure;
         spdlog::error("SCIM: recompute_scim_user_role — update_role failed for '{}' "
                      "(scim_id={}, intended {} -> {}); {}",
-                     resource->username, user_scim_id, old_role_str, new_role_str,
+                     ::yuzu::log_key_token(resource->username), user_scim_id, old_role_str, new_role_str,
                      role_applied   ? "the role IS changed but its durable session wipe failed"
                      : role_unknown ? "the role change may not have applied"
                                     : "role change did NOT apply");
@@ -1322,7 +1378,7 @@ RecomputeOutcome recompute_scim_user_role(ScimStore* scim_store, auth::AuthManag
     }
     spdlog::info("SCIM: recompute_scim_user_role — '{}' (scim_id={}) role changed {} -> {} "
                 "via group membership",
-                resource->username, user_scim_id, old_role_str, new_role_str);
+                ::yuzu::log_key_token(resource->username), user_scim_id, old_role_str, new_role_str);
     // Set-and-proceed (UP-N2) — see `audit()`'s doc comment; the role change
     // above already committed.
     audit(auth_mgr, audit_store, req, "scim.user.role_changed", "success", user_scim_id,
@@ -1599,7 +1655,7 @@ void maybe_flag_d2_unlinked(ScimStore* scim_store, auth::AuthManager* auth_mgr,
     spdlog::warn("ScimRoutes: deprovision of '{}' (scim_id={}) found a login observation "
                 "matching externalId '{}' but no formed identity_link — possible "
                 "--oidc-scim-link-claim misconfiguration",
-                resource.username, resource.scim_id, resource.external_id);
+                ::yuzu::log_key_token(resource.username), resource.scim_id, ::yuzu::log_key_token(resource.external_id));
     bump_deprovision_unlinked(auth_mgr);
 }
 
@@ -1638,9 +1694,25 @@ void maybe_flag_saml_d2_unlinked(ScimStore* scim_store, auth::AuthManager* auth_
     spdlog::warn("ScimRoutes: deprovision of '{}' (scim_id={}) found a SAML login observation "
                 "matching externalId '{}' but no formed saml_identity_link — the user "
                 "authenticated via SAML but the identity was never linked",
-                resource.username, resource.scim_id, resource.external_id);
+                ::yuzu::log_key_token(resource.username), resource.scim_id, ::yuzu::log_key_token(resource.external_id));
     bump_deprovision_saml_unlinked(auth_mgr);
 }
+
+/// How `revoke_linked_credentials_or_fail` treats a non-persisted DURABLE SESSION delete (#4772).
+/// A required parameter with no default, so each call site states its choice.
+///
+///  - `Required`: a non-persisted session delete fails the call closed (500, audit `partial`)
+///    and the caller leaves the account untouched, so the IdP can retry and converge.
+///  - `BackstoppedByAccountRemoval`: ONLY for SCIM create-inactive. The account was created or
+///    revived a moment earlier under a fresh scim_id, so the principal set is the slug alone and
+///    holds no sessions of its own to revoke (if a linked principal has appeared by the time the
+///    set is resolved, the gate reverts to `Required`: the backstop wipes the slug only). The
+///    account removal that follows runs its own post-deactivation session wipe
+///    (`AuthManager::remove_user_checked`), which fails closed
+///    (`RemoveUserOutcome::RemovedSessionWipeFailed` / `StoreFailure`). Failing here instead would
+///    only strand a created-but-active account that the IdP's retry meets with a 409. The failure
+///    is still recorded in the audit detail, and the function still hands the principal set back.
+enum class SessionLegGate { Required, BackstoppedByAccountRemoval };
 
 /// ADR-2001 §§1,3 — resolve the deprovision principal set for `resource` and
 /// revoke credentials (tokens then sessions, per principal) across it,
@@ -1653,7 +1725,8 @@ void maybe_flag_saml_d2_unlinked(ScimStore* scim_store, auth::AuthManager* auth_
 ///
 /// Returns false (and has already sent a response + audited `audit_action`
 /// as "failure"/"partial") on identity-link resolution failure, a missing/
-/// closed `token_store`, or a non-persisted token revoke — the caller MUST
+/// closed `token_store`, a non-persisted token revoke, or (under
+/// `SessionLegGate::Required`) a non-persisted durable session delete — the caller MUST
 /// NOT proceed to `remove_user`/mark-inactive in any of those cases
 /// (ADR-2001 §3 fail-closed-on-non-persist). On success, returns true and
 /// writes the revoked counts into `detail_out` (folded into the caller's own
@@ -1663,7 +1736,8 @@ bool revoke_linked_credentials_or_fail(ScimStore* scim_store, ApiTokenStore* tok
                                        auth::AuthManager* auth_mgr, AuditStore* audit_store,
                                        const httplib::Request& req, httplib::Response& res,
                                        const ScimResource& resource,
-                                       const std::string& audit_action, std::string& detail_out,
+                                       const std::string& audit_action, SessionLegGate session_gate,
+                                       std::string& detail_out,
                                        std::vector<std::string>* principals_out = nullptr) {
     auto principals =
         resolve_deprovision_principals(*scim_store, resource.scim_id, resource.username);
@@ -1685,7 +1759,7 @@ bool revoke_linked_credentials_or_fail(ScimStore* scim_store, ApiTokenStore* tok
     if (!token_store || !token_store->is_open()) {
         spdlog::error("ScimRoutes: ApiTokenStore unavailable — refusing to deprovision '{}' "
                      "(scim_id={}) without being able to revoke its credentials",
-                     resource.username, resource.scim_id);
+                     ::yuzu::log_key_token(resource.username), resource.scim_id);
         send_scim_error(res, 503, "credential store unavailable");
         audit(auth_mgr, audit_store, req, audit_action, "failure", resource.scim_id,
              "api_token_store_unavailable");
@@ -1699,15 +1773,48 @@ bool revoke_linked_credentials_or_fail(ScimStore* scim_store, ApiTokenStore* tok
                 // principal strings, not just the count, so the audit row is
                 // self-contained CC6.8 evidence.
                 enumerate_principals_for_audit(*principals);
-    if (!revoke_result.api_tokens_persisted) {
+    // #4772: the durable session DELETE is held to the same fail-closed contract as the token
+    // revoke, except where `session_gate` says the account removal that follows is the backstop
+    // (SCIM create-inactive). A session row that did not delete survives and is rehydrated by
+    // another replica (or after a restart), so the principal would stay signed in.
+    // The backstop is `remove_user_checked`, which wipes the LOCAL USERNAME's sessions only. It
+    // cannot cover a linked `oidc:`/`saml:` principal (a first SSO login can link a freshly
+    // created resource in the window before the principal set is resolved), so the carve-out
+    // holds only while the set is exactly that one principal; otherwise the session leg gates.
+    const SessionLegGate gate = (session_gate == SessionLegGate::BackstoppedByAccountRemoval &&
+                                 principals->size() == 1)
+                                    ? SessionLegGate::BackstoppedByAccountRemoval
+                                    : SessionLegGate::Required;
+    DeprovisionRevokeResult gating = revoke_result;
+    if (gate == SessionLegGate::BackstoppedByAccountRemoval)
+        gating.sessions_persisted = true; // not what fails this call; still recorded below
+    if (!revoke_result.api_tokens_persisted)
         detail_out += " api_tokens_db_error=true";
-        spdlog::error("ScimRoutes: revoke_for_principal did not persist for one or more "
-                     "principals linked to '{}' (scim_id={}) — refusing to report a clean "
-                     "deprovision (ADR-2001 §3 fail-closed)",
-                     resource.username, resource.scim_id);
-        send_scim_error(res, 500, "failed to revoke API tokens for one or more linked identities");
+    if (!revoke_result.sessions_persisted) {
+        detail_out += " sessions_db_error=true";
+        // The marker means "the account removal's own wipe is the backstop for this", so it is
+        // written only when the call actually goes on to that removal, never on a refused call.
+        if (gate == SessionLegGate::BackstoppedByAccountRemoval && gating.all_persisted())
+            detail_out += " session_leg_backstopped=true";
+    }
+    if (!gating.all_persisted()) {
+        spdlog::error("ScimRoutes: the credential revoke did not persist (api_tokens={}, "
+                     "sessions={}) for one or more principals linked to '{}' (scim_id={}) — "
+                     "refusing to report a clean deprovision (ADR-2001 §3 fail-closed)",
+                     revoke_result.api_tokens_persisted, revoke_result.sessions_persisted,
+                     ::yuzu::log_key_token(resource.username), resource.scim_id);
+        send_scim_error(res, 500,
+                        "failed to revoke " + std::string(failed_legs_phrase(gating)) +
+                            " for one or more linked identities");
         audit(auth_mgr, audit_store, req, audit_action, "partial", resource.scim_id, detail_out);
         return false;
+    }
+    if (!revoke_result.sessions_persisted) {
+        // Only reachable with BackstoppedByAccountRemoval: carry on to the account removal, whose
+        // own post-deactivation session wipe fails closed if the store is still unwell.
+        spdlog::warn("ScimRoutes: the session delete did not persist for '{}' (scim_id={}); "
+                     "the account removal's own session wipe is the backstop (#4772)",
+                     ::yuzu::log_key_token(resource.username), resource.scim_id);
     }
     if (principals_out)
         *principals_out = std::move(*principals);
@@ -1841,8 +1948,8 @@ bool deactivate(ScimStore* scim_store, ApiTokenStore* token_store, auth::AuthMan
     std::string revoke_detail;
     std::vector<std::string> principals;
     if (!revoke_linked_credentials_or_fail(scim_store, token_store, auth_mgr, audit_store, req,
-                                           res, resource, audit_action, revoke_detail,
-                                           &principals))
+                                           res, resource, audit_action, SessionLegGate::Required,
+                                           revoke_detail, &principals))
         return false;
 
     if (remove_account_or_respond(ctx, auth_mgr, audit_store, req, res, resource.username,
@@ -1918,7 +2025,7 @@ ProvisionPrecheck provisioning_prechecks(auth::AuthManager* auth_mgr, const std:
         if (!tombstone_role) {
             spdlog::error("ScimRoutes: could not read the role of tombstone '{}' before "
                           "reviving it - failing closed",
-                          username);
+                          ::yuzu::log_key_token(username));
             return ProvisionPrecheck::TombstoneRoleUnreadable;
         }
         if (*tombstone_role != auth::Role::user) {
@@ -1926,7 +2033,7 @@ ProvisionPrecheck provisioning_prechecks(auth::AuthManager* auth_mgr, const std:
                 spdlog::warn("ScimRoutes: refusing to revive '{}' - its tombstoned role is not "
                              "'user' (nothing was reactivated); repeats within the throttle "
                              "window are not logged",
-                             username);
+                             ::yuzu::log_key_token(username));
             return ProvisionPrecheck::TombstoneRoleElevated;
         }
     }
@@ -1935,7 +2042,7 @@ ProvisionPrecheck provisioning_prechecks(auth::AuthManager* auth_mgr, const std:
     if (!holds_admin_grant.has_value()) {
         spdlog::error("ScimRoutes: could not read the Administrator grants of '{}' before "
                       "provisioning it - failing closed",
-                      username);
+                      ::yuzu::log_key_token(username));
         return ProvisionPrecheck::GrantReadUnavailable;
     }
     if (*holds_admin_grant) {
@@ -1943,7 +2050,7 @@ ProvisionPrecheck provisioning_prechecks(auth::AuthManager* auth_mgr, const std:
             spdlog::warn("ScimRoutes: refusing to provision '{}' - the username already holds an "
                          "Administrator grant (a SCIM slug may never be a counted "
                          "administrator); repeats within the throttle window are not logged",
-                         username);
+                         ::yuzu::log_key_token(username));
         return ProvisionPrecheck::HoldsAdministratorGrant;
     }
     return ProvisionPrecheck::Ok;
@@ -1996,7 +2103,7 @@ bool reactivate(ScimStore* scim_store, auth::AuthManager* auth_mgr, AuditStore* 
     }
     if (!auth_mgr->reactivate_user(resource.username)) {
         spdlog::error("ScimRoutes: AuthManager::reactivate_user failed for '{}' (scim_id={})",
-                     resource.username, resource.scim_id);
+                     ::yuzu::log_key_token(resource.username), resource.scim_id);
         send_scim_error(res, 500, "failed to reactivate the underlying account");
         audit(auth_mgr, audit_store, req, "scim.user.reactivated", "failure", resource.scim_id);
         return false;
@@ -2109,12 +2216,22 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
         // is provisioned RIGHT NOW — a re-POST for an already-provisioned
         // (active OR PATCH-deactivated-but-not-DELETEd) identity is a
         // protocol error; the IdP should PATCH/PUT instead.
-        if (scim_store->get_by_username(input.user_name).has_value()) {
-            send_scim_error(res, 409, "userName already exists", "uniqueness");
-            audit(auth_mgr, audit_store, req, "scim.user.provisioned", "denied", input.user_name,
-                 "userName already exists");
-            record_request(auth_mgr, "create", 409);
-            return;
+        // #6835: a store FAULT here is not "no live mapping": falling through would try the
+        // create on top of an unanswered uniqueness check.
+        {
+            const auto existing = scim_store->get_by_username_checked(input.user_name);
+            if (!existing) {
+                respond_store_read_unavailable(auth_mgr, audit_store, req, res, "user lookup (create)", "scim.user.provisioned", input.user_name, "User");
+                record_request(auth_mgr, "create", 503);
+                return;
+            }
+            if (existing->has_value()) {
+                send_scim_error(res, 409, "userName already exists", "uniqueness");
+                audit(auth_mgr, audit_store, req, "scim.user.provisioned", "denied",
+                      input.user_name, "userName already exists");
+                record_request(auth_mgr, "create", 409);
+                return;
+            }
         }
 
         // Step 2 (M-LIFECYCLE — revive-on-reprovision): no live scim_resource
@@ -2134,7 +2251,7 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
         // direct deref, rather than trust a caller-supplied non-null.
         if (!auth_mgr) {
             spdlog::error("ScimRoutes: cannot provision '{}' — no AuthManager configured",
-                         input.user_name);
+                         ::yuzu::log_key_token(input.user_name));
             send_scim_error(res, 500, "SCIM provisioning is unavailable (no AuthManager configured)");
             audit(auth_mgr, audit_store, req, "scim.user.provisioned", "failure", input.user_name);
             record_request(auth_mgr, "create", 500);
@@ -2144,7 +2261,7 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
         if (!db) {
             spdlog::error("ScimRoutes: cannot provision '{}' — no AuthDB configured (SCIM "
                          "provisioning requires durable provenance tracking)",
-                         input.user_name);
+                         ::yuzu::log_key_token(input.user_name));
             send_scim_error(res, 500, "SCIM provisioning is unavailable (no AuthDB configured)");
             audit(auth_mgr, audit_store, req, "scim.user.provisioned", "failure", input.user_name);
             record_request(auth_mgr, "create", 500);
@@ -2233,7 +2350,7 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
             // password).
             if (!auth_mgr->reactivate_user(input.user_name)) {
                 spdlog::error("ScimRoutes: reactivate_user failed reviving '{}'",
-                             input.user_name);
+                             ::yuzu::log_key_token(input.user_name));
                 send_scim_error(res, 500, "failed to revive the underlying account");
                 audit(auth_mgr, audit_store, req, "scim.user.provisioned", "failure",
                      input.user_name);
@@ -2272,7 +2389,7 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
                     spdlog::error("ScimRoutes: revive role check — auth store unavailable "
                                   "reading '{}'; undoing the reactivation and answering 503, "
                                   "not a role refusal",
-                                  ::yuzu::log_token(input.user_name));
+                                  ::yuzu::log_token(::yuzu::log_key_token(input.user_name)));
                     // Counted BEFORE the undo: the undo needs the same store, so in a real
                     // outage it is likely to fail too, and that 500 path must still move the
                     // signal YuzuScimGuardStoreUnavailable keys on. (Cost note: each retried
@@ -2284,7 +2401,7 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
                     spdlog::warn("ScimRoutes: refusing to revive '{}' via POST — role is not "
                                 "'user' (an operator elevated this account before it was "
                                 "tombstoned)",
-                                input.user_name);
+                                ::yuzu::log_key_token(input.user_name));
                 }
                 // The pre-check above already refused an elevated tombstone, so reaching here
                 // means the role changed in the window between that read and the reactivation (a
@@ -2339,7 +2456,7 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
                 // failure — catch rather than let it unwind to a bare 500.
                 spdlog::error(
                     "ScimRoutes: CSPRNG failure minting a discard password for '{}': {}",
-                    input.user_name, e.what());
+                    ::yuzu::log_key_token(input.user_name), e.what());
                 send_scim_error(res, 503, "temporarily unable to provision (CSPRNG unavailable)");
                 audit(auth_mgr, audit_store, req, "scim.user.provisioned", "failure",
                      input.user_name);
@@ -2386,7 +2503,7 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
                 spdlog::warn("ScimRoutes: set_identity_source failed for '{}' — the account "
                             "will still function, but the Settings UI may misrender its login "
                             "surface",
-                            input.user_name);
+                            ::yuzu::log_key_token(input.user_name));
             }
 
             // M-ORPHAN (UP-6/B1): set provenance BEFORE creating the
@@ -2399,7 +2516,7 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
                                                      std::string(kProvisioningSourceScim));
                 !r) {
                 spdlog::error("ScimRoutes: set_provisioning_source failed for '{}', rolling back",
-                             input.user_name);
+                             ::yuzu::log_key_token(input.user_name));
                 (void)compensate_created_account(auth_mgr, audit_store, analytics_store, req,
                                                  input.user_name, "provisioning_source_failed");
                 send_scim_error(res, 500, "failed to record provisioning provenance");
@@ -2531,8 +2648,11 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
                 return;
             }
             std::vector<std::string> principals;
+            // #4772: the session leg is NOT what gates this create-inactive path - see
+            // `SessionLegGate::BackstoppedByAccountRemoval`. The token leg still fails closed.
             if (!revoke_linked_credentials_or_fail(scim_store, token_store, auth_mgr, audit_store,
                                                    req, res, *resource, "scim.user.provisioned",
+                                                   SessionLegGate::BackstoppedByAccountRemoval,
                                                    revoke_detail, &principals)) {
                 record_request(auth_mgr, "create", res.status);
                 return;
@@ -2601,7 +2721,13 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
                     return;
                 }
                 auto id = req.matches[1].str();
-                auto resource = scim_store->get_by_scim_id(id);
+                auto resource_lookup = scim_store->get_by_scim_id_checked(id);
+                if (!resource_lookup) {
+                    respond_store_read_unavailable(auth_mgr, audit_store, req, res, "user lookup (get)", nullptr, id, "User");
+                    record_request(auth_mgr, "get", 503);
+                    return;
+                }
+                auto resource = std::move(*resource_lookup);
                 if (!resource) {
                     send_scim_error(res, 404, "resource not found");
                     record_request(auth_mgr, "get", 404);
@@ -2662,8 +2788,14 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
                     }
                     std::vector<json> resources;
                     int total = 0;
-                    if (auto resource = scim_store->get_by_username(*filter_username)) {
-                        resources.push_back(scim::user_to_json(*resource, base));
+                    const auto found = scim_store->get_by_username_checked(*filter_username);
+                    if (!found) {
+                        respond_store_read_unavailable(auth_mgr, audit_store, req, res, "user lookup (list filter)", nullptr, std::string{}, "User");
+                        record_request(auth_mgr, "list", 503);
+                        return;
+                    }
+                    if (*found) {
+                        resources.push_back(scim::user_to_json(**found, base));
                         total = 1;
                     }
                     res.set_content(
@@ -2699,7 +2831,13 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
                     return;
                 }
                 auto id = req.matches[1].str();
-                auto resource = scim_store->get_by_scim_id(id);
+                auto resource_lookup = scim_store->get_by_scim_id_checked(id);
+                if (!resource_lookup) {
+                    respond_store_read_unavailable(auth_mgr, audit_store, req, res, "user lookup (replace)", "scim.user.updated", id, "User");
+                    record_request(auth_mgr, "replace", 503);
+                    return;
+                }
+                auto resource = std::move(*resource_lookup);
                 if (!resource) {
                     send_scim_error(res, 404, "resource not found");
                     record_request(auth_mgr, "replace", 404);
@@ -2791,7 +2929,7 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
                             "ScimRoutes: PUT active:false — scim_resource mirror for '{}' "
                             "(scim_id={}) says inactive but the auth account is still live; "
                             "re-running deactivation",
-                            resource->username, resource->scim_id);
+                            ::yuzu::log_key_token(resource->username), resource->scim_id);
                         if (!deactivate(scim_store, token_store, auth_mgr, audit_store, req, res,
                                         *resource, "scim.user.deactivated", engine_principal_store,
                                         analytics_store, on_deprovisioned)) {
@@ -2880,7 +3018,13 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
                       return;
                   }
                   auto id = req.matches[1].str();
-                  auto resource = scim_store->get_by_scim_id(id);
+                  auto resource_lookup = scim_store->get_by_scim_id_checked(id);
+                  if (!resource_lookup) {
+                      respond_store_read_unavailable(auth_mgr, audit_store, req, res, "user lookup (patch)", "scim.user.updated", id, "User");
+                      record_request(auth_mgr, "patch", 503);
+                      return;
+                  }
+                  auto resource = std::move(*resource_lookup);
                   if (!resource) {
                       send_scim_error(res, 404, "resource not found");
                       record_request(auth_mgr, "patch", 404);
@@ -2970,7 +3114,7 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
                                   "ScimRoutes: PATCH active:false — scim_resource mirror for "
                                   "'{}' (scim_id={}) says inactive but the auth account is "
                                   "still live; re-running deactivation",
-                                  resource->username, resource->scim_id);
+                                  ::yuzu::log_key_token(resource->username), resource->scim_id);
                               if (!deactivate(scim_store, token_store, auth_mgr, audit_store, req,
                                               res, *resource, "scim.user.deactivated",
                                               engine_principal_store, analytics_store, on_deprovisioned)) {
@@ -3054,7 +3198,13 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
                        return;
                    }
                    auto id = req.matches[1].str();
-                   auto resource = scim_store->get_by_scim_id(id);
+                   auto resource_lookup = scim_store->get_by_scim_id_checked(id);
+                   if (!resource_lookup) {
+                       respond_store_read_unavailable(auth_mgr, audit_store, req, res, "user lookup (delete)", "scim.user.deleted", id, "User");
+                       record_request(auth_mgr, "delete", 503);
+                       return;
+                   }
+                   auto resource = std::move(*resource_lookup);
                    if (!resource) {
                        send_scim_error(res, 404, "resource not found");
                        record_request(auth_mgr, "delete", 404);
@@ -3122,10 +3272,10 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
                            record_request(auth_mgr, "delete", res.status);
                            return;
                        }
-                       if (!revoke_linked_credentials_or_fail(scim_store, token_store, auth_mgr,
-                                                              audit_store, req, res, *resource,
-                                                              "scim.user.deleted", revoke_detail,
-                                                              &erased_principals)) {
+                       if (!revoke_linked_credentials_or_fail(
+                               scim_store, token_store, auth_mgr, audit_store, req, res, *resource,
+                               "scim.user.deleted", SessionLegGate::Required, revoke_detail,
+                               &erased_principals)) {
                            record_request(auth_mgr, "delete", res.status);
                            return;
                        }
@@ -3260,15 +3410,47 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
             return;
         }
 
+        // #6835: resolve the members BEFORE the group row exists, and BEFORE the duplicate check.
+        // Could not resolve every member means persisting the partial set would silently drop
+        // real members from a brand-new group, so the request is refused with a retryable 503 -
+        // and because nothing has been created yet there is nothing to roll back: the IdP's
+        // retry meets no duplicate-displayName 409 against an empty group, and no concurrent
+        // PUT/PATCH can have added a member (and so conferred a role) to a group this request
+        // is about to remove. The audit row carries no target id for the same reason.
+        //
+        // The duplicate check comes AFTER the resolution so that its window to `create_group`
+        // stays the single round trip it always was: there is no DB UNIQUE on displayName, and
+        // with the check first, up to kMaxGroupMembers sequential reads would sit between the
+        // check and the insert, widening the two-concurrent-POST duplicate race (and a
+        // duplicate named like the admin group keeps conferring admin). The cost is that a
+        // duplicate-named request resolves its members before it is refused with 409.
+        auto members_resolved = resolve_member_values(scim_store, input.member_values);
+        if (!members_resolved.has_value()) {
+            send_scim_unavailable(res, "membership unavailable");
+            audit(auth_mgr, audit_store, req, "scim.group.created", "failure", "",
+                  "member resolution unavailable; no group was created", "Group");
+            record_request(auth_mgr, "group_create", 503);
+            return;
+        }
+
         // Idempotent-create on displayName — no DB-level UNIQUE (ScimStore's
         // doc comment on get_group_by_display_name); the routes layer owns
         // the 409.
-        if (scim_store->get_group_by_display_name(input.display_name).has_value()) {
-            send_scim_error(res, 409, "displayName already exists", "uniqueness");
-            audit(auth_mgr, audit_store, req, "scim.group.created", "denied", "",
-                 "displayName already exists: " + neutral_free_text(input.display_name), "Group");
-            record_request(auth_mgr, "group_create", 409);
-            return;
+        {
+            const auto existing = scim_store->get_group_by_display_name_checked(input.display_name);
+            if (!existing) {
+                respond_store_read_unavailable(auth_mgr, audit_store, req, res, "group lookup (create)", "scim.group.created", std::string{}, "Group");
+                record_request(auth_mgr, "group_create", 503);
+                return;
+            }
+            if (existing->has_value()) {
+                send_scim_error(res, 409, "displayName already exists", "uniqueness");
+                audit(auth_mgr, audit_store, req, "scim.group.created", "denied", "",
+                      "displayName already exists: " + neutral_free_text(input.display_name),
+                      "Group");
+                record_request(auth_mgr, "group_create", 409);
+                return;
+            }
         }
 
         auto group = scim_store->create_group(input.display_name, input.external_id);
@@ -3280,16 +3462,6 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
             return;
         }
 
-        auto members_resolved = resolve_member_values(scim_store, input.member_values);
-        if (!members_resolved.has_value()) {
-            // Could not resolve every member — persisting the partial set
-            // would silently drop real members from a brand-new group.
-            send_scim_error(res, 503, "membership unavailable");
-            audit(auth_mgr, audit_store, req, "scim.group.created", "failure", group->scim_id,
-                 "member resolution unavailable", "Group");
-            record_request(auth_mgr, "group_create", 503);
-            return;
-        }
         const std::vector<std::string>& members = *members_resolved;
         if (!members.empty() && !scim_store->set_group_members(group->scim_id, members)) {
             spdlog::error("ScimRoutes: set_group_members failed for group scim_id={}",
@@ -3327,7 +3499,13 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
                     return;
                 }
                 auto id = req.matches[1].str();
-                auto group = scim_store->get_group_by_id(id);
+                auto group_lookup = scim_store->get_group_by_id_checked(id);
+                if (!group_lookup) {
+                    respond_store_read_unavailable(auth_mgr, audit_store, req, res, "group lookup (group_get)", nullptr, id, "Group");
+                    record_request(auth_mgr, "group_get", 503);
+                    return;
+                }
+                auto group = std::move(*group_lookup);
                 if (!group) {
                     send_scim_error(res, 404, "resource not found");
                     record_request(auth_mgr, "group_get", 404);
@@ -3338,7 +3516,7 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
                 // reconciling connector may then "restore" that emptiness.
                 auto members = scim_store->list_group_member_user_scim_ids(id);
                 if (!members.has_value()) {
-                    send_scim_error(res, 503, "membership unavailable");
+                    send_scim_unavailable(res, "membership unavailable");
                     record_request(auth_mgr, "group_get", 503);
                     return;
                 }
@@ -3394,10 +3572,17 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
                     }
                     std::vector<json> resources;
                     int total = 0;
-                    if (auto group = scim_store->get_group_by_display_name(*filter_name)) {
+                    const auto found_group =
+                        scim_store->get_group_by_display_name_checked(*filter_name);
+                    if (!found_group) {
+                        respond_store_read_unavailable(auth_mgr, audit_store, req, res, "group lookup (list filter)", nullptr, std::string{}, "Group");
+                        record_request(auth_mgr, "group_list", 503);
+                        return;
+                    }
+                    if (const auto& group = *found_group) {
                         auto members = scim_store->list_group_member_user_scim_ids(group->scim_id);
                         if (!members.has_value()) { // fail closed, never "empty group"
-                            send_scim_error(res, 503, "membership unavailable");
+                            send_scim_unavailable(res, "membership unavailable");
                             record_request(auth_mgr, "group_list", 503);
                             return;
                         }
@@ -3420,7 +3605,7 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
                 for (const auto& g : page) {
                     auto members = scim_store->list_group_member_user_scim_ids(g.scim_id);
                     if (!members.has_value()) { // fail closed, never "empty group"
-                        send_scim_error(res, 503, "membership unavailable");
+                        send_scim_unavailable(res, "membership unavailable");
                         record_request(auth_mgr, "group_list", 503);
                         return;
                     }
@@ -3471,7 +3656,13 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
                     return;
                 }
                 auto id = req.matches[1].str();
-                auto group = scim_store->get_group_by_id(id);
+                auto group_lookup = scim_store->get_group_by_id_checked(id);
+                if (!group_lookup) {
+                    respond_store_read_unavailable(auth_mgr, audit_store, req, res, "group lookup (group_replace)", "scim.group.updated", id, "Group");
+                    record_request(auth_mgr, "group_replace", 503);
+                    return;
+                }
+                auto group = std::move(*group_lookup);
                 if (!group) {
                     send_scim_error(res, 404, "resource not found");
                     record_request(auth_mgr, "group_replace", 404);
@@ -3512,8 +3703,14 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
                 // admin) group's displayName is refused — mirrors the
                 // create-time 409 (S1526).
                 if (input.display_name != group->display_name) {
-                    if (auto existing = scim_store->get_group_by_display_name(input.display_name);
-                        existing && existing->scim_id != id) {
+                    const auto existing =
+                        scim_store->get_group_by_display_name_checked(input.display_name);
+                    if (!existing) {
+                        respond_store_read_unavailable(auth_mgr, audit_store, req, res, "group lookup (rename, replace)", "scim.group.updated", id, "Group");
+                        record_request(auth_mgr, "group_replace", 503);
+                        return;
+                    }
+                    if (*existing && (*existing)->scim_id != id) {
                         send_scim_error(res, 409, "displayName already exists", "uniqueness");
                         audit(auth_mgr, audit_store, req, "scim.group.updated", "denied", id,
                              "displayName already exists", "Group");
@@ -3538,7 +3735,13 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
                     // The pre-lock snapshot still serves the early, cheap rename-uniqueness
                     // check above, which only refuses and writes nothing. Also covers the
                     // group having been deleted in that window.
-                    const auto current = scim_store->get_group_by_id(id);
+                    auto current_lookup = scim_store->get_group_by_id_checked(id);
+                    if (!current_lookup) {
+                        respond_store_read_unavailable(auth_mgr, audit_store, req, res, "group lookup (group_replace, current)", "scim.group.updated", id, "Group");
+                        record_request(auth_mgr, "group_replace", 503);
+                        return;
+                    }
+                    const auto current = std::move(*current_lookup);
                     if (!current) {
                         send_scim_error(res, 404, "resource not found");
                         record_request(auth_mgr, "group_replace", 404);
@@ -3565,7 +3768,7 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
                                      "membership for group scim_id={}; refusing the replace "
                                      "(fail-closed, role recompute would be incomplete)",
                                      id);
-                        send_scim_error(res, 503, "membership unavailable");
+                        send_scim_unavailable(res, "membership unavailable");
                         audit(auth_mgr, audit_store, req, "scim.group.updated", "failure", id,
                              "membership snapshot unavailable", "Group");
                         record_request(auth_mgr, "group_replace", 503);
@@ -3579,7 +3782,7 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
                                      "member for group scim_id={}; refusing the replace "
                                      "(fail-closed, would persist a partial set)",
                                      id);
-                        send_scim_error(res, 503, "membership unavailable");
+                        send_scim_unavailable(res, "membership unavailable");
                         audit(auth_mgr, audit_store, req, "scim.group.updated", "failure", id,
                              "member resolution unavailable", "Group");
                         record_request(auth_mgr, "group_replace", 503);
@@ -3653,7 +3856,13 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
                       return;
                   }
                   auto id = req.matches[1].str();
-                  auto group = scim_store->get_group_by_id(id);
+                  auto group_lookup = scim_store->get_group_by_id_checked(id);
+                  if (!group_lookup) {
+                      respond_store_read_unavailable(auth_mgr, audit_store, req, res, "group lookup (group_patch)", "scim.group.updated", id, "Group");
+                      record_request(auth_mgr, "group_patch", 503);
+                      return;
+                  }
+                  auto group = std::move(*group_lookup);
                   if (!group) {
                       send_scim_error(res, 404, "resource not found");
                       record_request(auth_mgr, "group_patch", 404);
@@ -3711,7 +3920,13 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
                       // display_name drives the --scim-admin-group match,
                       // could re-promote/un-demote members). Also covers the
                       // group having been deleted entirely in that window.
-                      auto current = scim_store->get_group_by_id(id);
+                      auto current_lookup = scim_store->get_group_by_id_checked(id);
+                      if (!current_lookup) {
+                          respond_store_read_unavailable(auth_mgr, audit_store, req, res, "group lookup (group_patch, current)", "scim.group.updated", id, "Group");
+                          record_request(auth_mgr, "group_patch", 503);
+                          return;
+                      }
+                      auto current = std::move(*current_lookup);
                       if (!current) {
                           send_scim_error(res, 404, "resource not found");
                           record_request(auth_mgr, "group_patch", 404);
@@ -3742,7 +3957,7 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
                                        "(fail-closed, folding onto an empty set would delete "
                                        "the real membership)",
                                        id);
-                          send_scim_error(res, 503, "membership unavailable");
+                          send_scim_unavailable(res, "membership unavailable");
                           audit(auth_mgr, audit_store, req, "scim.group.updated", "failure", id,
                                "membership read unavailable", "Group");
                           record_request(auth_mgr, "group_patch", 503);
@@ -3766,7 +3981,7 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
                                        "member for group scim_id={}; refusing the patch "
                                        "(fail-closed, would persist a partial set)",
                                        id);
-                          send_scim_error(res, 503, "membership unavailable");
+                          send_scim_unavailable(res, "membership unavailable");
                           audit(auth_mgr, audit_store, req, "scim.group.updated", "failure", id,
                                "member resolution unavailable", "Group");
                           record_request(auth_mgr, "group_patch", 503);
@@ -3797,8 +4012,14 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
                       // Step 3b: rename-uniqueness — refused BEFORE any mutation
                       // (arch-S4/UP-2), same as before.
                       if (renamed) {
-                          if (auto existing = scim_store->get_group_by_display_name(final_display);
-                              existing && existing->scim_id != id) {
+                          const auto existing =
+                              scim_store->get_group_by_display_name_checked(final_display);
+                          if (!existing) {
+                              respond_store_read_unavailable(auth_mgr, audit_store, req, res, "group lookup (rename, patch)", "scim.group.updated", id, "Group");
+                              record_request(auth_mgr, "group_patch", 503);
+                              return;
+                          }
+                          if (*existing && (*existing)->scim_id != id) {
                               send_scim_error(res, 409, "displayName already exists", "uniqueness");
                               audit(auth_mgr, audit_store, req, "scim.group.updated", "denied", id,
                                    "displayName already exists", "Group");
@@ -3883,7 +4104,13 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
                        return;
                    }
                    auto id = req.matches[1].str();
-                   auto group = scim_store->get_group_by_id(id);
+                   auto group_lookup = scim_store->get_group_by_id_checked(id);
+                   if (!group_lookup) {
+                       respond_store_read_unavailable(auth_mgr, audit_store, req, res, "group lookup (group_delete)", "scim.group.deleted", id, "Group");
+                       record_request(auth_mgr, "group_delete", 503);
+                       return;
+                   }
+                   auto group = std::move(*group_lookup);
                    if (!group) {
                        send_scim_error(res, 404, "resource not found");
                        record_request(auth_mgr, "group_delete", 404);
@@ -3919,7 +4146,7 @@ void ScimRoutes::register_routes(HttpRouteSink& sink, ScimStore* scim_store,
                                         "(fail-closed, members would keep a role this group "
                                         "conferred)",
                                         id);
-                           send_scim_error(res, 503, "membership unavailable");
+                           send_scim_unavailable(res, "membership unavailable");
                            audit(auth_mgr, audit_store, req, "scim.group.deleted", "failure", id,
                                 "membership snapshot unavailable", "Group");
                            record_request(auth_mgr, "group_delete", 503);

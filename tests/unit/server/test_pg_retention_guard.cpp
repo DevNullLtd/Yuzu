@@ -12,13 +12,18 @@
 #include "pg/pg_raii.hpp"
 
 #include "../test_helpers.hpp"
+#include "../test_log_capture.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
 #include <libpq-fe.h>
 
+#include <atomic>
 #include <chrono>
+#include <cstdint>
+#include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 using yuzu::server::pg::ClockGuardedPruneSpec;
@@ -46,15 +51,27 @@ void setup_schema(PgPool& pool) {
     }));
 }
 
-std::int64_t now_ms() {
-    return std::chrono::duration_cast<std::chrono::milliseconds>(
-               std::chrono::system_clock::now().time_since_epoch())
-        .count();
+std::int64_t db_now_ms(PgPool& pool) {
+    // Production reads the shared PostgreSQL clock. A host-clock anchor can
+    // be a few milliseconds ahead of a remote/VM database and correctly trip
+    // BadState, obscuring the cap/lock/wipe behavior the fixture intends to test.
+    std::int64_t value = 0;
+    REQUIRE(pool.with_txn_for(2000ms, [&](PGconn* c) {
+        PgResult r = yuzu::server::pg::exec_params(
+            c, "SELECT (EXTRACT(EPOCH FROM now())*1000)::bigint",
+            std::vector<std::string>{});
+        if (r.status() != PGRES_TUPLES_OK || PQntuples(r.get()) != 1 ||
+            PQgetisnull(r.get(), 0, 0))
+            return false;
+        value = std::stoll(PQgetvalue(r.get(), 0, 0));
+        return true;
+    }));
+    return value;
 }
 
 // Seed `n` rows all stamped `age_ms` in the past (so a small window expires them).
 void seed(PgPool& pool, int n, std::int64_t age_ms) {
-    const std::int64_t ts = now_ms() - age_ms;
+    const std::int64_t ts = db_now_ms(pool) - age_ms;
     REQUIRE(pool.with_txn_for(2000ms, [&](PGconn* c) {
         for (int i = 0; i < n; ++i)
             if (yuzu::server::pg::exec_params(c, "INSERT INTO rg_test.t (ts) VALUES ($1::bigint)",
@@ -159,7 +176,7 @@ TEST_CASE("retention guard: a held advisory lock makes the pass SKIP",
     seed(pool, 4, 3'600'000);
     seed(pool, 1, 0);
     set_meta(pool, "t_bootstrap_settled", "1");
-    set_meta(pool, "t_last_pass_now", std::to_string(now_ms()));
+    set_meta(pool, "t_last_pass_now", std::to_string(db_now_ms(pool)));
 
     // Hold the SAME advisory-lock key (session-scoped) on an independent backend.
     PgConn holder{PQconnectdb(db.dsn().c_str())};
@@ -206,7 +223,7 @@ TEST_CASE("retention guard: an ahead-of-now anchor DECLINES (BadState, part 3)",
     seed(pool, 1, 0);         // recent → NOT would_wipe (isolates the ahead-of-now clause)
     set_meta(pool, "t_bootstrap_settled", "1");
     // 1h in the FUTURE: ahead-of-now, but well under the 24h big_step floor.
-    set_meta(pool, "t_last_pass_now", std::to_string(now_ms() + 3'600'000));
+    set_meta(pool, "t_last_pass_now", std::to_string(db_now_ms(pool) + 3'600'000));
 
     auto r = run_clock_guarded_prune(pool, spec(60'000, 100, MissingAnchorPolicy::Decline), 2000ms);
     CHECK(r.anomaly == yuzu::server::audit_retention::Anomaly::BadState);
@@ -221,7 +238,7 @@ TEST_CASE("retention guard: a large clock step DECLINES (Step)", "[pg][store][re
     seed(pool, 2, 3'600'000);
     set_meta(pool, "t_bootstrap_settled", "1");
     // A plausible anchor 10 days in the past — |now - anchor| >> the 24h floor.
-    set_meta(pool, "t_last_pass_now", std::to_string(now_ms() - 10LL * 86'400'000));
+    set_meta(pool, "t_last_pass_now", std::to_string(db_now_ms(pool) - 10LL * 86'400'000));
 
     auto r = run_clock_guarded_prune(pool, spec(60'000, 100, MissingAnchorPolicy::Decline), 2000ms);
     CHECK(r.anomaly == yuzu::server::audit_retention::Anomaly::Step);
@@ -236,7 +253,7 @@ TEST_CASE("retention guard: an all-expired table DECLINES once (Wipe), then drai
     setup_schema(pool);
     seed(pool, 3, 3'600'000); // every row is older than the window → would_wipe
     set_meta(pool, "t_bootstrap_settled", "1");
-    set_meta(pool, "t_last_pass_now", std::to_string(now_ms())); // fresh, plausible → no Step
+    set_meta(pool, "t_last_pass_now", std::to_string(db_now_ms(pool))); // fresh, plausible → no Step
 
     auto s = spec(60'000, 100, MissingAnchorPolicy::Decline);
     auto r1 = run_clock_guarded_prune(pool, s, 2000ms);
@@ -258,7 +275,7 @@ TEST_CASE("retention guard: caps deletes per pass, unconditionally",
     seed(pool, 10, 3'600'000);
     seed(pool, 1, 0);
     set_meta(pool, "t_bootstrap_settled", "1");
-    set_meta(pool, "t_last_pass_now", std::to_string(now_ms()));
+    set_meta(pool, "t_last_pass_now", std::to_string(db_now_ms(pool)));
 
     auto s = spec(/*window*/ 60'000, /*cap*/ 4, MissingAnchorPolicy::Decline);
     auto r = run_clock_guarded_prune(pool, s, 2000ms);
@@ -292,43 +309,79 @@ TEST_CASE("retention guard: a pass persists the anchor (survives restart)",
     CHECK(std::stoll(anchor) > 946'684'800'000); // a plausible present-day ms epoch
 }
 
-TEST_CASE("retention guard: cutoff_align floors the cutoff but leaves the anchor RAW (WS-10 C1)",
-          "[pg][store][retention-guard]") {
-    // cutoff_align must day-align the CUTOFF only — the persisted anchor stays the
-    // RAW reading, or two adjacent-bucket passes read one full bucket apart and
-    // false-fire Step every boundary crossing. (a) a row exactly at the floored
-    // cutoff survives (cutoff floored); (b) the stored anchor is near raw now, NOT
-    // floored to the day bucket.
+TEST_CASE("Retention cutoff preserves boundary rows and raw anchors across midnight",
+          "[pg][store][retention-guard][contract-pg-retention-cutoff]") {
+    // ClockGuardedPruneSpec::cutoff_align applies to the cutoff only. Fixed SQL
+    // readings exercise the real prune before and after midnight, without a
+    // wall-clock race or a near-midnight blind spot in the anchor assertion.
+    // This tests the helper's clock handling, not consumers' now_expr wiring.
     YUZU_REQUIRE_PG_DB(db);
-    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    PgPool pool{{.conninfo = db.dsn(), .size = 1}};
+    REQUIRE(pool.valid());
     setup_schema(pool);
-    const std::int64_t day = 86'400'000; // ms/day (the align unit)
-    seed(pool, 1, 3 * day); // ~3 days old → well before the 2-day floored cutoff → deleted
-    seed(pool, 1, 0);       // recent survivor (avoids would_wipe)
-    const std::int64_t before = now_ms();
 
-    // Proceed policy → no bootstrap decline; a fresh raw anchor is stamped this pass.
-    auto s = spec(/*window*/ 2 * day, /*cap*/ 100, MissingAnchorPolicy::Proceed, /*cutoff_align*/ day);
-    auto r = run_clock_guarded_prune(pool, s, 2000ms);
-    CHECK_FALSE(r.declined);
-    CHECK(r.deleted == 1);        // the ~3-day-old row (cutoff floored to ~2 days)
-    CHECK(count_rows(pool) == 1); // the recent survivor
+    // Independent connection observes committed state, including a positive
+    // before-state. Explicit IDs and timestamp values are the oracle; we do not
+    // copy production cutoff arithmetic into the expected-row calculation.
+    PgConn observer{PQconnectdb(db.dsn().c_str())};
+    REQUIRE(PQstatus(observer.get()) == CONNECTION_OK);
+    PgResult inserted{PQexec(observer.get(),
+        "INSERT INTO rg_test.t (id, ts) VALUES "
+        "(1, 1727827199999)," // one ms before the first floored cutoff
+        "(2, 1727827200000)," // exactly at the first floored cutoff
+        "(3, 1727827200001)," // inside the bucket, before the raw cutoff
+        "(4, 1727913600000)," // exactly at the next day's floored cutoff
+        "(5, 1728086399999)")}; // recent survivor prevents would-wipe
+    REQUIRE(inserted.status() == PGRES_COMMAND_OK);
+    REQUIRE(std::string{PQcmdTuples(inserted.get())} == "5");
 
-    // The persisted anchor is the RAW reading (≈ now), NOT floored to the day
-    // bucket (a floored anchor would be up to ~24h < now → fails this bound, except
-    // within 60s of UTC midnight where the distinction — and the bug — vanish).
-    std::string anchor;
-    pool.with_txn_for(2000ms, [&](PGconn* c) {
-        PgResult a = yuzu::server::pg::exec_params(
-            c, "SELECT value FROM rg_test.retention_meta WHERE key='t_last_pass_now'",
-            std::vector<std::string>{});
-        if (a.status() != PGRES_TUPLES_OK || PQntuples(a.get()) != 1)
-            return false;
-        anchor = PQgetvalue(a.get(), 0, 0);
-        return true;
-    });
-    REQUIRE_FALSE(anchor.empty());
-    CHECK(std::stoll(anchor) >= before - 60'000); // raw, not day-floored
+    using Rows = std::vector<std::string>;
+    const auto read_rows = [&] {
+        PgResult rows{PQexec(observer.get(), "SELECT id, ts FROM rg_test.t ORDER BY id")};
+        REQUIRE(rows.status() == PGRES_TUPLES_OK);
+        REQUIRE(PQnfields(rows.get()) == 2);
+        Rows result;
+        for (int i = 0; i < PQntuples(rows.get()); ++i) {
+            REQUIRE_FALSE(PQgetisnull(rows.get(), i, 0));
+            REQUIRE_FALSE(PQgetisnull(rows.get(), i, 1));
+            result.push_back(std::string{PQgetvalue(rows.get(), i, 0)} + ":" +
+                             PQgetvalue(rows.get(), i, 1));
+        }
+        return result;
+    };
+    const auto read_anchor = [&] {
+        PgResult anchor{PQexec(observer.get(),
+            "SELECT value FROM rg_test.retention_meta WHERE key='t_last_pass_now'")};
+        REQUIRE(anchor.status() == PGRES_TUPLES_OK);
+        REQUIRE(PQntuples(anchor.get()) == 1);
+        REQUIRE_FALSE(PQgetisnull(anchor.get(), 0, 0));
+        return std::string{PQgetvalue(anchor.get(), 0, 0)};
+    };
+    REQUIRE(read_rows() == Rows{"1:1727827199999", "2:1727827200000", "3:1727827200001",
+                               "4:1727913600000", "5:1728086399999"});
+
+    constexpr std::int64_t kDayMs = 86'400'000;
+    auto s = spec(2 * kDayMs, 100, MissingAnchorPolicy::Proceed, kDayMs);
+    s.now_expr = "1728086399999::bigint"; // one ms before midnight
+    const auto first = run_clock_guarded_prune(pool, s, 2000ms);
+    CHECK_FALSE(first.error);
+    CHECK_FALSE(first.declined);
+    CHECK_FALSE(first.skipped_lock);
+    CHECK(first.anomaly == yuzu::server::audit_retention::Anomaly::None);
+    CHECK(first.deleted == 1);
+    CHECK(read_rows() == Rows{"2:1727827200000", "3:1727827200001",
+                             "4:1727913600000", "5:1728086399999"});
+    CHECK(read_anchor() == "1728086399999");
+
+    s.now_expr = "1728086400001::bigint"; // two ms later, across midnight
+    const auto second = run_clock_guarded_prune(pool, s, 2000ms);
+    CHECK_FALSE(second.error);
+    CHECK_FALSE(second.declined);
+    CHECK_FALSE(second.skipped_lock);
+    CHECK(second.anomaly == yuzu::server::audit_retention::Anomaly::None);
+    CHECK(second.deleted == 2);
+    CHECK(read_rows() == Rows{"4:1727913600000", "5:1728086399999"});
+    CHECK(read_anchor() == "1728086400001");
 }
 
 TEST_CASE("retention guard: a failed txn reports error and deletes nothing",
@@ -348,4 +401,770 @@ TEST_CASE("retention guard: a failed txn reports error and deletes nothing",
     CHECK(r.deleted == 0);
     CHECK_FALSE(r.declined);
     CHECK_FALSE(r.skipped_lock);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The optional in-transaction hook (`ClockGuardedPruneSpec::after_delete_sql`).
+// ---------------------------------------------------------------------------------------------
+namespace {
+
+// A scratch log the hook writes to, one row per hook execution, so a test can count runs and read
+// the cutoff the hook was given.
+void setup_hook_log(PgPool& pool) {
+    REQUIRE(pool.with_txn_for(2000ms, [](PGconn* c) {
+        PgResult r{PQexec(c, "CREATE TABLE IF NOT EXISTS rg_test.hook_log (cutoff BIGINT NOT NULL);"
+                             "TRUNCATE rg_test.hook_log;")};
+        return r.status() == PGRES_COMMAND_OK || r.status() == PGRES_TUPLES_OK;
+    }));
+}
+
+constexpr const char* kHookSql = "INSERT INTO rg_test.hook_log (cutoff) VALUES ($1::bigint)";
+
+std::vector<std::int64_t> hook_cutoffs(PgPool& pool) {
+    std::vector<std::int64_t> out;
+    REQUIRE(pool.with_txn_for(2000ms, [&](PGconn* c) {
+        PgResult r = yuzu::server::pg::exec_params(
+            c, "SELECT cutoff FROM rg_test.hook_log ORDER BY cutoff", std::vector<std::string>{});
+        if (r.status() != PGRES_TUPLES_OK)
+            return false;
+        for (int i = 0; i < PQntuples(r.get()); ++i)
+            out.push_back(std::stoll(PQgetvalue(r.get(), i, 0)));
+        return true;
+    }));
+    return out;
+}
+
+std::optional<std::int64_t> meta_value(PgPool& pool, const std::string& key) {
+    std::optional<std::int64_t> out;
+    REQUIRE(pool.with_txn_for(2000ms, [&](PGconn* c) {
+        PgResult r = yuzu::server::pg::exec_params(
+            c, "SELECT value::bigint FROM rg_test.retention_meta WHERE key=$1",
+            std::vector<std::string>{key});
+        if (r.status() != PGRES_TUPLES_OK)
+            return false;
+        if (PQntuples(r.get()) == 1)
+            out = std::stoll(PQgetvalue(r.get(), 0, 0));
+        return true;
+    }));
+    return out;
+}
+
+} // namespace
+
+// Kills: a hook that runs outside the delete's transaction, with a cutoff the delete did not use, or
+// more than once per pass.
+TEST_CASE("retention guard hook: runs once, in the delete's transaction, with the delete's own cutoff",
+          "[pg][store][retention-guard][after-delete-hook]") {
+    YUZU_REQUIRE_PG_DB(db);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    setup_schema(pool);
+    setup_hook_log(pool);
+    seed(pool, 3, 3'600'000); // 3 expired
+    seed(pool, 1, 0);         // 1 recent: not would_wipe
+
+    auto s = spec(60'000, 100, MissingAnchorPolicy::Proceed);
+    s.after_delete_sql = kHookSql;
+    const auto r = run_clock_guarded_prune(pool, s, 2000ms);
+    CHECK_FALSE(r.error);
+    CHECK(r.deleted == 3);
+    CHECK(count_rows(pool) == 1);
+    const auto cutoffs = hook_cutoffs(pool);
+    REQUIRE(cutoffs.size() == 1);
+    // The delete's cutoff is exactly the pass's own reading (the persisted anchor) minus the window.
+    const auto anchor = meta_value(pool, "t_last_pass_now");
+    REQUIRE(anchor.has_value());
+    CHECK(cutoffs[0] == *anchor - 60'000);
+}
+
+TEST_CASE("retention guard hook: gets the ALIGNED cutoff the delete used",
+          "[pg][store][retention-guard][after-delete-hook]") {
+    YUZU_REQUIRE_PG_DB(db);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    setup_schema(pool);
+    setup_hook_log(pool);
+    seed(pool, 2, 3'600'000'000); // far older than any cutoff
+    seed(pool, 1, 0);
+
+    auto s = spec(60'000, 100, MissingAnchorPolicy::Proceed, /*cutoff_align*/ 3'600'000);
+    s.after_delete_sql = kHookSql;
+    const auto r = run_clock_guarded_prune(pool, s, 2000ms);
+    CHECK(r.deleted == 2);
+    const auto cutoffs = hook_cutoffs(pool);
+    REQUIRE(cutoffs.size() == 1);
+    const auto anchor = meta_value(pool, "t_last_pass_now");
+    REQUIRE(anchor.has_value());
+    const std::int64_t raw = *anchor - 60'000;
+    CHECK(cutoffs[0] == (raw / 3'600'000) * 3'600'000);
+    CHECK(cutoffs[0] % 3'600'000 == 0);
+}
+
+// Kills: a hook that runs on a pass that did not reach the delete.
+TEST_CASE("retention guard hook: NOT run when the pass is declined, lock-skipped or finds nothing expired",
+          "[pg][store][retention-guard][after-delete-hook]") {
+    YUZU_REQUIRE_PG_DB(db);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    setup_schema(pool);
+    setup_hook_log(pool);
+
+    SECTION("declined: the missing-anchor bootstrap decline") {
+        seed(pool, 5, 3'600'000);
+        seed(pool, 1, 0);
+        auto s = spec(60'000, 100, MissingAnchorPolicy::Decline);
+        s.after_delete_sql = kHookSql;
+        const auto r = run_clock_guarded_prune(pool, s, 2000ms);
+        CHECK(r.declined);
+        CHECK(r.deleted == 0);
+        CHECK(count_rows(pool) == 6);
+        CHECK(hook_cutoffs(pool).empty());
+    }
+    SECTION("lock-skipped: another session holds the advisory lock") {
+        seed(pool, 4, 3'600'000);
+        seed(pool, 1, 0);
+        set_meta(pool, "t_bootstrap_settled", "1");
+        set_meta(pool, "t_last_pass_now", std::to_string(db_now_ms(pool)));
+        PgConn holder{PQconnectdb(db.dsn().c_str())};
+        REQUIRE(PQstatus(holder.get()) == CONNECTION_OK);
+        PgResult lk{PQexec(holder.get(), "SELECT pg_advisory_lock(hashtext('rg_test:t_prune'))")};
+        REQUIRE(lk.status() == PGRES_TUPLES_OK);
+        auto s = spec(60'000, 100, MissingAnchorPolicy::Decline);
+        s.after_delete_sql = kHookSql;
+        const auto r = run_clock_guarded_prune(pool, s, 2000ms);
+        CHECK(r.skipped_lock);
+        CHECK(count_rows(pool) == 5);
+        CHECK(hook_cutoffs(pool).empty());
+        PgResult unlock{PQexec(holder.get(), "SELECT pg_advisory_unlock(hashtext('rg_test:t_prune'))")};
+        CHECK(unlock.status() == PGRES_TUPLES_OK);
+    }
+    SECTION("nothing expired: a clean pass with no delete") {
+        seed(pool, 3, 0);
+        set_meta(pool, "t_bootstrap_settled", "1");
+        set_meta(pool, "t_last_pass_now", std::to_string(db_now_ms(pool)));
+        auto s = spec(60'000, 100, MissingAnchorPolicy::Decline);
+        s.after_delete_sql = kHookSql;
+        const auto r = run_clock_guarded_prune(pool, s, 2000ms);
+        CHECK_FALSE(r.error);
+        CHECK_FALSE(r.declined);
+        CHECK(r.deleted == 0);
+        CHECK(count_rows(pool) == 3);
+        CHECK(hook_cutoffs(pool).empty());
+    }
+}
+
+// Kills: a hook failure that leaves the delete committed (the claim and the delete must stand or fall
+// together), or one that is swallowed and reported as success.
+TEST_CASE("retention guard hook: a failing hook rolls the delete back and reports error",
+          "[pg][store][retention-guard][after-delete-hook]") {
+    YUZU_REQUIRE_PG_DB(db);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    setup_schema(pool);
+    setup_hook_log(pool);
+    seed(pool, 3, 3'600'000);
+    seed(pool, 1, 0);
+
+    auto s = spec(60'000, 100, MissingAnchorPolicy::Proceed);
+    s.after_delete_sql = "INSERT INTO rg_test.hook_log (cutoff) VALUES ($1::bigint / 0)"; // division by zero
+    const auto r = run_clock_guarded_prune(pool, s, 2000ms);
+    CHECK(r.error);
+    CHECK(r.deleted == 0);
+    CHECK(count_rows(pool) == 4);        // the capped delete was undone
+    CHECK(hook_cutoffs(pool).empty());
+    // The whole pass rolled back, so the persisted anchor was not stamped either.
+    CHECK_FALSE(meta_value(pool, "t_last_pass_now").has_value());
+
+    // A hook that returns rows is not a command: it fails the pass the same way.
+    s.after_delete_sql = "SELECT $1::bigint";
+    const auto r2 = run_clock_guarded_prune(pool, s, 2000ms);
+    CHECK(r2.error);
+    CHECK(count_rows(pool) == 4);
+
+    // Fixing the hook lets the same table prune: nothing about the failed passes stuck.
+    s.after_delete_sql = kHookSql;
+    const auto r3 = run_clock_guarded_prune(pool, s, 2000ms);
+    CHECK_FALSE(r3.error);
+    CHECK(r3.deleted == 3);
+    CHECK(count_rows(pool) == 1);
+    CHECK(hook_cutoffs(pool).size() == 1);
+}
+
+// Kills: a default that is no longer empty, or an empty hook that changes a pass.
+TEST_CASE("retention guard hook: an empty hook (the default) changes nothing",
+          "[pg][store][retention-guard][after-delete-hook]") {
+    CHECK(ClockGuardedPruneSpec{}.after_delete_sql.empty());
+    YUZU_REQUIRE_PG_DB(db);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    setup_schema(pool);
+    setup_hook_log(pool);
+    seed(pool, 3, 3'600'000);
+    seed(pool, 1, 0);
+    const auto s = spec(60'000, 100, MissingAnchorPolicy::Proceed);
+    CHECK(s.after_delete_sql.empty());
+    const auto r = run_clock_guarded_prune(pool, s, 2000ms);
+    CHECK_FALSE(r.error);
+    CHECK(r.deleted == 3);
+    CHECK(count_rows(pool) == 1);
+    CHECK(hook_cutoffs(pool).empty());
+}
+
+// ---------------------------------------------------------------------------------------------
+// The optional every-pass repair statement (`ClockGuardedPruneSpec::every_pass_sql`): runs inside the
+// guard transaction under the advisory lock, after the anomaly decision and before the nothing-expired
+// return, with `$1` = the pass's `now_unit`. Order inside a pass: every-pass, delete, after-delete.
+// ---------------------------------------------------------------------------------------------
+namespace {
+
+// One log row per statement execution: the tag says which statement ran, `n` is what it recorded; the
+// identity column fixes the order the statements ran in.
+void setup_every_log(PgPool& pool) {
+    REQUIRE(pool.with_txn_for(2000ms, [](PGconn* c) {
+        PgResult r{PQexec(c, "CREATE TABLE IF NOT EXISTS rg_test.every_log ("
+                             "id BIGSERIAL PRIMARY KEY, tag TEXT NOT NULL, n BIGINT NOT NULL);"
+                             "TRUNCATE rg_test.every_log;")};
+        return r.status() == PGRES_COMMAND_OK || r.status() == PGRES_TUPLES_OK;
+    }));
+}
+
+// Logs the bound now_unit and, in the same row, how many target rows exist at that moment.
+constexpr const char* kEverySql = "INSERT INTO rg_test.every_log (tag, n) VALUES ('every', $1::bigint)";
+constexpr const char* kEveryRowsSql =
+    "INSERT INTO rg_test.every_log (tag, n) VALUES ('every_rows', (SELECT count(*) FROM rg_test.t) + $1::bigint * 0)";
+constexpr const char* kHookLogSql = "INSERT INTO rg_test.every_log (tag, n) VALUES ('hook', $1::bigint)";
+
+std::vector<std::pair<std::string, std::int64_t>> every_log(PgPool& pool) {
+    std::vector<std::pair<std::string, std::int64_t>> out;
+    REQUIRE(pool.with_txn_for(2000ms, [&](PGconn* c) {
+        PgResult r = yuzu::server::pg::exec_params(
+            c, "SELECT tag, n FROM rg_test.every_log ORDER BY id", std::vector<std::string>{});
+        if (r.status() != PGRES_TUPLES_OK)
+            return false;
+        for (int i = 0; i < PQntuples(r.get()); ++i)
+            out.emplace_back(PQgetvalue(r.get(), i, 0), std::stoll(PQgetvalue(r.get(), i, 1)));
+        return true;
+    }));
+    return out;
+}
+
+} // namespace
+
+// Kills: a statement that runs after the delete or the hook (it must see the pre-delete table), that
+// runs more than once, or that is bound to anything but the pass's own reading.
+TEST_CASE("retention guard every-pass: runs once per pass, BEFORE the delete and the hook, bound to now_unit",
+          "[pg][store][retention-guard][every-pass]") {
+    YUZU_REQUIRE_PG_DB(db);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    setup_schema(pool);
+    setup_every_log(pool);
+    seed(pool, 3, 3'600'000); // 3 expired
+    seed(pool, 1, 0);         // 1 recent: not would_wipe
+
+    auto s = spec(60'000, 100, MissingAnchorPolicy::Proceed);
+    s.every_pass_sql = kEveryRowsSql;
+    s.after_delete_sql = kHookLogSql;
+    const auto r = run_clock_guarded_prune(pool, s, 2000ms);
+    CHECK_FALSE(r.error);
+    CHECK(r.deleted == 3);
+    CHECK(count_rows(pool) == 1);
+    const auto log = every_log(pool);
+    REQUIRE(log.size() == 2);
+    CHECK(log[0].first == "every_rows");
+    CHECK(log[0].second == 4); // the table as it was BEFORE the delete
+    CHECK(log[1].first == "hook");
+    // The hook still gets the delete's own cutoff: the extension changed nothing about it.
+    const auto anchor = meta_value(pool, "t_last_pass_now");
+    REQUIRE(anchor.has_value());
+    CHECK(log[1].second == *anchor - 60'000);
+    // $1 is the pass's now_unit, the persisted anchor.
+    auto s2 = spec(60'000, 100, MissingAnchorPolicy::Proceed);
+    s2.every_pass_sql = kEverySql;
+    const auto r2 = run_clock_guarded_prune(pool, s2, 2000ms);
+    CHECK_FALSE(r2.error);
+    const auto log2 = every_log(pool);
+    REQUIRE(log2.size() == 3);
+    CHECK(log2[2].first == "every");
+    CHECK(log2[2].second == *meta_value(pool, "t_last_pass_now"));
+}
+
+// Kills: a statement placed after the nothing-expired early return (it must also run on a pass with
+// nothing due, which is the very case a damaged bookkeeping row needs repairing in).
+TEST_CASE("retention guard every-pass: DOES run on a pass that finds nothing expired",
+          "[pg][store][retention-guard][every-pass]") {
+    YUZU_REQUIRE_PG_DB(db);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    setup_schema(pool);
+    setup_every_log(pool);
+    seed(pool, 3, 0);
+    set_meta(pool, "t_bootstrap_settled", "1");
+    set_meta(pool, "t_last_pass_now", std::to_string(db_now_ms(pool)));
+    auto s = spec(60'000, 100, MissingAnchorPolicy::Decline);
+    s.every_pass_sql = kEverySql;
+    s.after_delete_sql = kHookLogSql;
+    const auto r = run_clock_guarded_prune(pool, s, 2000ms);
+    CHECK_FALSE(r.error);
+    CHECK_FALSE(r.declined);
+    CHECK(r.deleted == 0);
+    CHECK(count_rows(pool) == 3);
+    const auto log = every_log(pool);
+    REQUIRE(log.size() == 1); // the every-pass statement ran; the after-delete hook did not
+    CHECK(log[0].first == "every");
+}
+
+// Kills: a statement that repairs on a pass the guard declined (a clock-anomaly pass repairs nothing),
+// or on a pass another replica holds the lock for.
+TEST_CASE("retention guard every-pass: NOT run when the pass is declined or lock-skipped",
+          "[pg][store][retention-guard][every-pass]") {
+    YUZU_REQUIRE_PG_DB(db);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    setup_schema(pool);
+    setup_every_log(pool);
+
+    SECTION("declined: the missing-anchor bootstrap decline") {
+        seed(pool, 5, 3'600'000);
+        seed(pool, 1, 0);
+        auto s = spec(60'000, 100, MissingAnchorPolicy::Decline);
+        s.every_pass_sql = kEverySql;
+        const auto r = run_clock_guarded_prune(pool, s, 2000ms);
+        CHECK(r.declined);
+        CHECK(r.every_pass_changed == 0);
+        CHECK(every_log(pool).empty());
+        // The decline's own rows committed (anchor, settled marker), and the statement still has not run.
+        CHECK(meta_value(pool, "t_last_pass_now").has_value());
+    }
+    SECTION("declined: an anchor ahead of now (BadState)") {
+        seed(pool, 2, 3'600'000);
+        seed(pool, 1, 0);
+        set_meta(pool, "t_bootstrap_settled", "1");
+        set_meta(pool, "t_last_pass_now", std::to_string(db_now_ms(pool) + 7LL * 86'400'000));
+        auto s = spec(60'000, 100, MissingAnchorPolicy::Decline);
+        s.every_pass_sql = kEverySql;
+        const auto r = run_clock_guarded_prune(pool, s, 2000ms);
+        CHECK(r.declined);
+        CHECK(every_log(pool).empty());
+        CHECK(count_rows(pool) == 3);
+    }
+    SECTION("lock-skipped: another session holds the advisory lock") {
+        seed(pool, 4, 3'600'000);
+        seed(pool, 1, 0);
+        set_meta(pool, "t_bootstrap_settled", "1");
+        set_meta(pool, "t_last_pass_now", std::to_string(db_now_ms(pool)));
+        PgConn holder{PQconnectdb(db.dsn().c_str())};
+        REQUIRE(PQstatus(holder.get()) == CONNECTION_OK);
+        PgResult lk{PQexec(holder.get(), "SELECT pg_advisory_lock(hashtext('rg_test:t_prune'))")};
+        REQUIRE(lk.status() == PGRES_TUPLES_OK);
+        auto s = spec(60'000, 100, MissingAnchorPolicy::Decline);
+        s.every_pass_sql = kEverySql;
+        const auto r = run_clock_guarded_prune(pool, s, 2000ms);
+        CHECK(r.skipped_lock);
+        CHECK(every_log(pool).empty());
+        PgResult unlock{PQexec(holder.get(), "SELECT pg_advisory_unlock(hashtext('rg_test:t_prune'))")};
+        CHECK(unlock.status() == PGRES_TUPLES_OK);
+    }
+}
+
+// Kills: a failure that is swallowed, or one that leaves the delete or the anchor committed.
+TEST_CASE("retention guard every-pass: a failing statement fails the whole pass and rolls everything back",
+          "[pg][store][retention-guard][every-pass]") {
+    YUZU_REQUIRE_PG_DB(db);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    setup_schema(pool);
+    setup_every_log(pool);
+    seed(pool, 3, 3'600'000);
+    seed(pool, 1, 0);
+
+    auto s = spec(60'000, 100, MissingAnchorPolicy::Proceed);
+    s.every_pass_sql = "INSERT INTO rg_test.every_log (tag, n) VALUES ('every', $1::bigint / 0)"; // division by zero
+    s.after_delete_sql = kHookLogSql;
+    const auto r = run_clock_guarded_prune(pool, s, 2000ms);
+    CHECK(r.error);
+    CHECK(r.deleted == 0);
+    CHECK(count_rows(pool) == 4); // nothing was deleted
+    CHECK(every_log(pool).empty());
+    CHECK_FALSE(meta_value(pool, "t_last_pass_now").has_value()); // the anchor stamp rolled back too
+
+    // A statement that returns rows is not a command: the same refusal.
+    s.every_pass_sql = "SELECT $1::bigint";
+    const auto r2 = run_clock_guarded_prune(pool, s, 2000ms);
+    CHECK(r2.error);
+    CHECK(count_rows(pool) == 4);
+
+    // A statement that succeeds and then a failing hook: the repair rolls back with the delete.
+    s.every_pass_sql = kEverySql;
+    s.after_delete_sql = "INSERT INTO rg_test.every_log (tag, n) VALUES ('hook', $1::bigint / 0)";
+    const auto r3 = run_clock_guarded_prune(pool, s, 2000ms);
+    CHECK(r3.error);
+    CHECK(count_rows(pool) == 4);
+    CHECK(every_log(pool).empty()); // the every-pass row went with the failed pass
+
+    // Fixing both lets the same table prune: nothing about the failed passes stuck.
+    s.after_delete_sql = kHookLogSql;
+    const auto r4 = run_clock_guarded_prune(pool, s, 2000ms);
+    CHECK_FALSE(r4.error);
+    CHECK(r4.deleted == 3);
+    CHECK(count_rows(pool) == 1);
+    CHECK(every_log(pool).size() == 2);
+}
+
+// The changed-row count is the statement's own command tag, reported only for a committed pass.
+TEST_CASE("retention guard every-pass: reports how many rows the statement changed",
+          "[pg][store][retention-guard][every-pass]") {
+    YUZU_REQUIRE_PG_DB(db);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    setup_schema(pool);
+    setup_every_log(pool);
+    seed(pool, 2, 0);
+    set_meta(pool, "t_bootstrap_settled", "1");
+    set_meta(pool, "t_last_pass_now", std::to_string(db_now_ms(pool)));
+    auto s = spec(60'000, 100, MissingAnchorPolicy::Decline);
+    s.every_pass_sql = "INSERT INTO rg_test.every_log (tag, n) SELECT 'two', i FROM generate_series(1, 2) AS i "
+                       "WHERE $1::bigint > 0";
+    const auto r = run_clock_guarded_prune(pool, s, 2000ms);
+    CHECK_FALSE(r.error);
+    CHECK(r.every_pass_changed == 2);
+    // A statement that changes nothing reports 0.
+    s.every_pass_sql = "INSERT INTO rg_test.every_log (tag, n) SELECT 'none', 1 WHERE $1::bigint < 0";
+    const auto r2 = run_clock_guarded_prune(pool, s, 2000ms);
+    CHECK_FALSE(r2.error);
+    CHECK(r2.every_pass_changed == 0);
+}
+
+// Kills: a default that is no longer empty, or an empty statement that changes a pass (every other
+// adopter of the guard must be byte-identical).
+TEST_CASE("retention guard every-pass: empty (the default) changes nothing",
+          "[pg][store][retention-guard][every-pass]") {
+    CHECK(ClockGuardedPruneSpec{}.every_pass_sql.empty());
+    YUZU_REQUIRE_PG_DB(db);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    setup_schema(pool);
+    setup_every_log(pool);
+    seed(pool, 3, 3'600'000);
+    seed(pool, 1, 0);
+    const auto s = spec(60'000, 100, MissingAnchorPolicy::Proceed);
+    CHECK(s.every_pass_sql.empty());
+    const auto r = run_clock_guarded_prune(pool, s, 2000ms);
+    CHECK_FALSE(r.error);
+    CHECK(r.deleted == 3);
+    CHECK(r.every_pass_changed == 0);
+    CHECK(count_rows(pool) == 1);
+    CHECK(every_log(pool).empty());
+}
+
+// The optional lock wait bound (`ClockGuardedPruneSpec::lock_timeout_ms`, chaos run 8, NEW-2). The pool
+// here sets no lock timeout of its own (an operator naming `lock_timeout=0` in `options` has the same
+// effect), so only the
+// spec's own bound can end a wait on a row an operator transaction holds. Each case runs the pass on
+// a thread with a 30 s watchdog that ends the operator's transaction, so a regression FAILS instead of
+// hanging the shard.
+// Kills: ignoring the field, placing the setting after the hook or after the every-pass statement, a
+// wrong unit, a plain `SET` that stays on the connection after a committed pass, and a bound that
+// loosens a stricter connection setting.
+namespace {
+
+struct LockHolder {
+    explicit LockHolder(PgPool& pool) : lease(pool.acquire()) {
+        REQUIRE(lease);
+        REQUIRE(yuzu::server::pg::exec_params(lease.get(), "BEGIN", std::vector<std::string>{}).status() ==
+                PGRES_COMMAND_OK);
+        REQUIRE(yuzu::server::pg::exec_params(
+                    lease.get(), "UPDATE rg_test.retention_meta SET value = value WHERE key = 'held'",
+                    std::vector<std::string>{})
+                    .status() == PGRES_COMMAND_OK);
+    }
+    void release() {
+        if (lease)
+            (void)yuzu::server::pg::exec_params(lease.get(), "ROLLBACK", std::vector<std::string>{});
+    }
+    PgPool::Lease lease;
+};
+
+struct TimedPass {
+    yuzu::server::pg::ClockGuardedPruneOutcome outcome;
+    std::chrono::steady_clock::duration waited{};
+    bool bounded = false;
+};
+
+// Run the pass on a thread while `holder` keeps the row locked; end the holder after 30 s at most.
+TimedPass run_held(PgPool& pool, const ClockGuardedPruneSpec& s, LockHolder& holder) {
+    TimedPass t;
+    std::atomic<bool> done{false};
+    std::thread runner([&] {
+        const auto start = std::chrono::steady_clock::now();
+        t.outcome = run_clock_guarded_prune(pool, s, 2000ms);
+        t.waited = std::chrono::steady_clock::now() - start;
+        done = true;
+    });
+    for (int i = 0; i < 3000 && !done; ++i)
+        std::this_thread::sleep_for(10ms);
+    t.bounded = done.load();
+    holder.release(); // ends the wait at once if the bound regressed, so the thread can be joined
+    runner.join();
+    return t;
+}
+
+std::string show_lock_timeout(PgPool::Lease& lease) {
+    PgResult r = yuzu::server::pg::exec_params(lease.get(), "SHOW lock_timeout", std::vector<std::string>{});
+    return r.status() == PGRES_TUPLES_OK && PQntuples(r.get()) == 1 ? PQgetvalue(r.get(), 0, 0) : "?";
+}
+
+} // namespace
+
+TEST_CASE("retention guard: lock_timeout_ms bounds a hook lock wait, and the setting does not stay on the connection",
+          "[pg][store][retention-guard][lock-timeout]") {
+    CHECK(ClockGuardedPruneSpec{}.lock_timeout_ms == 0); // the default: the other adopters are unchanged
+    YUZU_REQUIRE_PG_DB(db);
+    PgPool pool{{.conninfo = db.dsn(), .size = 3, .statement_timeout_ms = 0, .lock_timeout_ms = 0}};
+    setup_schema(pool);
+    seed(pool, 3, 3'600'000);
+    seed(pool, 1, 0);
+    set_meta(pool, "held", "1");
+    auto s = spec(60'000, 100, MissingAnchorPolicy::Proceed);
+    s.after_delete_sql = "UPDATE rg_test.retention_meta SET value = value || $1::text WHERE key = 'held'";
+    s.lock_timeout_ms = 1000;
+    {
+        LockHolder holder{pool};
+        const auto t = run_held(pool, s, holder);
+        REQUIRE(t.bounded);
+        CHECK(t.outcome.error);
+        CHECK(t.outcome.deleted == 0);
+        CHECK(t.waited >= 800ms);
+        CHECK(t.waited < 15s);
+        CHECK(count_rows(pool) == 4); // the delete went with the failed pass
+    }
+    // The operator's transaction is over: the same spec prunes, and that COMMITTED pass leaves the
+    // connection's own setting (none here) alone: a plain SET would still be 1000 ms on it.
+    const auto r2 = run_clock_guarded_prune(pool, s, 2000ms);
+    CHECK_FALSE(r2.error);
+    CHECK(r2.deleted == 3);
+    CHECK(count_rows(pool) == 1);
+    auto a = pool.acquire();
+    auto b = pool.acquire();
+    REQUIRE(a);
+    REQUIRE(b);
+    CHECK(show_lock_timeout(a) == "0");
+    CHECK(show_lock_timeout(b) == "0");
+}
+
+TEST_CASE("retention guard: lock_timeout_ms also bounds the every-pass statement",
+          "[pg][store][retention-guard][lock-timeout][every-pass]") {
+    YUZU_REQUIRE_PG_DB(db);
+    PgPool pool{{.conninfo = db.dsn(), .size = 3, .statement_timeout_ms = 0, .lock_timeout_ms = 0}};
+    setup_schema(pool);
+    seed(pool, 3, 3'600'000);
+    seed(pool, 1, 0);
+    set_meta(pool, "held", "1");
+    auto s = spec(60'000, 100, MissingAnchorPolicy::Proceed);
+    // The repair statement writes the held row (a damaged claim in the store, here a plain update).
+    s.every_pass_sql = "UPDATE rg_test.retention_meta SET value = value || $1::text WHERE key = 'held'";
+    s.lock_timeout_ms = 1000;
+    LockHolder holder{pool};
+    const auto t = run_held(pool, s, holder);
+    REQUIRE(t.bounded);
+    CHECK(t.outcome.error);
+    CHECK(t.waited >= 800ms);
+    CHECK(t.waited < 15s);
+    CHECK(count_rows(pool) == 4);
+}
+
+TEST_CASE("retention guard: lock_timeout_ms never loosens a stricter connection bound and tightens a looser one",
+          "[pg][store][retention-guard][lock-timeout]") {
+    YUZU_REQUIRE_PG_DB(db);
+    auto run_with_pool_bound = [&](int pool_ms, std::int64_t spec_ms) {
+        PgPool pool{{.conninfo = db.dsn(), .size = 3, .statement_timeout_ms = 0, .lock_timeout_ms = pool_ms}};
+        setup_schema(pool);
+        seed(pool, 3, 3'600'000);
+        seed(pool, 1, 0);
+        set_meta(pool, "held", "1");
+        auto s = spec(60'000, 100, MissingAnchorPolicy::Proceed);
+        s.after_delete_sql = "UPDATE rg_test.retention_meta SET value = value || $1::text WHERE key = 'held'";
+        s.lock_timeout_ms = spec_ms;
+        LockHolder holder{pool};
+        return run_held(pool, s, holder);
+    };
+    // A stricter pool bound (500 ms) wins over a looser spec (6 s): the pass fails well before 6 s.
+    const auto stricter = run_with_pool_bound(500, 6000);
+    REQUIRE(stricter.bounded);
+    CHECK(stricter.outcome.error);
+    CHECK(stricter.waited >= 300ms);
+    CHECK(stricter.waited < 3s);
+    // A looser pool bound (60 s) is tightened to the spec's 1 s.
+    const auto looser = run_with_pool_bound(60'000, 1000);
+    REQUIRE(looser.bounded);
+    CHECK(looser.outcome.error);
+    CHECK(looser.waited >= 800ms);
+    CHECK(looser.waited < 15s);
+}
+
+// A lock_timeout_ms above PostgreSQL's ceiling (INT32 max) is clamped, not refused: the pass still runs and prunes.
+// Kills: passing the raw value (set_config rejects it, so every pass would fail closed forever).
+TEST_CASE("retention guard: a lock_timeout_ms above the PostgreSQL ceiling is clamped and the pass prunes",
+          "[pg][store][retention-guard][lock-timeout]") {
+    YUZU_REQUIRE_PG_DB(db);
+    PgPool pool{{.conninfo = db.dsn(), .size = 3, .statement_timeout_ms = 0, .lock_timeout_ms = 0}};
+    setup_schema(pool);
+    seed(pool, 3, 3'600'000);
+    seed(pool, 1, 0);
+    auto s = spec(60'000, 100, MissingAnchorPolicy::Proceed);
+    s.lock_timeout_ms = 5'000'000'000LL; // far above 2147483647
+    const auto r = run_clock_guarded_prune(pool, s, 2000ms);
+    CHECK_FALSE(r.error);
+    CHECK(r.deleted == 3);
+    CHECK(count_rows(pool) == 1);
+}
+
+// #9101: a pass that fails on a HELD lock names the hold (a warning, not a DECLINED) and does not leave the
+// next pass reading the hold as a clock step. A failed pass rolls its anchor stamp back with everything else,
+// so before this a hold longer than big_step_floor made the first pass after the release see a step of
+// floor or more and DECLINE. The guard now advances the anchor itself, in a separate short transaction, when
+// the reading is a plausible continuation of the stored one (a step below the floor, no anomaly decided).
+// Here big_step_floor is 3 s and each held pass waits 0.5 s, so the loop runs the hold well past the floor.
+namespace {
+
+std::optional<std::int64_t> meta_int(PgPool& pool, const std::string& key) {
+    std::optional<std::int64_t> v;
+    pool.with_txn_for(2000ms, [&](PGconn* c) {
+        PgResult r = yuzu::server::pg::exec_params(
+            c, "SELECT value FROM rg_test.retention_meta WHERE key = $1", std::vector<std::string>{key});
+        if (r.status() != PGRES_TUPLES_OK)
+            return false;
+        if (PQntuples(r.get()) == 1)
+            v = std::stoll(PQgetvalue(r.get(), 0, 0));
+        return true;
+    });
+    return v;
+}
+
+ClockGuardedPruneSpec held_spec() {
+    auto s = spec(60'000, 100, MissingAnchorPolicy::Proceed);
+    s.big_step_floor = 3000;
+    s.after_delete_sql = "UPDATE rg_test.retention_meta SET value = value || $1::text WHERE key = 'held'";
+    s.lock_timeout_ms = 500;
+    return s;
+}
+
+} // namespace
+
+TEST_CASE("retention guard: a hold longer than big_step_floor logs the hold, and the pass after the release is a normal pass",
+          "[pg][store][retention-guard][lock-held]") {
+    YUZU_REQUIRE_PG_DB(db);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4, .statement_timeout_ms = 0, .lock_timeout_ms = 0}};
+    setup_schema(pool);
+    set_meta(pool, "held", "1");
+    auto s = held_spec();
+    // An ordinary pass first, so there is a stored anchor (nothing is expired yet).
+    seed(pool, 1, 0);
+    const auto first = run_clock_guarded_prune(pool, s, 2000ms);
+    REQUIRE_FALSE(first.error);
+    REQUIRE_FALSE(first.declined);
+    const auto original_anchor = meta_int(pool, "t_last_pass_now");
+    REQUIRE(original_anchor.has_value());
+    seed(pool, 3, 3'600'000); // three rows past the window
+    REQUIRE(count_rows(pool) == 4);
+
+    std::string logs;
+    int held_passes = 0;
+    {
+        yuzu::test::LogCapture capture;
+        // Hold until the DB clock is more than the floor (3 s) past the ORIGINAL anchor, at least 5 passes.
+        while (held_passes < 5 || db_now_ms(pool) - *original_anchor <= s.big_step_floor + 1000) {
+            LockHolder holder{pool};
+            const auto t = run_held(pool, s, holder);
+            REQUIRE(t.bounded);
+            CHECK(t.outcome.error);
+            CHECK(t.outcome.lock_held);
+            CHECK(t.outcome.lock_held_stage == "after-delete statement");
+            CHECK_FALSE(t.outcome.declined);
+            CHECK(t.outcome.deleted == 0);
+            CHECK(count_rows(pool) == 4); // the delete went with the failed pass
+            REQUIRE(++held_passes < 40);
+        }
+        capture.stop();
+        logs = capture.text();
+    }
+    // Every held pass named the stage and the hold; none was a DECLINED.
+    CHECK(logs.find("blocked at after-delete statement by a lock held on") != std::string::npos);
+    CHECK(logs.find("pass rolled back, nothing deleted, retries next pass") != std::string::npos);
+    CHECK(logs.find("pg_stat_activity") != std::string::npos);
+    CHECK(logs.find("DECLINED") == std::string::npos);
+    // The hold outlasted the floor, yet the anchor kept up with the DB clock (it was advanced by the
+    // held passes, not left at the original reading).
+    const auto anchor_after_hold = meta_int(pool, "t_last_pass_now");
+    REQUIRE(anchor_after_hold.has_value());
+    CHECK(*anchor_after_hold > *original_anchor);
+    CHECK(db_now_ms(pool) - *anchor_after_hold < s.big_step_floor);
+
+    // The operator's transaction is over: a normal pass (no decline, no anomaly) that prunes.
+    const auto after = run_clock_guarded_prune(pool, s, 2000ms);
+    CHECK_FALSE(after.error);
+    CHECK_FALSE(after.lock_held);
+    CHECK_FALSE(after.declined);
+    CHECK(after.anomaly == yuzu::server::audit_retention::Anomaly::None);
+    CHECK(after.deleted == 3);
+    CHECK(count_rows(pool) == 1);
+}
+
+// The anchor is advanced ONLY for a plausible continuation. Here the stored reading is ten days old (a step
+// of far more than the floor) and the step was already classified on an earlier pass (the recorded fact set
+// is the one this pass computes, so the pass falls through to the drain and reaches the held hook): the
+// failed pass must NOT move the anchor, so the decline that the step is owed is not forgotten.
+// Kills: stamping the anchor on every failure (a failed pass would accept a forward clock jump that no
+// pass committed).
+TEST_CASE("retention guard: a held-lock failure does not advance an anchor that is a big step behind",
+          "[pg][store][retention-guard][lock-held]") {
+    YUZU_REQUIRE_PG_DB(db);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4, .statement_timeout_ms = 0, .lock_timeout_ms = 0}};
+    setup_schema(pool);
+    set_meta(pool, "held", "1");
+    seed(pool, 3, 3'600'000);
+    seed(pool, 1, 0);
+    auto s = held_spec();
+    const std::int64_t ten_days = 10LL * 24 * 3600 * 1000;
+    const std::int64_t old_anchor = db_now_ms(pool) - ten_days;
+    set_meta(pool, "t_last_pass_now", std::to_string(old_anchor));
+    set_meta(pool, "t_bootstrap_settled", "1");
+    // The fact set of this pass: has_expired, no would_wipe, a big step, anchor usable, anchor present.
+    set_meta(pool, "t_last_anomaly_facts", "h1w0s1p0n0");
+    {
+        LockHolder holder{pool};
+        const auto t = run_held(pool, s, holder);
+        REQUIRE(t.bounded);
+        CHECK(t.outcome.error);
+        CHECK(t.outcome.lock_held);
+        CHECK_FALSE(t.outcome.declined);
+        CHECK(count_rows(pool) == 4);
+    }
+    CHECK(meta_int(pool, "t_last_pass_now") == std::optional<std::int64_t>{old_anchor}); // NOT advanced
+    // Forget the recorded fact set (as a fresh anomaly would have): the next pass declines on the step.
+    REQUIRE(pool.with_txn_for(2000ms, [](PGconn* c) {
+        return yuzu::server::pg::exec_params(
+                   c, "DELETE FROM rg_test.retention_meta WHERE key = 't_last_anomaly_facts'",
+                   std::vector<std::string>{})
+                   .status() == PGRES_COMMAND_OK;
+    }));
+    const auto next = run_clock_guarded_prune(pool, s, 2000ms);
+    CHECK_FALSE(next.error);
+    CHECK(next.declined);
+    CHECK(next.anomaly == yuzu::server::audit_retention::Anomaly::Step);
+}
+
+// The anchor is advanced only when it was READ this pass. With no stored anchor (PROCEED policy: the
+// pass runs anyway and stamps one), a held-lock failure rolls the stamp back and the advance has no
+// reading to continue from, so no anchor appears: the next pass bootstraps as it would have.
+// Kills: a first-run stamp committed outside the transaction (it would survive the rollback), and an
+// advance turned into an upsert that creates an anchor the pass never read.
+TEST_CASE("retention guard: a held-lock failure does not write an anchor the pass never read",
+          "[pg][store][retention-guard][lock-held]") {
+    YUZU_REQUIRE_PG_DB(db);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4, .statement_timeout_ms = 0, .lock_timeout_ms = 0}};
+    setup_schema(pool);
+    set_meta(pool, "held", "1");
+    seed(pool, 3, 3'600'000);
+    seed(pool, 1, 0);
+    auto s = held_spec();
+    REQUIRE_FALSE(meta_int(pool, "t_last_pass_now").has_value()); // no stored anchor
+    {
+        LockHolder holder{pool};
+        const auto t = run_held(pool, s, holder);
+        REQUIRE(t.bounded);
+        CHECK(t.outcome.error);
+        CHECK(t.outcome.lock_held);
+        CHECK(count_rows(pool) == 4);
+    }
+    CHECK_FALSE(meta_int(pool, "t_last_pass_now").has_value()); // still none: nothing was advanced
 }

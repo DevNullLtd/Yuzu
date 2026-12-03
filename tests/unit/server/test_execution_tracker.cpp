@@ -6,8 +6,15 @@
  */
 
 #include "execution_tracker.hpp"
+#include "execution_scope_rules.hpp" // confined_projection
+#include "execution_model.hpp"       // execution_coverage_json
+#include "gateway_delivery_failure.hpp"
+#include "execution_mutation.hpp" // #2146: make_tracker_mutation_ports against a real tracker
 #include "command_outbox_store.hpp" // #4982 Part B: reap_stuck_running_executions' cross-schema tests
 #include "execution_event_bus.hpp"
+#include "sweep_audit_queue.hpp"
+#include "recount_coalescer.hpp"
+#include "dispatch_announcement.hpp"
 #include "pg/pg_exec.hpp"
 #include "pg/pg_pool.hpp"
 #include "pg/pg_raii.hpp"
@@ -17,6 +24,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <libpq-fe.h>
+#include <nlohmann/json.hpp>
 
 #include <yuzu/metrics.hpp>
 
@@ -24,11 +32,13 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <deque>
 #include <expected>
 #include <functional>
 #include <latch>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -608,9 +618,9 @@ TEST_CASE("ExecutionTracker: a stale 'running' update arriving AFTER a terminal 
     // column independently of the terminal guard — confirm both hold together.
     CHECK(statuses[0].first_response_at == 1001);
 
-    // A genuine SECOND terminal write (e.g. HA WS-0 redelivery) still applies
-    // normally — the guard is scoped to 'running' overwriting terminal, not
-    // to terminal-vs-terminal.
+    // #2673: the FIRST final result stands. A second, different terminal write is
+    // refused too (an HA WS-0 redelivery replays the original outcome, so a
+    // differing one is not a normal redelivery).
     AgentExecStatus second_terminal;
     second_terminal.agent_id = "agent-1";
     second_terminal.status = "failure";
@@ -621,9 +631,10 @@ TEST_CASE("ExecutionTracker: a stale 'running' update arriving AFTER a terminal 
 
     auto restatuses = tracker.get_agent_statuses(*id_result);
     REQUIRE(restatuses.size() == 1);
-    CHECK(restatuses[0].status == "failure");
-    CHECK(restatuses[0].completed_at == 2000);
-    CHECK(restatuses[0].error_detail == "redelivered as failure");
+    CHECK(restatuses[0].status == "success");
+    CHECK(restatuses[0].completed_at == 1002);
+    CHECK(restatuses[0].exit_code == 0);
+    CHECK(restatuses[0].error_detail.empty());
 }
 
 TEST_CASE("ExecutionTracker: update_agent_status failure with error_detail",
@@ -1322,6 +1333,182 @@ TEST_CASE("ExecutionTracker: plugin_result_status round-trips through update/get
     CHECK(seen == 2);
 }
 
+TEST_CASE("ExecutionTracker: response_dropped is counted and is sticky",
+          "[pg][execution_tracker][response_dropped]") {
+    yuzu::test::ExecutionTrackerPg tracker_bundle;
+    ExecutionTracker& tracker = *tracker_bundle;
+
+    auto id_result = tracker.create_execution(make_execution());
+    REQUIRE(id_result.has_value());
+
+    AgentExecStatus kept;
+    kept.agent_id = "agent-kept";
+    kept.status = "success";
+    // True once the row is written: notify_exec_tracker forgets an unverified-frame record only
+    // then, and records a lost answer itself when it is false.
+    CHECK(tracker.update_agent_status(*id_result, kept));
+
+    // A terminal write that reports a lost answer still counts as responded; the dropped count says
+    // its answer is missing.
+    AgentExecStatus lost;
+    lost.agent_id = "agent-lost";
+    lost.status = "success";
+    lost.response_dropped = true;
+    CHECK(tracker.update_agent_status(*id_result, lost));
+
+    auto summary = tracker.get_summary(*id_result);
+    CHECK(summary.agents_responded == 2);
+    CHECK(tracker.count_response_dropped(*id_result) == 1);
+
+    // No later write clears it: a stale running frame, nor a redelivered terminal one whose
+    // response was stored.
+    AgentExecStatus stale;
+    stale.agent_id = "agent-lost";
+    stale.status = "running";
+    tracker.update_agent_status(*id_result, stale);
+    CHECK(tracker.count_response_dropped(*id_result) == 1);
+
+    AgentExecStatus redelivered;
+    redelivered.agent_id = "agent-lost";
+    redelivered.status = "success";
+    tracker.update_agent_status(*id_result, redelivered);
+    CHECK(tracker.count_response_dropped(*id_result) == 1);
+}
+
+TEST_CASE("ExecutionTracker: a lost streaming frame survives the agent's terminal write",
+          "[pg][execution_tracker][response_dropped]") {
+    yuzu::test::ExecutionTrackerPg tracker_bundle;
+    ExecutionTracker& tracker = *tracker_bundle;
+
+    auto id_result = tracker.create_execution(make_execution());
+    REQUIRE(id_result.has_value());
+
+    // A RUNNING frame the store did not keep, then more RUNNING frames that were stored.
+    AgentExecStatus running;
+    running.agent_id = "agent-stream";
+    running.status = "running";
+    running.response_dropped = true;
+    tracker.update_agent_status(*id_result, running);
+    CHECK(tracker.count_response_dropped(*id_result) == 1);
+
+    running.response_dropped = false;
+    tracker.update_agent_status(*id_result, running);
+    CHECK(tracker.count_response_dropped(*id_result) == 1);
+
+    // The terminal write carries a stored answer; the flag still holds, because the stored
+    // terminal row cannot restore the lost frame.
+    AgentExecStatus terminal;
+    terminal.agent_id = "agent-stream";
+    terminal.status = "success";
+    tracker.update_agent_status(*id_result, terminal);
+    auto summary = tracker.get_summary(*id_result);
+    CHECK(summary.agents_responded == 1);
+    CHECK(tracker.count_response_dropped(*id_result) == 1);
+
+    // An agent whose frames were all kept is unaffected.
+    AgentExecStatus clean;
+    clean.agent_id = "agent-clean";
+    clean.status = "success";
+    tracker.update_agent_status(*id_result, clean);
+    CHECK(tracker.count_response_dropped(*id_result) == 1);
+}
+
+// The dropped count is exact: zero for an execution whose agents all had their answers kept,
+// and one per agent whose answer was not (never a floor or a "not known" stand-in).
+TEST_CASE("ExecutionTracker: count_response_dropped is exact per execution",
+          "[pg][execution_tracker][response_dropped]") {
+    yuzu::test::ExecutionTrackerPg tracker_bundle;
+    ExecutionTracker& tracker = *tracker_bundle;
+
+    auto clean_exec = tracker.create_execution(make_execution());
+    auto lossy_exec = tracker.create_execution(make_execution());
+    REQUIRE(clean_exec.has_value());
+    REQUIRE(lossy_exec.has_value());
+
+    // No agent rows yet: zero, not "unknown".
+    CHECK(tracker.count_response_dropped(*clean_exec) == 0);
+
+    AgentExecStatus kept;
+    kept.agent_id = "agent-kept";
+    kept.status = "success";
+    tracker.update_agent_status(*clean_exec, kept);
+    AgentExecStatus clean;
+    clean.agent_id = "agent-clean";
+    clean.status = "failure";
+    tracker.update_agent_status(*clean_exec, clean);
+    CHECK(tracker.count_response_dropped(*clean_exec) == 0);
+
+    AgentExecStatus lost;
+    lost.agent_id = "agent-lost";
+    lost.status = "success";
+    lost.response_dropped = true;
+    tracker.update_agent_status(*lossy_exec, lost);
+    tracker.update_agent_status(*lossy_exec, kept);
+    CHECK(tracker.count_response_dropped(*lossy_exec) == 1);
+    // The other execution is unaffected by this one's lost answer.
+    CHECK(tracker.count_response_dropped(*clean_exec) == 0);
+}
+
+// Migration v10 adds response_dropped. Roll the recorded version back to 9 and drop the column, as
+// a database last opened by the previous build would be, then open the tracker twice: the first
+// open applies v10 and reads the old row as not dropped, the second applies nothing and keeps the
+// flag written after the first. A migration-in-substance case, so it takes the migration macro.
+TEST_CASE("ExecutionTracker: migration v10 applies on a v9 database and old rows read not dropped",
+          "[pg][execution_tracker][migration][response_dropped]") {
+    YUZU_REQUIRE_PG_MIGRATION_DB(db);
+    const auto scalar = [&db](const std::string& sql) {
+        pg::PgConn conn{PQconnectdb(db.dsn().c_str())};
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        pg::PgResult r{PQexec(conn.get(), sql.c_str())};
+        INFO(PQresultErrorMessage(r.get()));
+        REQUIRE(r.ok());
+        return PQntuples(r.get()) > 0 ? std::string(PQgetvalue(r.get(), 0, 0)) : std::string();
+    };
+    std::string exec_id;
+    {
+        pg::PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+        REQUIRE(pool.valid());
+        ExecutionTracker tracker{pool};
+        REQUIRE(tracker.is_open());
+        auto id = tracker.create_execution(make_execution());
+        REQUIRE(id.has_value());
+        exec_id = *id;
+        AgentExecStatus old_row;
+        old_row.agent_id = "agent-old";
+        old_row.status = "success";
+        tracker.update_agent_status(exec_id, old_row);
+    }
+    scalar("ALTER TABLE execution_tracker.agent_exec_status DROP COLUMN response_dropped");
+    scalar("UPDATE public.schema_meta SET version = 9 WHERE store = 'execution_tracker'");
+    const std::string column_count_sql =
+        "SELECT count(*) FROM information_schema.columns WHERE table_schema = "
+        "'execution_tracker' AND table_name = 'agent_exec_status' AND column_name = "
+        "'response_dropped'";
+    REQUIRE(scalar(column_count_sql) == "0");
+
+    for (int open = 0; open < 2; ++open) {
+        INFO("open " << open);
+        pg::PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+        REQUIRE(pool.valid());
+        ExecutionTracker tracker{pool};
+        REQUIRE(tracker.is_open());
+        CHECK(scalar(column_count_sql) == "1");
+        CHECK(scalar("SELECT version FROM public.schema_meta WHERE store = "
+                     "'execution_tracker'") == "11");
+        CHECK(scalar("SELECT response_dropped::text FROM execution_tracker.agent_exec_status "
+                     "WHERE agent_id = 'agent-old'") == "false");
+        if (open == 0) {
+            CHECK(tracker.count_response_dropped(exec_id) == 0);
+            AgentExecStatus lost;
+            lost.agent_id = "agent-new";
+            lost.status = "success";
+            lost.response_dropped = true;
+            tracker.update_agent_status(exec_id, lost);
+        }
+        CHECK(tracker.count_response_dropped(exec_id) == 1);
+    }
+}
+
 TEST_CASE("ExecutionTracker: a later frame overwrites the typed status via ON CONFLICT (CC-07)",
           "[pg][execution_tracker][cc07]") {
     yuzu::test::ExecutionTrackerPg tracker_bundle;
@@ -1373,7 +1560,7 @@ TEST_CASE("ExecutionTracker: a store bound to an unreachable pool degrades every
     // collapse to the plain methods' empty-on-degrade shape — a caller that
     // drops rows or writes `denied` audit rows off these results must be
     // able to tell "degraded" from "genuinely nothing here".
-    CHECK_FALSE(closed.query_executions_checked(ExecutionQuery{}).has_value());
+    CHECK_FALSE(closed.query_executions_checked(ExecutionQuery{}, std::nullopt).has_value());
     auto exec_checked = closed.get_execution_checked("exec-1");
     REQUIRE_FALSE(exec_checked.has_value());
     CHECK(exec_checked.error() == "execution tracker not open");
@@ -1397,7 +1584,7 @@ TEST_CASE("ExecutionTracker: a store bound to an unreachable pool degrades every
     AgentExecStatus status;
     status.agent_id = "agent-1";
     status.status = "running";
-    closed.update_agent_status("exec-1", status);
+    CHECK_FALSE(closed.update_agent_status("exec-1", status)); // nothing written
     closed.refresh_counts("exec-1");
     CHECK_FALSE(closed.mark_cancelled("exec-1", "tester"));
     CHECK_FALSE(closed.set_agents_targeted("exec-1", 1));
@@ -1520,6 +1707,53 @@ TEST_CASE("ExecutionTracker: the dispatch record carries the plugin; the plugin 
         auto first = tracker.reap_command_execution_mappings();
         REQUIRE(first.has_value());
         CHECK(first->deleted == 0);
+    }
+    SECTION("every dispatch record advances the SHARED dispatch sequence, monotonically (#3678)") {
+        const auto p0 = tracker.current_dispatch_position();
+        REQUIRE(p0.has_value());
+        CHECK(p0->shared == 0); // nothing recorded yet on a fresh database: "none issued", not unreadable
+        CHECK(p0->unrecorded == 0);
+
+        REQUIRE(tracker.record_command_dispatch("seq-a", "echo", ""));
+        const auto p1 = tracker.current_dispatch_position();
+        REQUIRE(p1.has_value());
+        CHECK(p1->shared == p0->shared + 1);
+
+        REQUIRE(tracker.record_command_dispatch("seq-b", "echo", ""));
+        const auto p2 = tracker.current_dispatch_position();
+        REQUIRE(p2.has_value());
+        CHECK(p2->shared > p1->shared);
+
+        // A re-record of the SAME id also advances it: that only over-counts (the outbox horizon
+        // trips earlier, never later), which is the safe direction.
+        REQUIRE(tracker.record_command_dispatch("seq-a", "echo", ""));
+        const auto p3 = tracker.current_dispatch_position();
+        REQUIRE(p3.has_value());
+        CHECK(p3->shared > p2->shared);
+
+        // A refused record (no plugin) must NOT consume a sequence value.
+        CHECK_FALSE(tracker.record_command_dispatch("seq-c", "", ""));
+        const auto p4 = tracker.current_dispatch_position();
+        REQUIRE(p4.has_value());
+        CHECK(p4->shared == p3->shared);
+        CHECK(p4->unrecorded == 0); // the tracker does not count its own refusals; the caller does
+    }
+    SECTION("an unrecorded dispatch is counted in its OWN term and never summed into the shared "
+            "sequence (#3678)") {
+        const auto p0 = tracker.current_dispatch_position();
+        REQUIRE(p0.has_value());
+        tracker.note_unrecorded_dispatch();
+        tracker.note_unrecorded_dispatch();
+        const auto p1 = tracker.current_dispatch_position();
+        REQUIRE(p1.has_value());
+        CHECK(p1->unrecorded == p0->unrecorded + 2);
+        CHECK(p1->shared == p0->shared); // the shared term is untouched: it lives in the database
+        // A recorded dispatch moves only the shared term.
+        REQUIRE(tracker.record_command_dispatch("seq-d", "echo", ""));
+        const auto p2 = tracker.current_dispatch_position();
+        REQUIRE(p2.has_value());
+        CHECK(p2->shared == p1->shared + 1);
+        CHECK(p2->unrecorded == p1->unrecorded);
     }
     SECTION("a record without a plugin, or without a command id, is refused") {
         CHECK_FALSE(tracker.record_command_dispatch("cmd-3", "", "exec-1"));
@@ -1667,6 +1901,12 @@ TEST_CASE("ExecutionTracker: a store bound to an unreachable pool degrades "
     auto reaped = closed.reap_command_execution_mappings();
     REQUIRE_FALSE(reaped.has_value());
     CHECK(reaped.error() == "execution tracker not open");
+
+    // #3678: an unreadable sequence is nullopt, NEVER 0 -- the outbox holds on nullopt, and a
+    // 0 would read as "no dispatches yet" and let a stale stamp look young. Counting an
+    // unrecorded dispatch on a closed store must not make it readable either.
+    closed.note_unrecorded_dispatch();
+    CHECK_FALSE(closed.current_dispatch_position().has_value());
 }
 
 TEST_CASE("ExecutionTracker: reap_command_execution_mappings deletes only "
@@ -2883,6 +3123,1132 @@ TEST_CASE("ExecutionTracker: WS-2a-2 the poll surfaces a query failure as `unexp
     CHECK_FALSE(degraded.has_value()); // query failure surfaced as a degrade, not swallowed
 }
 
+// ── #3844: the delivery loop's loss cases ────────────────────────────────────
+
+namespace {
+/// Distinct payloads a channel has delivered (duplicates are allowed, loss is not).
+struct Collected {
+    std::set<std::string> data;
+    int total{0};
+};
+void collect(ExecutionEventBus& bus, const std::string& channel, Collected& into) {
+    bus.subscribe(channel, [&into](const ExecutionEvent& ev) {
+        into.data.insert(ev.data);
+        ++into.total;
+    });
+}
+void exec_ok(PGconn* conn, const char* sql) {
+    pg::PgResult r = pg::exec_params(conn, sql, std::vector<std::string>{});
+    INFO(PQresultErrorMessage(r.get()));
+    REQUIRE((r.status() == PGRES_COMMAND_OK || r.status() == PGRES_TUPLES_OK));
+}
+/// Waits until every row now committed for `execution_id` is below the server's xmin. Without
+/// it, another test's open transaction can hold xmin down and hide a cursor set too late.
+void wait_until_settled(pg::PgPool& pool, const std::string& execution_id) {
+    for (int attempt = 0; attempt < 150; ++attempt) {
+        {
+            auto lease = pool.acquire();
+            REQUIRE(lease);
+            pg::PgResult r = pg::exec_params(
+                lease.get(),
+                "SELECT bool_and(w_xid < pg_snapshot_xmin(pg_current_snapshot())) "
+                "FROM execution_tracker.event_outbox WHERE execution_id = $1",
+                std::vector<std::string>{execution_id});
+            REQUIRE(r.status() == PGRES_TUPLES_OK);
+            if (std::string(PQgetvalue(r.get(), 0, 0)) == "t")
+                return;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds{100});
+    }
+    FAIL("the shared test database kept an older transaction open");
+}
+constexpr const char* kForeignInsert =
+    "INSERT INTO execution_tracker.event_outbox "
+    "(execution_id, event_type, data, is_terminal, created_at, origin_replica) VALUES ";
+} // namespace
+
+TEST_CASE("ExecutionTracker: #3844 a lower xid still in flight while a higher one "
+          "commits is not skipped",
+          "[pg][execution_tracker][outbox]") {
+    yuzu::test::ExecutionTrackerPg tracker_bundle;
+    ExecutionTracker& tracker = *tracker_bundle;
+    ExecutionEventBus bus;
+    tracker.set_event_bus(&bus);
+
+    auto slow = tracker_bundle.pool().acquire();
+    REQUIRE(slow);
+    exec_ok(slow.get(), "BEGIN");
+    exec_ok(slow.get(), (std::string(kForeignInsert) +
+                         "('exec-late', 'agent-transition', 'late', false, "
+                         "extract(epoch FROM now())::bigint, 'other')")
+                            .c_str());
+    insert_other_replica_event(tracker_bundle.pool(), "exec-fast", "other", "agent-transition",
+                               "fast");
+
+    // The open transaction pins the horizon: neither row is delivered yet.
+    auto pinned = tracker.poll_event_outbox_once();
+    REQUIRE(pinned.has_value());
+    CHECK(bus.snapshot("exec-late").empty());
+    CHECK(bus.snapshot("exec-fast").empty());
+
+    exec_ok(slow.get(), "COMMIT");
+    poll_until(tracker, bus, "exec-fast", 1);
+    poll_until(tracker, bus, "exec-late", 1);
+    CHECK(bus.snapshot("exec-late").size() == 1);
+    CHECK(bus.snapshot("exec-fast").size() == 1);
+}
+
+TEST_CASE("ExecutionTracker: #3844 a backlog over the batch cap, with a 500-row "
+          "transaction across the boundary, drains without loss",
+          "[pg][execution_tracker][outbox]") {
+    yuzu::test::ExecutionTrackerPg tracker_bundle;
+    ExecutionTracker& tracker = *tracker_bundle;
+    ExecutionEventBus bus;
+    tracker.set_event_bus(&bus);
+    Collected small, big;
+    collect(bus, "exec-small", small);
+    collect(bus, "exec-big", big);
+
+    {
+        auto lease = tracker_bundle.pool().acquire();
+        REQUIRE(lease);
+        const auto singles = [&](int from, int to) {
+            for (int i = from; i < to; ++i)
+                exec_ok(lease.get(), (std::string(kForeignInsert) +
+                                      "('exec-small', 'agent-transition', 's" +
+                                      std::to_string(i) +
+                                      "', false, extract(epoch FROM now())::bigint, 'other')")
+                                         .c_str());
+        };
+        singles(0, 100);
+        // One statement, so one xid: the stuck-execution reaper's largest transaction.
+        exec_ok(lease.get(),
+                "INSERT INTO execution_tracker.event_outbox "
+                "(execution_id, event_type, data, is_terminal, created_at, origin_replica) "
+                "SELECT 'exec-big', 'agent-transition', 'b' || g, false, "
+                "       extract(epoch FROM now())::bigint, 'other' "
+                "FROM generate_series(1, 500) g");
+        singles(100, 600);
+    }
+    // The whole backlog must be visible to one pass, or no batch is ever full.
+    wait_until_settled(tracker_bundle.pool(), "exec-small");
+    wait_until_settled(tracker_bundle.pool(), "exec-big");
+
+    for (int attempt = 0; attempt < 150 && (small.data.size() < 600 || big.data.size() < 500);
+         ++attempt) {
+        REQUIRE(tracker.poll_event_outbox_once().has_value());
+        std::this_thread::sleep_for(std::chrono::milliseconds{20});
+    }
+    CHECK(small.data.size() == 600);
+    CHECK(big.data.size() == 500);
+}
+
+TEST_CASE("ExecutionTracker: #3844 an event committed between construction and the "
+          "first poll is delivered",
+          "[pg][execution_tracker][outbox]") {
+    yuzu::test::ExecutionTrackerPg tracker_bundle;
+    ExecutionTracker& tracker = *tracker_bundle;
+    ExecutionEventBus bus;
+    tracker.set_event_bus(&bus);
+
+    insert_other_replica_event(tracker_bundle.pool(), "exec-boot", "other", "agent-transition",
+                               "boot");
+    // A horizon first set by the poll would now be above the row and lose it.
+    wait_until_settled(tracker_bundle.pool(), "exec-boot");
+    CHECK(poll_until(tracker, bus, "exec-boot", 1) == 1);
+}
+
+TEST_CASE("ExecutionTracker: #3844 after a failed boot cursor read the first good poll "
+          "only sets the cursor, and the late send follows",
+          "[pg][execution_tracker][outbox]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::execution_tracker_pg_template);
+    pg::PgPool admin{{.conninfo = db.dsn(), .size = 1}};
+    {
+        // A function of the same name, found ahead of pg_catalog by connections opened from
+        // now on, makes the cursor read fail until it is dropped.
+        auto lease = admin.acquire();
+        REQUIRE(lease);
+        exec_ok(lease.get(), "CREATE SCHEMA shadow");
+        exec_ok(lease.get(), "CREATE FUNCTION shadow.pg_current_snapshot() RETURNS pg_snapshot "
+                             "LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused'; END $$");
+        exec_ok(lease.get(),
+                ("ALTER DATABASE \"" + db.db_name() + "\" SET search_path = shadow, pg_catalog")
+                    .c_str());
+    }
+    pg::PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    ExecutionTracker tracker(pool);
+    REQUIRE(tracker.is_open());
+    ExecutionEventBus bus;
+    tracker.set_event_bus(&bus);
+
+    insert_other_replica_event(admin, "exec-before", "other", "agent-transition", "before");
+    auto id = tracker.create_execution(make_execution());
+    REQUIRE(id.has_value());
+    tracker.report_commits_as_failed_for_test(1);
+    CHECK(tracker.mark_cancelled_checked(*id, "admin") ==
+          ExecutionTracker::MarkCancelledOutcome::kFailed);
+
+    // While the read keeps failing, the pass reports it and sends nothing.
+    auto broken = tracker.poll_event_outbox_once();
+    REQUIRE_FALSE(broken.has_value());
+    CHECK(broken.error().find("poll init xmin") != std::string::npos);
+    CHECK(bus.snapshot(*id).empty());
+
+    {
+        auto lease = admin.acquire();
+        REQUIRE(lease);
+        exec_ok(lease.get(), "DROP FUNCTION shadow.pg_current_snapshot()");
+    }
+    wait_until_settled(admin, "exec-before");
+    wait_until_settled(admin, *id);
+
+    // The first good pass sets the cursor only: no window rows and no late send.
+    auto first = tracker.poll_event_outbox_once();
+    REQUIRE(first.has_value());
+    CHECK(*first == 0);
+    CHECK(bus.snapshot(*id).empty());
+
+    // A later pass sends the remembered completion.
+    CHECK(poll_until(tracker, bus, *id, 1) == 1);
+    const auto snap = bus.snapshot(*id);
+    REQUIRE(snap.size() == 1);
+    CHECK(snap[0].event_type == "execution-completed");
+
+    // A row that settled before the cursor was set is never delivered; a newer one is.
+    insert_other_replica_event(admin, "exec-after", "other", "agent-transition", "after");
+    CHECK(poll_until(tracker, bus, "exec-after", 1) == 1);
+    CHECK(bus.snapshot("exec-before").empty());
+}
+
+TEST_CASE("ExecutionTracker: #3844 a cancel whose commit was reported failed is "
+          "still published, once, by the poll",
+          "[pg][execution_tracker][outbox]") {
+    yuzu::test::ExecutionTrackerPg tracker_bundle;
+    ExecutionTracker& tracker = *tracker_bundle;
+    ExecutionEventBus bus;
+    tracker.set_event_bus(&bus);
+
+    auto id = tracker.create_execution(make_execution());
+    REQUIRE(id.has_value());
+
+    tracker.report_commits_as_failed_for_test(1);
+    CHECK(tracker.mark_cancelled_checked(*id, "admin") ==
+          ExecutionTracker::MarkCancelledOutcome::kFailed);
+    CHECK(bus.snapshot(*id).empty()); // the writer believes nothing happened
+
+    poll_until(tracker, bus, *id, 1);
+    auto snap = bus.snapshot(*id);
+    REQUIRE(snap.size() == 1);
+    CHECK(snap[0].event_type == "execution-completed");
+
+    auto again = tracker.poll_event_outbox_once();
+    REQUIRE(again.has_value());
+    CHECK(*again == 0); // the settled xid was forgotten
+    CHECK(bus.snapshot(*id).size() == 1);
+}
+
+TEST_CASE("ExecutionTracker: #3844 the late send publishes with no pool connection held",
+          "[pg][execution_tracker][outbox]") {
+    yuzu::test::ExecutionTrackerPg tracker_bundle;
+    ExecutionTracker& tracker = *tracker_bundle;
+    // Declared before the bus: the listener below holds a reference to it, so it must outlive
+    // the bus.
+    std::vector<std::size_t> in_use;
+    ExecutionEventBus bus;
+    tracker.set_event_bus(&bus);
+
+    auto id = tracker.create_execution(make_execution());
+    REQUIRE(id.has_value());
+    tracker.report_commits_as_failed_for_test(1);
+    CHECK(tracker.mark_cancelled_checked(*id, "admin") ==
+          ExecutionTracker::MarkCancelledOutcome::kFailed);
+
+    bus.subscribe(*id,
+                  [&](const ExecutionEvent&) { in_use.push_back(tracker_bundle.pool().in_use()); });
+    wait_until_settled(tracker_bundle.pool(), *id);
+    auto got = tracker.poll_event_outbox_once();
+    REQUIRE(got.has_value());
+    CHECK(*got == 1);
+    REQUIRE(in_use.size() == 1);
+    CHECK(in_use[0] == 0);
+}
+
+TEST_CASE("ExecutionTracker: #3844 a late send that gets no connection keeps its commit "
+          "for the next pass and does not hold back the window",
+          "[pg][execution_tracker][outbox]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::execution_tracker_pg_template);
+    std::optional<pg::PgPool::Lease>* give_back = nullptr;
+    int timeouts = 0;
+    pg::PgPool::Observer observer;
+    observer.on_acquire_timeout = [&] {
+        ++timeouts;
+        // Hand one connection back as soon as the late send has given up, so the window
+        // read that follows gets it. The pool runs this hook after releasing its lock, so a
+        // lease can be returned here.
+        if (give_back)
+            give_back->reset();
+    };
+    pg::PgPool pool{{.conninfo = db.dsn(), .size = 2, .observer = observer}};
+    // Declared after the pool: however the test ends, they are returned before the pool is
+    // destroyed, and its destructor waits for every lease.
+    std::optional<pg::PgPool::Lease> first;
+    std::optional<pg::PgPool::Lease> second;
+    ExecutionTracker tracker(pool);
+    REQUIRE(tracker.is_open());
+    ExecutionEventBus bus;
+    tracker.set_event_bus(&bus);
+
+    auto id = tracker.create_execution(make_execution());
+    REQUIRE(id.has_value());
+    tracker.report_commits_as_failed_for_test(1);
+    CHECK(tracker.mark_cancelled_checked(*id, "admin") ==
+          ExecutionTracker::MarkCancelledOutcome::kFailed);
+    insert_other_replica_event(pool, "exec-window", "other", "agent-transition", "window");
+    wait_until_settled(pool, *id);
+    wait_until_settled(pool, "exec-window");
+
+    first.emplace(pool.acquire());
+    second.emplace(pool.acquire());
+    REQUIRE(*first);
+    REQUIRE(*second);
+    give_back = &first;
+    auto got = tracker.poll_event_outbox_once();
+    give_back = nullptr;
+    CHECK(timeouts == 1); // the late send only
+    REQUIRE_FALSE(got.has_value());
+    CHECK(got.error().find("unconfirmed commits") != std::string::npos);
+    CHECK(bus.snapshot("exec-window").size() == 1);
+    CHECK(bus.snapshot(*id).empty());
+
+    second.reset();
+    CHECK(poll_until(tracker, bus, *id, 1) == 1);
+    const auto snap = bus.snapshot(*id);
+    REQUIRE(snap.size() == 1);
+    CHECK(snap[0].event_type == "execution-completed");
+}
+
+TEST_CASE("ExecutionTracker: #3844 an in-progress update whose commits were reported "
+          "failed is not published late over a newer one",
+          "[pg][execution_tracker][outbox]") {
+    yuzu::test::ExecutionTrackerPg tracker_bundle;
+    ExecutionTracker& tracker = *tracker_bundle;
+    ExecutionEventBus bus;
+    tracker.set_event_bus(&bus);
+
+    auto id = tracker.create_execution(make_execution());
+    REQUIRE(id.has_value());
+    REQUIRE(tracker.set_agents_targeted(*id, 2)); // one answer does not finish the run
+
+    AgentExecStatus as;
+    as.agent_id = "agent-1";
+    as.status = "running";
+    tracker.report_commits_as_failed_for_test(2); // the write and its one retry
+    CHECK_FALSE(tracker.update_agent_status(*id, as));
+    as.status = "success";
+    as.completed_at = 1002;
+    REQUIRE(tracker.update_agent_status(*id, as));
+    const auto before = bus.snapshot(*id);
+    REQUIRE_FALSE(before.empty());
+    wait_until_settled(tracker_bundle.pool(), *id);
+
+    auto got = tracker.poll_event_outbox_once();
+    REQUIRE(got.has_value());
+    CHECK(*got == 0);
+    const auto after = bus.snapshot(*id);
+    CHECK(after.size() == before.size()); // the old "running" rows are not re-sent
+    for (const auto& ev : after)
+        CHECK(ev.data.find("\"running\"") == std::string::npos);
+}
+
+TEST_CASE("ExecutionTracker: #3844 a recount whose commit was reported failed publishes "
+          "the completion late, once",
+          "[pg][execution_tracker][outbox]") {
+    yuzu::test::ExecutionTrackerPg tracker_bundle;
+    ExecutionTracker& tracker = *tracker_bundle;
+    ExecutionEventBus bus;
+    tracker.set_event_bus(&bus);
+
+    auto id = tracker.create_execution(make_execution());
+    REQUIRE(id.has_value());
+    AgentExecStatus as;
+    as.agent_id = "agent-1";
+    as.status = "success";
+    as.completed_at = 1002;
+    REQUIRE(tracker.update_agent_status(*id, as)); // no target count yet: not finished
+    REQUIRE(tracker.set_agents_targeted(*id, 1));
+    const auto completed = [&] {
+        int n = 0;
+        for (const auto& ev : bus.snapshot(*id))
+            n += ev.event_type == "execution-completed" ? 1 : 0;
+        return n;
+    };
+    REQUIRE(completed() == 0);
+
+    tracker.report_commits_as_failed_for_test(1);
+    tracker.refresh_counts(*id); // finishes the run; the retry finds it already finished
+    CHECK(completed() == 0);
+
+    for (int attempt = 0; attempt < 150 && completed() == 0; ++attempt) {
+        REQUIRE(tracker.poll_event_outbox_once().has_value());
+        std::this_thread::sleep_for(std::chrono::milliseconds{100});
+    }
+    REQUIRE(tracker.poll_event_outbox_once().has_value());
+    CHECK(completed() == 1);
+    CHECK(bus.snapshot(*id).back().event_type == "execution-completed");
+}
+
+TEST_CASE("ExecutionTracker: #3844 a device's final result whose commits were reported "
+          "failed is published late while the run is unfinished",
+          "[pg][execution_tracker][outbox]") {
+    yuzu::test::ExecutionTrackerPg tracker_bundle;
+    ExecutionTracker& tracker = *tracker_bundle;
+    ExecutionEventBus bus;
+    yuzu::MetricsRegistry metrics;
+    tracker.set_event_bus(&bus);
+    tracker.set_metrics(&metrics);
+
+    auto id = tracker.create_execution(make_execution());
+    REQUIRE(id.has_value());
+    REQUIRE(tracker.set_agents_targeted(*id, 2)); // one answer does not finish the run
+
+    AgentExecStatus as;
+    as.agent_id = "agent-1";
+    as.status = "success";
+    as.completed_at = 1002;
+    as.plugin_result_status = 3; // compared with the stored row when non-zero
+    tracker.report_commits_as_failed_for_test(2); // the write and its one retry
+    CHECK_FALSE(tracker.update_agent_status(*id, as));
+    CHECK(bus.snapshot(*id).empty()); // the writer believes nothing happened
+    wait_until_settled(tracker_bundle.pool(), *id);
+
+    // Both attempts committed, so the poll holds two copies: a duplicate, never a loss.
+    auto got = tracker.poll_event_outbox_once();
+    REQUIRE(got.has_value());
+    CHECK(*got == 2);
+    const auto snap = bus.snapshot(*id);
+    REQUIRE(snap.size() == 2);
+    for (const auto& ev : snap) {
+        CHECK(ev.event_type == "agent-transition");
+        CHECK(ev.data.find("\"success\"") != std::string::npos);
+    }
+    CHECK(metrics.counter("yuzu_exec_outbox_poll_published_total").value() == 2.0);
+}
+
+TEST_CASE("ExecutionTracker: #3844 a device result that has since been replaced is not "
+          "published late",
+          "[pg][execution_tracker][outbox]") {
+    yuzu::test::ExecutionTrackerPg tracker_bundle;
+    ExecutionTracker& tracker = *tracker_bundle;
+    ExecutionEventBus bus;
+    tracker.set_event_bus(&bus);
+
+    auto id = tracker.create_execution(make_execution());
+    REQUIRE(id.has_value());
+    REQUIRE(tracker.set_agents_targeted(*id, 2));
+
+    AgentExecStatus made_up;
+    made_up.agent_id = "agent-1";
+    made_up.status = "failure";
+    made_up.exit_code = -1;
+    made_up.server_outcome = "not_delivered";
+    made_up.error_detail = "made-up delivery failure";
+    made_up.completed_at = 1001;
+    tracker.report_commits_as_failed_for_test(2);
+    CHECK_FALSE(tracker.update_agent_status(*id, made_up));
+
+    // The device's own answer replaces the made-up one. Everything but the error text is the
+    // same, as when a device fails with exit code -1 in the same second.
+    AgentExecStatus answer = made_up;
+    answer.server_outcome.clear();
+    answer.error_detail = "the device's own error";
+    REQUIRE(tracker.update_agent_status(*id, answer));
+    const auto before = bus.snapshot(*id);
+    wait_until_settled(tracker_bundle.pool(), *id);
+
+    auto got = tracker.poll_event_outbox_once();
+    REQUIRE(got.has_value());
+    CHECK(*got == 0);
+    CHECK(bus.snapshot(*id).size() == before.size());
+    for (const auto& ev : bus.snapshot(*id))
+        CHECK(ev.data.find("made-up delivery failure") == std::string::npos);
+}
+
+TEST_CASE("ExecutionTracker: #3844 a device result is not published late once the run "
+          "has finished",
+          "[pg][execution_tracker][outbox]") {
+    yuzu::test::ExecutionTrackerPg tracker_bundle;
+    ExecutionTracker& tracker = *tracker_bundle;
+    ExecutionEventBus bus;
+    tracker.set_event_bus(&bus);
+
+    auto id = tracker.create_execution(make_execution());
+    REQUIRE(id.has_value());
+    REQUIRE(tracker.set_agents_targeted(*id, 2));
+
+    AgentExecStatus as;
+    as.agent_id = "agent-1";
+    as.status = "success";
+    as.completed_at = 1002;
+    tracker.report_commits_as_failed_for_test(2);
+    CHECK_FALSE(tracker.update_agent_status(*id, as));
+    REQUIRE(tracker.mark_cancelled_checked(*id, "admin") ==
+            ExecutionTracker::MarkCancelledOutcome::kCancelled);
+    wait_until_settled(tracker_bundle.pool(), *id);
+
+    auto got = tracker.poll_event_outbox_once();
+    REQUIRE(got.has_value());
+    CHECK(*got == 0);
+    const auto snap = bus.snapshot(*id);
+    REQUIRE(snap.size() == 1);
+    CHECK(snap[0].event_type == "execution-completed");
+}
+
+TEST_CASE("ExecutionTracker: #3844 a late finish is the completion event alone, without "
+          "run counts",
+          "[pg][execution_tracker][outbox]") {
+    yuzu::test::ExecutionTrackerPg tracker_bundle;
+    ExecutionTracker& tracker = *tracker_bundle;
+    ExecutionEventBus bus;
+    tracker.set_event_bus(&bus);
+
+    auto id = tracker.create_execution(make_execution());
+    REQUIRE(id.has_value());
+    AgentExecStatus as;
+    as.agent_id = "agent-1";
+    as.status = "success";
+    as.completed_at = 1002;
+    REQUIRE(tracker.update_agent_status(*id, as)); // no target count yet: not finished
+    REQUIRE(tracker.set_agents_targeted(*id, 1));
+    tracker.report_commits_as_failed_for_test(1);
+    tracker.refresh_counts(*id); // finishes the run with 1 success, 0 failures
+
+    // Extra replies after the finish move the counts, so the stored completion is stale.
+    int next_agent = 2;
+    for (const char* status : {"failure", "failure", "success", "failure"}) {
+        AgentExecStatus extra = as;
+        extra.agent_id = "agent-" + std::to_string(next_agent++);
+        extra.status = status;
+        REQUIRE(tracker.update_agent_status(*id, extra));
+    }
+    wait_until_settled(tracker_bundle.pool(), *id);
+
+    const auto before = bus.snapshot(*id).size();
+    auto got = tracker.poll_event_outbox_once();
+    REQUIRE(got.has_value());
+    CHECK(*got == 1); // the completion; the terminal progress is counts and is not sent
+    const auto snap = bus.snapshot(*id);
+    REQUIRE(snap.size() == before + 1);
+    CHECK(snap[before].event_type == "execution-completed");
+    const auto completed = nlohmann::json::parse(snap[before].data);
+    CHECK(completed.at("status") == "succeeded");
+    for (const char* count :
+         {"agents_targeted", "agents_responded", "agents_success", "agents_failure"}) {
+        INFO(count);
+        CHECK_FALSE(completed.contains(count));
+    }
+}
+
+namespace {
+AgentExecStatus failed_device_result() {
+    AgentExecStatus as;
+    as.agent_id = "agent-1";
+    as.status = "failure";
+    as.exit_code = 3;
+    as.completed_at = 1002;
+    as.error_detail = "boom"; // no plugin result status: the common payload
+    return as;
+}
+/// A new two-target run holding `as`, whose write and retry were both reported failed.
+std::string run_with_unconfirmed_result(ExecutionTracker& tracker, const AgentExecStatus& as) {
+    auto id = tracker.create_execution(make_execution());
+    REQUIRE(id.has_value());
+    REQUIRE(tracker.set_agents_targeted(*id, 2));
+    tracker.report_commits_as_failed_for_test(2);
+    CHECK_FALSE(tracker.update_agent_status(*id, as));
+    return *id;
+}
+/// Changes what is stored for one run, and requires that something changed.
+void change_stored(pg::PgPool& pool, const std::string& sql, const std::string& execution_id) {
+    auto lease = pool.acquire();
+    REQUIRE(lease);
+    pg::PgResult r =
+        pg::exec_params(lease.get(), sql.c_str(), std::vector<std::string>{execution_id});
+    INFO(sql << ": " << PQresultErrorMessage(r.get()));
+    REQUIRE(r.status() == PGRES_COMMAND_OK);
+    REQUIRE(std::string(PQcmdTuples(r.get())) != "0");
+}
+} // namespace
+
+TEST_CASE("ExecutionTracker: #3844 a late device result is sent only while every compared "
+          "value still matches",
+          "[pg][execution_tracker][outbox]") {
+    yuzu::test::ExecutionTrackerPg tracker_bundle;
+    ExecutionTracker& tracker = *tracker_bundle;
+    ExecutionEventBus bus;
+    tracker.set_event_bus(&bus);
+
+    // 7 runs of 2 attempts each: all within one pass (kUnconfirmedXidsPerPass is 16).
+    const auto unchanged = run_with_unconfirmed_result(tracker, failed_device_result());
+    std::vector<std::string> changed;
+    for (const char* assignment :
+         {"status = 'timeout'", "exit_code = 7", "completed_at = 1003",
+          "plugin_result_status = 9", "error_detail = 'other'",
+          "server_outcome = 'not_delivered'"}) {
+        const auto id = run_with_unconfirmed_result(tracker, failed_device_result());
+        change_stored(tracker_bundle.pool(),
+                      std::string("UPDATE execution_tracker.agent_exec_status SET ") +
+                          assignment + " WHERE execution_id = $1",
+                      id);
+        changed.push_back(id);
+    }
+    wait_until_settled(tracker_bundle.pool(), unchanged);
+    for (const auto& id : changed)
+        wait_until_settled(tracker_bundle.pool(), id);
+
+    auto got = tracker.poll_event_outbox_once();
+    REQUIRE(got.has_value());
+    CHECK(*got == 2); // the unchanged run's two copies and nothing else
+    CHECK(bus.snapshot(unchanged).size() == 2);
+    for (std::size_t i = 0; i < changed.size(); ++i) {
+        INFO("changed value number " << i);
+        CHECK(bus.snapshot(changed[i]).empty());
+    }
+}
+
+TEST_CASE("ExecutionTracker: #3844 a late device result is compared with that device's own row",
+          "[pg][execution_tracker][outbox]") {
+    yuzu::test::ExecutionTrackerPg tracker_bundle;
+    ExecutionTracker& tracker = *tracker_bundle;
+    ExecutionEventBus bus;
+    tracker.set_event_bus(&bus);
+
+    auto id = tracker.create_execution(make_execution());
+    REQUIRE(id.has_value());
+    REQUIRE(tracker.set_agents_targeted(*id, 3)); // two answers leave the run unfinished
+    AgentExecStatus other = failed_device_result();
+    other.agent_id = "agent-2";
+    REQUIRE(tracker.update_agent_status(*id, other));
+    tracker.report_commits_as_failed_for_test(2);
+    CHECK_FALSE(tracker.update_agent_status(*id, failed_device_result()));
+    // Now only the other device's row matches what the late event says.
+    change_stored(tracker_bundle.pool(),
+                  "UPDATE execution_tracker.agent_exec_status SET exit_code = 7 "
+                  "WHERE execution_id = $1 AND agent_id = 'agent-1'",
+                  *id);
+    wait_until_settled(tracker_bundle.pool(), *id);
+    const auto before = bus.snapshot(*id).size();
+
+    for (int pass = 0; pass < 2; ++pass) {
+        INFO("pass " << pass);
+        // Before the second pass the row matches again: a commit that had been kept would
+        // now be sent, so this pass shows the first one forgot it.
+        if (pass == 1)
+            change_stored(tracker_bundle.pool(),
+                          "UPDATE execution_tracker.agent_exec_status SET exit_code = 3 "
+                          "WHERE execution_id = $1 AND agent_id = 'agent-1'",
+                          *id);
+        auto got = tracker.poll_event_outbox_once();
+        REQUIRE(got.has_value());
+        CHECK(*got == 0);
+        CHECK(bus.snapshot(*id).size() == before);
+    }
+}
+
+TEST_CASE("ExecutionTracker: #3844 no late device result for a finished run, a running or "
+          "made-up result, or an unreadable payload",
+          "[pg][execution_tracker][outbox]") {
+    yuzu::test::ExecutionTrackerPg tracker_bundle;
+    ExecutionTracker& tracker = *tracker_bundle;
+    ExecutionEventBus bus;
+    tracker.set_event_bus(&bus);
+
+    std::vector<std::pair<std::string, std::string>> silent; // what, execution id
+    for (const char* status : {"succeeded", "completed", "cancelled"}) {
+        const auto id = run_with_unconfirmed_result(tracker, failed_device_result());
+        change_stored(tracker_bundle.pool(),
+                      std::string("UPDATE execution_tracker.executions SET status = '") + status +
+                          "' WHERE id = $1",
+                      id);
+        silent.emplace_back(status, id);
+    }
+    AgentExecStatus running;
+    running.agent_id = "agent-1";
+    running.status = "running";
+    silent.emplace_back("running", run_with_unconfirmed_result(tracker, running));
+    AgentExecStatus made_up = failed_device_result();
+    made_up.server_outcome = "not_delivered"; // still stored when the poll looks
+    silent.emplace_back("made-up", run_with_unconfirmed_result(tracker, made_up));
+    const auto unreadable = run_with_unconfirmed_result(tracker, failed_device_result());
+    change_stored(tracker_bundle.pool(),
+                  "UPDATE execution_tracker.event_outbox SET data = 'not json' "
+                  "WHERE execution_id = $1",
+                  unreadable);
+    silent.emplace_back("unreadable payload", unreadable);
+    for (const auto& [what, id] : silent)
+        wait_until_settled(tracker_bundle.pool(), id);
+
+    auto got = tracker.poll_event_outbox_once();
+    REQUIRE(got.has_value());
+    CHECK(*got == 0);
+    for (const auto& [what, id] : silent) {
+        INFO(what);
+        CHECK(bus.snapshot(id).empty());
+    }
+    auto again = tracker.poll_event_outbox_once();
+    REQUIRE(again.has_value());
+    CHECK(*again == 0);
+}
+
+TEST_CASE("ExecutionTracker: #3844 a late device result matches the reduced form of the "
+          "stored error text",
+          "[pg][execution_tracker][outbox]") {
+    yuzu::test::ExecutionTrackerPg tracker_bundle;
+    ExecutionTracker& tracker = *tracker_bundle;
+    ExecutionEventBus bus;
+    tracker.set_event_bus(&bus);
+
+    AgentExecStatus as = failed_device_result();
+    as.error_detail = "forensics_error"; // what a Forensics-tier plugin's text is reduced to
+    const auto id = run_with_unconfirmed_result(tracker, as);
+    change_stored(tracker_bundle.pool(),
+                  "UPDATE execution_tracker.agent_exec_status SET error_detail = "
+                  "'a raw, unreduced error text' WHERE execution_id = $1",
+                  id);
+    wait_until_settled(tracker_bundle.pool(), id);
+
+    auto got = tracker.poll_event_outbox_once();
+    REQUIRE(got.has_value());
+    CHECK(*got == 2);
+    for (const auto& ev : bus.snapshot(id))
+        CHECK(ev.data.find("raw, unreduced") == std::string::npos);
+}
+
+TEST_CASE("ExecutionTracker: #3844 a failed device result read publishes nothing and keeps "
+          "every unconfirmed commit",
+          "[pg][execution_tracker][outbox]") {
+    yuzu::test::ExecutionTrackerPg tracker_bundle;
+    ExecutionTracker& tracker = *tracker_bundle;
+    ExecutionEventBus bus;
+    tracker.set_event_bus(&bus);
+
+    // The cancel has the lower xid, so it is read before the query that fails.
+    auto cancelled = tracker.create_execution(make_execution());
+    REQUIRE(cancelled.has_value());
+    tracker.report_commits_as_failed_for_test(1);
+    CHECK(tracker.mark_cancelled_checked(*cancelled, "admin") ==
+          ExecutionTracker::MarkCancelledOutcome::kFailed);
+    const auto id = run_with_unconfirmed_result(tracker, failed_device_result());
+    wait_until_settled(tracker_bundle.pool(), *cancelled);
+    wait_until_settled(tracker_bundle.pool(), id);
+
+    const auto rename = [&](const char* sql) {
+        auto lease = tracker_bundle.pool().acquire();
+        REQUIRE(lease);
+        exec_ok(lease.get(), sql);
+    };
+    // Only the device result read uses this column.
+    rename("ALTER TABLE execution_tracker.agent_exec_status RENAME COLUMN exit_code TO exit_away");
+    CHECK_FALSE(tracker.poll_event_outbox_once().has_value());
+    CHECK(bus.snapshot(*cancelled).empty());
+    CHECK(bus.snapshot(id).empty());
+    rename("ALTER TABLE execution_tracker.agent_exec_status RENAME COLUMN exit_away TO exit_code");
+
+    auto got = tracker.poll_event_outbox_once();
+    REQUIRE(got.has_value());
+    CHECK(*got == 3);
+    CHECK(bus.snapshot(*cancelled).size() == 1);
+    CHECK(bus.snapshot(id).size() == 2);
+}
+
+TEST_CASE("ExecutionTracker: #3844 a failed poll leaves the cursor where it was",
+          "[pg][execution_tracker][outbox]") {
+    yuzu::test::ExecutionTrackerPg tracker_bundle;
+    ExecutionTracker& tracker = *tracker_bundle;
+    ExecutionEventBus bus;
+    tracker.set_event_bus(&bus);
+
+    insert_other_replica_event(tracker_bundle.pool(), "exec-during-failure", "other",
+                               "agent-transition", "f");
+    // A cursor moved by the failed pass would now be above the row and lose it.
+    wait_until_settled(tracker_bundle.pool(), "exec-during-failure");
+    const auto rename = [&](const char* sql) {
+        auto lease = tracker_bundle.pool().acquire();
+        REQUIRE(lease);
+        exec_ok(lease.get(), sql);
+    };
+    rename("ALTER TABLE execution_tracker.event_outbox RENAME COLUMN data TO data_away");
+    CHECK_FALSE(tracker.poll_event_outbox_once().has_value());
+    CHECK(bus.snapshot("exec-during-failure").empty());
+    rename("ALTER TABLE execution_tracker.event_outbox RENAME COLUMN data_away TO data");
+
+    poll_until(tracker, bus, "exec-during-failure", 1);
+    CHECK(bus.snapshot("exec-during-failure").size() == 1);
+}
+
+TEST_CASE("ExecutionTracker: #3844 a failed recovery query keeps the unconfirmed commit",
+          "[pg][execution_tracker][outbox]") {
+    yuzu::test::ExecutionTrackerPg tracker_bundle;
+    ExecutionTracker& tracker = *tracker_bundle;
+    ExecutionEventBus bus;
+    tracker.set_event_bus(&bus);
+
+    auto id = tracker.create_execution(make_execution());
+    REQUIRE(id.has_value());
+    tracker.report_commits_as_failed_for_test(1);
+    CHECK(tracker.mark_cancelled_checked(*id, "admin") ==
+          ExecutionTracker::MarkCancelledOutcome::kFailed);
+    wait_until_settled(tracker_bundle.pool(), *id);
+
+    const auto rename = [&](const char* sql) {
+        auto lease = tracker_bundle.pool().acquire();
+        REQUIRE(lease);
+        exec_ok(lease.get(), sql);
+    };
+    rename("ALTER TABLE execution_tracker.event_outbox RENAME COLUMN data TO data_away");
+    CHECK_FALSE(tracker.poll_event_outbox_once().has_value());
+    rename("ALTER TABLE execution_tracker.event_outbox RENAME COLUMN data_away TO data");
+
+    poll_until(tracker, bus, *id, 1);
+    CHECK(bus.snapshot(*id).size() == 1);
+}
+
+TEST_CASE("ExecutionTracker: #3844 a failed late publish does not hold back the window",
+          "[pg][execution_tracker][outbox]") {
+    yuzu::test::ExecutionTrackerPg tracker_bundle;
+    ExecutionTracker& tracker = *tracker_bundle;
+    ExecutionEventBus bus;
+    tracker.set_event_bus(&bus);
+
+    // Not an xid8, so the late publish's read fails on every pass.
+    tracker.remember_unconfirmed_xid_for_test("not-an-xid");
+    insert_other_replica_event(tracker_bundle.pool(), "exec-first", "other", "agent-transition",
+                               "a");
+    wait_until_settled(tracker_bundle.pool(), "exec-first");
+    CHECK_FALSE(tracker.poll_event_outbox_once().has_value()); // still reported
+    CHECK(bus.snapshot("exec-first").size() == 1);
+
+    insert_other_replica_event(tracker_bundle.pool(), "exec-second", "other", "agent-transition",
+                               "b");
+    wait_until_settled(tracker_bundle.pool(), "exec-second");
+    CHECK_FALSE(tracker.poll_event_outbox_once().has_value());
+    CHECK(bus.snapshot("exec-second").size() == 1);
+    CHECK(bus.snapshot("exec-first").size() == 1); // the cursor moved on
+}
+
+TEST_CASE("ExecutionTracker: #3844 settled transactions with no rows are forgotten and "
+          "do not hold back later ones",
+          "[pg][execution_tracker][outbox]") {
+    yuzu::test::ExecutionTrackerPg tracker_bundle;
+    ExecutionTracker& tracker = *tracker_bundle;
+    ExecutionEventBus bus;
+    tracker.set_event_bus(&bus);
+
+    // As after real rollbacks: a full pass's worth of settled ids that stored nothing.
+    for (int i = 0; i < 16; ++i) { // kUnconfirmedXidsPerPass
+        auto lease = tracker_bundle.pool().acquire();
+        REQUIRE(lease);
+        pg::PgResult r = pg::exec_params(lease.get(), "SELECT pg_current_xact_id()::text",
+                                         std::vector<std::string>{});
+        REQUIRE(r.status() == PGRES_TUPLES_OK);
+        tracker.remember_unconfirmed_xid_for_test(PQgetvalue(r.get(), 0, 0));
+    }
+    auto id = tracker.create_execution(make_execution());
+    REQUIRE(id.has_value());
+    tracker.report_commits_as_failed_for_test(1);
+    CHECK(tracker.mark_cancelled_checked(*id, "admin") ==
+          ExecutionTracker::MarkCancelledOutcome::kFailed);
+    wait_until_settled(tracker_bundle.pool(), *id);
+
+    for (int expected : {0, 1, 0}) {
+        auto got = tracker.poll_event_outbox_once();
+        REQUIRE(got.has_value());
+        CHECK(*got == expected);
+    }
+    CHECK(bus.snapshot(*id).size() == 1);
+}
+
+TEST_CASE("ExecutionTracker: #3844 writers with unconfirmed commits race the poll "
+          "without losing a finish event",
+          "[pg][execution_tracker][outbox]") {
+    yuzu::test::ExecutionTrackerPg tracker_bundle;
+    ExecutionTracker& tracker = *tracker_bundle;
+    ExecutionEventBus bus;
+    yuzu::MetricsRegistry metrics;
+    tracker.set_event_bus(&bus);
+    tracker.set_metrics(&metrics);
+
+    constexpr int kPerWriter = 20;
+    std::vector<std::string> ids;
+    for (int i = 0; i < 2 * kPerWriter; ++i) {
+        auto id = tracker.create_execution(make_execution());
+        REQUIRE(id.has_value());
+        ids.push_back(*id);
+    }
+    tracker.report_commits_as_failed_for_test(1000000);
+    std::atomic<int> writers_left{2};
+    std::atomic<int> unexpected_outcomes{0};
+    const auto writer = [&](int from) {
+        for (int i = from; i < from + kPerWriter; ++i)
+            if (tracker.mark_cancelled_checked(ids[static_cast<std::size_t>(i)], "admin") !=
+                ExecutionTracker::MarkCancelledOutcome::kFailed)
+                ++unexpected_outcomes;
+        --writers_left;
+    };
+    std::thread first;
+    std::thread second;
+    yuzu::test::ScopeExit join_writers{[&] { // also on a throw before the joins below
+        if (first.joinable())
+            first.join();
+        if (second.joinable())
+            second.join();
+    }};
+    first = std::thread(writer, 0);
+    second = std::thread(writer, kPerWriter);
+    int poll_failures = 0; // this thread is the only poller
+    double published = 0;
+    for (int attempt = 0;
+         attempt < 600 && (writers_left.load() > 0 || published < 2 * kPerWriter); ++attempt) {
+        if (!tracker.poll_event_outbox_once().has_value())
+            ++poll_failures;
+        published = metrics.counter("yuzu_exec_outbox_poll_published_total").value();
+        std::this_thread::sleep_for(std::chrono::milliseconds{20});
+    }
+    first.join();
+    second.join();
+    tracker.report_commits_as_failed_for_test(0);
+
+    CHECK(unexpected_outcomes.load() == 0);
+    CHECK(poll_failures == 0);
+    CHECK(published == 2 * kPerWriter);
+    for (const auto& id : ids)
+        CHECK(bus.snapshot(id).size() == 1);
+}
+
+TEST_CASE("ExecutionTracker: #3844 only the newest 1024 unconfirmed commits are "
+          "remembered",
+          "[pg][execution_tracker][outbox]") {
+    yuzu::test::ExecutionTrackerPg tracker_bundle;
+    ExecutionTracker& tracker = *tracker_bundle;
+    ExecutionEventBus bus;
+    tracker.set_event_bus(&bus);
+
+    constexpr int kRemembered = 1024; // kMaxUnconfirmedXids
+    std::vector<std::string> ids;
+    for (int i = 0; i <= kRemembered; ++i) {
+        auto id = tracker.create_execution(make_execution());
+        REQUIRE(id.has_value());
+        tracker.report_commits_as_failed_for_test(1);
+        REQUIRE(tracker.mark_cancelled_checked(*id, "admin") ==
+                ExecutionTracker::MarkCancelledOutcome::kFailed);
+        ids.push_back(*id);
+    }
+
+    int published = 0;
+    for (int attempt = 0; attempt < 300 && published < kRemembered; ++attempt) {
+        auto got = tracker.poll_event_outbox_once();
+        REQUIRE(got.has_value());
+        published += *got;
+        if (*got == 0)
+            std::this_thread::sleep_for(std::chrono::milliseconds{100});
+    }
+    CHECK(published == kRemembered);
+    CHECK(bus.snapshot(ids.front()).empty()); // the oldest was forgotten
+    CHECK(bus.snapshot(ids[1]).size() == 1);
+    CHECK(bus.snapshot(ids.back()).size() == 1);
+}
+
+TEST_CASE("ExecutionTracker: #3844 one poll pass recovers at most 16 unconfirmed "
+          "commits, and later passes take the rest",
+          "[pg][execution_tracker][outbox]") {
+    yuzu::test::ExecutionTrackerPg tracker_bundle;
+    ExecutionTracker& tracker = *tracker_bundle;
+    ExecutionEventBus bus;
+    tracker.set_event_bus(&bus);
+
+    constexpr int kPerPass = 16; // kUnconfirmedXidsPerPass
+    std::vector<std::string> ids;
+    for (int i = 0; i < 2 * kPerPass + 8; ++i) {
+        auto id = tracker.create_execution(make_execution());
+        REQUIRE(id.has_value());
+        tracker.report_commits_as_failed_for_test(1);
+        REQUIRE(tracker.mark_cancelled_checked(*id, "admin") ==
+                ExecutionTracker::MarkCancelledOutcome::kFailed);
+        ids.push_back(*id);
+    }
+    for (const auto& id : ids)
+        wait_until_settled(tracker_bundle.pool(), id);
+
+    for (int expected : {kPerPass, kPerPass, 8, 0}) {
+        auto got = tracker.poll_event_outbox_once();
+        REQUIRE(got.has_value());
+        CHECK(*got == expected);
+    }
+    for (const auto& id : ids)
+        CHECK(bus.snapshot(id).size() == 1);
+}
+
+TEST_CASE("ExecutionTracker: #3844 unconfirmed commits that cannot settle yet do not "
+          "hold back later ones",
+          "[pg][execution_tracker][outbox]") {
+    yuzu::test::ExecutionTrackerPg tracker_bundle;
+    ExecutionTracker& tracker = *tracker_bundle;
+    ExecutionEventBus bus;
+    tracker.set_event_bus(&bus);
+
+    // As after a failover: a full pass's worth of ids far above the new primary's counter,
+    // remembered before the one that can be recovered.
+    for (int i = 0; i < 16; ++i) // kUnconfirmedXidsPerPass
+        tracker.remember_unconfirmed_xid_for_test(std::to_string(9000000000000000000LL + i));
+    auto id = tracker.create_execution(make_execution());
+    REQUIRE(id.has_value());
+    tracker.report_commits_as_failed_for_test(1);
+    CHECK(tracker.mark_cancelled_checked(*id, "admin") ==
+          ExecutionTracker::MarkCancelledOutcome::kFailed);
+    wait_until_settled(tracker_bundle.pool(), *id);
+
+    auto got = tracker.poll_event_outbox_once();
+    REQUIRE(got.has_value());
+    CHECK(*got == 1);
+    CHECK(bus.snapshot(*id).size() == 1);
+}
+
+TEST_CASE("ExecutionTracker: #3844 an unconfirmed commit stays remembered until it "
+          "settles",
+          "[pg][execution_tracker][outbox]") {
+    yuzu::test::ExecutionTrackerPg tracker_bundle;
+    ExecutionTracker& tracker = *tracker_bundle;
+    ExecutionEventBus bus;
+    tracker.set_event_bus(&bus);
+    auto id = tracker.create_execution(make_execution());
+    REQUIRE(id.has_value());
+
+    // An older transaction holds xmin below the cancel's xid.
+    auto older = tracker_bundle.pool().acquire();
+    REQUIRE(older);
+    exec_ok(older.get(), "BEGIN");
+    exec_ok(older.get(), "SELECT pg_current_xact_id()");
+    tracker.report_commits_as_failed_for_test(1);
+    CHECK(tracker.mark_cancelled_checked(*id, "admin") ==
+          ExecutionTracker::MarkCancelledOutcome::kFailed);
+
+    auto pinned = tracker.poll_event_outbox_once();
+    REQUIRE(pinned.has_value());
+    CHECK(bus.snapshot(*id).empty());
+
+    exec_ok(older.get(), "COMMIT");
+    poll_until(tracker, bus, *id, 1);
+    CHECK(bus.snapshot(*id).size() == 1);
+}
+
+TEST_CASE("ExecutionTracker: #3844 recovering an unconfirmed commit publishes only "
+          "this replica's rows",
+          "[pg][execution_tracker][outbox]") {
+    yuzu::test::ExecutionTrackerPg tracker_bundle;
+    ExecutionTracker& tracker = *tracker_bundle;
+    ExecutionEventBus bus;
+    tracker.set_event_bus(&bus);
+
+    auto id = tracker.create_execution(make_execution());
+    REQUIRE(id.has_value());
+    tracker.report_commits_as_failed_for_test(1);
+    CHECK(tracker.mark_cancelled_checked(*id, "admin") ==
+          ExecutionTracker::MarkCancelledOutcome::kFailed);
+    // Another replica's row under the SAME transaction id, as after a lossy promotion that
+    // hands the id out again.
+    {
+        auto lease = tracker_bundle.pool().acquire();
+        REQUIRE(lease);
+        pg::PgResult r = pg::exec_params(
+            lease.get(),
+            "INSERT INTO execution_tracker.event_outbox "
+            "(execution_id, event_type, data, is_terminal, created_at, w_xid, origin_replica) "
+            "SELECT 'exec-reused', 'execution-completed', 'x', true, created_at, w_xid, 'other' "
+            "FROM execution_tracker.event_outbox WHERE execution_id = $1",
+            std::vector<std::string>{*id});
+        REQUIRE(r.status() == PGRES_COMMAND_OK);
+    }
+    wait_until_settled(tracker_bundle.pool(), "exec-reused");
+
+    auto got = tracker.poll_event_outbox_once();
+    REQUIRE(got.has_value());
+    CHECK(bus.snapshot(*id).size() == 1);
+    CHECK(bus.snapshot("exec-reused").size() == 1); // by the window only, not the recovery too
+}
+
+TEST_CASE("ExecutionTracker: #3844 a horizon above the database's xmin moves down and "
+          "reads nothing again",
+          "[pg][execution_tracker][outbox]") {
+    yuzu::test::ExecutionTrackerPg tracker_bundle;
+    ExecutionTracker& tracker = *tracker_bundle;
+    ExecutionEventBus bus;
+    yuzu::MetricsRegistry metrics;
+    tracker.set_event_bus(&bus);
+    tracker.set_metrics(&metrics);
+    const auto rewinds = [&] {
+        return metrics.counter("yuzu_exec_outbox_poll_horizon_rewind_total").value();
+    };
+
+    insert_other_replica_event(tracker_bundle.pool(), "exec-seen", "other", "agent-transition",
+                               "s");
+    poll_until(tracker, bus, "exec-seen", 1);
+    REQUIRE(bus.snapshot("exec-seen").size() == 1);
+    CHECK(rewinds() == 0.0);
+    // Settled but not yet delivered when the history changes.
+    insert_other_replica_event(tracker_bundle.pool(), "exec-unread", "other", "agent-transition",
+                               "u");
+    wait_until_settled(tracker_bundle.pool(), "exec-unread");
+    // As after a restore or lossy promotion: the cursor is above the database's xmin.
+    tracker.set_poll_horizon_for_test("9000000000000000000");
+
+    auto moved = tracker.poll_event_outbox_once();
+    REQUIRE(moved.has_value());
+    CHECK(*moved == 0);
+    CHECK(rewinds() == 1.0);
+
+    insert_other_replica_event(tracker_bundle.pool(), "exec-later", "other", "agent-transition",
+                               "l");
+    poll_until(tracker, bus, "exec-later", 1);
+    CHECK(bus.snapshot("exec-later").size() == 1);
+    CHECK(bus.snapshot("exec-seen").size() == 1);  // nothing is delivered a second time
+    CHECK(bus.snapshot("exec-unread").empty());    // and nothing earlier is read again
+    CHECK(rewinds() == 1.0);
+    // Window deliveries are counted: exec-seen and exec-later, once each.
+    CHECK(metrics.counter("yuzu_exec_outbox_poll_published_total").value() == 2.0);
+}
+
+TEST_CASE("ExecutionTracker: #3844 two replicas deliver to each other without "
+          "echoing their own events",
+          "[pg][execution_tracker][outbox]") {
+    yuzu::test::ExecutionTrackerPg tracker_bundle;
+    ExecutionTracker& a = *tracker_bundle;
+    pg::PgPool pool_b{{.conninfo = tracker_bundle.dsn(), .size = 2}};
+    ExecutionTracker b{pool_b};
+    REQUIRE(b.is_open());
+    ExecutionEventBus bus_a, bus_b;
+    a.set_event_bus(&bus_a);
+    b.set_event_bus(&bus_b);
+
+    auto on_a = a.create_execution(make_execution());
+    auto on_b = b.create_execution(make_execution());
+    REQUIRE(on_a.has_value());
+    REQUIRE(on_b.has_value());
+    REQUIRE(a.set_agents_targeted(*on_a, 1));
+    REQUIRE(b.set_agents_targeted(*on_b, 1));
+    AgentExecStatus as;
+    as.agent_id = "agent-1";
+    as.status = "success";
+    as.completed_at = 1002;
+    a.update_agent_status(*on_a, as);
+    b.update_agent_status(*on_b, as);
+
+    poll_until(a, bus_a, *on_b, 3);
+    poll_until(b, bus_b, *on_a, 3);
+    CHECK(bus_a.snapshot(*on_b).size() == 3);
+    CHECK(bus_b.snapshot(*on_a).size() == 3);
+    CHECK(bus_a.snapshot(*on_a).size() == 3);
+    CHECK(bus_b.snapshot(*on_b).size() == 3);
+}
+
 TEST_CASE("ExecutionTracker: WS-2a the state write and its event append are "
           "ATOMIC — a failing append rolls the state write back (invariant 1)",
           "[pg][execution_tracker][outbox]") {
@@ -2909,7 +4275,8 @@ TEST_CASE("ExecutionTracker: WS-2a the state write and its event append are "
     AgentExecStatus as;
     as.agent_id = "agent-1";
     as.status = "success";
-    tracker.update_agent_status(*id, as); // append fails -> whole txn rolls back
+    // The append fails, the whole txn rolls back, and the caller is told the write failed.
+    CHECK_FALSE(tracker.update_agent_status(*id, as));
 
     // Strengthened assertion (governance quality-engineer): distinguish a
     // genuine rollback (read succeeds, zero rows) from a verification read that
@@ -2968,6 +4335,11 @@ TEST_CASE("ExecutionTracker: WS-2a mark_cancelled durably appends a terminal "
     CHECK(rows[0].event_type == "execution-completed");
     CHECK(rows[0].is_terminal);
     CHECK(rows[0].data.find("cancelled") != std::string::npos);
+    // The MCP description and manual say this final carries neither count (#3844).
+    const auto final_data = nlohmann::json::parse(rows[0].data);
+    CHECK(final_data.at("status") == "cancelled");
+    CHECK_FALSE(final_data.contains("agents_success"));
+    CHECK_FALSE(final_data.contains("agents_failure"));
 }
 
 // #3845: `mark_cancelled_checked` is the three-way form of `mark_cancelled`. The cancel route
@@ -3509,6 +4881,31 @@ TEST_CASE("ExecutionTracker: reap_stuck_running_executions cancels an old "
     CHECK(rows[0].event_type == "execution-completed");
     CHECK(rows[0].is_terminal);
     CHECK(rows[0].data.find("cancelled") != std::string::npos);
+    // The MCP description and manual say this final carries neither count (#3844).
+    const auto final_data = nlohmann::json::parse(rows[0].data);
+    CHECK(final_data.at("status") == "cancelled");
+    CHECK_FALSE(final_data.contains("agents_success"));
+    CHECK_FALSE(final_data.contains("agents_failure"));
+}
+
+TEST_CASE("ExecutionTracker: #3844 a stuck-execution reap whose commit was reported "
+          "failed is still published by the poll",
+          "[pg][execution_tracker][stuck_reap][outbox]") {
+    StuckExecPg env;
+    ExecutionEventBus bus;
+    env.tracker().set_event_bus(&bus);
+    auto id = env.tracker().create_execution(make_execution());
+    REQUIRE(id.has_value());
+    backdate_dispatched_at(env.pool(), *id, 3600);
+
+    env.tracker().report_commits_as_failed_for_test(1);
+    CHECK_FALSE(env.tracker().reap_stuck_running_executions().has_value());
+    CHECK(bus.snapshot(*id).empty());
+
+    poll_until(env.tracker(), bus, *id, 1);
+    auto snap = bus.snapshot(*id);
+    REQUIRE(snap.size() == 1);
+    CHECK(snap[0].event_type == "execution-completed");
 }
 
 TEST_CASE("ExecutionTracker: reap_stuck_running_executions leaves a RECENT "
@@ -4366,19 +5763,19 @@ TEST_CASE("ExecutionTracker: reap_stuck_running_executions does NOT recover "
 // ── #3834: read-degrade counter ─────────────────────────────────────────────
 //
 // yuzu_server_execution_tracker_read_degrade_total{method,reason} is bumped at every degrade
-// branch of the five `_checked` readers. These tests pin: the closed label sets (5 x 3 = 15
-// series, all pre-seeded to 0, label VALUES included), that each reason is attributed to the
-// right (method, reason) pair and to NOTHING else, that the unchecked wrappers that delegate are
-// counted, that a healthy read - including an empty or not-found one - is not a degrade, and that
-// server.cpp still seeds the family once.
+// branch of the six `_checked` readers and overlay_server_outcomes. These tests pin: the closed
+// label sets (7 x 3 = 21 series, all pre-seeded to 0, label VALUES included), that each reason is
+// attributed to the right (method, reason) pair and to NOTHING else, that the unchecked wrappers
+// that delegate are counted, that a healthy read - including an empty or not-found one - is not a
+// degrade, and that server.cpp still seeds the family once.
 //
 // The label values below are spelled here independently of production on purpose: a typo in a
 // production constant must fail a test, not be mirrored by it.
 
 static constexpr const char* kDegradeMetric = "yuzu_server_execution_tracker_read_degrade_total";
-static constexpr std::array<const char*, 5> kDegradeMethods{
+static constexpr std::array<const char*, 7> kDegradeMethods{
     "query_executions", "get_execution", "get_agent_statuses", "get_agent_statuses_for_executions",
-    "get_children"};
+    "get_children",     "get_coverage",  "overlay_server_outcomes"};
 static constexpr std::array<const char*, 3> kDegradeReasons{"store_not_open", "pool_acquire_timeout",
                                                             "query_error"};
 
@@ -4388,7 +5785,7 @@ static double degrade_count(yuzu::MetricsRegistry& m, const std::string& method,
 }
 
 // Every series of the family must be 0 except (method, reason), which must be exactly `expected`.
-// Checking all 15 (not just the one) is what catches a branch attributed to the wrong label.
+// Checking all 21 (not just the one) is what catches a branch attributed to the wrong label.
 // Pass method == "" to assert that NOTHING moved.
 static void check_only_degrade_series(yuzu::MetricsRegistry& m, const std::string& method,
                                       const std::string& reason, double expected = 1.0) {
@@ -4428,7 +5825,9 @@ struct DegradeReader {
 std::vector<DegradeReader> degrade_readers() {
     return {
         {"query_executions",
-         [](ExecutionTracker& t) { (void)t.query_executions_checked(ExecutionQuery{}); }},
+         [](ExecutionTracker& t) {
+             (void)t.query_executions_checked(ExecutionQuery{}, std::nullopt);
+         }},
         {"get_execution", [](ExecutionTracker& t) { (void)t.get_execution_checked("exec-1"); }},
         {"get_agent_statuses",
          [](ExecutionTracker& t) { (void)t.get_agent_statuses_checked("exec-1"); }},
@@ -4436,12 +5835,19 @@ std::vector<DegradeReader> degrade_readers() {
          [](ExecutionTracker& t) { (void)t.get_agent_statuses_for_executions_checked({"exec-1"}); }},
         {"get_children",
          [](ExecutionTracker& t) { (void)t.get_children_checked("exec-1", std::nullopt); }},
+        {"get_coverage",
+         [](ExecutionTracker& t) { (void)t.get_coverage_checked("exec-1"); }},
+        {"overlay_server_outcomes",
+         [](ExecutionTracker& t) {
+             std::vector<AgentExecStatus> rows;
+             (void)t.overlay_server_outcomes("exec-1", rows);
+         }},
     };
 }
 
 } // namespace
 
-TEST_CASE("ExecutionTracker: seed_read_degrade_metrics pre-seeds exactly the 15 closed series at 0",
+TEST_CASE("ExecutionTracker: seed_read_degrade_metrics pre-seeds exactly the 21 closed series at 0",
           "[execution_tracker]") {
     yuzu::MetricsRegistry m;
     ExecutionTracker::seed_read_degrade_metrics(m);
@@ -4464,7 +5870,7 @@ TEST_CASE("ExecutionTracker: seed_read_degrade_metrics pre-seeds exactly the 15 
     CHECK(out.find(std::string("# TYPE ") + kDegradeMetric + " counter") != std::string::npos);
 
     // The label VALUES, from this test's own literals: a typo in a production constant would still
-    // give 15 samples, so counting alone is not evidence of what was seeded.
+    // give 21 samples, so counting alone is not evidence of what was seeded.
     for (const char* method : kDegradeMethods)
         for (const char* reason : kDegradeReasons) {
             const std::string expected = std::string(kDegradeMetric) + "{method=\"" + method +
@@ -4499,6 +5905,22 @@ TEST_CASE("ExecutionTracker: ServerImpl still seeds the read-degrade counter, ex
          << call << " in server.cpp; 0 means it was removed, renamed (the member `metrics_`?) or "
                     "moved out of server.cpp - the pre-seed at startup would be lost");
     CHECK(live_calls == 1);
+}
+
+TEST_CASE("ExecutionTracker: #3844 ServerImpl describes and pre-seeds the "
+          "horizon-rewind counter",
+          "[execution_tracker][outbox]") {
+    // Wiring pin, same limits as the one above: the calls exist once in comment-free source.
+    const std::string& src = yuzu::test::source_scan::comment_free_source("server.cpp");
+    for (const std::string call :
+         {"metrics_.describe(\"yuzu_exec_outbox_poll_horizon_rewind_total\"",
+          "metrics_.counter(\"yuzu_exec_outbox_poll_horizon_rewind_total\");"}) {
+        std::size_t live_calls = 0;
+        for (auto pos = src.find(call); pos != std::string::npos; pos = src.find(call, pos + 1))
+            ++live_calls;
+        INFO("expected exactly one live " << call << " in server.cpp");
+        CHECK(live_calls == 1);
+    }
 }
 
 TEST_CASE("ExecutionTracker: a closed store counts store_not_open against the right method only",
@@ -4557,7 +5979,8 @@ TEST_CASE("ExecutionTracker: a closed store counts store_not_open against the ri
     }
 }
 
-TEST_CASE("ExecutionTracker: pool exhaustion counts pool_acquire_timeout for every _checked reader",
+TEST_CASE("ExecutionTracker: pool exhaustion counts pool_acquire_timeout for every _checked "
+          "reader and the overlay read",
           "[pg][execution_tracker]") {
     yuzu::test::ExecutionTrackerPg bundle;
 
@@ -4584,7 +6007,8 @@ TEST_CASE("ExecutionTracker: pool exhaustion counts pool_acquire_timeout for eve
     }
 }
 
-TEST_CASE("ExecutionTracker: a failing statement counts query_error for every _checked reader",
+TEST_CASE("ExecutionTracker: a failing statement counts query_error for every _checked reader "
+          "and the overlay read",
           "[pg][execution_tracker]") {
     yuzu::test::ExecutionTrackerPg bundle;
     ExecutionTracker& tracker = *bundle;
@@ -4595,7 +6019,8 @@ TEST_CASE("ExecutionTracker: a failing statement counts query_error for every _c
     {
         auto lease = bundle.pool().acquire();
         REQUIRE(lease);
-        for (const char* ddl : {"DROP TABLE execution_tracker.agent_exec_status CASCADE",
+        for (const char* ddl : {"DROP TABLE execution_tracker.execution_target CASCADE",
+                                 "DROP TABLE execution_tracker.agent_exec_status CASCADE",
                                 "DROP TABLE execution_tracker.executions CASCADE"}) {
             pg::PgResult r = pg::exec_params(lease.get(), ddl, std::vector<std::string>{});
             REQUIRE(r.status() == PGRES_COMMAND_OK);
@@ -4671,7 +6096,7 @@ TEST_CASE("ExecutionTracker: healthy reads, including empty and not-found ones, 
         MetricsWire wire(tracker, m);
 
         // Populated.
-        CHECK(tracker.query_executions_checked(ExecutionQuery{}).has_value());
+        CHECK(tracker.query_executions_checked(ExecutionQuery{}, std::nullopt).has_value());
         auto found = tracker.get_execution_checked(*parent);
         REQUIRE(found.has_value());
         CHECK(found->has_value());
@@ -4686,7 +6111,7 @@ TEST_CASE("ExecutionTracker: healthy reads, including empty and not-found ones, 
         CHECK_FALSE(missing->has_value());
         ExecutionQuery matches_nothing;
         matches_nothing.definition_id = "no-such-definition";
-        auto none = tracker.query_executions_checked(matches_nothing);
+        auto none = tracker.query_executions_checked(matches_nothing, std::nullopt);
         REQUIRE(none.has_value());
         CHECK(none->empty());
         auto no_statuses = tracker.get_agent_statuses_checked("no-such-execution");
@@ -4694,6 +6119,9 @@ TEST_CASE("ExecutionTracker: healthy reads, including empty and not-found ones, 
         CHECK(no_statuses->empty());
         CHECK(tracker.get_agent_statuses_for_executions_checked({"no-such-execution"}).has_value());
         CHECK(tracker.get_agent_statuses_for_executions_checked({}).has_value());
+        std::vector<AgentExecStatus> rows;
+        CHECK(tracker.overlay_server_outcomes(*parent, rows));
+        CHECK(tracker.overlay_server_outcomes("no-such-execution", rows));
         auto no_children = tracker.get_children_checked(*parent, std::nullopt);
         REQUIRE(no_children.has_value());
         CHECK(no_children->children.empty());
@@ -4707,4 +6135,1495 @@ TEST_CASE("ExecutionTracker: healthy reads, including empty and not-found ones, 
     }
 
     check_only_degrade_series(m, "", "", 0.0); // nothing moved anywhere
+}
+
+// ── make_tracker_mutation_ports against a REAL tracker (#2146 batch B, CA-1/UP-11) ───────────
+// test_execution_cancel_rerun_twins.cpp drives the shared sequence against a fake store; these
+// cases pin the adapter itself, so a regression in how the ports bind the tracker (an unchecked
+// read, a string-matched error) is caught where it is made.
+
+namespace {
+
+struct MutationAudit {
+    std::vector<std::pair<std::string, std::string>> rows; // {result, target}
+    ExecutionMutationAuditFn fn() {
+        return [this](const std::string&, const std::string& result, const std::string& target,
+                      const std::string&) {
+            rows.emplace_back(result, target);
+            return true;
+        };
+    }
+};
+
+ExecutionMutationRequest mutation_req(ExecutionMutation what, const std::string& id,
+                                      bool failed_only = false) {
+    ExecutionMutationRequest r;
+    r.what = what;
+    r.execution_id = id;
+    r.username = "operator";
+    r.failed_only = failed_only;
+    return r;
+}
+
+} // namespace
+
+TEST_CASE("make_tracker_mutation_ports: a null tracker yields unwired ports",
+          "[execution_tracker][mutation][2146]") {
+    CHECK_FALSE(make_tracker_mutation_ports(nullptr).wired());
+}
+
+TEST_CASE("make_tracker_mutation_ports: cancel of a live row, a finished row and a missing row",
+          "[pg][execution_tracker][mutation][2146]") {
+    yuzu::test::ExecutionTrackerPg tracker_bundle;
+    ExecutionTracker& tracker = *tracker_bundle;
+    const auto ports = make_tracker_mutation_ports(&tracker);
+    REQUIRE(ports.wired());
+
+    auto id = tracker.create_execution(make_execution());
+    REQUIRE(id.has_value());
+
+    CHECK(ports.mark_cancelled(*id, "operator") == ExecutionTracker::MarkCancelledOutcome::kCancelled);
+    auto after = tracker.get_execution(*id);
+    REQUIRE(after.has_value());
+    CHECK(after->status == "cancelled");
+
+    // Already terminal: a no-op, not a failure.
+    CHECK(ports.mark_cancelled(*id, "operator") == ExecutionTracker::MarkCancelledOutcome::kNoOp);
+    // Missing: also a no-op at the port (the not-found decision is the sequence's, made on the
+    // checked read before the effect).
+    CHECK(ports.mark_cancelled("no-such-execution", "operator") ==
+          ExecutionTracker::MarkCancelledOutcome::kNoOp);
+
+    SECTION("end to end through apply_execution_mutation") {
+        auto live = tracker.create_execution(make_execution());
+        REQUIRE(live.has_value());
+        MutationAudit audit;
+        auto done = apply_execution_mutation(ports, mutation_req(ExecutionMutation::kCancel, *live),
+                                             audit.fn());
+        CHECK(done.status == ExecutionMutationStatus::kDone);
+        auto again = apply_execution_mutation(ports, mutation_req(ExecutionMutation::kCancel, *live),
+                                              audit.fn());
+        CHECK(again.status == ExecutionMutationStatus::kAlreadyFinished);
+        auto missing = apply_execution_mutation(
+            ports, mutation_req(ExecutionMutation::kCancel, "no-such-execution"), audit.fn());
+        CHECK(missing.status == ExecutionMutationStatus::kNotFound);
+    }
+}
+
+TEST_CASE("make_tracker_mutation_ports: rerun of an existing and a missing original",
+          "[pg][execution_tracker][mutation][2146]") {
+    yuzu::test::ExecutionTrackerPg tracker_bundle;
+    ExecutionTracker& tracker = *tracker_bundle;
+    const auto ports = make_tracker_mutation_ports(&tracker);
+    REQUIRE(ports.wired());
+
+    auto id = tracker.create_execution(make_execution());
+    REQUIRE(id.has_value());
+    for (const auto& [agent, status] : {std::pair{"a1", "success"}, std::pair{"a2", "failure"},
+                                        std::pair{"a3", "timeout"}}) {
+        AgentExecStatus s;
+        s.agent_id = agent;
+        s.status = status;
+        tracker.update_agent_status(*id, s);
+    }
+
+    SECTION("existing original, all devices") {
+        auto rerun = ports.create_rerun(*id, "operator", false);
+        REQUIRE(rerun.has_value());
+        auto row = tracker.get_execution(*rerun);
+        REQUIRE(row.has_value());
+        CHECK(row->rerun_of == *id);
+        CHECK(row->parent_id == *id);
+        CHECK(row->status == "pending");
+        CHECK(row->dispatched_by == "operator");
+    }
+    SECTION("existing original, failed_only counts the failed and timed-out devices") {
+        auto rerun = ports.create_rerun(*id, "operator", true);
+        REQUIRE(rerun.has_value());
+        auto row = tracker.get_execution(*rerun);
+        REQUIRE(row.has_value());
+        CHECK(row->agents_targeted == 2);
+    }
+    SECTION("missing original is kOriginalNotFound, not an unavailable store") {
+        auto rerun = ports.create_rerun("no-such-execution", "operator", false);
+        REQUIRE_FALSE(rerun.has_value());
+        CHECK(rerun.error() == ExecutionTracker::RerunError::kOriginalNotFound);
+    }
+    SECTION("end to end through apply_execution_mutation") {
+        MutationAudit audit;
+        auto done = apply_execution_mutation(
+            ports, mutation_req(ExecutionMutation::kRerun, *id, /*failed_only=*/true), audit.fn());
+        CHECK(done.status == ExecutionMutationStatus::kDone);
+        CHECK_FALSE(done.new_execution_id.empty());
+        auto missing = apply_execution_mutation(
+            ports, mutation_req(ExecutionMutation::kRerun, "no-such-execution"), audit.fn());
+        CHECK(missing.status == ExecutionMutationStatus::kNotFound);
+    }
+}
+
+TEST_CASE("make_tracker_mutation_ports: a rerun whose read DEGRADES is unavailable, never "
+          "not-found, and creates no record (CA-1/UP-11)",
+          "[pg][execution_tracker][mutation][2146]") {
+    yuzu::test::ExecutionTrackerPg tracker_bundle;
+    ExecutionTracker& tracker = *tracker_bundle;
+    const auto ports = make_tracker_mutation_ports(&tracker);
+
+    auto id = tracker.create_execution(make_execution());
+    REQUIRE(id.has_value());
+    const auto count_rows = [&] { return tracker.query_executions(ExecutionQuery{}).size(); };
+    const auto before = count_rows();
+    REQUIRE(before == 1);
+
+    {
+        // Exhaust the pool so the tracker's bounded acquire gives up: the original EXISTS, but
+        // it cannot be read. size == 4 in the fixture.
+        std::vector<pg::PgPool::Lease> held;
+        for (int i = 0; i < 4; ++i) {
+            auto lease = tracker_bundle.pool().acquire();
+            REQUIRE(lease);
+            held.push_back(std::move(lease));
+        }
+        for (const bool failed_only : {false, true}) {
+            auto rerun = ports.create_rerun(*id, "operator", failed_only);
+            REQUIRE_FALSE(rerun.has_value());
+            CHECK(rerun.error() == ExecutionTracker::RerunError::kStoreDegraded);
+        }
+        // The shared sequence's own admission read degrades first (also a fail-closed 503 path).
+        MutationAudit audit;
+        auto out = apply_execution_mutation(
+            ports, mutation_req(ExecutionMutation::kRerun, *id), audit.fn());
+        CHECK(out.status == ExecutionMutationStatus::kStoreDegraded);
+    }
+
+    // Released: nothing was created while degraded, and the same call now succeeds, proving the
+    // earlier failure was the read and not an absent original.
+    CHECK(count_rows() == before);
+    auto rerun = ports.create_rerun(*id, "operator", false);
+    CHECK(rerun.has_value());
+}
+
+TEST_CASE("make_tracker_mutation_ports: a failed_only rerun whose SECOND read (the per-device "
+          "statuses) fails after the original read succeeded is unavailable and creates no record",
+          "[pg][execution_tracker][mutation][2146]") {
+    yuzu::test::ExecutionTrackerPg tracker_bundle;
+    ExecutionTracker& tracker = *tracker_bundle;
+    const auto ports = make_tracker_mutation_ports(&tracker);
+
+    auto id = tracker.create_execution(make_execution());
+    REQUIRE(id.has_value());
+    AgentExecStatus failed;
+    failed.agent_id = "a1";
+    failed.status = "failure";
+    tracker.update_agent_status(*id, failed);
+    const auto count_rows = [&] { return tracker.query_executions(ExecutionQuery{}).size(); };
+    const auto before = count_rows();
+    REQUIRE(before == 1);
+
+    // Break ONLY what the per-device status read selects. The original-row read (get_execution_
+    // checked) subselects `error_detail` from the same table and does not touch this column, so it
+    // still succeeds and the failure lands on the second read in create_rerun_checked.
+    {
+        auto lease = tracker_bundle.pool().acquire();
+        REQUIRE(lease);
+        auto drop = pg::exec_params(
+            lease.get(),
+            "ALTER TABLE execution_tracker.agent_exec_status DROP COLUMN plugin_result_status",
+            std::vector<std::string>{});
+        REQUIRE(drop.status() == PGRES_COMMAND_OK);
+    }
+
+    // Control: the original reads, and a full (not failed_only) rerun does not need the status
+    // table, so this proves the first read is healthy. It is the one record created below.
+    auto full = ports.create_rerun(*id, "operator", false);
+    CHECK(full.has_value());
+    CHECK(count_rows() == before + 1);
+
+    // The failed_only rerun cannot size its record: unavailable, never "0 failed devices", and
+    // no record is created (an unchecked second read would create an empty one and succeed).
+    auto rerun = ports.create_rerun(*id, "operator", true);
+    REQUIRE_FALSE(rerun.has_value());
+    CHECK(rerun.error() == ExecutionTracker::RerunError::kStoreDegraded);
+    CHECK(count_rows() == before + 1);
+
+    // Through the shared sequence: a 503-class outcome, not a success and not a not-found.
+    MutationAudit audit;
+    auto out = apply_execution_mutation(
+        ports, mutation_req(ExecutionMutation::kRerun, *id, /*failed_only=*/true), audit.fn());
+    CHECK(out.status != ExecutionMutationStatus::kDone);
+    CHECK(out.status != ExecutionMutationStatus::kNotFound);
+    CHECK(count_rows() == before + 1);
+}
+
+TEST_CASE("make_tracker_mutation_ports: a CLOSED tracker degrades every port",
+          "[execution_tracker][mutation][2146]") {
+    pg::PgPool unreachable{{.conninfo = "host=127.0.0.1 port=1 dbname=yuzu connect_timeout=1",
+                            .size = 1,
+                            .connect_timeout_s = 1}};
+    REQUIRE(unreachable.valid());
+    ExecutionTracker closed(unreachable);
+    REQUIRE_FALSE(closed.is_open());
+    const auto ports = make_tracker_mutation_ports(&closed);
+    REQUIRE(ports.wired());
+
+    CHECK_FALSE(ports.get_execution("exec-1").has_value());
+    CHECK_FALSE(ports.get_statuses("exec-1").has_value());
+    CHECK(ports.mark_cancelled("exec-1", "operator") ==
+          ExecutionTracker::MarkCancelledOutcome::kFailed);
+    for (const bool failed_only : {false, true}) {
+        auto rerun = ports.create_rerun("exec-1", "operator", failed_only);
+        REQUIRE_FALSE(rerun.has_value());
+        CHECK(rerun.error() == ExecutionTracker::RerunError::kStoreDegraded);
+    }
+    MutationAudit audit;
+    CHECK(apply_execution_mutation(ports, mutation_req(ExecutionMutation::kRerun, "exec-1"),
+                                   audit.fn())
+              .status == ExecutionMutationStatus::kStoreDegraded);
+    CHECK(audit.rows.empty()); // the admission read failed before any row
+}
+
+// WP07 gate-8 UP1 (independent evidence, not a fix): rows the REST handlers re-dump with a strict
+// nlohmann dump() carry text from PG TEXT columns. Show that invalid UTF-8 cannot become a stored
+// column value (the database encoding rejects it), so those dumps cannot throw on it, including
+// the tracker's `error_detail` (which the writer only NUL-guards). The agent path is also
+// already clean upstream: error_detail arrives in a proto3 `string`, which the server parses as
+// UTF-8-or-reject.
+TEST_CASE("ExecutionTracker: invalid UTF-8 never becomes a stored error_detail (strict dump safe)",
+          "[pg][execution_tracker][utf8]") {
+    YUZU_REQUIRE_PG_DB(db);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    REQUIRE(pool.valid());
+    {
+        auto lease = pool.acquire();
+        REQUIRE(lease);
+        auto enc = yuzu::server::pg::exec_params(lease.get(), "SHOW server_encoding",
+                                                  std::vector<std::string>{});
+        REQUIRE(enc.status() == PGRES_TUPLES_OK);
+        INFO("server_encoding = " << PQgetvalue(enc.get(), 0, 0));
+        CHECK(std::string(PQgetvalue(enc.get(), 0, 0)) == "UTF8");
+    }
+    ExecutionTracker tracker{pool};
+    REQUIRE(tracker.is_open());
+    auto exec = make_execution();
+    exec.agents_targeted = 1;
+    auto id = tracker.create_execution(exec);
+    REQUIRE(id.has_value());
+
+    // Control: a valid write must land, so an empty result below can only mean the invalid write
+    // was refused (never "the harness stored nothing").
+    AgentExecStatus ok_row;
+    ok_row.agent_id = "agent-valid";
+    ok_row.status = "failure";
+    ok_row.error_detail = "plain ascii detail";
+    REQUIRE(tracker.update_agent_status(*id, ok_row));
+
+    AgentExecStatus s;
+    s.agent_id = "agent-utf8";
+    s.status = "failure";
+    s.error_detail = std::string("bad\xff") + "byte";
+    const bool accepted = tracker.update_agent_status(*id, s);
+
+    std::size_t seen_valid = 0, seen_utf8 = 0;
+    for (const auto& a : tracker.get_agent_statuses(*id)) {
+        // Whatever is stored must be strict-dump safe.
+        CHECK_NOTHROW((void)nlohmann::json(a.error_detail).dump());
+        CHECK(a.error_detail.find('\xff') == std::string::npos);
+        seen_valid += a.agent_id == "agent-valid";
+        seen_utf8 += a.agent_id == "agent-utf8";
+    }
+    CHECK(seen_valid == 1);                 // the loop body ran for the control row
+    CHECK(seen_utf8 == (accepted ? 1u : 0u)); // refused write => no row; accepted => stored clean
+}
+
+// ── #2673: per-target coverage and the response-deadline sweep ───────────────
+//
+// The sweep reads command_outbox_store.outbox, so these use the two-schema fixture above.
+
+namespace {
+
+std::string recorded_run(ExecutionTracker& t, const std::vector<std::string>& contacted,
+                         const std::vector<std::string>& offline = {}) {
+    auto id = t.create_execution(make_execution());
+    REQUIRE(id.has_value());
+    std::vector<DispatchTarget> targets;
+    for (const auto& a : contacted)
+        targets.push_back({a, TargetDisposition::Contacted});
+    for (const auto& a : offline)
+        targets.push_back({a, TargetDisposition::Offline});
+    REQUIRE(t.record_dispatch_targets(*id, targets, /*connected_only=*/false));
+    REQUIRE(t.set_agents_targeted(*id, static_cast<int>(contacted.size())));
+    return *id;
+}
+
+void report(ExecutionTracker& t, const std::string& id, const std::string& agent,
+            const std::string& status) {
+    AgentExecStatus s;
+    s.agent_id = agent;
+    s.status = status;
+    s.completed_at = status == "running" ? 0 : 1;
+    REQUIRE(t.update_agent_status(id, s));
+}
+
+ExecutionCoverage coverage_of(const ExecutionTracker& t, const std::string& id) {
+    auto c = t.get_coverage_checked(id);
+    REQUIRE(c.has_value());
+    return *c;
+}
+
+std::string status_of(const ExecutionTracker& t, const std::string& id) {
+    auto e = t.get_execution(id);
+    REQUIRE(e.has_value());
+    return e->status;
+}
+
+void sql(pg::PgPool& pool, const std::string& statement,
+         const std::vector<std::string>& params = {}) {
+    auto lease = pool.acquire();
+    REQUIRE(lease);
+    auto res = pg::exec_params(lease.get(), statement.c_str(), params);
+    INFO(PQresultErrorMessage(res.get()));
+    REQUIRE(res.status() == PGRES_COMMAND_OK);
+}
+
+// Ends the sweep's hold, as if it had been served.
+void release_hold(pg::PgPool& pool) {
+    sql(pool, "UPDATE execution_tracker.reap_meta SET value = '0' "
+              "WHERE key = 'target_deadline_hold'");
+}
+
+// Moves one run's deadline and every signal on it into the past.
+void expire(pg::PgPool& pool, const std::string& id) {
+    sql(pool, "UPDATE execution_tracker.executions SET deadline_at = deadline_at - 100000 "
+              "WHERE id = $1", {id});
+    sql(pool, "UPDATE execution_tracker.execution_target SET last_signal_at = "
+              "GREATEST(last_signal_at - 100000, 0) WHERE execution_id = $1", {id});
+}
+
+} // namespace
+
+TEST_CASE("ExecutionTracker coverage: succeeded needs every intended agent to succeed",
+          "[pg][execution_tracker][coverage]") {
+    StuckExecPg db;
+    auto& t = db.tracker();
+
+    const auto clean = recorded_run(t, {"a", "b"});
+    report(t, clean, "a", "success");
+    CHECK(status_of(t, clean) == "running");
+    report(t, clean, "b", "success");
+    CHECK(status_of(t, clean) == "succeeded");
+
+    // The same answers with one intended agent offline is finished, not succeeded.
+    const auto partial = recorded_run(t, {"a", "b"}, {"c"});
+    report(t, partial, "a", "success");
+    report(t, partial, "b", "success");
+    CHECK(status_of(t, partial) == "completed");
+    const auto c = coverage_of(t, partial);
+    CHECK(c.recorded);
+    CHECK(c.intended == 3);
+    CHECK(c.contacted == 2);
+    CHECK(c.responded == 2);
+    CHECK(c.offline == 1);
+    CHECK(c.pending == 0);
+}
+
+TEST_CASE("ExecutionTracker coverage: the first final result stands",
+          "[pg][execution_tracker][coverage]") {
+    StuckExecPg db;
+    auto& t = db.tracker();
+    const auto id = recorded_run(t, {"a", "b"});
+
+    report(t, id, "a", "success");
+    report(t, id, "a", "failure"); // a second, different final frame
+    report(t, id, "a", "running"); // and a stale keepalive
+    const auto rows = t.get_agent_statuses(id);
+    REQUIRE(rows.size() == 1);
+    CHECK(rows[0].status == "success");
+    const auto c = coverage_of(t, id);
+    CHECK(c.responded == 1);
+    CHECK(c.failed == 0);
+    CHECK(c.pending == 1);
+}
+
+TEST_CASE("ExecutionTracker coverage: an agent outside the intended set counts for nothing",
+          "[pg][execution_tracker][coverage]") {
+    StuckExecPg db;
+    auto& t = db.tracker();
+    const auto id = recorded_run(t, {"a"});
+
+    report(t, id, "stranger", "success");
+    CHECK(status_of(t, id) == "running");
+    CHECK(t.get_execution(id)->agents_responded == 0);
+    const auto c = coverage_of(t, id);
+    CHECK(c.intended == 1);
+    CHECK(c.pending == 1);
+}
+
+TEST_CASE("ExecutionTracker coverage: a reply that beats the target record is reconciled",
+          "[pg][execution_tracker][coverage]") {
+    StuckExecPg db;
+    auto& t = db.tracker();
+    auto id = t.create_execution(make_execution());
+    REQUIRE(id.has_value());
+
+    report(t, *id, "a", "success");
+    REQUIRE(t.record_dispatch_targets(*id, {{"a", TargetDisposition::Contacted}}, false));
+    REQUIRE(t.set_agents_targeted(*id, 1));
+    t.refresh_counts(*id);
+    CHECK(status_of(t, *id) == "succeeded");
+    CHECK(coverage_of(t, *id).responded == 1);
+}
+
+TEST_CASE("ExecutionTracker coverage: recording alone settles replies that came first and "
+          "finishes the run",
+          "[pg][execution_tracker][coverage]") {
+    StuckExecPg db;
+    auto& t = db.tracker();
+    auto id = t.create_execution(make_execution());
+    REQUIRE(id.has_value());
+    REQUIRE(t.set_agents_targeted(*id, 3));
+    report(t, *id, "a", "success");
+    report(t, *id, "b", "success");
+    CHECK(status_of(t, *id) == "running");
+
+    // No later reply and no explicit recount: the record itself must settle both early rows.
+    REQUIRE(t.record_dispatch_targets(*id,
+                                      {{"a", TargetDisposition::Contacted},
+                                       {"b", TargetDisposition::Contacted},
+                                       {"c", TargetDisposition::Contacted}},
+                                      false));
+    CHECK(coverage_of(t, *id).responded == 2);
+    CHECK(coverage_of(t, *id).pending == 1);
+    CHECK(t.get_execution(*id)->agents_responded == 2);
+    CHECK(status_of(t, *id) == "running");
+
+    report(t, *id, "c", "success");
+    CHECK(status_of(t, *id) == "succeeded");
+}
+
+TEST_CASE("ExecutionTracker coverage: when every reply beats the record, the record finishes the "
+          "run by itself",
+          "[pg][execution_tracker][coverage]") {
+    StuckExecPg db;
+    auto& t = db.tracker();
+    auto exec = make_execution();
+    exec.expects_targets = true; // so the early replies alone cannot read `succeeded`
+    auto id = t.create_execution(exec);
+    REQUIRE(id.has_value());
+    report(t, *id, "a", "success");
+    report(t, *id, "b", "success");
+    REQUIRE(t.record_dispatch_targets(
+        *id, {{"a", TargetDisposition::Contacted}, {"b", TargetDisposition::Contacted}}, false));
+    CHECK(coverage_of(t, *id).pending == 0);
+    // The dispatcher writes the count afterwards, then recounts.
+    REQUIRE(t.set_agents_targeted(*id, 2));
+    t.refresh_counts(*id);
+    CHECK(status_of(t, *id) == "succeeded");
+}
+
+TEST_CASE("ExecutionTracker coverage: a later record raises a target to contacted, never lowers it",
+          "[pg][execution_tracker][coverage]") {
+    StuckExecPg db;
+    auto& t = db.tracker();
+    auto id = t.create_execution(make_execution());
+    REQUIRE(id.has_value());
+
+    REQUIRE(t.record_dispatch_targets(
+        *id, {{"a", TargetDisposition::Offline}, {"b", TargetDisposition::Contacted}}, false));
+    REQUIRE(t.record_dispatch_targets(
+        *id, {{"a", TargetDisposition::Contacted}, {"b", TargetDisposition::Offline}}, true));
+    const auto c = coverage_of(t, *id);
+    CHECK(c.contacted == 2);
+    CHECK(c.offline == 0);
+    CHECK(c.connected_only);
+
+    // A run with no execution row (the side-channel correlation ids) records nothing, cleanly.
+    CHECK(t.record_dispatch_targets("preflight-x-y", {{"a", TargetDisposition::Contacted}}, false));
+    CHECK_FALSE(coverage_of(t, "preflight-x-y").recorded);
+}
+
+TEST_CASE("ExecutionTracker coverage: unrecorded and partly recorded runs keep the count-only rule",
+          "[pg][execution_tracker][coverage]") {
+    StuckExecPg db;
+    auto& t = db.tracker();
+
+    auto plain = t.create_execution(make_execution());
+    REQUIRE(plain.has_value());
+    REQUIRE(t.set_agents_targeted(*plain, 1));
+    report(t, *plain, "a", "success");
+    CHECK(status_of(t, *plain) == "succeeded");
+    CHECK_FALSE(coverage_of(t, *plain).recorded);
+
+    // Fewer recorded than dispatch reached: the record cannot finish the run early.
+    auto partial = t.create_execution(make_execution());
+    REQUIRE(partial.has_value());
+    REQUIRE(t.record_dispatch_targets(*partial, {{"a", TargetDisposition::Contacted}}, false));
+    REQUIRE(t.set_agents_targeted(*partial, 2));
+    report(t, *partial, "a", "success");
+    CHECK(status_of(t, *partial) == "running");
+    CHECK_FALSE(coverage_of(t, *partial).recorded);
+}
+
+TEST_CASE("ExecutionTracker coverage: counts honour the visible-agent filter",
+          "[pg][execution_tracker][coverage]") {
+    StuckExecPg db;
+    auto& t = db.tracker();
+    const auto id = recorded_run(t, {"a", "b"}, {"c"});
+    report(t, id, "b", "failure");
+
+    auto seen = t.get_coverage_checked(id, std::vector<std::string>{"a"});
+    REQUIRE(seen.has_value());
+    CHECK(seen->intended == 1);
+    CHECK(seen->failed == 0);
+    CHECK(seen->offline == 0);
+    auto none = t.get_coverage_checked(id, std::vector<std::string>{});
+    REQUIRE(none.has_value());
+    CHECK(none->intended == 0);
+}
+
+TEST_CASE("ExecutionTracker sweep: a silent target times out and a late answer changes nothing",
+          "[pg][execution_tracker][coverage]") {
+    StuckExecPg db;
+    auto& t = db.tracker();
+    const auto id = recorded_run(t, {"a", "b"});
+    report(t, id, "a", "success");
+
+    // Before the deadline the pass does nothing.
+    auto early = t.sweep_response_deadlines();
+    REQUIRE(early.has_value());
+    CHECK(early->timed_out_targets == 0);
+    CHECK(status_of(t, id) == "running");
+
+    expire(db.pool(), id);
+    auto swept = t.sweep_response_deadlines();
+    REQUIRE(swept.has_value());
+    CHECK(swept->timed_out_targets == 1);
+    CHECK(swept->execution_ids == std::vector<std::string>{id});
+    CHECK(status_of(t, id) == "completed");
+
+    report(t, id, "b", "success");
+    CHECK(status_of(t, id) == "completed");
+    CHECK(t.get_execution(id)->agents_failure == 1);
+    const auto c = coverage_of(t, id);
+    CHECK(c.timed_out == 1);
+    CHECK(c.late == 1);
+    CHECK(c.responded == 1);
+}
+
+TEST_CASE("ExecutionTracker: #3844 a deadline sweep whose commit was reported failed "
+          "is still published by the poll",
+          "[pg][execution_tracker][coverage][outbox]") {
+    StuckExecPg db;
+    auto& t = db.tracker();
+    const auto id = recorded_run(t, {"a"});
+    expire(db.pool(), id);
+    ExecutionEventBus bus;
+    t.set_event_bus(&bus); // after the setup, so the bus sees only the sweep's events
+
+    t.report_commits_as_failed_for_test(1);
+    auto swept = t.sweep_response_deadlines();
+    REQUIRE(swept.has_value());
+    CHECK(swept->failed_runs == 1);
+    CHECK(bus.snapshot(id).empty());
+
+    poll_until(t, bus, id, 1);
+    auto snap = bus.snapshot(id);
+    REQUIRE(snap.size() == 1);
+    CHECK(snap[0].event_type == "execution-completed");
+}
+
+TEST_CASE("ExecutionTracker sweep: a recent running signal keeps a target pending",
+          "[pg][execution_tracker][coverage]") {
+    StuckExecPg db;
+    auto& t = db.tracker();
+    const auto id = recorded_run(t, {"a"});
+    expire(db.pool(), id);
+    report(t, id, "a", "running"); // the agent's keepalive
+
+    auto swept = t.sweep_response_deadlines();
+    REQUIRE(swept.has_value());
+    CHECK(swept->timed_out_targets == 0);
+    CHECK(coverage_of(t, id).pending == 1);
+}
+
+TEST_CASE("ExecutionTracker sweep: a run the outbox still owns is left alone",
+          "[pg][execution_tracker][coverage]") {
+    StuckExecPg db;
+    auto& t = db.tracker();
+    const auto id = recorded_run(t, {"a"});
+    expire(db.pool(), id);
+    insert_outbox_row(db.pool(), "occ-2673", id, "pending");
+
+    auto swept = t.sweep_response_deadlines();
+    REQUIRE(swept.has_value());
+    CHECK(swept->timed_out_targets == 0);
+    CHECK(status_of(t, id) == "running");
+}
+
+TEST_CASE("ExecutionTracker sweep: an implausible clock reading is accepted only once it has "
+          "persisted, and then still waits",
+          "[pg][execution_tracker][coverage]") {
+    StuckExecPg db;
+    auto& t = db.tracker();
+    const auto id = recorded_run(t, {"a"});
+    expire(db.pool(), id);
+    sql(db.pool(), "INSERT INTO execution_tracker.reap_meta (key, value) VALUES "
+                   "('target_deadline_anchor', "
+                   "(extract(epoch FROM now())::bigint - 86400)::text)");
+
+    for (int pass = 0; pass < 2; ++pass) { // a quick repeat is not persistence
+        auto declined = t.sweep_response_deadlines();
+        REQUIRE(declined.has_value());
+        CHECK(declined->clock_anomaly);
+        CHECK(status_of(t, id) == "running");
+    }
+
+    // As if the same shifted clock had been seen for longer than the persistence window.
+    sql(db.pool(), "UPDATE execution_tracker.reap_meta SET value = 'forward:' || "
+                   "(extract(epoch FROM now())::bigint - 700)::text || ':' || "
+                   "(extract(epoch FROM now())::bigint - 30)::text "
+                   "WHERE key = 'target_deadline_declined'");
+    auto accepted = t.sweep_response_deadlines();
+    REQUIRE(accepted.has_value());
+    CHECK_FALSE(accepted->clock_anomaly);
+    CHECK(accepted->held);
+    CHECK(status_of(t, id) == "running");
+
+    release_hold(db.pool());
+    auto swept = t.sweep_response_deadlines();
+    REQUIRE(swept.has_value());
+    CHECK(swept->timed_out_targets == 1);
+    CHECK(status_of(t, id) == "completed");
+}
+
+TEST_CASE("ExecutionTracker sweep: missed passes hold expiry back before anything times out",
+          "[pg][execution_tracker][coverage]") {
+    StuckExecPg db;
+    auto& t = db.tracker();
+    const auto id = recorded_run(t, {"a"});
+    REQUIRE(t.sweep_response_deadlines().has_value()); // an ordinary pass sets the anchor
+    expire(db.pool(), id);
+    // The last pass was five minutes ago: the server or database was away.
+    sql(db.pool(), "UPDATE execution_tracker.reap_meta SET value = "
+                   "(extract(epoch FROM now())::bigint - 300)::text "
+                   "WHERE key = 'target_deadline_anchor'");
+
+    for (int pass = 0; pass < 2; ++pass) {
+        auto held = t.sweep_response_deadlines();
+        REQUIRE(held.has_value());
+        CHECK(held->held);
+        CHECK(held->timed_out_targets == 0);
+    }
+    release_hold(db.pool());
+    auto swept = t.sweep_response_deadlines();
+    REQUIRE(swept.has_value());
+    CHECK(swept->timed_out_targets == 1);
+    REQUIRE(swept->runs.size() == 1);
+    CHECK(swept->runs[0].finished_status == "completed");
+}
+
+TEST_CASE("ExecutionTracker coverage: any device that did not succeed keeps the run from "
+          "succeeded",
+          "[pg][execution_tracker][coverage]") {
+    StuckExecPg db;
+    auto& t = db.tracker();
+    for (const char* answer : {"failure", "timeout", "rejected"}) {
+        INFO(answer);
+        const auto id = recorded_run(t, {"a", "b"});
+        report(t, id, "a", answer);
+        report(t, id, "b", "success");
+        CHECK(status_of(t, id) == "completed");
+        CHECK(coverage_of(t, id).failed == 1);
+    }
+}
+
+TEST_CASE("ExecutionTracker coverage: a recount waits for the run and then counts everything "
+          "committed by then",
+          "[pg][execution_tracker][coverage][concurrency]") {
+    StuckExecPg db;
+    auto& t = db.tracker();
+    // Deterministic form of "two last replies overlap": the test holds the run row, lets reply
+    // `a`'s recount reach it, then commits a failure from `b` before letting go. A recount that
+    // counted or decided from anything read before the lock finishes the run `succeeded`, or
+    // stores counts without `b`.
+    for (const bool saved_list : {true, false}) {
+        INFO("saved list " << saved_list);
+        std::string id;
+        if (saved_list) {
+            id = recorded_run(t, {"a", "b"});
+        } else {
+            auto created = t.create_execution(make_execution());
+            REQUIRE(created.has_value());
+            id = *created;
+            REQUIRE(t.set_agents_targeted(id, 2));
+        }
+        auto holder = db.pool().acquire();
+        REQUIRE(holder);
+        const auto run = [&](const std::string& statement) {
+            auto res = pg::exec_params(holder.get(), statement.c_str(), std::vector<std::string>{});
+            INFO(PQresultErrorMessage(res.get()));
+            REQUIRE((res.status() == PGRES_COMMAND_OK || res.status() == PGRES_TUPLES_OK));
+        };
+        run("BEGIN");
+        run("SELECT 1 FROM execution_tracker.executions WHERE id = '" + id + "' FOR UPDATE");
+        bool wrote = false;
+        std::thread reply([&] {
+            AgentExecStatus s;
+            s.agent_id = "a";
+            s.status = "success";
+            s.completed_at = 1;
+            wrote = t.update_agent_status(id, s);
+        });
+        // Wait until that recount is blocked on a lock in this database.
+        bool blocked = false;
+        for (int i = 0; i < 400 && !blocked; ++i) {
+            auto probe = db.pool().acquire();
+            REQUIRE(probe);
+            auto res = pg::exec_params(
+                probe.get(),
+                "SELECT 1 FROM pg_stat_activity WHERE datname = current_database() "
+                "AND wait_event_type = 'Lock'",
+                std::vector<std::string>{});
+            blocked = res.status() == PGRES_TUPLES_OK && PQntuples(res.get()) > 0;
+            if (!blocked)
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        run("INSERT INTO execution_tracker.agent_exec_status (execution_id, agent_id, status, "
+            "completed_at) VALUES ('" + id + "', 'b', 'failure', 1)");
+        run("UPDATE execution_tracker.execution_target SET outcome = 'failure' "
+            "WHERE execution_id = '" + id + "' AND agent_id = 'b'");
+        run("COMMIT");
+        reply.join();
+        CHECK(blocked);
+        CHECK(wrote);
+        CHECK(status_of(t, id) == "completed");
+        const auto e = t.get_execution(id);
+        REQUIRE(e.has_value());
+        CHECK(e->agents_success == 1);
+        CHECK(e->agents_failure == 1);
+    }
+}
+
+TEST_CASE("ExecutionTracker coverage: a later send cannot make an unsaved earlier one count as "
+          "complete",
+          "[pg][execution_tracker][coverage]") {
+    StuckExecPg db;
+    auto& t = db.tracker();
+    auto exec = make_execution();
+    exec.expects_targets = true;
+    auto id = t.create_execution(exec);
+    REQUIRE(id.has_value());
+
+    SECTION("the first list was never saved") {
+        REQUIRE(t.mark_targets_expected(*id)); // attempt one: its record fails
+        REQUIRE(t.mark_targets_expected(*id)); // attempt two (a re-drive)
+        REQUIRE(t.record_dispatch_targets(*id, {{"a", TargetDisposition::Contacted}}, false));
+        REQUIRE(t.set_agents_targeted(*id, 1));
+        report(t, *id, "a", "success");
+        CHECK(status_of(t, *id) == "completed");
+        CHECK_FALSE(coverage_of(t, *id).recorded);
+    }
+    SECTION("a later send that reaches nobody does not lose a saved list") {
+        REQUIRE(t.mark_targets_expected(*id));
+        REQUIRE(t.record_dispatch_targets(*id, {{"a", TargetDisposition::Contacted}}, false));
+        REQUIRE(t.mark_targets_expected(*id));
+        REQUIRE(t.close_empty_attempt(*id));
+        REQUIRE(t.set_agents_targeted(*id, 1));
+        report(t, *id, "a", "success");
+        CHECK(status_of(t, *id) == "succeeded");
+        CHECK(coverage_of(t, *id).recorded);
+    }
+    SECTION("closing a later empty send does not forgive an earlier unsaved one") {
+        REQUIRE(t.mark_targets_expected(*id)); // never saved, never closed: it threw
+        REQUIRE(t.mark_targets_expected(*id));
+        REQUIRE(t.close_empty_attempt(*id));
+        REQUIRE(t.mark_targets_expected(*id));
+        REQUIRE(t.record_dispatch_targets(*id, {{"a", TargetDisposition::Contacted}}, false));
+        REQUIRE(t.set_agents_targeted(*id, 1));
+        report(t, *id, "a", "success");
+        CHECK(status_of(t, *id) == "completed");
+        CHECK_FALSE(coverage_of(t, *id).recorded);
+    }
+    SECTION("a run that finishes while a later send is still open reads completed") {
+        // The safe direction: until that send ends, the saved list may not be the whole list.
+        REQUIRE(t.mark_targets_expected(*id));
+        REQUIRE(t.record_dispatch_targets(*id, {{"a", TargetDisposition::Contacted}}, false));
+        REQUIRE(t.set_agents_targeted(*id, 1));
+        REQUIRE(t.mark_targets_expected(*id));
+        report(t, *id, "a", "success");
+        CHECK(status_of(t, *id) == "completed");
+        REQUIRE(t.close_empty_attempt(*id));
+        CHECK(status_of(t, *id) == "completed");
+    }
+}
+
+TEST_CASE("ExecutionTracker coverage: a partial list still counts what the server decided",
+          "[pg][execution_tracker][coverage]") {
+    StuckExecPg db;
+    auto& t = db.tracker();
+    auto id = t.create_execution(make_execution());
+    REQUIRE(id.has_value());
+    REQUIRE(t.record_dispatch_targets(
+        *id, {{"a", TargetDisposition::Contacted}, {"b", TargetDisposition::Contacted}}, true,
+        /*complete=*/false));
+    REQUIRE(t.set_agents_targeted(*id, 2));
+    report(t, *id, "a", "success");
+    expire(db.pool(), *id);
+    REQUIRE(t.sweep_response_deadlines().has_value());
+    CHECK(status_of(t, *id) == "completed");
+    CHECK(t.get_execution(*id)->agents_failure == 1);
+    auto rerun = t.create_rerun_checked(*id, "admin", /*failed_only=*/true);
+    REQUIRE(rerun.has_value());
+    CHECK(t.get_execution(*rerun)->agents_targeted == 1);
+}
+
+TEST_CASE("ExecutionTracker coverage: a record that arrives after the run finished keeps its "
+          "counts",
+          "[pg][execution_tracker][coverage]") {
+    StuckExecPg db;
+    auto& t = db.tracker();
+    auto id = t.create_execution(make_execution());
+    REQUIRE(id.has_value());
+    REQUIRE(t.set_agents_targeted(*id, 2));
+    report(t, *id, "a", "success");
+    REQUIRE(t.mark_cancelled(*id, "admin"));
+    // Refuse every write to the run after the record's own, so the recount that follows it
+    // cannot put back counts the record wiped.
+    sql(db.pool(), "CREATE FUNCTION public.yuzu_test_refuse() RETURNS trigger LANGUAGE plpgsql "
+                   "AS $$ BEGIN RAISE EXCEPTION 'refused'; END $$");
+    sql(db.pool(), "CREATE TRIGGER yuzu_test_refuse BEFORE UPDATE ON "
+                   "execution_tracker.executions FOR EACH ROW "
+                   "WHEN (OLD.targets_state = 'recorded') "
+                   "EXECUTE FUNCTION public.yuzu_test_refuse()");
+    REQUIRE(t.record_dispatch_targets(
+        *id, {{"a", TargetDisposition::Contacted}, {"b", TargetDisposition::Contacted}}, false));
+    CHECK(status_of(t, *id) == "cancelled");
+    CHECK(t.get_execution(*id)->agents_success == 1);
+}
+
+TEST_CASE("ExecutionTracker sweep: one run that cannot be swept does not hold back the others",
+          "[pg][execution_tracker][coverage]") {
+    StuckExecPg db;
+    auto& t = db.tracker();
+    const auto bad = recorded_run(t, {"a"});
+    const auto good = recorded_run(t, {"a"});
+    expire(db.pool(), bad);
+    expire(db.pool(), good);
+    sql(db.pool(), "UPDATE execution_tracker.executions SET deadline_at = deadline_at - 1000 "
+                   "WHERE id = $1", {bad}); // swept first
+    sql(db.pool(), "CREATE FUNCTION public.yuzu_test_refuse() RETURNS trigger LANGUAGE plpgsql "
+                   "AS $$ BEGIN IF OLD.execution_id = '" + bad +
+                   "' THEN RAISE EXCEPTION 'refused'; END IF; RETURN NEW; END $$");
+    sql(db.pool(), "CREATE TRIGGER yuzu_test_refuse BEFORE UPDATE ON "
+                   "execution_tracker.execution_target FOR EACH ROW "
+                   "EXECUTE FUNCTION public.yuzu_test_refuse()");
+
+    for (int pass = 0; pass < 2; ++pass) {
+        auto swept = t.sweep_response_deadlines();
+        REQUIRE(swept.has_value());
+        CHECK(swept->failed_runs == 1);
+    }
+    CHECK(status_of(t, good) == "completed");
+    CHECK(status_of(t, bad) == "running");
+}
+
+TEST_CASE("ExecutionTracker sweep: failed runs are retried least recently attempted first",
+          "[pg][execution_tracker][coverage]") {
+    StuckExecPg db;
+    auto& t = db.tracker();
+    const auto first = recorded_run(t, {"a"});
+    const auto second = recorded_run(t, {"a"});
+    expire(db.pool(), first);
+    expire(db.pool(), second);
+    sql(db.pool(), "UPDATE execution_tracker.executions SET deadline_at = deadline_at - 1000 "
+                   "WHERE id = $1", {first}); // the earlier deadline
+    const auto refuse = [&](const std::string& condition) {
+        sql(db.pool(), "CREATE OR REPLACE FUNCTION public.yuzu_test_refuse() RETURNS trigger "
+                       "LANGUAGE plpgsql AS $$ BEGIN IF " + condition +
+                       " THEN RAISE EXCEPTION 'refused'; END IF; RETURN NEW; END $$");
+    };
+    refuse("true");
+    sql(db.pool(), "CREATE TRIGGER yuzu_test_refuse BEFORE UPDATE ON "
+                   "execution_tracker.execution_target FOR EACH ROW "
+                   "EXECUTE FUNCTION public.yuzu_test_refuse()");
+    // A pass with room for exactly one run.
+    const auto one_run = [&] {
+        int asked = 0;
+        auto swept = t.sweep_response_deadlines([&] { return asked++ > 0; });
+        REQUIRE(swept.has_value());
+    };
+    REQUIRE(t.sweep_response_deadlines().has_value()); // both fail
+    one_run();                                         // `first` fails again
+    refuse("OLD.execution_id = '" + first + "'");      // only `first` stays broken
+    one_run();
+    CHECK(status_of(t, second) == "completed");
+    CHECK(status_of(t, first) == "running");
+}
+
+TEST_CASE("ExecutionTracker coverage: a reply does not queue behind a running recount, and the "
+          "recount still counts it",
+          "[pg][execution_tracker][coverage][concurrency]") {
+    StuckExecPg db;
+    auto& t = db.tracker();
+    const auto id = recorded_run(t, {"a", "b"});
+    auto holder = db.pool().acquire();
+    REQUIRE(holder);
+    const auto run = [&](const std::string& statement) {
+        auto res = pg::exec_params(holder.get(), statement.c_str(), std::vector<std::string>{});
+        INFO(PQresultErrorMessage(res.get()));
+        REQUIRE((res.status() == PGRES_COMMAND_OK || res.status() == PGRES_TUPLES_OK));
+    };
+    // Hold the first recount AFTER it has counted and before it writes: the trigger waits on a
+    // lock this connection owns. Only a further recount can then see `b`.
+    sql(db.pool(), "CREATE FUNCTION public.yuzu_test_gate() RETURNS trigger LANGUAGE plpgsql "
+                   "AS $$ BEGIN PERFORM pg_advisory_xact_lock(2673); RETURN NEW; END $$");
+    sql(db.pool(), "CREATE TRIGGER yuzu_test_gate BEFORE UPDATE ON execution_tracker.executions "
+                   "FOR EACH ROW EXECUTE FUNCTION public.yuzu_test_gate()");
+    run("BEGIN");
+    run("SELECT pg_advisory_xact_lock(2673)");
+    const auto success = [&](const std::string& agent) {
+        AgentExecStatus s;
+        s.agent_id = agent;
+        s.status = "success";
+        s.completed_at = 1;
+        return t.update_agent_status(id, s);
+    };
+    const auto lock_waiters = [&] {
+        auto probe = db.pool().acquire();
+        REQUIRE(probe);
+        auto res = pg::exec_params(probe.get(),
+                                   "SELECT 1 FROM pg_stat_activity WHERE datname = "
+                                   "current_database() AND wait_event_type = 'Lock'",
+                                   std::vector<std::string>{});
+        REQUIRE(res.status() == PGRES_TUPLES_OK);
+        return PQntuples(res.get());
+    };
+    std::atomic<bool> first_ok{false};
+    std::atomic<bool> second_ok{false};
+    std::atomic<bool> second_done{false};
+    // jthread: a failing REQUIRE joins instead of terminating the test binary.
+    std::jthread first([&] { first_ok = success("a"); });
+    for (int i = 0; i < 400 && lock_waiters() == 0; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    CHECK(lock_waiters() == 1);
+    std::jthread second([&] {
+        second_ok = success("b");
+        second_done = true;
+    });
+    for (int i = 0; i < 150 && !second_done; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    CHECK(second_done.load()); // returned while the first recount is still held
+    run("COMMIT");
+    first.join();
+    second.join();
+    CHECK(first_ok.load());
+    CHECK(second_ok.load());
+    CHECK(status_of(t, id) == "succeeded");
+    CHECK(t.get_execution(id)->agents_success == 2);
+}
+
+TEST_CASE("recount coalescer: one runner per run, and every reply gets a later recount",
+          "[execution_tracker][coverage]") {
+    RecountCoalescer c;
+    auto turn = c.join("run", "a");
+    REQUIRE(turn.has_value());
+    CHECK(turn->agents == std::vector<std::string>{"a"});
+    CHECK_FALSE(c.join("run", "b").has_value());
+    CHECK(c.join("other", "z").has_value());
+    REQUIRE(c.next(*turn));
+    CHECK(turn->agents == std::vector<std::string>{"b"});
+    CHECK_FALSE(c.next(*turn));
+    CHECK(c.join("run", "c").has_value()); // released
+}
+
+TEST_CASE("recount coalescer: a runner under constant traffic is relieved after a few rounds",
+          "[execution_tracker][coverage]") {
+    RecountCoalescer c;
+    auto first = c.join("run", "r0");
+    REQUIRE(first.has_value());
+    int recounts = 1;
+    std::optional<RecountCoalescer::Turn> successor;
+    // A reply arrives during every recount.
+    for (int i = 1; i < 50; ++i) {
+        auto joined = c.join("run", "r" + std::to_string(i));
+        if (joined) {
+            successor = std::move(joined);
+            break;
+        }
+        REQUIRE(c.next(*first));
+        ++recounts;
+    }
+    REQUIRE(successor.has_value());
+    CHECK(recounts == RecountCoalescer::kRoundsBeforeHandoff + 1);
+    CHECK(successor->agents ==
+          std::vector<std::string>{"r" + std::to_string(recounts)});
+    CHECK_FALSE(c.next(*first)); // relieved
+    c.abandon(*first);           // and cannot release its successor's run
+    CHECK_FALSE(c.join("run", "late").has_value());
+    REQUIRE(c.next(*successor));
+    CHECK(successor->agents == std::vector<std::string>{"late"});
+    CHECK_FALSE(c.next(*successor));
+    auto fresh = c.join("run", "again");
+    REQUIRE(fresh.has_value());
+    CHECK_FALSE(c.next(*first)); // a stale turn stays stale after the run is re-entered
+    c.abandon(*fresh);
+    CHECK(c.join("run", "after").has_value());
+}
+
+TEST_CASE("deadline sweep audit queue: a failed write is retried, one attempt per pass",
+          "[execution_tracker][coverage]") {
+    std::deque<int> queue{1, 2, 3};
+    std::vector<int> written;
+    std::vector<int> gone;
+    std::vector<int> announced_rows;
+    std::size_t announced = 0;
+    bool healthy = false;
+    int attempts = 0;
+    const auto flush = [&](std::size_t cap) {
+        return flush_audit_queue(
+            queue, announced,
+            [&](int row) {
+                ++attempts;
+                if (healthy)
+                    written.push_back(row);
+                return healthy;
+            },
+            [] { return false; }, cap, [&](int row) { announced_rows.push_back(row); },
+            [&](int row) { gone.push_back(row); });
+    };
+    auto out = flush(10);
+    CHECK(out.write_failed);
+    CHECK(attempts == 1);
+    CHECK(queue.size() == 3);
+    CHECK(announced_rows == std::vector<int>{1, 2, 3}); // every waiting row, logged
+    static_cast<void>(flush(10));
+    CHECK(announced_rows.size() == 3); // once each
+    healthy = true;
+    out = flush(10);
+    CHECK_FALSE(out.write_failed);
+    CHECK(written == std::vector<int>{1, 2, 3});
+    CHECK(queue.empty());
+    healthy = false;
+    queue = {4, 5, 6};
+    out = flush(2);
+    CHECK(out.dropped == 1);
+    CHECK(gone == std::vector<int>{4}); // the oldest goes first
+    CHECK(announced_rows == std::vector<int>{1, 2, 3, 4, 5, 6});
+    CHECK(announced == 2);
+}
+
+TEST_CASE("dispatch announcement: a send that could not announce itself neither closes an open "
+          "send nor saves a complete list",
+          "[pg][execution_tracker][coverage]") {
+    StuckExecPg db;
+    auto& t = db.tracker();
+    auto exec = make_execution();
+    exec.expects_targets = true;
+    auto id = t.create_execution(exec);
+    REQUIRE(id.has_value());
+    const auto flag = [&](const std::string& column) {
+        auto conn = db.pool().acquire();
+        REQUIRE(conn);
+        auto res = pg::exec_params(
+            conn.get(),
+            ("SELECT " + column + " FROM execution_tracker.executions WHERE id = $1").c_str(),
+            std::vector<std::string>{*id});
+        REQUIRE(res.status() == PGRES_TUPLES_OK);
+        REQUIRE(PQntuples(res.get()) == 1);
+        return std::string(PQgetvalue(res.get(), 0, 0)) == "t";
+    };
+    const std::vector<DispatchTarget> a{{"a", TargetDisposition::Contacted}};
+
+    SECTION("an announced send closes its own empty attempt") {
+        DispatchAnnouncement send(&t, *id, "test");
+        CHECK(flag("attempt_open"));
+        send.close_if_empty(false);
+        CHECK(flag("attempt_open")); // it named somebody: only a saved list closes it
+        send.close_if_empty(true);
+        CHECK_FALSE(flag("attempt_open"));
+    }
+    SECTION("an announced send saves a complete list, or an incomplete one when partial") {
+        DispatchAnnouncement send(&t, *id, "test");
+        REQUIRE(send.record(a, false, /*partial_list=*/false));
+        CHECK_FALSE(flag("targets_incomplete"));
+        DispatchAnnouncement partial(&t, *id, "test");
+        REQUIRE(partial.record(a, false, /*partial_list=*/true));
+        CHECK(flag("targets_incomplete"));
+    }
+    SECTION("an unannounced send") {
+        REQUIRE(t.mark_targets_expected(*id)); // an earlier send that never saved its list
+        // Refuse the next announcement only: the one that would mark the run incomplete while
+        // leaving the send open.
+        sql(db.pool(), "CREATE FUNCTION public.yuzu_test_refuse() RETURNS trigger LANGUAGE "
+                       "plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused'; END $$");
+        sql(db.pool(), "CREATE TRIGGER yuzu_test_refuse BEFORE UPDATE ON "
+                       "execution_tracker.executions FOR EACH ROW WHEN (OLD.attempt_open AND "
+                       "NEW.attempt_open AND NEW.targets_incomplete AND NOT "
+                       "OLD.targets_incomplete) EXECUTE FUNCTION public.yuzu_test_refuse()");
+        DispatchAnnouncement send(&t, *id, "test");
+        send.close_if_empty(true);
+        CHECK(flag("attempt_open")); // not closed: the open send is somebody else's
+        REQUIRE(send.record(a, false, /*partial_list=*/false));
+        CHECK(flag("targets_incomplete"));
+    }
+    SECTION("an untracked dispatch is inert") {
+        DispatchAnnouncement send(&t, "", "test");
+        CHECK_FALSE(send.tracked());
+        send.close_if_empty(true);
+        CHECK(send.record(a, false, false));
+        CHECK_FALSE(flag("attempt_open"));
+    }
+}
+
+TEST_CASE("dispatch announcement: a re-drive against a run that is no longer running cannot "
+          "cover for an earlier unsaved send",
+          "[pg][execution_tracker][coverage]") {
+    StuckExecPg db;
+    auto& t = db.tracker();
+    auto exec = make_execution();
+    exec.expects_targets = true;
+    auto id = t.create_execution(exec);
+    REQUIRE(id.has_value());
+    const auto flag = [&](const std::string& column) {
+        auto conn = db.pool().acquire();
+        REQUIRE(conn);
+        auto res = pg::exec_params(
+            conn.get(),
+            ("SELECT " + column + " FROM execution_tracker.executions WHERE id = $1").c_str(),
+            std::vector<std::string>{*id});
+        REQUIRE(res.status() == PGRES_TUPLES_OK);
+        REQUIRE(PQntuples(res.get()) == 1);
+        return std::string(PQgetvalue(res.get(), 0, 0)) == "t";
+    };
+    const std::vector<DispatchTarget> first{{"a", TargetDisposition::Contacted}};
+    const std::vector<DispatchTarget> redrive{{"a", TargetDisposition::Contacted},
+                                              {"c", TargetDisposition::Contacted}};
+    REQUIRE(t.mark_targets_expected(*id)); // attempt one: saved
+    REQUIRE(t.record_dispatch_targets(*id, first, false));
+    REQUIRE(t.mark_targets_expected(*id)); // attempt two: reached more, never saved
+
+    for (const bool cancelled : {true, false}) {
+        DYNAMIC_SECTION((cancelled ? "cancelled run" : "finished run")) {
+            if (cancelled) {
+                REQUIRE(t.mark_cancelled(*id, "admin"));
+            } else {
+                REQUIRE(t.set_agents_targeted(*id, 1));
+                report(t, *id, "a", "success");
+                REQUIRE(status_of(t, *id) == "completed");
+            }
+            REQUIRE(flag("attempt_open"));
+            CHECK_FALSE(t.mark_targets_expected(*id));
+
+            DispatchAnnouncement send(&t, *id, "test");
+            SECTION("a re-drive that reaches nobody leaves the send open") {
+                send.close_if_empty(true);
+                CHECK(flag("attempt_open"));
+                CHECK_FALSE(coverage_of(t, *id).recorded);
+            }
+            SECTION("a re-drive that reaches devices saves an incomplete list") {
+                REQUIRE(send.record(redrive, false, /*partial_list=*/false));
+                CHECK(flag("targets_incomplete"));
+                CHECK_FALSE(coverage_of(t, *id).recorded);
+            }
+        }
+    }
+}
+
+TEST_CASE("dispatch announcement: a send on a finished run that stops before saving leaves the "
+          "list incomplete",
+          "[pg][execution_tracker][coverage]") {
+    StuckExecPg db;
+    auto& t = db.tracker();
+    auto exec = make_execution();
+    exec.expects_targets = true;
+    auto id = t.create_execution(exec);
+    REQUIRE(id.has_value());
+    const auto incomplete = [&] {
+        auto conn = db.pool().acquire();
+        REQUIRE(conn);
+        auto res = pg::exec_params(
+            conn.get(),
+            "SELECT targets_incomplete FROM execution_tracker.executions WHERE id = $1",
+            std::vector<std::string>{*id});
+        REQUIRE(res.status() == PGRES_TUPLES_OK);
+        REQUIRE(PQntuples(res.get()) == 1);
+        return std::string(PQgetvalue(res.get(), 0, 0)) == "t";
+    };
+    REQUIRE(t.mark_targets_expected(*id));
+    REQUIRE(t.record_dispatch_targets(*id, {{"a", TargetDisposition::Contacted}}, false));
+    REQUIRE(t.set_agents_targeted(*id, 1));
+
+    for (const bool cancelled : {true, false}) {
+        DYNAMIC_SECTION((cancelled ? "cancelled run" : "finished run")) {
+            if (cancelled)
+                REQUIRE(t.mark_cancelled(*id, "admin"));
+            else
+                report(t, *id, "a", "success");
+            REQUIRE(status_of(t, *id) == (cancelled ? "cancelled" : "succeeded"));
+            REQUIRE(coverage_of(t, *id).recorded);
+            REQUIRE_FALSE(incomplete());
+            // Announced, then nothing: the send threw, or the process stopped.
+            DispatchAnnouncement send(&t, *id, "test");
+            CHECK(incomplete());
+            CHECK_FALSE(coverage_of(t, *id).recorded);
+        }
+    }
+}
+
+TEST_CASE("ExecutionTracker coverage: announcing leaves a finished run that tracks no targets "
+          "alone",
+          "[pg][execution_tracker][coverage]") {
+    StuckExecPg db;
+    auto& t = db.tracker();
+    auto id = t.create_execution(make_execution());
+    REQUIRE(id.has_value());
+    REQUIRE(t.mark_cancelled(*id, "admin"));
+    CHECK_FALSE(t.mark_targets_expected(*id));
+    auto conn = db.pool().acquire();
+    REQUIRE(conn);
+    auto res = pg::exec_params(conn.get(),
+                               "SELECT targets_incomplete, targets_state FROM "
+                               "execution_tracker.executions WHERE id = $1",
+                               std::vector<std::string>{*id});
+    REQUIRE(res.status() == PGRES_TUPLES_OK);
+    REQUIRE(PQntuples(res.get()) == 1);
+    CHECK(std::string(PQgetvalue(res.get(), 0, 0)) == "f");
+    CHECK(std::string(PQgetvalue(res.get(), 0, 1)).empty());
+}
+
+TEST_CASE("ExecutionTracker coverage: only a running run can be announced",
+          "[pg][execution_tracker][coverage]") {
+    StuckExecPg db;
+    CHECK_FALSE(db.tracker().mark_targets_expected("no-such-run"));
+}
+
+TEST_CASE("dispatch announcement: every fan-out that records targets goes through it",
+          "[execution_tracker][coverage]") {
+    // Wiring pin: the rules above hold for a fan-out only while it uses the one copy. Counted in
+    // comment-free source. It proves the calls are absent or present, not that they run.
+    for (const char* file : {"server.cpp", "dispatch_scope_ladder.hpp"}) {
+        INFO(file);
+        const std::string& src = yuzu::test::source_scan::comment_free_source(file);
+        CHECK(src.find("DispatchAnnouncement announcement(") != std::string::npos);
+        CHECK(src.find("announcement.close_if_empty(") != std::string::npos);
+        CHECK(src.find("announcement.record(") != std::string::npos);
+        CHECK(src.find("mark_targets_expected(") == std::string::npos);
+        CHECK(src.find("close_empty_attempt(") == std::string::npos);
+        CHECK(src.find("record_dispatch_targets(") == std::string::npos);
+    }
+    // The software-sync push: announced before it sends, and its partial-list fact reaches the
+    // record.
+    const std::string& server = yuzu::test::source_scan::comment_free_source("server.cpp");
+    const auto push = server.find("push_sync_now_confined(const auth::Session&");
+    REQUIRE(push != std::string::npos);
+    const auto announce = server.find("DispatchAnnouncement announcement(", push);
+    const auto send = server.find("dispatch_system_reserved_ids(", push);
+    REQUIRE(announce != std::string::npos);
+    REQUIRE(send != std::string::npos);
+    CHECK(announce < send);
+    const auto record = server.find("announcement.record(targets, run && run->connected_only,", send);
+    REQUIRE(record != std::string::npos);
+    CHECK(server.substr(record, 200).find("run && run->partial_list))") != std::string::npos);
+}
+
+TEST_CASE("execution coverage JSON: a confined caller gets no run-wide value",
+          "[execution_tracker][coverage]") {
+    ExecutionCoverage c;
+    c.recorded = true;
+    c.connected_only = true;
+    c.deadline_at = 123;
+    c.intended = 2;
+    const auto confined = execution_coverage_json(c, /*confined=*/true);
+    CHECK(confined["deadline_at"].is_null());
+    CHECK(confined["population"].is_null());
+    CHECK(confined["intended"] == 2);
+    const auto open = execution_coverage_json(c);
+    CHECK(open["deadline_at"] == 123);
+    CHECK(open["population"] == "connected_only");
+}
+
+TEST_CASE("ExecutionTracker coverage: a tracked run whose list was not saved is never succeeded",
+          "[pg][execution_tracker][coverage]") {
+    StuckExecPg db;
+    auto& t = db.tracker();
+    auto exec = make_execution();
+    exec.expects_targets = true;
+
+    SECTION("a run that reached nobody is left to the stuck-run reaper") {
+        auto id = t.create_execution(exec);
+        REQUIRE(id.has_value());
+        REQUIRE(t.mark_targets_expected(*id));
+        expire(db.pool(), *id);
+        backdate_dispatched_at(db.pool(), *id, 90000);
+        REQUIRE(t.sweep_response_deadlines().has_value());
+        CHECK(status_of(t, *id) == "running");
+    }
+    SECTION("nothing recorded: the count-only rule finishes it as completed") {
+        auto id = t.create_execution(exec);
+        REQUIRE(id.has_value());
+        REQUIRE(t.mark_targets_expected(*id));
+        REQUIRE(t.set_agents_targeted(*id, 1));
+        report(t, *id, "a", "success");
+        CHECK(status_of(t, *id) == "completed");
+        CHECK_FALSE(coverage_of(t, *id).recorded);
+    }
+    SECTION("a partial list stays unable to succeed") {
+        auto id = t.create_execution(exec);
+        REQUIRE(id.has_value());
+        REQUIRE(t.record_dispatch_targets(*id, {{"a", TargetDisposition::Contacted}}, true,
+                                          /*complete=*/false));
+        REQUIRE(t.set_agents_targeted(*id, 1));
+        report(t, *id, "a", "success");
+        CHECK(status_of(t, *id) == "completed");
+    }
+    SECTION("the whole list saved: it can succeed") {
+        auto id = t.create_execution(exec);
+        REQUIRE(id.has_value());
+        REQUIRE(t.mark_targets_expected(*id));
+        REQUIRE(t.record_dispatch_targets(*id, {{"a", TargetDisposition::Contacted}}, false));
+        REQUIRE(t.set_agents_targeted(*id, 1));
+        report(t, *id, "a", "success");
+        CHECK(status_of(t, *id) == "succeeded");
+    }
+    SECTION("nothing saved and nobody answers: ended only once no reply could be matched") {
+        auto id = t.create_execution(exec);
+        REQUIRE(id.has_value());
+        REQUIRE(t.mark_targets_expected(*id));
+        REQUIRE(t.set_agents_targeted(*id, 1));
+        expire(db.pool(), *id);
+        REQUIRE(t.sweep_response_deadlines().has_value());
+        CHECK(status_of(t, *id) == "running"); // a device may still be working
+        backdate_dispatched_at(db.pool(), *id, 90000);
+        REQUIRE(t.sweep_response_deadlines().has_value());
+        CHECK(status_of(t, *id) == "completed");
+    }
+}
+
+TEST_CASE("ExecutionTracker coverage: a delivery failure is not the device's answer",
+          "[pg][execution_tracker][coverage]") {
+    StuckExecPg db;
+    auto& t = db.tracker();
+    const auto id = recorded_run(t, {"a", "b"});
+    AgentExecStatus undelivered;
+    undelivered.agent_id = "a";
+    undelivered.status = "failure";
+    undelivered.completed_at = 1;
+    undelivered.server_outcome = "not_delivered";
+    REQUIRE(t.update_agent_status(id, undelivered));
+    auto c = coverage_of(t, id);
+    CHECK(c.not_delivered == 1);
+    CHECK(c.failed == 0);
+    CHECK(c.pending == 1);
+
+    SECTION("a later answer from the device replaces it") {
+        report(t, id, "a", "success");
+        report(t, id, "b", "success");
+        const auto after = coverage_of(t, id);
+        CHECK(after.not_delivered == 0);
+        CHECK(after.responded == 2);
+        CHECK(status_of(t, id) == "succeeded");
+    }
+    SECTION("without one the run is completed, with the device listed apart") {
+        report(t, id, "b", "success");
+        CHECK(status_of(t, id) == "completed");
+        CHECK(coverage_of(t, id).not_delivered == 1);
+        CHECK(t.get_execution(id)->agents_failure == 1);
+    }
+}
+
+TEST_CASE("ExecutionTracker sweep: unmatched replies read unknown, and a rerun counts them",
+          "[pg][execution_tracker][coverage]") {
+    StuckExecPg db;
+    auto& t = db.tracker();
+    const auto id = recorded_run(t, {"a"});
+    t.mark_correlation_lost(id);
+    expire(db.pool(), id);
+    auto swept = t.sweep_response_deadlines();
+    REQUIRE(swept.has_value());
+    CHECK(swept->unknown_targets == 1);
+    CHECK(swept->timed_out_targets == 0);
+    CHECK(coverage_of(t, id).unknown == 1);
+    CHECK(status_of(t, id) == "completed");
+
+    auto rerun = t.create_rerun(id, "admin", /*failed_only=*/true);
+    REQUIRE(rerun.has_value());
+    CHECK(t.get_execution(*rerun)->agents_targeted == 1);
+}
+
+TEST_CASE("ExecutionTracker sweep: a run whose target count was never written still finishes",
+          "[pg][execution_tracker][coverage]") {
+    StuckExecPg db;
+    auto& t = db.tracker();
+    auto id = t.create_execution(make_execution());
+    REQUIRE(id.has_value());
+    REQUIRE(t.record_dispatch_targets(
+        *id, {{"a", TargetDisposition::Contacted}, {"b", TargetDisposition::Contacted}}, false));
+    report(t, *id, "a", "success");
+    expire(db.pool(), *id);
+
+    auto swept = t.sweep_response_deadlines();
+    REQUIRE(swept.has_value());
+    CHECK(swept->timed_out_targets == 1);
+    CHECK(status_of(t, *id) == "completed");
+    CHECK(t.get_execution(*id)->agents_targeted == 2);
+}
+
+TEST_CASE("ExecutionTracker coverage: an id that cannot be stored does not lose the record",
+          "[pg][execution_tracker][coverage]") {
+    StuckExecPg db;
+    auto& t = db.tracker();
+    auto id = t.create_execution(make_execution());
+    REQUIRE(id.has_value());
+    const std::string with_nul = std::string("a\0x", 3);
+    REQUIRE(t.record_dispatch_targets(*id,
+                                      {{"a", TargetDisposition::Contacted},
+                                       {with_nul, TargetDisposition::Offline},
+                                       {std::string(4000, 'z'), TargetDisposition::Offline}},
+                                      false));
+    const auto c = coverage_of(t, *id);
+    CHECK(c.intended == 3);
+    CHECK(c.offline == 2);
+}
+
+TEST_CASE("ExecutionTracker coverage: server-decided outcomes are added for counting",
+          "[pg][execution_tracker][coverage]") {
+    StuckExecPg db;
+    auto& t = db.tracker();
+    const auto id = recorded_run(t, {"a", "b"});
+    report(t, id, "a", "success");
+    expire(db.pool(), id);
+    REQUIRE(t.sweep_response_deadlines().has_value());
+    report(t, id, "b", "success"); // late
+
+    auto rows = t.get_agent_statuses(id);
+    REQUIRE(t.overlay_server_outcomes(id, rows));
+    REQUIRE(rows.size() == 2);
+    for (const auto& r : rows)
+        CHECK(r.status == (r.agent_id == "a" ? "success" : "timed_out"));
+    const auto counts = confined_projection(rows, authz::VisibleSet{std::unordered_set<std::string>{"b"}});
+    CHECK(counts.agents_targeted == 1);
+    CHECK(counts.agents_success == 0);
+    CHECK(counts.agents_failure == 1);
+}
+
+TEST_CASE("gateway delivery outcome: certain non-delivery is kept apart from undetermined",
+          "[execution_tracker][coverage]") {
+    using yuzu::server::gateway_delivery_outcome;
+    const auto frame = [](const char* code, const char* output) {
+        ::yuzu::agent::v1::CommandResponse r;
+        r.set_status(::yuzu::agent::v1::CommandResponse::FAILURE);
+        r.set_exit_code(-1);
+        if (*code)
+            r.mutable_error()->set_code(code);
+        r.set_output(output);
+        return r;
+    };
+    CHECK(gateway_delivery_outcome(frame("", "not_connected")) == "not_delivered");
+    CHECK(gateway_delivery_outcome(frame("gateway_unknown_cluster", "")) == "not_delivered");
+    CHECK(gateway_delivery_outcome(frame("gateway_unauthenticated", "")) == "not_delivered");
+    CHECK(gateway_delivery_outcome(frame("gateway_forward_failed", "")) == "undetermined");
+    CHECK(gateway_delivery_outcome(frame("gateway_unavailable", "")) == "undetermined");
+    CHECK(gateway_delivery_outcome(frame("", "agent_disconnected")) == "undetermined");
+    CHECK(gateway_delivery_outcome(frame("some_plugin_error", "boom")).empty());
+    auto answered = frame("", "not_connected");
+    answered.set_exit_code(1); // a device's own failure keeps its exit code
+    CHECK(gateway_delivery_outcome(answered).empty());
 }

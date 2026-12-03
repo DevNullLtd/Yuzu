@@ -1,18 +1,25 @@
+#include <yuzu/log_token.hpp>
+#include "schedule_arming_check.hpp"
 #include "command_outbox_delivery.hpp"
 
 #include "audit_store.hpp"
 #include "command_outbox_store.hpp"
 #include "execution_tracker.hpp"
 #include "leader_elector.hpp" // kServerBackgroundLeaderLock, LeaderElector::epoch()
+#include "schedule_arming_params.hpp" // decode_arming_parameters (sg10)
 #include "mcp_jsonrpc.hpp" // mcp::json_exceeds_depth / kMcpMaxJsonDepth: shared #2437 depth guard
+#include "refusal_log_throttle.hpp" // RefusalLogThrottle: bounded log lines for repeated holds (#3678)
 
 #include <yuzu/metrics.hpp>
 
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
 #include <chrono>
 #include <exception>
+#include <limits>
+#include <string>
 
 namespace yuzu::server {
 
@@ -55,12 +62,20 @@ bool decode_payload(const OutboxCommand& c, std::vector<std::string>& agent_ids,
     } catch (const nlohmann::json::exception&) {
         return false;
     }
-    return true;
+    // sg10 / UP-1: a parameter key the agent would truncate (NUL / control byte / invalid UTF-8)
+    // or a value with a NUL is a malformed payload, never a dispatch.
+    return yuzu::server::parameters_well_formed(params);
 }
 
 } // namespace
 
 CommandOutboxDelivery::CommandOutboxDelivery(Deps deps) : d_(std::move(deps)) {
+    // R4 (#3678): the horizon can never exceed the constant that is static_asserted below the
+    // agent dedup ring, and a non-positive value would dead-letter every redrive.
+    d_.redelivery_horizon_commands =
+        std::clamp<std::int64_t>(d_.redelivery_horizon_commands, 1,
+                                 yuzu::kMaxOutboxRedeliveryHorizonCommands);
+
     // Post-merge review #4344 follow-up (MEDIUM finding 2, docs/observability-conventions.md):
     // pre-seed both `cause` values `yuzu_server_command_outbox_deliver_retry_cause_total` can
     // actually emit (see the increment call site below). Lazy-created-on-first-increment means a
@@ -76,7 +91,8 @@ CommandOutboxDelivery::CommandOutboxDelivery(Deps deps) : d_(std::move(deps)) {
             "delivery loop's retry decision when a systemic per-tick gate degrades instead of "
             "answering - `containment_unreadable` (quarantine/containment read) or "
             "`route_unreadable` (GatewayRouteStore directory read) or `os_gate_unreadable` (#5294: "
-            "agent presence read while a per-OS kill switch is OFF). Any cause reschedules the "
+            "agent presence read while a per-OS kill switch is OFF) or `target_resolution_failed` "
+            "(#2673: the target list could not be read). Any cause reschedules the "
             "WHOLE occurrence with back-off, even when some sends already succeeded.",
             "counter");
         d_.metrics->counter("yuzu_server_command_outbox_deliver_retry_cause_total",
@@ -85,6 +101,31 @@ CommandOutboxDelivery::CommandOutboxDelivery(Deps deps) : d_(std::move(deps)) {
                             {{"cause", "route_unreadable"}});
         d_.metrics->counter("yuzu_server_command_outbox_deliver_retry_cause_total",
                             {{"cause", "os_gate_unreadable"}});
+        d_.metrics->counter("yuzu_server_command_outbox_deliver_retry_cause_total",
+                            {{"cause", "target_resolution_failed"}});
+        // #3678: pre-seed so the first dead-letter is a visible step from 0, not a series that
+        // appears already at 1 (the lone-incident reason above).
+        d_.metrics->describe(
+            "yuzu_server_command_outbox_deliver_horizon_exceeded_total",
+            "Outbox occurrences dead-lettered because a redrive would have re-sent a stable "
+            "command_id after the dispatch count had advanced by the redelivery horizon "
+            "(redelivery_horizon_exceeded) or the shared dispatch sequence had gone backwards "
+            "(redelivery_sequence_regressed) (#3678): the agent's dedup ring may have evicted the "
+            "id, so the send would re-execute. An earlier attempt may or may not have reached any "
+            "agent.",
+            "counter");
+        d_.metrics->counter("yuzu_server_command_outbox_deliver_horizon_exceeded_total");
+        d_.metrics->describe(
+            "yuzu_server_command_outbox_deliver_hold_cause_total",
+            "Pending outbox occurrences HELD (neither sent nor failed) because the redelivery "
+            "retry-limit check (#3678) could not run, by `cause`: sequence_unwired (no reader wired; "
+            "also ends the tick), sequence_unreadable (the dispatch counters could not be read; "
+            "also ends the tick), or stamp_not_committed (the first-attempt stamp was fenced out, "
+            "already set, or the store degraded). A held row is retried on the next tick.",
+            "counter");
+        for (const char* cause : {"sequence_unwired", "sequence_unreadable", "stamp_not_committed"})
+            d_.metrics->counter("yuzu_server_command_outbox_deliver_hold_cause_total",
+                                {{"cause", cause}});
         // json-dump-depth-guard fix: the bare
         // yuzu_server_command_outbox_deliver_decode_failed_total counter stays
         // unchanged (dashboards/alerts-in-waiting keep working), but it now
@@ -124,7 +165,11 @@ void CommandOutboxDelivery::tick() {
         spdlog::warn("command_outbox_delivery: list_pending degraded — deferring this tick");
         return;
     }
+    hold_remaining_ = false;
+    arming_unavailable_this_tick_ = 0;
     for (const auto& c : *pending) {
+        if (hold_remaining_)
+            break; // a systemic R4 hold (sequence unwired/unreadable) already logged once
         if (d_.should_stop && d_.should_stop()) {
             spdlog::info("command_outbox_delivery: tick stopping early on shutdown — "
                          "remaining occurrence(s) deferred");
@@ -149,7 +194,29 @@ void CommandOutboxDelivery::deliver(const OutboxCommand& c, const std::string& l
                                     std::int64_t epoch) {
     // 1. Re-authorize at SEND time — authority may have been revoked since
     //    enqueue. Fail-closed on an unset check. A denial is PERMANENT.
-    if (!d_.arming_check || !d_.arming_check(c.principal, c.plugin, c.action)) {
+    // sg10: judged on the row's own parameters. Text that does not decode (or holds a malformed key) yields an
+    // empty map here ONLY because that row is failed permanently by the depth/decode guards below
+    // (`decode_payload` also refuses a malformed key) before any send; it never reaches a dispatch.
+    const auto arming_params =
+        decode_arming_parameters(c.parameters).value_or(std::unordered_map<std::string, std::string>{});
+    std::expected<bool, std::string> arming{false};
+    if (d_.arming_check)
+        arming = d_.arming_check(c.principal, c.plugin, c.action, arming_params);
+    if (!arming) {
+        // Could not be determined (a transient auth-store fault): NOT a denial. Reschedule with
+        // back-off; never mark the occurrence failed as "authority_denied".
+        count("yuzu_server_command_outbox_deliver_arming_unavailable_total");
+        // Stop asking once the arming read has failed repeatedly this tick (each ask can cost a
+        // pooled-connection timeout on the shared tick thread); the rest stay pending.
+        if (++arming_unavailable_this_tick_ >= kMaxArmingUnavailablePerTick)
+            hold_remaining_ = true;
+        spdlog::warn("command_outbox_delivery: occurrence '{}' arming check unavailable ({}); "
+                     "rescheduling",
+                     c.occurrence_id, ::yuzu::log_token(arming.error()));
+        (void)d_.outbox->reschedule(c.occurrence_id, lock_name, epoch, d_.retry_backoff);
+        return;
+    }
+    if (!*arming) {
         count("yuzu_server_command_outbox_deliver_denied_total");
         spdlog::warn("command_outbox_delivery: occurrence '{}' arming denied at delivery — "
                      "principal='{}' target={}.{}",
@@ -177,11 +244,16 @@ void CommandOutboxDelivery::deliver(const OutboxCommand& c, const std::string& l
                 auto outcome = decline_or_cancel_exec(c.execution_id, c.principal,
                                                       c.occurrence_id, "authority_denied");
                 // governance Gate 8 re-review (unhappy-path + cpp-safety, SHOULD):
-                // kCancelFailed must annotate too — mark_cancelled itself failing
-                // leaves the execution 'running' exactly like the two declined
-                // cases, and this audit row is the ONLY compliance evidence this
-                // occurrence ever gets; leaving it bare here would silently
-                // misrepresent a failed cancel as a clean one.
+                // kCancelFailed must annotate too — this audit row is the ONLY
+                // compliance evidence this occurrence ever gets, and leaving it
+                // bare would silently misrepresent an unconfirmed cancel as a
+                // clean one.
+                //
+                // #3844: kCancelFailed means NOT CONFIRMED, not "still running":
+                // the execution is usually left 'running', but is 'cancelled' if
+                // only the COMMIT acknowledgement was lost. The detail token
+                // exec_not_cancelled=mark_cancelled_failed is kept as it was for
+                // consumers; docs/user-manual/audit-log.md says how to read it.
                 //
                 // switch, no `default:` (cpp-safety fix-round SHOULD, PR #5226
                 // review round 2): -Werror=switch then makes a future 6th
@@ -284,6 +356,92 @@ void CommandOutboxDelivery::deliver(const OutboxCommand& c, const std::string& l
         return;
     }
 
+    // 2b. R4 (#3678) REDELIVERY HORIZON. Runs after authorization and decode (a denied or
+    //     malformed row never reaches it) and BEFORE any send. Every branch that cannot prove
+    //     the row is inside the horizon HOLDS it (return, no send, no reschedule): the next tick
+    //     retries, and a held row can only be re-sent later, never sooner. An unwired or
+    //     unreadable position is SYSTEMIC (every row would hold the same way), so it also ends
+    //     the tick instead of repeating one pool lease and one log line per pending row.
+    if (!d_.dispatch_seq_fn) {
+        hold_row(c, "sequence_unwired", /*systemic=*/true);
+        return;
+    }
+    const auto pos = d_.dispatch_seq_fn();
+    if (!pos) {
+        hold_row(c, "sequence_unreadable", /*systemic=*/true);
+        return;
+    }
+    bool stamped_now = false; // this call wrote the stamp (no earlier attempt can have sent)
+    if (!c.dispatch_seq_first_sent) {
+        // First attempt: the stamp MUST commit before the send. Fenced out, already stamped by
+        // another writer, or a store error all mean "not ours / unknown": hold, do not send.
+        auto stamped = d_.outbox->stamp_first_send(c.occurrence_id, lock_name, epoch, pos->shared,
+                                                   pos->unrecorded);
+        if (!stamped.has_value() || !*stamped) {
+            hold_row(c, "stamp_not_committed", /*systemic=*/false);
+            return;
+        }
+        stamped_now = true;
+    } else {
+        const std::int64_t first_shared = *c.dispatch_seq_first_sent;
+        // The shared sequence going BACKWARD (restore, lost-WAL failover) makes the elapsed count
+        // unknowable, so it dead-letters like an exceeded horizon, under its own reason so an
+        // operator can tell the two apart. Only the shared term is judged here: the local count
+        // legitimately restarts at zero in a new process.
+        const bool regressed = pos->shared < first_shared;
+        // Same leadership term => same process => the two local counts are comparable, and the
+        // reader's count can only have grown since the stamp. Any other case counts the reader's
+        // WHOLE local count: a different term, a stamp row missing its companions, or a count that
+        // went DOWN inside one epoch (impossible unless an epoch were ever reused, which the
+        // elector documents as not covered; clamping that to zero would under-count).
+        //
+        // Charging the whole count is an OVER-count relative to the reader's own history (it
+        // includes failures that predate the stamp), but it is NOT a bound on what was missed: a
+        // previous process's unrecorded dispatches after the stamp are not in this process's count
+        // at all, and a freshly started reader holds about zero. That is the under-count residual
+        // documented in command_replay_horizon.hpp ("an earlier process lifetime").
+        const bool same_term = c.dispatch_stamp_epoch && *c.dispatch_stamp_epoch == epoch &&
+                               c.dispatch_unrecorded_first_sent &&
+                               pos->unrecorded >= *c.dispatch_unrecorded_first_sent;
+        const std::int64_t local =
+            same_term ? std::max<std::int64_t>(0, pos->unrecorded - *c.dispatch_unrecorded_first_sent)
+                      : pos->unrecorded;
+        const std::int64_t shared_delta = regressed ? 0 : pos->shared - first_shared;
+        // Saturating: an overflow must read as "far past the horizon", never wrap negative.
+        const std::int64_t elapsed =
+            local > std::numeric_limits<std::int64_t>::max() - shared_delta
+                ? std::numeric_limits<std::int64_t>::max()
+                : shared_delta + local;
+        if (regressed || elapsed >= d_.redelivery_horizon_commands) {
+            const char* reason =
+                regressed ? "redelivery_sequence_regressed" : "redelivery_horizon_exceeded";
+            auto marked = d_.outbox->mark_failed(c.occurrence_id, lock_name, epoch, reason);
+            if (marked.has_value() && *marked) {
+                count("yuzu_server_command_outbox_deliver_horizon_exceeded_total");
+                spdlog::error("command_outbox_delivery: occurrence '{}' (command_id={}) "
+                              "dead-lettered: {} (first_seq={} current_seq={} local_delta={} "
+                              "same_term={} horizon={})",
+                              c.occurrence_id, c.command_id, reason, first_shared, pos->shared,
+                              local, same_term, d_.redelivery_horizon_commands);
+                // NOT decline_or_cancel_exec: an earlier attempt may have reached agents and
+                // their responses may still be arriving (see R4 in the header).
+                audit(c, "failure",
+                      std::string(reason) + " first_seq=" + std::to_string(first_shared) +
+                          " current_seq=" + std::to_string(pos->shared) +
+                          " local_delta=" + std::to_string(local) +
+                          " horizon=" + std::to_string(d_.redelivery_horizon_commands) +
+                          " execution_id=" + c.execution_id +
+                          // An approval id is a bearer capability (approval_manager.cpp redacts it
+                          // to 8 characters in its logs), so only that prefix is recorded here;
+                          // the full id is on the approval's own audit rows.
+                          " approval_id=" + c.approval_id.substr(0, 8) +
+                          " (an earlier attempt may or may not have reached any agent; "
+                          "redelivery refused to stay inside the agent dedup window)");
+            }
+            return;
+        }
+    }
+
     // 3. Re-resolve the caller from the stored principal (never a serialized
     //    DispatchCaller — #1398) and stamp the approval provenance the
     //    occurrence carries. THIS is the declared #1398 stamping site for
@@ -309,6 +467,16 @@ void CommandOutboxDelivery::deliver(const OutboxCommand& c, const std::string& l
     const auto outcome = d_.dispatch_fn(c.plugin, c.action, agent_ids, c.scope_expr, params,
                                         c.execution_id, caller, c.command_id);
 
+    // #2673: this attempt's device list was not saved. If it could not announce itself either,
+    // nothing else says the run's saved list (from an earlier attempt) is short, and the run
+    // could finish `succeeded` without this attempt's devices. Store that BEFORE anything below
+    // lets the run finish; if it cannot be stored, leave the occurrence pending (not finishable)
+    // and re-drive it, exactly as a degraded mark does.
+    const bool list_unsaved =
+        outcome.targets_record_failed && d_.execution_tracker && !c.execution_id.empty();
+    const bool unsaved_stored =
+        !list_unsaved || d_.execution_tracker->mark_targets_incomplete(c.execution_id);
+
     // 5. A systemic transient gate/directory failure — a degraded containment
     //    read, OR (WS-4 4.2b Task D) a degraded gateway routing-directory read
     //    (`route_unreadable`), OR (#5294) a degraded presence read while a
@@ -330,8 +498,10 @@ void CommandOutboxDelivery::deliver(const OutboxCommand& c, const std::string& l
     //    the double-EXECUTION a fresh command_id would cause. Do NOT "fix" this
     //    to gate on `sent == 0`: that would drop the directory-degraded devices
     //    instead of re-driving them.
+    // #2673: a target list that could not be read reached nobody for a reason that can clear,
+    // like the three below: re-drive it, never settle it as "no agents reached".
     if (outcome.containment_unreadable || outcome.route_unreadable ||
-        outcome.os_gate_unreadable) {
+        outcome.os_gate_unreadable || (outcome.resolution_failed && outcome.sent == 0)) {
         // The existing unlabeled retry counter keeps firing for EITHER cause
         // (dashboards/alerts already key on it); the cause-labeled counter is
         // additive so a route-store degradation is separately countable
@@ -342,14 +512,25 @@ void CommandOutboxDelivery::deliver(const OutboxCommand& c, const std::string& l
                 ->counter("yuzu_server_command_outbox_deliver_retry_cause_total",
                          {{"cause", outcome.containment_unreadable ? "containment_unreadable"
                                     : outcome.route_unreadable        ? "route_unreadable"
-                                                                      : "os_gate_unreadable"}})
+                                    : outcome.os_gate_unreadable
+                                        ? "os_gate_unreadable"
+                                        : "target_resolution_failed"}})
                 .increment();
         spdlog::warn("command_outbox_delivery: occurrence '{}' {} — rescheduling",
                      c.occurrence_id,
                      outcome.containment_unreadable ? "containment unreadable"
                      : outcome.route_unreadable     ? "gateway route directory unreadable"
+                     : outcome.resolution_failed    ? "target list unreadable"
                                                     : "agent presence unreadable (per-OS kill switch set)");
-        (void)d_.outbox->reschedule(c.occurrence_id, lock_name, epoch, d_.retry_backoff);
+        // R4 (#3678): when THIS call wrote the stamp and the attempt provably reached no agent
+        // (`sent == 0`), no earlier attempt can have sent either, so the stamp guards nothing:
+        // clear it in the same fenced write and let the next attempt re-stamp. Otherwise a row
+        // held back only by an unreadable gate would age toward a dead-letter without ever having
+        // been sent. NEVER clear a stamp that predates this call (an earlier attempt, such as a
+        // rolled-back bookkeeping write, may really have sent). A concurrent send by a stale
+        // ex-leader inside this window is the documented stale-replica gap, not excluded by this clear.
+        (void)d_.outbox->reschedule(c.occurrence_id, lock_name, epoch, d_.retry_backoff,
+                                    /*clear_first_send_stamp=*/stamped_now && outcome.sent == 0);
         return;
     }
 
@@ -385,6 +566,13 @@ void CommandOutboxDelivery::deliver(const OutboxCommand& c, const std::string& l
     //    harmless (both converge on `cancelled`; `mark_cancelled`'s
     //    own terminal-exclusion guard makes a second cancel a clean, event-
     //    free no-op).
+    if (!unsaved_stored) {
+        count("yuzu_server_command_outbox_deliver_degrade_total");
+        spdlog::warn("command_outbox_delivery: occurrence '{}' — could not store that its device "
+                     "list is incomplete; will re-drive",
+                     c.occurrence_id);
+        return;
+    }
     const bool bookkeep_target = d_.execution_tracker && !c.execution_id.empty();
     bool owns_delivery = false;
     if (bookkeep_target && outcome.sent > 0) {
@@ -398,6 +586,8 @@ void CommandOutboxDelivery::deliver(const OutboxCommand& c, const std::string& l
             return;
         }
         owns_delivery = *marked;
+        if (owns_delivery) // #2673: every reply may already be in; only a recount finishes it
+            d_.execution_tracker->refresh_counts(c.execution_id);
     } else {
         auto marked = d_.outbox->mark_sent(c.occurrence_id, lock_name, epoch);
         if (!marked.has_value()) {
@@ -506,7 +696,8 @@ CommandOutboxDelivery::ExecCancelOutcome CommandOutboxDelivery::decline_or_cance
         return ExecCancelOutcome::kAlreadyTerminal;
     case ExecutionTracker::MarkCancelledOutcome::kFailed:
         spdlog::error("command_outbox_delivery: mark_cancelled failed for execution_id={} "
-                      "occurrence='{}' ({})",
+                      "occurrence='{}' ({}) — the cancel is not confirmed and may have been "
+                      "stored; check the execution's status",
                       execution_id, occurrence_id, context);
         if (d_.metrics)
             d_.metrics
@@ -518,6 +709,31 @@ CommandOutboxDelivery::ExecCancelOutcome CommandOutboxDelivery::decline_or_cance
         return ExecCancelOutcome::kCancelled;
     }
     return ExecCancelOutcome::kCancelled; // unreachable; silences -Wreturn-type on some compilers
+}
+
+void CommandOutboxDelivery::hold_row(const OutboxCommand& c, const char* cause, bool systemic) {
+    // The base degrade counter keeps counting every hold (dashboards key on it); the
+    // cause-labelled companion separates an unreadable position from a stamp that did not commit.
+    // The COUNTERS are never throttled (they are the evidence); only the human-readable line is,
+    // because a sustained hold repeats it every tick (about 17,000 times a day for one cause).
+    count("yuzu_server_command_outbox_deliver_degrade_total");
+    count_cause("yuzu_server_command_outbox_deliver_hold_cause_total", cause);
+    static RefusalLogThrottle hold_log_throttle;
+    const bool loud = hold_log_throttle.should_warn(cause);
+    if (systemic) {
+        // The caller stops iterating after this row, so it is once per tick at most.
+        hold_remaining_ = true;
+        if (loud)
+            spdlog::error("command_outbox_delivery: redelivery horizon cannot be enforced ({}); "
+                          "holding this and every remaining pending occurrence this tick, first "
+                          "occurrence '{}' (nothing is sent or failed; retried next tick; at most "
+                          "one such line per minute per cause)",
+                          cause, c.occurrence_id);
+    } else if (loud) {
+        spdlog::warn("command_outbox_delivery: occurrence '{}' held: {} (at most one such line "
+                     "per minute per cause)",
+                     c.occurrence_id, cause);
+    }
 }
 
 void CommandOutboxDelivery::audit(const OutboxCommand& c, const std::string& result,

@@ -43,7 +43,7 @@ RESOLVE_LINE = "auto session = auth_routes_->resolve_session(req);\n"
 STASH_LINE = "detail::tls_engine_principal() = session->is_engine();\n"
 TOP_RESET = "detail::tls_engine_principal() = false;\n"
 PRE_ROUTING = "web_server_->set_pre_routing_handler("
-PRE_REQUEST = "web_server_->set_pre_request_handler("
+STAGE_INSTALL = "PostReadStageRegistry::instance().install("
 
 
 def once(src, anchor):
@@ -163,7 +163,7 @@ def m_remove_include(s):
 
 def m_stage_before_gate(s):
     m = gate_stmt(s)
-    return s[:m.start()] + "run_pre_request_stage(req, res, {});\n" + s[m.start():]
+    return s[:m.start()] + "run_post_read_stage(req, res, {});\n" + s[m.start():]
 
 
 def m_consume_pass_after_resolve(s):
@@ -230,10 +230,9 @@ def m_probe_condition_widened(s):
 
 
 def m_local_metrics_widened(s):
-    old = 'if (req.remote_addr == "127.0.0.1" || req.remote_addr == "::1") {'
+    old = 'request_has_forwarding_evidence(req))) {'
     once(s, old)
-    return s.replace(old, 'if (req.remote_addr == "127.0.0.1" || req.remote_addr == "::1" || '
-                          'true) {')
+    return s.replace(old, 'request_has_forwarding_evidence(req)) || true) {')
 
 
 def m_refusal_returns_unhandled(s):
@@ -266,9 +265,23 @@ def m_step_up_allowance_too_late(s):
 
 
 def m_stage_twice(s):
-    at = lambda_open_brace(s, PRE_REQUEST)
-    s = s[:at + 1] + "\nrun_pre_request_stage(req, res, kNone);\n" + s[at + 1:]
-    return s + "\nvoid f() { run_pre_request_stage(req, res, kNone); }\n"
+    at = lambda_open_brace(s, STAGE_INSTALL)
+    s = s[:at + 1] + "\nrun_post_read_stage(req, res, kNone);\n" + s[at + 1:]
+    return s + "\nvoid f() { run_post_read_stage(req, res, kNone); }\n"
+
+
+def m_install_twice(s):
+    return s + "\nvoid g() { PostReadStageRegistry::instance().install(nullptr, {}); }\n"
+
+
+def m_install_renamed(s):
+    once(s, STAGE_INSTALL)
+    return s.replace(STAGE_INSTALL, "PostReadStageRegistry::instance().install_(", 1)
+
+
+def m_install_after_first_route(s):
+    # The stage is read by the sink at registration: a route registered first is left unwrapped.
+    return insert_before(s, STAGE_INSTALL, "HttplibRouteSink early_sink{*web_server_};\n")
 
 
 def m_second_pre_routing_registration(s):
@@ -593,6 +606,27 @@ def _before_resolve(text):
     return lambda s: insert_before(s, RESOLVE_LINE, text)
 
 
+DECIDE_STMT = "unauthenticated_answer(req.path"
+RENDER_STMT = "respond_unauthenticated(answer, req, res);\n"
+
+
+def m_second_decision_site(s):
+    # a second, unpinned call to the decision function (a fork of the mapping)
+    return insert_before(s, RESOLVE_LINE,
+                         'const auto other = unauthenticated_answer("/x", false); (void)other;\n')
+
+
+def m_second_render_site(s):
+    return insert_after(s, RENDER_STMT, "respond_unauthenticated(answer, req, res);\n")
+
+
+def m_render_inlined_if_chain(s):
+    # the renderer replaced by an inline `if` chain: a fourth enumerator would fall into the else
+    return s.replace(RENDER_STMT.strip(),
+                     "if (answer == UnauthenticatedAnswer::Json401) { res.status = 401; } "
+                     "else { res.set_redirect(\"/home\"); }", 1)
+
+
 MUTATIONS = [
     ("delete the gate call", m_delete_call, "exactly one apply_same_site_write_gate("),
     ("gate above resolve_session", m_move_above_resolve, "must come after"),
@@ -604,8 +638,14 @@ MUTATIONS = [
      "between resolve_session and the gate call"),
     ("*session replaced by req", m_session_replaced_by_req, "arguments are not exactly"),
     ("duplicated gate call", m_duplicate_call, "exactly one apply_same_site_write_gate("),
+    ("second unauthenticated_answer( call", m_second_decision_site,
+     "call `unauthenticated_answer(` exactly once"),
+    ("second respond_unauthenticated( call", m_second_render_site,
+     "call `respond_unauthenticated(` exactly once"),
+    ("renderer replaced by an inline if chain", m_render_inlined_if_chain,
+     "call `respond_unauthenticated(` exactly once"),
     ("include removed", m_remove_include, "no longer has #include"),
-    ("step-up stage before the gate", m_stage_before_gate, "run_pre_request_stage( must not"),
+    ("step-up stage before the gate", m_stage_before_gate, "run_post_read_stage( must not"),
     ("step-up pass consumed after resolve", m_consume_pass_after_resolve, "step-up token"),
     ("extra gate argument", m_extra_argument, "arguments are not exactly"),
     ("TLS flag argument dropped", m_tls_flag_dropped, "arguments are not exactly"),
@@ -630,6 +670,10 @@ MUTATIONS = [
     ("step-up allowance after the first early return", m_step_up_allowance_too_late,
      "must sit before the first early Unhandled"),
     ("step-up stage called twice", m_stage_twice, "must occur exactly once"),
+    ("stage install called twice", m_install_twice, "must be called exactly once"),
+    ("stage install renamed away", m_install_renamed, "must be called exactly once"),
+    ("stage install after the first route", m_install_after_first_route,
+     "must precede the first route"),
     ("second pre-routing registration", m_second_pre_routing_registration,
      "exactly one set_pre_routing_handler("),
     ("gate survives only in a string literal", m_gate_in_string_literal,
@@ -770,12 +814,12 @@ MUTATIONS = [
 
 # --- positive cases: must stay clean -----------------------------------------------------------
 
-# The step-up stage is wired into the server (the branch that adds `run_pre_request_stage(` has
-# merged). Three positives below insert tokens that the real file already carries once, and the
-# gate (checks 8 and 9) allows each of them exactly once, so on a wired tree they normalise the
-# existing occurrence first; a second pre_request registration is no longer harmless there and
-# moves to the mutation rows. On a tree without the stage the original insertions apply as-is.
-STEP_UP_WIRED = "run_pre_request_stage(" in SERVER_CPP.read_text(encoding="utf-8")
+# The post-read stage is wired into the server through `PostReadStageRegistry::install`. Three
+# positives below insert tokens that the real file already carries once, and the gate (checks 8
+# and 9) allows each of them exactly once, so on a wired tree they normalise the existing
+# occurrence first; ANY `set_pre_request_handler(` registration is a violation there (httplib runs
+# it before the body is read from v0.47.0) and moves to the mutation rows. On a tree without the stage the original insertions apply as-is.
+STEP_UP_WIRED = "run_post_read_stage(" in SERVER_CPP.read_text(encoding="utf-8")
 
 
 def without_clear_step_up_pass(src):
@@ -796,7 +840,7 @@ def p_literals_and_comments_with_tokens(s):
         'const char* k = "}{\'";\n'
         "char c = '{';\n"
         "// return httplib::Server::HandlerResponse::Unhandled; apply_same_site_write_gate(\n"
-        "/* run_pre_request_stage( stepUp { */\n")
+        "/* run_post_read_stage( stepUp { */\n")
 
 
 def p_optional_clear_step_up_pass_at_top(s):
@@ -809,12 +853,12 @@ def p_qualified_clear_step_up_pass_at_top(s):
 
 
 def p_stage_inside_pre_request_handler(s):
-    if "run_pre_request_stage(" in s:
+    if "run_post_read_stage(" in s:
         # Already wired: the single occurrence is the pinned one; vary its spelling instead.
-        assert s.count("detail::run_pre_request_stage(") == 1, "stage spelling changed (stale)"
-        return s.replace("detail::run_pre_request_stage(", "run_pre_request_stage(", 1)
-    at = lambda_open_brace(s, PRE_REQUEST)
-    return s[:at + 1] + "\nrun_pre_request_stage(req, res, kNone);\n" + s[at + 1:]
+        assert s.count("detail::run_post_read_stage(") == 1, "stage spelling changed (stale)"
+        return s.replace("detail::run_post_read_stage(", "run_post_read_stage(", 1)
+    at = lambda_open_brace(s, STAGE_INSTALL)
+    return s[:at + 1] + "\nrun_post_read_stage(req, res, kNone);\n" + s[at + 1:]
 
 
 def p_unqualified_gate_spelling(s):
@@ -872,7 +916,7 @@ POSITIVES = [
     ("literals and comments carrying pinned tokens", p_literals_and_comments_with_tokens),
     ("optional clear_step_up_pass at the top", p_optional_clear_step_up_pass_at_top),
     ("qualified clear_step_up_pass at the top", p_qualified_clear_step_up_pass_at_top),
-    ("run_pre_request_stage only in the pre_request lambda", p_stage_inside_pre_request_handler),
+    ("run_post_read_stage only in the install lambda", p_stage_inside_pre_request_handler),
     ("unqualified gate spelling", p_unqualified_gate_spelling),
     ("reflowed call", p_reflowed_call),
     ("hash and flow tokens inside literals", p_hash_and_flow_tokens_inside_literals),
@@ -886,7 +930,7 @@ POSITIVES = [
 if STEP_UP_WIRED:
     MUTATIONS.append(("second pre_request handler registration (the stage is wired)",
                       p_second_pre_request_handler_registration,
-                      "set_pre_request_handler( is not registered exactly once"))
+                      "must not register set_pre_request_handler("))
 else:
     POSITIVES.insert(0, ("second pre_request handler registration",
                          p_second_pre_request_handler_registration))
@@ -897,7 +941,10 @@ else:
 # and one row per new lexing class.
 FULL_FILE_ROWS = {
     "delete the gate call", "duplicated gate call", "include removed",
+    "second unauthenticated_answer( call", "second respond_unauthenticated( call",
     "audit sink not wired to the audit log", "step-up stage called twice",
+    "stage install called twice", "stage install renamed away",
+    "stage install after the first route",
     "second pre-routing registration", "registration wrapped in #if 0",
     "gate hidden by a comment line splice", "__builtin_unreachable() before the gate",
     "second registration with a space before the paren", "registration name used without a call",
@@ -931,7 +978,7 @@ def trimmed_fixture(raw):
     assert len(inc) == 1, "include line not unique/present (stale fixture)"
     spans = [(inc[0], inc[0])]
     for marker, end in (("web_server_->set_pre_routing_handler(", r"^ {8}\}\);\s*$"),
-                        ("web_server_->set_pre_request_handler(", r"^ {8}\}\);\s*$"),
+                        (STAGE_INSTALL, r"^ {8}\}\);\s*$"),
                         ("SameSitePrincipalAuditFn same_site_audit_fn_ =", r"^ {8}\};\s*$")):
         spans.append(statement_lines(lines, marker, end))
     spans.sort()
@@ -1097,6 +1144,101 @@ INVENTORY_POSITIVES = [
      lambda d: _write(d, "server.cpp", REDIRECT_CALL + "\n")),
     ("non-source file", lambda d: _write(d, "notes.txt", REDIRECT_CALL)),
 ]
+
+
+class AnswerRendererSelftest(unittest.TestCase):
+    """The exhaustive switch in unauthenticated_response.hpp, checked against the enumerators in
+    web_utils.hpp, on in-memory mutated copies."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.hdr = (gate.SRC_DIR / gate.RENDERER_HEADER).read_text(encoding="utf-8")
+        cls.utils = (gate.SRC_DIR / "web_utils.hpp").read_text(encoding="utf-8")
+
+    def problems(self, hdr=None, utils=None):
+        return gate.renderer_problems(hdr if hdr is not None else self.hdr,
+                                      utils if utils is not None else self.utils)
+
+    def test_real_files_are_clean(self):
+        self.assertEqual(self.problems(), [])
+
+    def test_mutations_are_caught(self):
+        enum_old = "enum class UnauthenticatedAnswer { Json401, HtmxRedirect401, SignInRedirect };"
+        case = "case UnauthenticatedAnswer::HtmxRedirect401:"
+        rows = [
+            ("a new enumerator with no case", None,
+             self.utils.replace(enum_old, enum_old.replace("SignInRedirect", "SignInRedirect, Blocked")),
+             "one case per UnauthenticatedAnswer enumerator"),
+            ("a case removed", self.hdr.replace(case, "case UnauthenticatedAnswer::Json401:"),
+             None, "one case per UnauthenticatedAnswer enumerator"),
+            ("a default label added", self.hdr.replace(
+                "case UnauthenticatedAnswer::SignInRedirect:", "default:\n    case "
+                "UnauthenticatedAnswer::SignInRedirect:"), None, "`default:` label"),
+            ("the switch removed", self.hdr.replace("switch (answer)", "if (true)"), None,
+             "exactly one `switch`"),
+            ("Json401 status removed", self.hdr.replace("res.status = 401;\n        res.set_header(\"WWW-Authenticate\"", "res.set_header(\"WWW-Authenticate\"", 1), None, "not exactly the pinned rendering"),
+            ("Json401 challenge header removed", self.hdr.replace('        res.set_header("WWW-Authenticate", "Bearer");\n', "", 1), None, "not exactly the pinned rendering"),
+            ("Json401 challenge scheme changed", self.hdr.replace('"Bearer"', '"Basic"', 1), None, "not exactly the pinned rendering"),
+            ("Json401 body no longer the A4 denial", self.hdr.replace('detail::a4_denial(res, 401, "unauthorized")', '"{}"', 1), None, "not exactly the pinned rendering"),
+            ("an early return before the switch", self.hdr.replace("switch (answer) {", "if (req.path.size() > 0) return;\n    switch (answer) {", 1), None, "not exactly the pinned rendering"),
+            ("SignInRedirect replaced by a 200", self.hdr.replace("res.set_redirect(home_ui::sign_in_location(req.path));", "res.status = 200;", 1), None, "not exactly the pinned rendering"),
+            ("HX-Redirect header removed", self.hdr.replace('res.set_header("HX-Redirect", "/home");', "", 1), None, "not exactly the pinned rendering"),
+            ("JSON content type changed", self.hdr.replace('"application/json"', '"text/html"', 1), None, "not exactly the pinned rendering"),
+            ("signature changed", self.hdr.replace("const httplib::Request& req,", "const httplib::Request& req [[maybe_unused]],", 1), None, "signature of respond_unauthenticated"),
+            ("a trailing status assignment changed", self.hdr.replace("    res.status = 401;\n}", "    res.status = 200;\n}", 1), None, "not exactly the pinned rendering"),
+            ("the closing 401 removed", self.hdr.replace("    res.status = 401;\n}", "}", 1), None, "not exactly the pinned rendering"),
+            ("the enum renamed away", None, self.utils.replace("UnauthenticatedAnswer {", "Other {"),
+             "does not declare"),
+        ]
+        for name, hdr, utils, expected in rows:
+            with self.subTest(mutation=name):
+                if hdr is not None:
+                    self.assertNotEqual(hdr, self.hdr, "mutation changed nothing (stale)")
+                if utils is not None:
+                    self.assertNotEqual(utils, self.utils, "mutation changed nothing (stale)")
+                p = self.problems(hdr, utils)
+                self.assertTrue(any(expected in m for m in p), p)
+
+    def test_comment_and_literal_text_is_not_code(self):
+        hdr = self.hdr.replace("#include <httplib.h>",
+                               '#include <httplib.h>\n// default: case switch (answer)\n'
+                               'static const char* k = "default:";')
+        self.assertNotEqual(hdr, self.hdr)
+        self.assertEqual(self.problems(hdr), [])
+
+
+class AnswerInventorySelftest(unittest.TestCase):
+    def tree(self, extra=None):
+        tmp = tempfile.TemporaryDirectory(prefix="yuzu_test_same_site_ans_")
+        self.addCleanup(tmp.cleanup)
+        _write(tmp.name, "other.cpp", "int f() { return 0; }\n")
+        for name, text in (extra or {}).items():
+            _write(tmp.name, name, text)
+        return tmp.name
+
+    def test_real_tree_is_clean(self):
+        self.assertEqual(gate.answer_inventory_problems(gate.SRC_DIR), [])
+
+    def test_clean_synthetic_tree(self):
+        self.assertEqual(gate.answer_inventory_problems(self.tree()), [])
+
+    def test_stray_consumers_are_caught(self):
+        for name, text in (
+                ("route.cpp", "auto a = unauthenticated_answer(p, false);\n"),
+                ("route2.hpp", "if (a == UnauthenticatedAnswer::Json401) {}\n"),
+                ("route3.cpp", "respond_unauthenticated(a, req, res);\n"),
+                ("sub/server.cpp", "auto a = unauthenticated_answer(p, false);\n")):
+            with self.subTest(file=name):
+                p = gate.answer_inventory_problems(self.tree({name: text}))
+                self.assertTrue(any(name in m for m in p), p)
+
+    def test_comment_and_literal_mentions_are_not_consumers(self):
+        d = self.tree({"doc.cpp": '// see unauthenticated_answer\nconst char* s = "UnauthenticatedAnswer";\n'})
+        self.assertEqual(gate.answer_inventory_problems(d), [])
+
+    def test_missing_directory_is_a_problem(self):
+        p = gate.answer_inventory_problems(Path(self.tree()) / "no_such_dir")
+        self.assertTrue(any("does not exist" in m for m in p), p)
 
 
 class RegistrationInventorySelftest(unittest.TestCase):
