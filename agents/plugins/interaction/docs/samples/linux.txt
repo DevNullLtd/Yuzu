@@ -1,4 +1,4 @@
-captured: linux Ubuntu 26.04.1 LTS x86_64 · vm · 2026-11-28 · euid 0 · leg-hash 78ede327808b
+captured: linux Ubuntu 26.04.1 LTS x86_64 · vm · 2026-12-03 · euid 0 · leg-hash 78ede327808b
 == action=notify
 status|error|missing required parameter: title
 [result_status] UNDECLARED / UNKNOWN / 
@@ -20,9 +20,9 @@ status|error|missing required parameter: title
 [rc] 1
 
 == action=set_dnd
-dnd_enabled|true
-status|ok
+status|error|do-not-disturb setting could not be stored
 [result_status] UNDECLARED / UNKNOWN / 
+[rc] 1
 
 == action=survey_result
 status|error|answer-later surveys are not available on this OS

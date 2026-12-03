@@ -1,4 +1,4 @@
-captured: windows Windows 10.0.26200 x86_64 · bare-metal · 2026-11-28 · interactive user (elevated) · leg-hash 78ede327808b
+captured: windows Windows 10.0.26200 x86_64 · bare-metal · 2026-12-03 · interactive user (elevated) · leg-hash 78ede327808b
 == action=notify
 status|not_reachable
 [result_status] UNAVAILABLE / PARTIAL / bridge:no_backend
@@ -20,9 +20,9 @@ status|not_reachable
 [rc] 1
 
 == action=set_dnd
-dnd_enabled|true
-status|ok
+status|error|do-not-disturb setting could not be stored
 [result_status] UNDECLARED / UNKNOWN / 
+[rc] 1
 
 == action=survey_result
 status|not_reachable

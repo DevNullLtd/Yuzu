@@ -1215,16 +1215,15 @@
           "action": "set_dnd",
           "not_captured": null,
           "params": "",
-          "rc": 0,
+          "rc": 1,
           "result_status": {
             "completeness": "UNKNOWN",
             "provenance": "",
             "status": "UNDECLARED"
           },
-          "row_count": 2,
+          "row_count": 1,
           "rows": [
-            "dnd_enabled|true",
-            "status|ok"
+            "status|error|do-not-disturb setting could not be stored"
           ],
           "truncated": false
         },
@@ -1262,7 +1261,7 @@
         }
       ],
       "stamp": {
-        "date": "2026-11-28",
+        "date": "2026-12-03",
         "host_class": "vm",
         "leg_hash": "78ede327808b",
         "os": "linux",
@@ -1340,16 +1339,15 @@
           "action": "set_dnd",
           "not_captured": null,
           "params": "",
-          "rc": 0,
+          "rc": 1,
           "result_status": {
             "completeness": "UNKNOWN",
             "provenance": "",
             "status": "UNDECLARED"
           },
-          "row_count": 2,
+          "row_count": 1,
           "rows": [
-            "dnd_enabled|true",
-            "status|ok"
+            "status|error|do-not-disturb setting could not be stored"
           ],
           "truncated": false
         },
@@ -1387,7 +1385,7 @@
         }
       ],
       "stamp": {
-        "date": "2026-11-28",
+        "date": "2026-12-03",
         "host_class": "bare-metal",
         "leg_hash": "78ede327808b",
         "os": "macos",
@@ -1465,16 +1463,15 @@
           "action": "set_dnd",
           "not_captured": null,
           "params": "",
-          "rc": 0,
+          "rc": 1,
           "result_status": {
             "completeness": "UNKNOWN",
             "provenance": "",
             "status": "UNDECLARED"
           },
-          "row_count": 2,
+          "row_count": 1,
           "rows": [
-            "dnd_enabled|true",
-            "status|ok"
+            "status|error|do-not-disturb setting could not be stored"
           ],
           "truncated": false
         },
@@ -1512,7 +1509,7 @@
         }
       ],
       "stamp": {
-        "date": "2026-11-28",
+        "date": "2026-12-03",
         "host_class": "bare-metal",
         "leg_hash": "78ede327808b",
         "os": "windows",

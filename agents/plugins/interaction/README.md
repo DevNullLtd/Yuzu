@@ -209,7 +209,7 @@ Each action writes one or more `key|value` lines via `write_output()`. The dashb
 ## Sample output
 
 <!-- BEGIN GENERATED: plugin-doc-gen samples -->
-**Windows** — captured: windows Windows 10.0.26200 x86_64 · bare-metal · 2026-11-28 · interactive user (elevated) · leg-hash 78ede327808b
+**Windows** — captured: windows Windows 10.0.26200 x86_64 · bare-metal · 2026-12-03 · interactive user (elevated) · leg-hash 78ede327808b
 
 ```
 == action=notify
@@ -233,9 +233,9 @@ status|not_reachable
 [rc] 1
 
 == action=set_dnd
-dnd_enabled|true
-status|ok
+status|error|do-not-disturb setting could not be stored
 [result_status] UNDECLARED / UNKNOWN
+[rc] 1
 
 == action=survey_result
 status|not_reachable
@@ -248,7 +248,7 @@ status|not_reachable
 [rc] 1
 ```
 
-**macOS** — captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-11-28 · euid 501 · leg-hash 78ede327808b
+**macOS** — captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-12-03 · euid 501 · leg-hash 78ede327808b
 
 ```
 == action=notify
@@ -272,9 +272,9 @@ status|error|missing required parameter: title
 [rc] 1
 
 == action=set_dnd
-dnd_enabled|true
-status|ok
+status|error|do-not-disturb setting could not be stored
 [result_status] UNDECLARED / UNKNOWN
+[rc] 1
 
 == action=survey_result
 status|error|answer-later surveys are not available on this OS
@@ -287,7 +287,7 @@ status|error|answer-later surveys are not available on this OS
 [rc] 1
 ```
 
-**Linux** — captured: linux Ubuntu 26.04.1 LTS x86_64 · vm · 2026-11-28 · euid 0 · leg-hash 78ede327808b
+**Linux** — captured: linux Ubuntu 26.04.1 LTS x86_64 · vm · 2026-12-03 · euid 0 · leg-hash 78ede327808b
 
 ```
 == action=notify
@@ -311,9 +311,9 @@ status|error|missing required parameter: title
 [rc] 1
 
 == action=set_dnd
-dnd_enabled|true
-status|ok
+status|error|do-not-disturb setting could not be stored
 [result_status] UNDECLARED / UNKNOWN
+[rc] 1
 
 == action=survey_result
 status|error|answer-later surveys are not available on this OS
