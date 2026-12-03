@@ -21560,8 +21560,14 @@ private:
                             // The poll counts what it publishes itself.
                             if (auto polled = execution_tracker_->poll_event_outbox_once();
                                 !polled) {
-                                spdlog::warn("event_outbox cross-replica poll failed: {}",
-                                             polled.error());
+                                // The poll runs every ~2 s, so a database that is down
+                                // for a while would log this every pass: one line per minute
+                                // (the counter below still counts every failure).
+                                static RefusalLogThrottle poll_failed_log;
+                                if (poll_failed_log.should_warn("event_outbox_poll_failed"))
+                                    spdlog::warn("event_outbox cross-replica poll failed: {} "
+                                                 "(at most one log per 60 s)",
+                                                 polled.error());
                                 metrics_.counter("yuzu_exec_outbox_store_degrade_total")
                                     .increment();
                             }
