@@ -190,10 +190,10 @@ TEST_CASE("fs_read: a hook wired to LoadTracker over a busy LoadReader ends the 
     CHECK(src.calls.size() == 2); // the third ask ended it before a third chunk
 }
 
-TEST_CASE("fs_read: each non-ok chunk status but changed ends failed with that status and no bytes", "[fs_read]") {
+TEST_CASE("fs_read: each non-ok chunk status ends failed with that status and no bytes", "[fs_read]") {
     using S = fr::ReadStatus;
     for (const S s : {S::not_regular, S::placeholder, S::link, S::mount_refused, S::permission_denied, S::not_found,
-                      S::refused, S::io, S::unanswered, S::invalid}) {
+                      S::refused, S::io, S::unanswered, S::changed, S::invalid}) {
         INFO(fr::to_token(s));
         for (const std::size_t good : {std::size_t{0}, std::size_t{2}}) { // the failing chunk is first, or follows good ones
             Source src{pattern(2 * kMiB), {}, {}, {}};
@@ -211,7 +211,7 @@ TEST_CASE("fs_read: each non-ok chunk status but changed ends failed with that s
     }
 }
 
-TEST_CASE("fs_read: a chunk whose own status is changed ends the read changed with no bytes (P1)", "[fs_read]") {
+TEST_CASE("fs_read: a chunk whose own status is changed ends the read failed/changed with no bytes (P1)", "[fs_read]") {
     // As a one-chunk read, as the last chunk, and after good chunks.
     for (const std::size_t size : {std::size_t{100}, 256 * kKiB, 3 * 256 * kKiB}) {
         Source src{pattern(size), {}, {}, {}};
@@ -224,7 +224,7 @@ TEST_CASE("fs_read: a chunk whose own status is changed ends the read changed wi
         };
         const fr::ReadResult r = fr::read_bounded(src.fn(), 0, budget(8 * kMiB, clock), clock.fn());
         INFO("size " << size);
-        CHECK(r.stop == fr::ReadStop::changed);
+        CHECK(r.stop == fr::ReadStop::failed);
         CHECK(r.status == fr::ReadStatus::changed);
         CHECK(r.bytes.empty());
     }
@@ -256,7 +256,8 @@ TEST_CASE("fs_read: a failed or changed read returns to where it began, and a re
                     fr::read_bounded(src.fn(), offset, budget(8 * kMiB, clock), clock.fn(), {}, expect);
                 INFO("third " << static_cast<int>(third) << " offset " << offset << " expect " << with_expect);
                 REQUIRE(src.calls.size() == 3);
-                CHECK((r.stop == fr::ReadStop::failed || r.stop == fr::ReadStop::changed));
+                CHECK(r.stop == fr::ReadStop::failed);
+                CHECK(r.status == (third == Third::io ? fr::ReadStatus::io : fr::ReadStatus::changed));
                 CHECK(r.bytes.empty());
                 CHECK(r.next_offset == offset);
                 CHECK(r.stamp == expect);
@@ -372,7 +373,7 @@ TEST_CASE("fs_read: stamped_chunk stamps before and after the read, in that orde
     }
 }
 
-TEST_CASE("fs_read: a stamp that changes between chunks, or differs from expect, ends changed with no bytes",
+TEST_CASE("fs_read: a stamp that changes between chunks, or differs from expect, ends failed/changed with no bytes",
           "[fs_read]") {
     FakeClock clock;
     SECTION("between chunks") {
@@ -385,7 +386,7 @@ TEST_CASE("fs_read: a stamp that changes between chunks, or differs from expect,
             return c;
         };
         const fr::ReadResult r = fr::read_bounded(src.fn(), 0, budget(8 * kMiB, clock), clock.fn());
-        CHECK(r.stop == fr::ReadStop::changed);
+        CHECK(r.stop == fr::ReadStop::failed);
         CHECK(r.status == fr::ReadStatus::changed);
         CHECK(r.bytes.empty());
     }
@@ -394,7 +395,8 @@ TEST_CASE("fs_read: a stamp that changes between chunks, or differs from expect,
         fr::FileStamp other = src.stamp();
         other.id += 1;
         const fr::ReadResult r = fr::read_bounded(src.fn(), 0, budget(8 * kMiB, clock), clock.fn(), {}, other);
-        CHECK(r.stop == fr::ReadStop::changed);
+        CHECK(r.stop == fr::ReadStop::failed);
+        CHECK(r.status == fr::ReadStatus::changed);
         CHECK(r.bytes.empty());
         CHECK(src.calls.size() == 1);
     }

@@ -25,8 +25,8 @@
  * ONE READ (read_bounded). Before EVERY chunk it asks, in this order, the stop hook (stopped), the clock
  * against the deadline (budget_time) and the byte budget (budget_bytes), then asks the chunk function for
  * min(chunk_bytes, kMaxChunkBytes, bytes left). Every chunk's stamp must equal the first one's, or `expect`
- * when the caller resumes an earlier read: a difference is `changed` with no bytes. A chunk that is not ok
- * ends the read `failed` (`changed` for a changed one) with NO bytes: a partial answer is never returned as
+ * when the caller resumes an earlier read: a difference ends the read `failed`, status `changed`, with no
+ * bytes. A chunk that is not ok ends the read `failed` with its status (`changed` for a changed one), NO bytes: a partial answer is never returned as
  * if it were whole, and next_offset and stamp go back to the call's own offset and `expect`, so a resume can
  * never skip what that read discarded. A budget, deadline or stop end keeps the bytes read so far and sets
  * next_offset, so a caller resumes at next_offset with expect = stamp and reassembles the file byte for byte;
@@ -132,18 +132,16 @@ enum class ReadStop {
     budget_bytes,  // the byte budget is spent; resume at next_offset
     budget_time,   // the deadline passed between chunks; resume at next_offset
     stopped,       // the stop hook said so; resume at next_offset
-    failed,        // a chunk was not ok (status says why); no bytes
-    changed,       // the stamp moved; no bytes
+    failed,        // a chunk was not ok, or the stamp moved (status says why, `changed` for a moved stamp); no bytes
 };
 
 struct ReadResult {
     ReadStop stop{ReadStop::failed};
-    ReadStatus status{ReadStatus::unanswered}; // ok unless stop is failed or changed
+    ReadStatus status{ReadStatus::unanswered}; // ok unless stop is failed
     std::string bytes;                         // only for complete, budget_bytes, budget_time and stopped
-    std::uint64_t next_offset{0};              // the first byte not yet read; a failed or changed read: `offset`
+    std::uint64_t next_offset{0};              // the first byte not yet read; a failed read: `offset`
     /// The file's stamp: pass it back as `expect` to resume. Empty until a chunk was read or `expect` was given
-    /// (a read that ended before its first chunk has seen no file), and `expect` again after a failed or changed
-    /// end, so the pair (next_offset, stamp) always resumes the read from where the caller's own state left off.
+    /// (a read that ended before its first chunk has seen no file), and `expect` again after a failed end, so the pair (next_offset, stamp) always resumes the read from where the caller's own state left off.
     std::optional<FileStamp> stamp;
 };
 
@@ -191,9 +189,9 @@ template <class StampFn, class ReadFn>
     ReadResult out;
     out.next_offset = offset;
     out.stamp = expect;
-    // A read that does not complete is not resumable past the bytes it discards: it returns to where it began.
-    const auto fail = [&](ReadStop stop, ReadStatus status) {
-        out.stop = stop;
+    // A failed read is not resumable past the bytes it discards: it returns to where it began.
+    const auto fail = [&](ReadStatus status) {
+        out.stop = ReadStop::failed;
         out.status = status;
         out.bytes.clear();
         out.next_offset = offset;
@@ -201,7 +199,7 @@ template <class StampFn, class ReadFn>
         return std::move(out);
     };
     if (budget.chunk_bytes == 0)
-        return fail(ReadStop::failed, ReadStatus::invalid);
+        return fail(ReadStatus::invalid);
 
     std::uint64_t left = budget.max_bytes;
     for (;;) {
@@ -224,18 +222,16 @@ template <class StampFn, class ReadFn>
             (std::min)({static_cast<std::uint64_t>(budget.chunk_bytes), static_cast<std::uint64_t>(kMaxChunkBytes), left}));
 
         Chunk c = read_chunk(out.next_offset, asked);
-        if (c.status == ReadStatus::changed)
-            return fail(ReadStop::changed, ReadStatus::changed);
         if (c.status != ReadStatus::ok)
-            return fail(ReadStop::failed, c.status);
+            return fail(c.status); // `changed` included: a chunk that says the stamp moved ends the read like any other
         // The answer is validated before it is used: a chunk function is a boundary.
         if (c.bytes.size() > asked || (c.bytes.empty() && !c.eof) ||
             c.bytes.size() > std::numeric_limits<std::uint64_t>::max() - out.next_offset)
-            return fail(ReadStop::failed, ReadStatus::invalid);
+            return fail(ReadStatus::invalid);
         if (!out.stamp)
             out.stamp = c.stamp; // the first chunk of a read that did not come with `expect`
         else if (c.stamp != *out.stamp)
-            return fail(ReadStop::changed, ReadStatus::changed);
+            return fail(ReadStatus::changed);
 
         out.bytes += c.bytes;
         out.next_offset += c.bytes.size();
