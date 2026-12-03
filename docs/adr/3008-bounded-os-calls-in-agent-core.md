@@ -117,8 +117,9 @@ covers the wait for the slot and the call together.
 
 ### D5. The plugin boundary
 
-- Of the headers this decision adds, a plugin includes `bounded_status.hpp` and the `win_*.hpp`
-  headers only. It does not include `bounded_single_flight.hpp`.
+- Of the headers this decision adds, a plugin includes `bounded_status.hpp`, `binary_version_read.hpp`
+  (which itself includes only `bounded_status.hpp` of this decision's headers) and the `win_*.hpp` headers only. It does
+  not include `bounded_single_flight.hpp`.
 - One transitive exception: `process_introspect` includes `proc_snapshot_read.hpp` for its status
   type, and that header includes the driver. Instantiating the driver there does not compile
   (`YUZU_AGENT_CORE_CONSUMER`).
@@ -154,6 +155,8 @@ covers the wait for the slot and the call together.
 | `read_share_page` | `win_share_enum.hpp` | `kShareEnumDeadline` | 5000 ms | `g_share_slot` | one page |
 | `read_vss_snapshots` | `win_vss_snapshots.hpp` | `kVssDeadline` | 15000 ms | `g_vss_slot` | the whole walk, up to 1,024 entries |
 | `read_wts_sessions` | `win_wts_sessions.hpp` | `kWtsSessionsDeadline` | 5000 ms | `g_wts_slot` | the list and its queries, up to 4,096 sessions |
+
+`read_binary_version` (`yuzu::agent`, `binary_version_read.hpp`, constant `kBinaryVersionDeadline`, 2000 ms, slot `g_slot`) is a portable read: a Linux, macOS and Windows worker that re-opens one file and reads its executable header, one file per call, and waits behind a healthy call inside the same deadline. Its worker owns every descriptor and handle (D3) and sets its own thread environment. The measured worst healthy time that sets the constant is reported in the pull request that adds the function, as D6 requires.
 
 `yuzu::agent::read_device_load` (`agents/core/src/device_load_read.hpp`, `kDeviceLoadDeadline` 1000 ms,
 `g_load_slot`) bounds one device load reading on every OS.

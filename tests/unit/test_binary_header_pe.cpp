@@ -461,8 +461,8 @@ TEST_CASE("binary_header_pe: not a PE, and an MZ file cut before its PE header",
     CHECK(error_of(parse(bad_magic.bytes)) == ParseError::malformed);
 }
 
-TEST_CASE("binary_header_pe: a String's wValueLength is ignored: the value is the NUL-terminated "
-          "text inside wLength",
+TEST_CASE("binary_header_pe: a String's wValueLength is ignored for the text: the value is the "
+          "NUL-terminated text inside wLength",
           "[binary_header][pe]") {
     const std::string blob = build_version(canonical_spec());
     ImageSpec base;
@@ -609,6 +609,25 @@ TEST_CASE("binary_header_pe: every cap is exact", "[binary_header][pe]") {
         want(p, true);
         p.max_value_units = longest_value - 1;
         want(p, false);
+    }
+    SECTION("translations") {
+        PeLimits l;
+        l.max_translations = 1; // the canonical image holds one
+        want(l, true);
+        l.max_translations = 0;
+        want(l, false);
+
+        // #8342: the default cap is 64 over the whole version resource
+        VerSpec v = canonical_spec();
+        v.translations.assign(64, {0x409, 1200});
+        ImageSpec s;
+        s.blob = build_version(v);
+        const auto at_cap = parse(build_image(s).bytes);
+        REQUIRE(at_cap.has_value());
+        CHECK(at_cap->translations.size() == 64);
+        v.translations.push_back({0x407, 1252});
+        s.blob = build_version(v);
+        CHECK(error_of(parse(build_image(s).bytes)) == ParseError::limit_exceeded);
     }
     SECTION("read budget") {
         const auto r1 = parse(img.bytes, {}, ReadBudget{4ull * 1024 * 1024, 1});
@@ -845,9 +864,10 @@ TEST_CASE("binary_header_pe: a String with no NUL inside its node is malformed",
     CHECK(p.max_end <= img.L.blob + s.blob.size());
 }
 
-// A String whose node ends exactly where its value would begin carries no NUL at all. It is not the
-// same as an empty String, which is a lone NUL (two value bytes).
-TEST_CASE("binary_header_pe: a String with zero value bytes is malformed, a lone NUL is empty",
+// A String whose node ends exactly where its value would begin has no value bytes. With a zero
+// wValueLength that is the empty String Microsoft's resource compiler writes; a lone NUL is the other
+// empty form. A node that claims a value length with no bytes is malformed.
+TEST_CASE("binary_header_pe: a String with no value bytes and a zero wValueLength is empty",
           "[binary_header][pe]") {
     for (const bool zero_bytes : {true, false}) {
         INFO((zero_bytes ? "zero value bytes" : "lone NUL"));
@@ -857,19 +877,22 @@ TEST_CASE("binary_header_pe: a String with zero value bytes is malformed, a lone
         ImageSpec s;
         s.blob = build_version(v);
         s.trailer = 64;
-        const auto img = build_image(s);
         // The first String's node ends exactly at its padded value offset (header 6 + "A\0" -> 12).
         const auto a = node_off(s.blob, u"A");
         CHECK(wlen_of(s.blob, a) == (zero_bytes ? 12u : 14u));
-        const auto r = parse(img.bytes);
+        const auto r = parse(build_image(s).bytes);
+        REQUIRE(r.has_value());
+        REQUIRE(r->string_tables.size() == 1);
+        REQUIRE(r->string_tables[0].strings.size() == 2);
+        CHECK(r->string_tables[0].strings[0] == std::pair<std::string, std::string>{"A", ""});
+        CHECK(r->string_tables[0].strings[1] == std::pair<std::string, std::string>{"B", "def"});
         if (zero_bytes) {
-            CHECK(error_of(r) == ParseError::malformed);
+            set16(s.blob, a + 2, 2); // now it claims a value, and none is there
+            CHECK(error_of(parse(build_image(s).bytes)) == ParseError::malformed);
         } else {
-            REQUIRE(r.has_value());
-            REQUIRE(r->string_tables.size() == 1);
-            REQUIRE(r->string_tables[0].strings.size() == 2);
-            CHECK(r->string_tables[0].strings[0] == std::pair<std::string, std::string>{"A", ""});
-            CHECK(r->string_tables[0].strings[1] == std::pair<std::string, std::string>{"B", "def"});
+            set16(s.blob, a, 13); // one byte past the value offset: neither empty form
+            set16(s.blob, a + 2, 0);
+            CHECK(error_of(parse(build_image(s).bytes)) == ParseError::malformed);
         }
     }
 }
