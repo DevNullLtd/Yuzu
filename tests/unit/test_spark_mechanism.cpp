@@ -5132,6 +5132,165 @@ TEST_CASE("Service mechanism (Linux, private bus): a reopen with zero units clea
     CHECK(WEXITSTATUS(status) == 0);
 }
 
+// ── #8985: a second start() never disturbs a running, boot-inert or dead mechanism ───────────
+//
+// The Linux worker has three death exits (the two run() catch blocks and the poll() failure) and
+// each clears started_. A second start() after one of them used to fall through: it opened a
+// second bus and eventfd over the held ones and move-assigned thread_ over a joinable thread,
+// which is std::terminate(). A hidden child runs the three situations in turn (a terminate would
+// take the whole test process down, hence the child). Tokens: "H" start() twice on a healthy
+// mechanism left descriptors and threads alone and kept the first callbacks; "R" the death
+// mechanism is armed with Poll coverage; "D" its poll() failed (worker_dead, inert, not
+// boot_inert); "S" a second start() with fresh callbacks changed no descriptor count and left
+// the death standing; "A" after stop() a start() works again and delivers to the fresh
+// callbacks; "N" start() twice on a boot-inert mechanism left everything alone; "T" done;
+// "I" the private bus was unreachable.
+#define YUZU_SPARK_8985_RESTART_CHILD_CASE_NAME \
+    "Service 8985 child: a second start() leaves running inert and dead mechanisms alone"
+
+namespace {
+/// Counts emits; the Stopped emit of an absent unit is how a case sees a callback is live.
+struct EmitCount8985 {
+    std::atomic<int> n{0};
+    SparkEmitFn fn() {
+        return [this](const std::string&, SparkData) { n.fetch_add(1, std::memory_order_relaxed); };
+    }
+};
+} // namespace
+
+TEST_CASE(YUZU_SPARK_8985_RESTART_CHILD_CASE_NAME, "[.][8985-restart-child]") {
+    const int report_fd = private_bus_child_report_fd();
+    const auto no_fault = [](const std::string&, bool, std::string_view) {};
+
+    // 1) Healthy: a repeat start() is a no-op and the first callbacks stay installed.
+    {
+        // Declared before the mechanism: its destructor (stop()) must run first.
+        EmitCount8985 first;
+        EmitCount8985 second;
+        auto mech = make_service_mechanism();
+        REQUIRE(mech);
+        mech->start(first.fn(), no_fault);
+        if (mech->stats().boot_inert) {
+            deaf_child_report(report_fd, "I\n");
+            mech->stop();
+            FAIL("service mechanism reported inert on the private bus");
+        }
+        const auto fds = linux_fd_count();
+        const auto threads = linux_thread_count();
+        mech->start(second.fn(), no_fault);
+        CHECK(linux_fd_count() == fds);
+        CHECK(linux_thread_count() == threads);
+        expect_all_stats_false_8985(mech->stats());
+        REQUIRE(mech->watch("k-8985-restart-h", absent_unit_params_8985("rh")).has_value());
+        REQUIRE(eventually([&] { return first.n.load(std::memory_order_relaxed) >= 1; }));
+        CHECK(second.n.load(std::memory_order_relaxed) == 0);
+        mech->stop();
+        deaf_child_report(report_fd, "H\n");
+    }
+
+    // 2) Dead by a poll() failure (the RLIMIT route of the poll-failure case), then start().
+    {
+        std::atomic<bool> poll_coverage{false};
+        EmitCount8985 first;
+        EmitCount8985 fresh;
+        auto mech = make_service_mechanism();
+        REQUIRE(mech);
+        REQUIRE(mech->set_established_sink([&](const std::string&, SparkIncarnation,
+                                               std::chrono::steady_clock::time_point,
+                                               SparkCoverage c) {
+            if (c == SparkCoverage::Poll)
+                poll_coverage.store(true, std::memory_order_release);
+        }));
+        mech->start(first.fn(), no_fault);
+        REQUIRE_FALSE(mech->stats().boot_inert);
+        REQUIRE(mech->watch("k-8985-restart-d", absent_unit_params_8985("rd")).has_value());
+        REQUIRE(eventually([&] { return poll_coverage.load(std::memory_order_acquire); }));
+        REQUIRE(eventually([&] { return reads_healthy_8985(*mech); }));
+        deaf_child_report(report_fd, "R\n");
+
+        bool limit_lowered = false;
+        bool dead = false;
+        {
+            NofileSoftLimit8985 limit{1};
+            limit_lowered = limit.lowered();
+            if (limit_lowered) {
+                mech->unwatch("no-such-key"); // wakes the worker; its NEXT poll fails
+                dead = eventually([&] { return mech->stats().worker_dead; });
+            }
+        } // the limit is restored here: the second start() must not fail for want of descriptors
+        REQUIRE(limit_lowered);
+        REQUIRE(dead);
+        // started_ clears a moment after worker_dead is published.
+        std::string refusal;
+        REQUIRE(eventually([&] {
+            auto r = mech->watch("k-8985-restart-d2", absent_unit_params_8985("rd2"));
+            if (r.has_value())
+                return false;
+            refusal = r.error();
+            return true;
+        }));
+        deaf_child_report(report_fd, "D\n");
+
+        const auto fds = linux_fd_count();
+        mech->start(fresh.fn(), no_fault); // before the guard: std::terminate
+        CHECK(linux_fd_count() == fds);
+        const auto s = mech->stats();
+        CHECK(s.worker_dead);
+        CHECK(s.inert);
+        CHECK_FALSE(s.boot_inert);
+        deaf_child_report(report_fd, "S\n");
+
+        // stop() joins the dead thread and releases everything; start() then works again.
+        mech->stop();
+        expect_all_stats_false_8985(mech->stats());
+        mech->start(fresh.fn(), no_fault);
+        REQUIRE_FALSE(mech->stats().boot_inert);
+        REQUIRE(mech->watch("k-8985-restart-a", absent_unit_params_8985("ra")).has_value());
+        CHECK(eventually([&] { return fresh.n.load(std::memory_order_relaxed) >= 1; }));
+        expect_all_stats_false_8985(mech->stats());
+        mech->stop();
+        deaf_child_report(report_fd, "A\n");
+    }
+
+    // 3) Boot-inert (no bus reachable): a repeat start() changes nothing.
+    {
+        REQUIRE(::setenv("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/nonexistent-yuzu-8985/bus", 1) == 0);
+        auto mech = make_service_mechanism();
+        REQUIRE(mech);
+        mech->start([](const std::string&, SparkData) {}, no_fault);
+        REQUIRE(mech->stats().boot_inert);
+        const auto fds = linux_fd_count();
+        const auto threads = linux_thread_count();
+        mech->start([](const std::string&, SparkData) {}, no_fault);
+        CHECK(linux_fd_count() == fds);
+        CHECK(linux_thread_count() == threads);
+        CHECK(mech->stats().boot_inert);
+        CHECK(mech->stats().inert);
+        CHECK_FALSE(mech->stats().worker_dead);
+        mech->stop();
+        expect_all_stats_false_8985(mech->stats());
+        deaf_child_report(report_fd, "N\n");
+    }
+    deaf_child_report(report_fd, "T\n");
+}
+
+TEST_CASE("Service mechanism (Linux, private bus): a second start() after a poll() failure death "
+          "returns early, and start() twice is a no-op when running or boot-inert (#8985)",
+          "[spark][mechanism][linux][8985][restart]") {
+    ReopenRig8985 rig;
+    rig.start(YUZU_SPARK_8985_RESTART_CHILD_CASE_NAME);
+    rig.await('T', 40000ms);
+    int status = 0;
+    const bool exited = yuzu::test::spin_until([&] { return rig.child.try_reap(status); }, 10000ms);
+    INFO("child tokens: " << rig.reports << "\nchild output:\n" << slurp(rig.child_log));
+    for (const char t : {'H', 'R', 'D', 'S', 'A', 'N', 'T'})
+        CHECK(rig.reports.find(t) != std::string::npos);
+    REQUIRE(exited);
+    // A std::terminate() in the child would be SIGABRT here, not a normal exit.
+    CHECK(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == 0);
+}
+
 #endif // __linux__ && YUZU_HAVE_LIBSYSTEMD
 
 // ── Windows-only smoke: drive the REAL IOCP / TP_WAIT mechanisms against a live

@@ -206,21 +206,16 @@ public:
         // itself is single-shot (spark_engine.hpp's own header doc), so no
         // production caller ever needs to re-arm the sink after a stop().
         sink_sealed_ = true;
-        // Governance UP-1(B) hazard (security-guardian Gate-8): this guard reads
-        // the SAME started_ this class's run()-catch blocks now flip to false on
-        // an uncaught worker-thread exception. ISparkMechanism::start() is
-        // documented "called exactly once by SparkEngine::start()" and has
-        // exactly one production call site — E6-capped, not reachable today —
-        // but a hypothetical second start() after a thread death would fall
-        // through here instead of early-returning: it would open a fresh
-        // sd_bus/eventfd over the still-live bus_/wake_fd_ (leaking them) and
-        // then move-assign thread_ over a still-joinable std::thread, which
-        // calls std::terminate(). The thread has THREE death exits that clear
-        // started_ this way: the two run() catch blocks and the poll() failure
-        // branch (#8985). Do not add a second production call to
-        // SparkEngine::start() without also hardening this guard to match
-        // stop()'s resource-conjunction shape.
-        if (started_)
+        // Governance UP-1(B) hazard (security-guardian Gate-8), closed by #8985: started_ is
+        // also what this class's worker-death exits flip to false, so `started_` alone would let
+        // a second start() after a worker death fall through, open a fresh sd_bus/eventfd over
+        // the still-held bus_/wake_fd_ (leaking them) and move-assign thread_ over a
+        // still-joinable std::thread, which calls std::terminate(). The thread has THREE death
+        // exits that clear started_ this way: the two run() catch blocks and the poll() failure
+        // branch. The guard therefore has the same resource-conjunction shape as stop()'s, so a
+        // dead-but-unjoined mechanism is refused until stop() has joined it and released the
+        // resources. A boot-inert start() leaves started_ set, so it returns here too.
+        if (started_ || thread_.joinable() || bus_ || wake_fd_ >= 0)
             return; // idempotent
         emit_ = std::move(emit);
         fault_ = std::move(fault);
@@ -1778,6 +1773,8 @@ public:
         started_inert_.store(false, std::memory_order_release);
         // After the join (never before it: that would race the worker), like started_inert_.
         worker_dead_.store(false, std::memory_order_release);
+        // An armed one-shot wait failure must not outlive the lifecycle it was armed for.
+        fail_next_wait_.store(false, std::memory_order_release);
         pulse_.reset();
         pending_.clear();
     }
