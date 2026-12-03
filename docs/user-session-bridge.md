@@ -541,7 +541,9 @@ in the `kv_store.db` entry of the [upgrade guide](user-manual/upgrading.md).
   `AdminOrApproval`, not single-target (a dialog or survey must be sendable to a group or the fleet).
   `survey_result` is `Infrastructure` Read, no gate. `survey_cancel` is `Infrastructure` Write,
   risk tier Medium, **no approval**: the sender must already be allowed to dispatch to the device, and it
-  closes forms and deletes nothing.
+  closes forms and deletes nothing. A policy never dispatches it: policy evaluation refuses every
+  mutation that cannot be undone as `destructive`, because a policy runs under a system caller with
+  no per-command audit row and no sender to check. Only an operator withdraws a survey.
 - **Reading** is gated separately. Every `interaction` action's stored result (the text a user typed,
   the account that gave it, even a notification's status) is served only to a caller holding a global
   `Forensics:Read`, through the existing Forensics read tier and its existing audit row

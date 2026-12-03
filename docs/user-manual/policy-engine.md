@@ -293,7 +293,8 @@ dispatches it only when all of these hold:
 - the pair is classified, with exactly one catalogue row;
 - the row is not reserved for the server's own use;
 - the row has no execute gate (no approval requirement);
-- the row is not Destructive;
+- the row is not Destructive, and is not a mutation that cannot be undone (`interaction.survey_cancel`
+  is the one such action with no execute gate: a policy never withdraws a survey);
 - the instruction's own approval mode is `auto`. Policy evaluation has no approval step, so an
   instruction whose approval mode is `role-gated` or `always` is refused, and so is an empty or
   unrecognised mode (the interactive path reads such a value as needing approval too).
@@ -305,7 +306,7 @@ Otherwise nothing is sent, and the policy shows `blocked` for its devices. The d
 | Reason | Meaning |
 |---|---|
 | `gated` | The action has an execute gate: running it interactively needs an administrator or an approval. |
-| `destructive` | The action is Destructive. |
+| `destructive` | The action is Destructive, or it changes an endpoint in a way that cannot be undone and has no execute gate (`interaction.survey_cancel`). |
 | `reserved` | The action is reserved for the server's own dispatch. |
 | `unclassified` | No catalogue row names the pair, or its row has no execute gate recorded. |
 | `ambiguous` | More than one catalogue row names the pair. |
@@ -362,9 +363,8 @@ What this means in use:
   policy's next check. This covers almost every
   action that changes an endpoint: file writes, registry changes, firewall and quarantine
   actions, content distribution, scripts, service start mode, certificate deletion, the power
-  plan and others. The mutating actions that remain usable as a policy fix are exactly five:
-  `tags.set`, `tags.delete`, `agent_actions.set_log_level`, `chargen.chargen_stop` and
-  `interaction.survey_cancel`. Every
+  plan and others. The mutating actions that remain usable as a policy fix are exactly four:
+  `tags.set`, `tags.delete`, `agent_actions.set_log_level` and `chargen.chargen_stop`. Every
   read-only action that has no execute gate and is not reserved for the server is usable as a
   check; a read-only action that carries a gate or is reserved (including every action of the
   Forensics-tier plugins except `interaction.survey_result`, which has no gate; see below) is refused. A remediation policy that
@@ -419,13 +419,14 @@ fails the CEL → `non_compliant`; one that satisfies it → `compliant`.
 **A check that runs a Forensics-tier plugin is not dispatched.** Every action of the
 Forensics-tier plugins (`app_usage`, `browser_inventory`, `execution_artifacts`,
 `file_search`, `interaction`, `privacy_permissions`, `process_introspect`, `remote_access_audit`; the set is derived from the
-capability catalogue) carries an execute gate, with two exceptions, so policy evaluation refuses such a check
+capability catalogue) carries an execute gate, with one exception, so policy evaluation refuses such a check
 before anything is sent (see [Action approval and the `blocked`
 status](#action-approval-and-the-blocked-status)). The policy shows `blocked` for every
-agent, with reason `gated` and no check output; it does not show `unknown`. The exceptions are the
-`interaction` actions `survey_result` and `survey_cancel`, which carry no execute gate: a check that runs one
+agent, with reason `gated` and no check output; it does not show `unknown`. The exception is the
+`interaction` action `survey_result`, which carries no execute gate: a check that runs it
 is sent, but its stored response is excluded as below, so the policy shows `unknown` and no check output is
-stored. The evaluator
+stored. `interaction.survey_cancel` also carries no execute gate, but a policy never runs it: it cannot be
+undone, so the policy is refused with reason `destructive`. The evaluator
 also reads each check's stored response with every Forensics-tier plugin excluded, because the
 verdict and the first bytes of the check output are shown to readers who do not hold
 `Forensics:Read`; so the verdict and a stored copy of Forensics output are never produced for
@@ -521,7 +522,7 @@ when the signed-in role holds the permission (the server re-checks every call).
 | **Evaluate** | `Policy:Execute` | Dispatches a read-only check now. The toast shows the execution id, not a device count. |
 | **Invalidate all** | `Policy:Execute` | Resets every result to unknown; fleet compliance reads 0% until devices check in. Confirmation required. |
 | **New policy** / **New fragment** | `Policy:Write` | Paste YAML (up to 1 MiB); a refused document shows the server's message. Not available in this build: the controls appear only once the shared dialog script (`/static/yuzu-dialog.js`) is shipped, so create policies and fragments with `POST /api/policies` and `POST /api/policy-fragments` until then. |
-| **Remediate** | `Policy:Execute` | Shown only when the policy's fragment has a fix. Runs the fix on whichever devices are non-compliant when you confirm. A fix whose action has an execute gate, is destructive or is reserved for the server, or whose instruction needs approval, is refused, not dispatched, and the devices show `blocked`; the toast names the reason. |
+| **Remediate** | `Policy:Execute` | Shown only when the policy's fragment has a fix. Runs the fix on whichever devices are non-compliant when you confirm. A fix whose action has an execute gate, is destructive (or cannot be undone) or is reserved for the server, or whose instruction needs approval, is refused, not dispatched, and the devices show `blocked`; the toast names the reason. |
 | **Invalidate cache** | `Policy:Execute` | Resets one policy's results and its fix attempt counts. Confirmation required. |
 | **Delete** (policy, fragment) | `Policy:Delete` | Confirmation required. A fragment still used by a policy cannot be deleted. |
 

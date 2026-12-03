@@ -23,8 +23,11 @@
 /// no new asks, keeps the answers already collected and deletes nothing, but it cannot be undone
 /// (a cancelled survey is not shown again), so it is `Mutating` / `Irreversible`. It needs
 /// `Infrastructure:Write` and NO approval (owner decision, 2026-11-28): the sender must already be
-/// allowed to dispatch to the device, and it reads no result. Both new rows take the `Write` floor
-/// or above, so `survey_cancel` is `Medium`, the lowest tier `authz::min_risk_tier_for` allows.
+/// allowed to dispatch to the device, and it reads no result. `survey_result` is `Operation::Read`;
+/// `survey_cancel` takes the `Write` floor, so it is `Medium`, the lowest tier
+/// `authz::min_risk_tier_for` allows. A policy never dispatches `survey_cancel`: the policy seam
+/// (`policy_dispatch.hpp`) refuses every mutation that cannot be undone as Destructive, because a
+/// policy dispatches under a system caller with no per-command audit row.
 ///
 /// STORED-ROW read tier: EVERY row of this plugin is `StoredRowTier::ForensicsRead`. The tier is
 /// per plugin, not per action (the response store records the plugin of a row, never its action;

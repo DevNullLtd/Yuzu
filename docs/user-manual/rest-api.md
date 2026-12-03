@@ -6437,13 +6437,14 @@ field rather than a header/status code.
 
 **Forensics-tier checks.** The one case where `check_result` is not the check's output: when
 the check instruction runs a Forensics-tier plugin (`app_usage`, `browser_inventory`,
-`execution_artifacts`, `file_search`, `interaction`, `privacy_permissions`, `process_introspect`, `remote_access_audit`), policy evaluation does not dispatch it: every action of these plugins has an execute gate (the two `interaction` actions `survey_result` and `survey_cancel` are the exceptions, below), so the
+`execution_artifacts`, `file_search`, `interaction`, `privacy_permissions`, `process_introspect`, `remote_access_audit`), policy evaluation does not dispatch it: every action of these plugins has an execute gate (the `interaction` action `survey_result` is the exception, below), so the
 check is refused and the agent's `status` is `blocked` with a `check_result` of
 `{"phase":"check","result":"blocked","reason":"gated","plugin":...,"action":...}`. Check output of such a
 policy is never stored, and the evaluator would not read it if it were (a stored Forensics row is
-excluded from the evaluator's read). `survey_result` and `survey_cancel` carry no execute gate, so a check that runs one
+excluded from the evaluator's read). `survey_result` carries no execute gate, so a check that runs it
 is not refused at dispatch; the evaluator's read still excludes the plugin's rows, so the agent's `status` is
-`unknown` and no check output is stored. See "Forensics-tier rows" in the Command/Instruction Responses
+`unknown` and no check output is stored. `survey_cancel` has no gate either, but it cannot be undone, so a policy
+that runs it is refused with reason `destructive` and the agent's `status` is `blocked`. See "Forensics-tier rows" in the Command/Instruction Responses
 section.
 
 ---

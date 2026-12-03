@@ -5,8 +5,8 @@
 // Policy evaluation applies the action approval requirement before dispatch. This
 // header holds that decision, applied before anything is sent: a pair is dispatched
 // only when it is classified, is not reserved for the server's own use, has no
-// execute gate, is not Destructive, and its definition's own approval_mode is `auto`
-// (policy evaluation has no approval step).
+// execute gate, is not Destructive and is not an irreversible mutation, and its definition's own
+// approval_mode is `auto` (policy evaluation has no approval step).
 //
 // Pure and header-only: no store, no I/O, no allocation, so it is `noexcept`
 // and can be unit tested against any registry. The evaluator calls it in
@@ -23,7 +23,7 @@
 //      chokepoint does)
 //   4. system_reserved: Reserved
 //   5. any execute gate other than None: Gated
-//   6. Destructive class: Destructive
+//   6. Destructive class, or any row that is not ReadOnly and is Irreversible: Destructive
 //   7. the definition's approval_mode is anything but exactly `auto` (`role-gated`, `always`,
 //      empty or unrecognised): ApprovalRequired
 //   otherwise the row is returned and the pair may be dispatched.
@@ -49,7 +49,7 @@ enum class PolicyDispatchDenialReason : uint8_t {
     Unclassified,              ///< no capability row, or an unspecified execute gate
     Ambiguous,                 ///< two or more rows for the same pair
     Gated,                     ///< the row has an execute gate
-    Destructive,               ///< the row is Destructive
+    Destructive,               ///< the row is Destructive, or a mutation that cannot be undone
     Reserved,                  ///< the row is reserved for the server's own dispatch
     Unwired,                   ///< the evaluator holds no registry (fails closed)
     DispatchIdentifierInvalid, ///< plugin or action over 128 bytes or off the authoring charset
@@ -136,6 +136,12 @@ authorize_policy_dispatch(const CommandCapabilityRegistry& registry, std::string
         return std::unexpected(PolicyDispatchDenial{PolicyDispatchDenialReason::Reserved});
     if (cap.execute_gate != ExecuteGate::None)
         return std::unexpected(PolicyDispatchDenial{PolicyDispatchDenialReason::Gated});
+    // A mutation that cannot be undone is refused whatever its class says: a policy dispatches
+    // under a system caller, with no per-command audit row, so the "sender must already be
+    // allowed" premise of a row with no gate (`interaction.survey_cancel`) does not hold on this
+    // path. It keeps Destructive's place, ahead of the approval requirement.
+    if (cap.dispatch_class != DispatchClass::ReadOnly && cap.mutability == Mutability::Irreversible)
+        return std::unexpected(PolicyDispatchDenial{PolicyDispatchDenialReason::Destructive});
     // A switch with no `default:`, like the gate switch at the interactive chokepoint: a new
     // `DispatchClass` enumerator is a `-Werror=switch` build failure here, never a silent
     // admit. A value no branch names (an out-of-range cast) is refused as unclassified.
