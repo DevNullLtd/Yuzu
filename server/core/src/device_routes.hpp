@@ -47,6 +47,7 @@
 #include "dex_view_types.hpp"  // DexDispatchFn/DexResponsesFn/DexAuditFn/DexAgentResponse (store-free)
 #include "live_model.hpp"      // Live* row models + the live kind table/parsers (pure; #2146)
 #include "live_service_ceiling.hpp" // ServiceCeilingFn: the service-token ceiling over a live kind's pairs
+#include "response_provenance.hpp"  // CommandRecordLookupFn: the server's dispatch record of a command id
 
 #include <httplib.h>
 #include <nlohmann/json.hpp>
@@ -322,6 +323,17 @@ public:
     /// service-scoped never reaches it and sees nothing different.
     void set_service_ceiling_fn(live::ServiceCeilingFn fn) { service_ceiling_fn_ = std::move(fn); }
 
+    /// The server's own dispatch record of a command id (`ExecutionTracker::lookup_command_record`:
+    /// the plugin AND action the server dispatched it as, authored at the dispatch chokepoint and
+    /// never taken from the id a caller supplies). The "Get live info" result poll reads a stored
+    /// row for a command id only when this record binds BOTH the plugin and the action of the kind
+    /// being polled, so a caller who knows another command's id (same plugin, other action) cannot
+    /// read its output through a kind it holds. Fails CLOSED: UNWIRED (the poll answers
+    /// "unavailable"), a miss, a degraded read, a record with no action (written before the action
+    /// was recorded) or any mismatch reads no row. Set it BEFORE `register_routes`, like the
+    /// ceiling fn above.
+    void set_command_record_fn(CommandRecordLookupFn fn) { command_record_fn_ = std::move(fn); }
+
     /// `api` is the store-free `DeviceApi` seam (identity/list data — ADR-0031
     /// WS-A4 wave 2); `visible_set_fn` is this route's OWN confinement filter
     /// over `api->list_devices_basic()`'s unscoped rows; `dex_score_fn` backs the
@@ -353,6 +365,7 @@ private:
     ResponsesFn responses_fn_;
     AuditFn audit_fn_;
     live::ServiceCeilingFn service_ceiling_fn_; // see set_service_ceiling_fn
+    CommandRecordLookupFn command_record_fn_;   // see set_command_record_fn
 };
 
 } // namespace yuzu::server

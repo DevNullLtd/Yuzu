@@ -15594,7 +15594,8 @@ private:
         // this command id for this plugin; an endpoint it was sent to can still replay that id
         // on a frame of its own, and the content of a frame is not validated.
         agent_service_.record_command_dispatch(command_id, finalized->wire().plugin(),
-                                               execution_id, record_latch);
+                                               finalized->wire().action(), execution_id,
+                                               record_latch);
 
         return *finalized;
     }
@@ -22194,6 +22195,21 @@ private:
         // The "Get live info" cards dispatch as the system, so a service-scoped token is held to the
         // ITServiceOwner ceiling on the same pairs here too (the SAME function REST and MCP hold).
         device_routes_->set_service_ceiling_fn(service_ceiling_fn);
+        // The result poll reads a stored row only for a command id whose SERVER dispatch record
+        // binds the kind's plugin and action (the record `build_classified_command` writes before
+        // any frame is sent). `execution_tracker_` is read per call: it outlives every handler
+        // (web_server_->stop() runs before it is reset) and is null only when the tracker never
+        // opened, which is reported as a degrade so the poll reads nothing.
+        device_routes_->set_command_record_fn(
+            [this](const std::string& command_id,
+                   std::string* degrade_reason) -> std::optional<CommandRecord> {
+                if (!execution_tracker_) {
+                    if (degrade_reason)
+                        *degrade_reason = "tracker_unavailable";
+                    return std::nullopt;
+                }
+                return execution_tracker_->lookup_command_record(command_id, degrade_reason);
+            });
         device_routes_->register_routes(
             *web_server_, auth_fn, perm_fn, scoped_perm_fn, device_api, visible_set_fn,
             dex_score_fn,

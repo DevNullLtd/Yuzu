@@ -66,7 +66,7 @@ static Execution make_execution(const std::string& definition_id = "def-001",
 // empty/absent execution id here, and the provenance cases below read the whole record.
 static bool record_cmd(ExecutionTracker& t, const std::string& command_id,
                        const std::string& execution_id) {
-    return t.record_command_dispatch(command_id, "echo", execution_id);
+    return t.record_command_dispatch(command_id, "echo", "", execution_id);
 }
 static std::optional<std::string> lookup_exec(const ExecutionTracker& t,
                                               const std::string& command_id) {
@@ -1494,7 +1494,7 @@ TEST_CASE("ExecutionTracker: migration v10 applies on a v9 database and old rows
         REQUIRE(tracker.is_open());
         CHECK(scalar(column_count_sql) == "1");
         CHECK(scalar("SELECT version FROM public.schema_meta WHERE store = "
-                     "'execution_tracker'") == "11");
+                     "'execution_tracker'") == "12");
         CHECK(scalar("SELECT response_dropped::text FROM execution_tracker.agent_exec_status "
                      "WHERE agent_id = 'agent-old'") == "false");
         if (open == 0) {
@@ -1659,6 +1659,68 @@ TEST_CASE("ExecutionTracker: lookup is non-destructive across a multi-agent "
     }
 }
 
+TEST_CASE("ExecutionTracker: the dispatch record carries the action; plugin and action are both "
+          "immutable once recorded (#9219)",
+          "[pg][execution_tracker][forensics_tier]") {
+    yuzu::test::ExecutionTrackerPg tracker_bundle;
+    ExecutionTracker& tracker = *tracker_bundle;
+
+    SECTION("round trip: plugin, action and execution id") {
+        REQUIRE(tracker.record_command_dispatch("echo-0101", "echo", "sql", "exec-1"));
+        const auto rec = tracker.lookup_command_record("echo-0101");
+        REQUIRE(rec.has_value());
+        CHECK(rec->plugin == "echo");
+        CHECK(rec->action == "sql");
+        CHECK(rec->execution_id == "exec-1");
+    }
+    SECTION("an empty action is accepted and stored as the empty string") {
+        REQUIRE(tracker.record_command_dispatch("echo-0102", "echo", "", "exec-1"));
+        const auto rec = tracker.lookup_command_record("echo-0102");
+        REQUIRE(rec.has_value());
+        CHECK(rec->plugin == "echo");
+        CHECK(rec->action.empty());
+    }
+    SECTION("first writer wins for BOTH plugin and action on a conflicting re-record") {
+        REQUIRE(tracker.record_command_dispatch("cmd-a1", "echo", "sql", "exec-1"));
+        REQUIRE(tracker.record_command_dispatch("cmd-a1", "shell_exec", "status", "exec-2"));
+        const auto rec = tracker.lookup_command_record("cmd-a1");
+        REQUIRE(rec.has_value());
+        CHECK(rec->plugin == "echo");
+        CHECK(rec->action == "sql");
+        CHECK(rec->execution_id == "exec-2"); // a non-empty execution id still replaces
+    }
+    SECTION("a later empty action neither erases nor replaces the first action") {
+        REQUIRE(tracker.record_command_dispatch("cmd-a2", "echo", "sql", ""));
+        REQUIRE(tracker.record_command_dispatch("cmd-a2", "echo", "", ""));
+        const auto rec = tracker.lookup_command_record("cmd-a2");
+        REQUIRE(rec.has_value());
+        CHECK(rec->action == "sql");
+    }
+    SECTION("a later non-empty action does not fill in an action first recorded empty") {
+        REQUIRE(tracker.record_command_dispatch("cmd-a3", "echo", "", ""));
+        REQUIRE(tracker.record_command_dispatch("cmd-a3", "echo", "sql", ""));
+        const auto rec = tracker.lookup_command_record("cmd-a3");
+        REQUIRE(rec.has_value());
+        CHECK(rec->action.empty());
+    }
+    SECTION("a row written without an action (the migration default) reads back empty") {
+        {
+            auto lease = tracker_bundle.pool().acquire();
+            REQUIRE(lease);
+            REQUIRE(pg::exec_params(lease.get(),
+                                    "INSERT INTO execution_tracker.command_execution "
+                                    "(command_id, plugin, execution_id, created_at) "
+                                    "VALUES ('cmd-legacy', 'echo', 'exec-1', 1)",
+                                    std::vector<std::string>{})
+                        .status() == PGRES_COMMAND_OK);
+        }
+        const auto rec = tracker.lookup_command_record("cmd-legacy");
+        REQUIRE(rec.has_value());
+        CHECK(rec->plugin == "echo");
+        CHECK(rec->action.empty());
+    }
+}
+
 TEST_CASE("ExecutionTracker: the dispatch record carries the plugin; the plugin is immutable "
           "once recorded and an empty execution id keeps the stored one (#4990)",
           "[pg][execution_tracker][forensics_tier]") {
@@ -1666,29 +1728,29 @@ TEST_CASE("ExecutionTracker: the dispatch record carries the plugin; the plugin 
     ExecutionTracker& tracker = *tracker_bundle;
 
     SECTION("round trip: plugin and execution id") {
-        REQUIRE(tracker.record_command_dispatch("echo-0001", "echo", "exec-1"));
+        REQUIRE(tracker.record_command_dispatch("echo-0001", "echo", "", "exec-1"));
         const auto rec = tracker.lookup_command_record("echo-0001");
         REQUIRE(rec.has_value());
         CHECK(rec->plugin == "echo");
         CHECK(rec->execution_id == "exec-1");
     }
     SECTION("an untracked dispatch records the plugin with an empty execution id") {
-        REQUIRE(tracker.record_command_dispatch("hardware-0002", "hardware", ""));
+        REQUIRE(tracker.record_command_dispatch("hardware-0002", "hardware", "", ""));
         const auto rec = tracker.lookup_command_record("hardware-0002");
         REQUIRE(rec.has_value());
         CHECK(rec->plugin == "hardware");
         CHECK(rec->execution_id.empty());
     }
     SECTION("the first writer's plugin wins: a later write cannot relabel a recorded command") {
-        REQUIRE(tracker.record_command_dispatch("cmd-1", "echo", "exec-1"));
-        REQUIRE(tracker.record_command_dispatch("cmd-1", "shell_exec", "exec-2"));
+        REQUIRE(tracker.record_command_dispatch("cmd-1", "echo", "", "exec-1"));
+        REQUIRE(tracker.record_command_dispatch("cmd-1", "shell_exec", "", "exec-2"));
         const auto rec = tracker.lookup_command_record("cmd-1");
         REQUIRE(rec.has_value());
         CHECK(rec->plugin == "echo");
         CHECK(rec->execution_id == "exec-2"); // a non-empty execution id still replaces
     }
     SECTION("an empty execution id on a repeat keeps the stored one, and refreshes the clock") {
-        REQUIRE(tracker.record_command_dispatch("cmd-2", "echo", "exec-1"));
+        REQUIRE(tracker.record_command_dispatch("cmd-2", "echo", "", "exec-1"));
         {
             auto lease = tracker_bundle.pool().acquire();
             REQUIRE(lease);
@@ -1698,7 +1760,7 @@ TEST_CASE("ExecutionTracker: the dispatch record carries the plugin; the plugin 
                                     std::vector<std::string>{})
                         .status() == PGRES_COMMAND_OK);
         }
-        REQUIRE(tracker.record_command_dispatch("cmd-2", "echo", ""));
+        REQUIRE(tracker.record_command_dispatch("cmd-2", "echo", "", ""));
         const auto rec = tracker.lookup_command_record("cmd-2");
         REQUIRE(rec.has_value());
         CHECK(rec->execution_id == "exec-1");
@@ -1714,25 +1776,25 @@ TEST_CASE("ExecutionTracker: the dispatch record carries the plugin; the plugin 
         CHECK(p0->shared == 0); // nothing recorded yet on a fresh database: "none issued", not unreadable
         CHECK(p0->unrecorded == 0);
 
-        REQUIRE(tracker.record_command_dispatch("seq-a", "echo", ""));
+        REQUIRE(tracker.record_command_dispatch("seq-a", "echo", "", ""));
         const auto p1 = tracker.current_dispatch_position();
         REQUIRE(p1.has_value());
         CHECK(p1->shared == p0->shared + 1);
 
-        REQUIRE(tracker.record_command_dispatch("seq-b", "echo", ""));
+        REQUIRE(tracker.record_command_dispatch("seq-b", "echo", "", ""));
         const auto p2 = tracker.current_dispatch_position();
         REQUIRE(p2.has_value());
         CHECK(p2->shared > p1->shared);
 
         // A re-record of the SAME id also advances it: that only over-counts (the outbox horizon
         // trips earlier, never later), which is the safe direction.
-        REQUIRE(tracker.record_command_dispatch("seq-a", "echo", ""));
+        REQUIRE(tracker.record_command_dispatch("seq-a", "echo", "", ""));
         const auto p3 = tracker.current_dispatch_position();
         REQUIRE(p3.has_value());
         CHECK(p3->shared > p2->shared);
 
         // A refused record (no plugin) must NOT consume a sequence value.
-        CHECK_FALSE(tracker.record_command_dispatch("seq-c", "", ""));
+        CHECK_FALSE(tracker.record_command_dispatch("seq-c", "", "", ""));
         const auto p4 = tracker.current_dispatch_position();
         REQUIRE(p4.has_value());
         CHECK(p4->shared == p3->shared);
@@ -1749,15 +1811,15 @@ TEST_CASE("ExecutionTracker: the dispatch record carries the plugin; the plugin 
         CHECK(p1->unrecorded == p0->unrecorded + 2);
         CHECK(p1->shared == p0->shared); // the shared term is untouched: it lives in the database
         // A recorded dispatch moves only the shared term.
-        REQUIRE(tracker.record_command_dispatch("seq-d", "echo", ""));
+        REQUIRE(tracker.record_command_dispatch("seq-d", "echo", "", ""));
         const auto p2 = tracker.current_dispatch_position();
         REQUIRE(p2.has_value());
         CHECK(p2->shared == p1->shared + 1);
         CHECK(p2->unrecorded == p1->unrecorded);
     }
     SECTION("a record without a plugin, or without a command id, is refused") {
-        CHECK_FALSE(tracker.record_command_dispatch("cmd-3", "", "exec-1"));
-        CHECK_FALSE(tracker.record_command_dispatch("", "echo", "exec-1"));
+        CHECK_FALSE(tracker.record_command_dispatch("cmd-3", "", "", "exec-1"));
+        CHECK_FALSE(tracker.record_command_dispatch("", "echo", "", "exec-1"));
         CHECK_FALSE(tracker.lookup_command_record("cmd-3").has_value());
     }
     SECTION("an unknown command id is a genuine miss, not a degrade") {
@@ -1799,9 +1861,9 @@ TEST_CASE("ExecutionTracker: the 24h sweep does not delete a record a live dispa
     ExecutionTracker& tracker = *tracker_bundle;
     pg::PgPool& pool = tracker_bundle.pool();
 
-    REQUIRE(tracker.record_command_dispatch("old-a", "echo", ""));
-    REQUIRE(tracker.record_command_dispatch("old-b", "echo", ""));
-    REQUIRE(tracker.record_command_dispatch("refreshed", "echo", ""));
+    REQUIRE(tracker.record_command_dispatch("old-a", "echo", "", ""));
+    REQUIRE(tracker.record_command_dispatch("old-b", "echo", "", ""));
+    REQUIRE(tracker.record_command_dispatch("refreshed", "echo", "", ""));
     {
         auto lease = pool.acquire();
         REQUIRE(lease);

@@ -653,10 +653,26 @@ void DeviceRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn p
         // command id it supplies here is not read (the tree renders without it, as the run arm
         // serves it).
         const bool secondary_allowed = ceiling.secondary_omit.empty();
-        if (!responses_fn_) {
+        if (!responses_fn_ || !command_record_fn_) {
             note(res, "Live device query unavailable on this server.");
             return;
         }
+        // The server's own dispatch record of a command id must bind BOTH the plugin and the action
+        // of this kind before any stored row of that id is read. The id prefix above is a string
+        // the caller supplied, and a stored row carries only its plugin, so on their own they let
+        // a session whose ceiling holds one kind of a plugin read another command of the same
+        // plugin (echo/status holds, echo/sql output read) if it knew the id. Fail CLOSED: a miss,
+        // a degraded read, a record with no action (written before the action was recorded) and
+        // any mismatch all read no row, and the caller sees the same pending/timeout card as for a
+        // command with no rows yet, so the answer is no oracle for which ids exist.
+        const auto record_binds = [this](const std::string& cid, const std::string& plugin,
+                                         const std::string& action) -> bool {
+            if (cid.empty() || action.empty()) return false;
+            std::string degrade;
+            const auto rec = command_record_fn_(cid, &degrade);
+            return rec && degrade.empty() && rec->plugin == plugin && rec->action == action;
+        };
+        const bool primary_bound = record_binds(command_id, lk->plugin, lk->action);
         // Poll budget: hashing every running binary (processes/list_tree) can
         // take longer than a warehouse query, so allow more attempts before
         // declaring a timeout (~28s at 700ms cadence).
@@ -669,7 +685,8 @@ void DeviceRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn p
         // so iterating the temporary directly would dangle (use-after-free). #1634: the
         // read is scoped to `id` AT THE STORE SEAM (responses_fn_ passes
         // ResponseQuery{.agent_id}); the post-filter below is defense-in-depth.
-        const auto rows = responses_fn_(command_id, id);
+        const auto rows = primary_bound ? responses_fn_(command_id, id)
+                                        : std::vector<DexAgentResponse>{};
         const DexAgentResponse* with_output = nullptr;
         const DexAgentResponse* terminal = nullptr; // SUCCESS or any failure terminal
         for (const auto& r : rows) {
@@ -687,7 +704,10 @@ void DeviceRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn p
         // without it (own local outlives the loop below, like `rows`).
         std::string output2;
         std::vector<DexAgentResponse> rows2;
-        if (!command_id2.empty() && secondary_allowed) {
+        // A secondary whose record does not bind the kind's second pair is not joined; the primary
+        // still renders without it.
+        if (!command_id2.empty() && secondary_allowed &&
+            record_binds(command_id2, lk->plugin2, lk->action2)) {
             rows2 = responses_fn_(command_id2, id);
             for (const auto& r : rows2)
                 if (r.agent_id == id && r.plugin == lk->plugin2 && !r.output.empty() &&

@@ -419,8 +419,8 @@ public:
     /// @return true if an entry was actually removed.
     bool discard_send_time(const std::string& command_id);
 
-    /// #4990 (UP-7): records the SERVER's dispatch record for one command id: the plugin it was
-    /// dispatched as, and the tracked execution (if any) its responses belong to. Called at the one
+    /// #4990 (UP-7): records the SERVER's dispatch record for one command id: the plugin and the
+    /// action (#9219; may be empty, meaning unknown) it was dispatched as, and the tracked execution (if any) its responses belong to. Called at the one
     /// dispatch chokepoint (`ServerImpl::build_classified_command`), after the command is
     /// classified and authorized and BEFORE any frame is sent. Both ingest paths resolve it
     /// (`resolve_response_provenance`): the stored `plugin`, the read tier and every derived sink
@@ -437,7 +437,7 @@ public:
     /// write, the remaining writes are skipped and counted as degrades (the commands are still
     /// dispatched). Null for every other caller: the ordinary budget, never skipped.
     void record_command_dispatch(const std::string& command_id, const std::string& plugin,
-                                 const std::string& execution_id,
+                                 const std::string& action, const std::string& execution_id,
                                  DispatchRecordLatch* latch = nullptr);
 
     /// Replaces the production command-record lookup (the execution tracker's) with `fn`. FOR UNIT

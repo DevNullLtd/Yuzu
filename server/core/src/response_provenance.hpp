@@ -49,6 +49,11 @@ inline constexpr std::string_view kUnverifiedProvenanceLabel = "~unverified";
 struct CommandRecord {
     std::string plugin;       ///< the dispatched plugin (the capability row's plugin); never empty
     std::string execution_id; ///< the tracked-execution / correlation id, or empty when none
+    /// The dispatched action as the server recorded it (first writer wins, like `plugin`); empty
+    /// when unknown (a record written before the column existed, or dispatched with no action).
+    /// Declared LAST so every existing `CommandRecord{plugin, execution_id}` aggregate keeps its
+    /// meaning. `resolve_response_provenance` does not read it.
+    std::string action{};
 };
 
 /// One lookup of a command record. Returns nullopt for "no record" AND for a degraded read; the
