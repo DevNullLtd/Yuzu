@@ -261,16 +261,13 @@ permissions decide who can open it:
 - The protection is **best effort**. If the agent cannot set the permissions, or cannot check who
   owns a file, it logs a warning and uses the file as it is. On a drive that does not record file
   permissions (FAT32 or exFAT), do not rely on the protection.
-- **A copy moved aside keeps its survey answers.** This behaviour arrives with the agent change
-  that adds these protections. If the agent does not accept a store it finds, it can move it aside
-  under a name starting `kv_store.db.planted-` and start an empty one. The main file moved aside
-  keeps its earlier permissions, so whoever could read it before still can. Any survey answers go
-  with that copy. The agent never reads it again, and the 30-day deletion covers only the live
-  store. As read from the code, a copy is not removed because of its age. Older copies are removed
-  only when a store is moved aside: of the new copy and those named no later than it, the three
-  newest by name are kept. Copies with later names are neither counted nor removed, and a file that
-  cannot be deleted stays for a later try, so there can be more than three. Delete copies that are
-  no longer needed. This limit is accepted.
+- **A copy moved aside keeps its survey answers.** If the agent does not accept a store it finds,
+  it moves it aside under a name starting `kv_store.db.planted-` and starts an empty one. The main
+  file moved aside keeps its earlier permissions, so whoever could read it before still can. Any
+  survey answers go with that copy. The agent never reads it again, and the 30-day deletion covers
+  only the live store. As read from the code, a copy is not removed because of its age, and the
+  agent never removes one: each move adds a copy, and it stays until an administrator deletes it.
+  Delete copies that are no longer needed. This limit is accepted.
 
 The exact rules and their other limits are in the engineering guide, [section 9](user-session-bridge.md#9-storage-capacity-and-retention),
 and the [agent privilege model](agent-privilege-model.md#filesystem-hierarchy).

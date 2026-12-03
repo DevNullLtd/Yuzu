@@ -500,8 +500,8 @@ other OS has a bridge backend):
   a set (as an administrator) once it is no longer needed. The new store starts empty, without the
   surveys the old one held.
 
-**A moved-aside copy keeps its survey answers (accepted limit).** Moving a store aside arrives with
-the agent change that adds this protection. Survey answers in the store go with the copy; the 30-day
+**A moved-aside copy keeps its survey answers (accepted limit).** The agent moves a store aside when
+it does not accept it (above). Survey answers in the store go with the copy; the 30-day
 purge covers only the live store. As read from the code, copies do not expire by age and the agent
 never removes them: each move adds one, and it stays until an administrator deletes it.
 
