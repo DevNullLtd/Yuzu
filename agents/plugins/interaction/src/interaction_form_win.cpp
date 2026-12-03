@@ -31,9 +31,11 @@
 #include <win_str.hpp> // yuzu::win::to_wide / from_wide (agents/shared)
 
 #include <algorithm>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 namespace yuzu::interaction {
@@ -48,12 +50,18 @@ constexpr wchar_t kClassName[] = L"YuzuInteractionForm";
 constexpr int kDropDownDip = 160; ///< what a drop-down list may show below its closed combo box
 constexpr wchar_t kYes[] = L"Yes";
 
+/// Deletes a GDI font; the form's font is held by one of these, so no path out can leak it.
+struct FontDeleter {
+    void operator()(HFONT font) const noexcept { ::DeleteObject(font); }
+};
+using FontOwner = std::unique_ptr<std::remove_pointer_t<HFONT>, FontDeleter>;
+
 struct FormState {
     const FormSpec* spec{nullptr};
     FormWait wait;
     HWND hwnd{nullptr};  ///< the form itself
     HWND panel{nullptr}; ///< the scrolling panel that holds the questions
-    HFONT font{nullptr};
+    FontOwner font;
     UINT dpi{96};
     FormLayout layout;
     std::vector<HWND> controls; ///< one per layout item, in the same order
@@ -64,10 +72,6 @@ struct FormState {
     FormState() = default;
     FormState(const FormState&) = delete;
     FormState& operator=(const FormState&) = delete;
-    ~FormState() {
-        if (font != nullptr)
-            ::DeleteObject(font);
-    }
 };
 
 HINSTANCE this_module() {
@@ -176,7 +180,7 @@ struct FontSelection {
 
 /// Lay the form out at the current DPI with the real font's label heights, within `work`.
 void relayout(FormState& st, const RECT& work) {
-    const FontSelection selected{st.hwnd, st.font};
+    const FontSelection selected{st.hwnd, st.font.get()};
     const auto measure = [dc = selected.dc](std::string_view text, int width_px) {
         const std::wstring w = wide(text);
         RECT box{0, 0, width_px, 0};
@@ -327,15 +331,13 @@ void on_command(FormState& st, int id) {
 
 void on_dpi_changed(FormState& st, UINT new_dpi, const RECT& suggested) {
     st.dpi = new_dpi;
-    HFONT fresh = make_font(new_dpi);
-    if (fresh == nullptr)
+    FontOwner fresh{make_font(new_dpi)};
+    if (!fresh)
         return; // keep the old font and layout: wrong size is better than no form
-    HFONT old = st.font;
-    st.font = fresh;
+    st.font.swap(fresh); // `fresh` now holds the old font and deletes it when this function ends,
+                         // after every control has been given the new one
     for (const HWND control : st.controls)
-        ::SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(fresh), FALSE);
-    if (old != nullptr)
-        ::DeleteObject(old);
+        ::SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(st.font.get()), FALSE);
     const RECT work =
         work_area_of(::MonitorFromRect(&suggested, MONITOR_DEFAULTTONEAREST));
     relayout(st, work);
@@ -573,7 +575,7 @@ bool make_controls(FormState& st) {
         const HWND control = make_control(st, item);
         if (control == nullptr)
             return false;
-        ::SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(st.font), FALSE);
+        ::SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(st.font.get()), FALSE);
         st.controls.push_back(control);
     }
     return true;
@@ -649,8 +651,8 @@ FormAnswers run(FormState& st) {
     st.dpi = ::GetDpiForWindow(st.hwnd);
     if (st.dpi == 0)
         st.dpi = 96;
-    st.font = make_font(st.dpi);
-    if (st.font == nullptr)
+    st.font.reset(make_font(st.dpi));
+    if (!st.font)
         return {};
     relayout(st, work);
     if (!make_controls(st))

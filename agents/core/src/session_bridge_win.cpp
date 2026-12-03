@@ -34,6 +34,7 @@
 #include <sddl.h>
 
 #include "guard_win_handle.hpp" // detail::ScopedWinHandle
+#include "hard_exit.hpp"
 #include "service_win.hpp"      // kServiceName
 #include "win_session_task.hpp"
 #include "win_str.hpp" // yuzu::win::to_wide / from_wide (agents/shared)
@@ -433,9 +434,12 @@ int run_windows_session_helper(std::string_view pipe_suffix) {
     }
     // A worker still running (a form on screen, a wedged plugin call) cannot be stopped from
     // outside its own thread, and a std::thread destroyed while joinable ends the process badly.
-    // The helper's whole job is over: end the process, which takes the workers with it.
+    // The helper's whole job is over: end the process, which takes the workers with it. Not
+    // ExitProcess: a worker still inside plugin code may hold the loader lock, which the
+    // DLL_PROCESS_DETACH calls of ExitProcess would then wait on. hard_exit.hpp says why
+    // TerminateProcess is the primitive.
     if (!ended.workers.empty())
-        ::ExitProcess(static_cast<UINT>(code));
+        hard_exit(code);
     return code;
 }
 
