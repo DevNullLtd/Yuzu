@@ -657,6 +657,16 @@ struct ProbeResult {
     detail::EventHandle event; ///< the per-probe auto-reset event the notify is bound to
     RegKeyHandle key;          ///< target (Target mode) or nearest ancestor (Ancestor mode); null
                                ///< only for a verification's root outcome (see probe_once)
+    /// The ancestor event chain this probe armed (#7877 R3 PR-A), written only by arm_chain and
+    /// only for a job built with `want_chain`; empty otherwise. DECLARATION ORDER IS THE
+    /// DESTRUCTION-ORDER PIN: the members run in reverse, so the node keys close first, then the
+    /// chain event, then the (never armed) chain wait, then the target's own key, event and wait,
+    /// and `core` last (a TP_WAIT must be closed before its pool; keys before the event they
+    /// signal, so a retired registration signals an event nobody waits on).
+    TpWaitHandle chain_wait;         ///< created never armed, only when `create_chain_wait`
+    detail::EventHandle chain_event; ///< the one auto-reset event every node registration signals
+    std::vector<RegKeyHandle>
+        chain_keys; ///< the armed ancestor nodes, c1 first, never a predefined root
     WatchMode mode{WatchMode::Target};
     bool ok{false};
     DWORD err{0};
@@ -697,6 +707,17 @@ struct ProbeResult {
     std::uint8_t walk_refused{0};
     bool walk_reached_root{false};
     DWORD walk_refused_err{0};
+    /// The chain's scalars (#7877 R3 PR-A). `held_components` is written by probe_once at each
+    /// `ok` return (the component count of the key the result holds, saturating at 65; zero for a
+    /// root-held or root-outcome result); everything below it is written only by arm_chain, which
+    /// never touches `ok`, `err`, `stage` or `key`. `chain_cause` is the FIRST degrade arm_chain
+    /// recorded, `off` when none (the install derives complete, root and no_wait from it, 6.2).
+    std::uint8_t held_components{0};
+    std::uint64_t chain_armed_mask{0}; ///< bit k-1 set: node k (c1 = node 1) is armed
+    std::uint8_t chain_nodes{0};       ///< the number of armed nodes (== chain_keys.size())
+    registry_chain::ChainResult chain_result{registry_chain::ChainResult::NotAttempted};
+    registry_chain::ChainCause chain_cause{registry_chain::ChainCause::off};
+    DWORD chain_err{0}; ///< the Win32 status of the last degrade
 };
 static_assert(std::is_nothrow_move_constructible_v<ProbeResult>);
 
@@ -715,6 +736,7 @@ static_assert(std::is_nothrow_move_constructible_v<ProbeResult>);
 class WindowsRegistryMechanism;
 struct RegWatch;
 void CALLBACK reg_on_wait_cb(PTP_CALLBACK_INSTANCE, PVOID ctx, PTP_WAIT, TP_WAIT_RESULT);
+void CALLBACK reg_on_chain_wait_cb(PTP_CALLBACK_INSTANCE, PVOID ctx, PTP_WAIT, TP_WAIT_RESULT);
 
 using ProbeHook = std::function<void(std::string_view subkey)>;
 /// Test seam: see RegistryMechanismTestControls::name_hook.
@@ -761,12 +783,179 @@ struct ProbeJob {
     /// duplicate (a failed DuplicateHandle leaves a verification without one). A verification
     /// is judged, never committed, so it never runs the confirming read.
     bool is_verification{false};
+    /// The ancestor event chain (#7877 R3 PR-A), the LAST four members, in this order: positional
+    /// brace-initialised at the three construction sites, where an omitted trailing member would
+    /// value-initialise to `false` SILENTLY (the lexical gate counts the initialisers).
+    /// `want_chain` asks arm_chain to run after a successful probe (no production site yields true
+    /// yet); `create_chain_wait` asks it to create the chain's (never armed) TP_WAIT;
+    /// `chain_budget` is the wall-clock budget of one arm; `chain_hook` is the test seam (may be
+    /// null).
+    bool want_chain{false};
+    bool create_chain_wait{false};
+    std::chrono::milliseconds chain_budget{registry_chain::kRegChainTraversalBudget};
+    std::shared_ptr<const RegistryChainHook> chain_hook;
+
+    /// The chain hook's answer for `stage`: the injected non-zero status, or nullopt to run the
+    /// real step (no hook installed, the hook declined, or it answered 0, which cannot stand in
+    /// for a handle). A throw from the hook propagates to arm_chain's own catch.
+    [[nodiscard]] std::optional<long> chain_inject(RegistryChainStage stage,
+                                                   std::size_t level) const {
+        if (!chain_hook || !*chain_hook)
+            return std::nullopt;
+        const std::optional<long> code = (*chain_hook)(stage, level);
+        if (!code || *code == 0)
+            return std::nullopt;
+        return code;
+    }
+
+    /// The ancestor event chain's arm (#7877 R3 PR-A), run on the detached worker after a
+    /// successful probe_once of a job built with `want_chain`. For a key of K components it opens
+    /// each CONFIGURED prefix c1 .. c(K-1) (the ancestors of the held key; the held key's own
+    /// handle already carries the NAME filter) and registers a non-recursive NAME-only
+    /// notification on the ONE chain event, node 1 first. A node that cannot be opened or
+    /// registered is unarmed with a cause and the walk goes on; nothing here ever fails the probe:
+    /// `ok`, `err`, `stage` and `key` are decided before this runs and are not touched (the
+    /// lexical gate pins that), every failure is a degrade, and the catch-all makes the whole body
+    /// noexcept. Every node handle is an owned RegKeyHandle, so a node that is not kept closes
+    /// through RegKeyHandle::reset (the file's one RegCloseKey, which never closes a predefined
+    /// handle) and a node is never the predefined root (the zero guard, the loop from component
+    /// one and the is_predefined_hkey refusal). The path is the configured one: for an Ancestor
+    /// result the held path is a prefix of `subkey_w`, so the first held_components - 1 cuts of
+    /// `subkey_w` are the same nodes.
+    ///
+    /// Defined here, once and inline, ahead of its one use: the lexical gate reads the first
+    /// occurrence of this header, so a forward declaration would make it read the wrong body.
+    void arm_chain(ProbeResult& r) noexcept {
+        r.chain_result = registry_chain::ChainResult::Attempted; // FIRST: whatever fails below
+        // The zero guard precedes every reservation: a root-held or root-outcome result has no
+        // ancestor, and held_components - 1 on a zero uint8_t would wrap before the reserve.
+        if (r.held_components == 0) {
+            r.chain_cause = registry_chain::ChainCause::root;
+            return;
+        }
+        if (r.held_components > registry_chain::kRegChainMaxDepth) {
+            r.chain_cause = registry_chain::ChainCause::too_deep; // saturated at 65: no node
+            return;
+        }
+        // Keeps the FIRST cause recorded; the final refinement below may replace it.
+        const auto degrade = [&r](registry_chain::ChainCause cause, DWORD code) noexcept {
+            if (!registry_chain::is_partial(r.chain_cause)) {
+                r.chain_cause = cause;
+                r.chain_err = code;
+            }
+        };
+        try {
+            const auto last = static_cast<std::uint8_t>(r.held_components - 1); // nodes 1 .. last
+            if (const auto inj = chain_inject(RegistryChainStage::reserve, 0)) {
+                degrade(registry_chain::ChainCause::exhausted, static_cast<DWORD>(*inj));
+                return;
+            }
+            r.chain_keys.reserve(last); // after this a per-node push_back cannot throw
+            if (const auto inj = chain_inject(RegistryChainStage::event, 0)) {
+                degrade(registry_chain::ChainCause::exhausted, static_cast<DWORD>(*inj));
+                return;
+            }
+            r.chain_event.reset(::CreateEventW(nullptr, FALSE, FALSE, nullptr)); // auto-reset
+            if (!r.chain_event) {
+                degrade(registry_chain::ChainCause::exhausted, ::GetLastError());
+                return;
+            }
+            if (create_chain_wait) {
+                if (const auto inj = chain_inject(RegistryChainStage::wait, 0)) {
+                    degrade(registry_chain::ChainCause::no_wait, static_cast<DWORD>(*inj));
+                } else {
+                    r.chain_wait.reset(
+                        ::CreateThreadpoolWait(&reg_on_chain_wait_cb, wait_ctx, &core->env));
+                    if (!r.chain_wait)
+                        degrade(registry_chain::ChainCause::no_wait, ::GetLastError());
+                }
+            }
+            std::wstring path = subkey_w; // ONE mutable copy: the k-th separator cut is node k
+            const auto t0 = Clock::now();
+            bool cut_short = false;
+            for (std::uint8_t k = 1; k <= last; ++k) {
+                if (Clock::now() - t0 > chain_budget) {
+                    degrade(registry_chain::ChainCause::budget, ERROR_TIMEOUT);
+                    cut_short = true;
+                    break;
+                }
+                const std::size_t cut = registry_chain::prefix_end(subkey_w, k);
+                if (cut == registry_chain::kPrefixNone) { // fewer separators than counted
+                    degrade(registry_chain::ChainCause::exhausted, ERROR_INVALID_DATA);
+                    cut_short = true;
+                    break;
+                }
+                path[cut] = L'\0'; // RegOpenKeyExW reads to the NUL: the prefix, not the full path
+                HKEY h = nullptr;
+                LONG orc = ERROR_SUCCESS;
+                if (const auto inj = chain_inject(RegistryChainStage::open, k))
+                    orc = static_cast<LONG>(*inj); // injected: no real open, no handle
+                else
+                    orc = ::RegOpenKeyExW(root, path.c_str(), 0, KEY_NOTIFY, &h);
+                path[cut] = L'\\';
+                RegKeyHandle node; // closes on every exit of this iteration unless it is kept
+                if (orc == ERROR_SUCCESS)
+                    node.reset(h);
+                if (orc != ERROR_SUCCESS) {
+                    if (orc == ERROR_NO_SYSTEM_RESOURCES || orc == ERROR_NOT_ENOUGH_MEMORY) {
+                        degrade(registry_chain::ChainCause::exhausted, static_cast<DWORD>(orc));
+                        cut_short = true;
+                        break;
+                    }
+                    degrade(orc == ERROR_FILE_NOT_FOUND || orc == ERROR_PATH_NOT_FOUND
+                                ? registry_chain::ChainCause::vanished
+                                : registry_chain::ChainCause::denied,
+                            static_cast<DWORD>(orc));
+                    continue;
+                }
+                if (is_predefined_hkey(node.get())) { // unreachable at one component or more
+                    degrade(registry_chain::ChainCause::denied, ERROR_INVALID_HANDLE);
+                    continue; // reset() never closes a predefined handle
+                }
+                LONG nrc = ERROR_SUCCESS;
+                if (const auto inj = chain_inject(RegistryChainStage::notify, k))
+                    nrc = static_cast<LONG>(*inj); // injected: no real registration
+                else
+                    nrc = ::RegNotifyChangeKeyValue(
+                        node.get(), FALSE, REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_THREAD_AGNOSTIC,
+                        r.chain_event.get(), TRUE /*async*/);
+                if (nrc != ERROR_SUCCESS) { // the node closes again, never kept
+                    const bool resources =
+                        nrc == ERROR_NO_SYSTEM_RESOURCES || nrc == ERROR_NOT_ENOUGH_MEMORY;
+                    degrade(resources ? registry_chain::ChainCause::exhausted
+                                      : registry_chain::ChainCause::notify_failed,
+                            static_cast<DWORD>(nrc));
+                    if (resources) {
+                        cut_short = true;
+                        break;
+                    }
+                    continue;
+                }
+                r.chain_keys.push_back(std::move(node)); // reserved above: cannot throw
+                r.chain_armed_mask |= std::uint64_t{1} << (k - 1);
+            }
+            r.chain_nodes = static_cast<std::uint8_t>(r.chain_keys.size());
+            if (!cut_short) {
+                // A node with no armed neighbour above it is invisible to the chain: name it.
+                const auto obs = registry_chain::chain_observable(r.chain_armed_mask, last);
+                if (!obs.observable)
+                    r.chain_cause = obs.cause;
+            }
+        } catch (...) { // bad_alloc, a throwing hook: some nodes may be armed, the rest are not
+            r.chain_nodes = static_cast<std::uint8_t>(r.chain_keys.size());
+            r.chain_cause = registry_chain::ChainCause::exhausted;
+        }
+    }
 
     ProbeResult operator()() {
         RegKeyHandle dup = std::move(held_dup); // FIRST: every exit below closes it, here
         ProbeResult r;
         r.core = core;
         probe_once(r); // the body below: nine early returns, each leaving `r` as it stood
+        // The ancestor event chain, only for a job that asked for it and only after the probe
+        // SUCCEEDED: arm_chain degrades, never fails, and writes only the chain fields.
+        if (want_chain && r.ok)
+            arm_chain(r);
         // Names, AFTER the fresh step whatever its outcome (the held query must run on the
         // failure paths too: a deny-ACE re-creation fails the fresh open yet moves the
         // held name) and fresh BEFORE held, so a held name is never older than the fresh
@@ -889,6 +1078,7 @@ struct ProbeJob {
             if (nrc == ERROR_SUCCESS) {
                 r.mode = WatchMode::Target;
                 r.ok = true;
+                r.held_components = registry_chain::held_components(subkey_w); // the wide count
                 return;
             }
             // The key EXISTS and refused a notify: that is a backend failure to be
@@ -938,6 +1128,7 @@ struct ProbeJob {
                 r.mode = WatchMode::Ancestor;
                 r.ok = true;
                 r.walk_reached_root = true;
+                r.held_components = 0; // no key is held: nothing above it to chain
                 return;
             }
             HKEY a = nullptr;
@@ -962,6 +1153,9 @@ struct ProbeJob {
                     r.mode = WatchMode::Ancestor;
                     r.ok = true;
                     r.walk_reached_root = p.empty();
+                    // The shelter's component count, on the narrow path the walk is at (`wp` is
+                    // local to the else branch above): zero when sheltered on the hive root.
+                    r.held_components = registry_chain::held_components(p);
                     return;
                 }
                 r.key.reset();
@@ -1121,6 +1315,11 @@ struct RegWatch {
     /// is restored and re-staged on this schedule, never at the sweep cadence.
     unsigned resync_attempts{0};
     Clock::time_point resync_retry_at{};
+    /// Chain debt (#7877 R3 PR-A): "an ancestor signalled and no decided verification has looked
+    /// since", plain scalars written ONLY through the transition functions of
+    /// spark_registry_chain.hpp, under mu_. Written today by on_chain_fire alone; the chain wait
+    /// that would drive it is never created yet (no site passes `create_chain_wait`).
+    registry_chain::ChainDebt chain;
     WindowsRegistryMechanism* owner{nullptr};
     /// Intrusive link while this RETIRED watch waits for a drain worker: the
     /// allocation-free backlog a refused or untrackable drain launch parks it on
@@ -1464,7 +1663,9 @@ public:
             job.emplace(ProbeJob{root, std::move(subkey_w), rp->key, core_, w, /*create_wait=*/true,
                                  probe_hook_, traversal_budget(), name_hook_, RegKeyHandle{},
                                  /*confirm_commit=*/path_verify_interval().count() > 0,
-                                 /*is_verification=*/false}); // a new watch has no verification
+                                 /*is_verification=*/false, // a new watch has no verification
+                                 /*want_chain=*/false, /*create_chain_wait=*/false,
+                                 chain_traversal_budget(), chain_hook_});
             watches_.emplace(key, std::move(uw));
         }
 
@@ -1915,7 +2116,9 @@ public:
                                          traversal_budget(), name_hook_, RegKeyHandle{},
                                          /*confirm_commit=*/path_verify_interval().count() > 0 &&
                                              !w.verify_probe,
-                                         /*is_verification=*/w.verify_probe});
+                                         /*is_verification=*/w.verify_probe,
+                                         /*want_chain=*/false, /*create_chain_wait=*/false,
+                                         chain_traversal_budget(), chain_hook_});
                 } catch (...) {
                     w.armed = false;
                     if (old_mode == WatchMode::Target) {
@@ -2040,6 +2243,27 @@ public:
             }
         }
         // `stale` (if any) destroyed here: an abandon, the worker self-disposes.
+    }
+
+    /// The chain callback's first act, BEFORE any lock (#7877 R3 PR-A): one relaxed increment of
+    /// the counter a test reads lock-free (registry_chain_callbacks_entered_for_test), so a test
+    /// can tell a callback was entered while the sweeper it parked still holds mu_.
+    void note_chain_callback_entered() noexcept {
+        chain_callbacks_entered_.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    // Called from the chain TP_WAIT callback (reg_on_chain_wait_cb) with `w` guaranteed live. A
+    // chain signal is DEBT, never a fire: it records that an ancestor changed and nudges the
+    // sweeper, which (a later commit) turns due debt into one event verification. Nothing here
+    // allocates, emits, faults, launches, touches `armed`, coverage, `needs_resync` or a handle,
+    // or can throw; an escaping exception would be process death, as for on_fire.
+    void on_chain_fire(RegWatch& w) {
+        std::lock_guard lk(mu_);
+        if (!w.active || stopping_)
+            return; // being torn down: the drain closes the wait, no debt to record
+        chain_signals_.fetch_add(1, std::memory_order_relaxed);
+        registry_chain::note_signal(w.chain, Clock::now(), chain_floor());
+        nudge_locked();
     }
 
 private:
@@ -3314,7 +3538,9 @@ private:
                                   traversal_budget(), name_hook_, RegKeyHandle{},
                                   /*confirm_commit=*/path_verify_interval().count() > 0 &&
                                       !w.verify_probe,
-                                  /*is_verification=*/w.verify_probe},
+                                  /*is_verification=*/w.verify_probe,
+                                  /*want_chain=*/false, /*create_chain_wait=*/false,
+                                  chain_traversal_budget(), chain_hook_},
                          DetachedLaunch::LaunchFailed, std::nullopt, /*verify=*/w.verify_probe});
                     // The duplicate for the name compare, taken only AFTER the push_back
                     // above (its string copies are the only throw sites in this block): a
@@ -4156,6 +4382,15 @@ private:
 void CALLBACK reg_on_wait_cb(PTP_CALLBACK_INSTANCE, PVOID ctx, PTP_WAIT, TP_WAIT_RESULT) {
     auto* w = static_cast<RegWatch*>(ctx);
     w->owner->on_fire(*w);
+}
+
+// The chain wait's callback: the SAME borrowed context (`RegWatch*`) as reg_on_wait_cb, valid
+// until BOTH waits are drained, and a different function so the callback, not the context, says
+// which wait fired. The counter bump precedes every lock (the W33 barrier reads it lock-free).
+void CALLBACK reg_on_chain_wait_cb(PTP_CALLBACK_INSTANCE, PVOID ctx, PTP_WAIT, TP_WAIT_RESULT) {
+    auto* w = static_cast<RegWatch*>(ctx);
+    w->owner->note_chain_callback_entered();
+    w->owner->on_chain_fire(*w);
 }
 
 } // namespace
