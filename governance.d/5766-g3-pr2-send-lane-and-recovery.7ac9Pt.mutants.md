@@ -366,7 +366,7 @@ The retained patches live in a session scratchpad a reviewer cannot read, so eac
 # agents/core/src/guardian_outbox_drain_worker.cpp
 @@ in: GuardianSparkRuntime::DrainOutcome GuardianOutboxDrainWorker::drain_bounded() {
  }
- 
+
  void GuardianOutboxDrainWorker::hold_read_fault_here_for_test(int point) {
 -    // The plain load keeps the unset path to one relaxed load (no locked read-modify-write).
 -    if (hold_read_fault_point_for_test_.load(std::memory_order_relaxed) != point)
@@ -377,7 +377,7 @@ The retained patches live in a session scratchpad a reviewer cannot read, so eac
 +    if (hold_read_fault_point_for_test_.exchange(0, std::memory_order_relaxed) != 0)
          throw std::runtime_error{"injected hold-read fault (#5766 seam)"};
  }
- 
+
 ```
 
 **HA-EQ**
@@ -471,7 +471,7 @@ The retained patches live in a session scratchpad a reviewer cannot read, so eac
 +        --h.allowance;
      return r;
  }
- 
+
 ```
 
 **FW-1**
@@ -609,13 +609,13 @@ The retained patches live in a session scratchpad a reviewer cannot read, so eac
 ```diff
 # agents/core/src/guardian_outbox_drain_worker.hpp
 @@ in: public:
- 
+
      /// #3953 item 1: fleet sum of both lanes' reclaimed-orphan thrown-exception counts.
      [[nodiscard]] std::uint64_t send_orphan_exception_count() const {
 -        return lifecycle_send_exec_.orphan_exception_count() + compliance_send_exec_.orphan_exception_count();
 +        return compliance_send_exec_.orphan_exception_count();
      }
- 
+
      /// #3953 item 2: fleet sum of both lanes' send-stall counts.
 ```
 
@@ -623,13 +623,13 @@ The retained patches live in a session scratchpad a reviewer cannot read, so eac
 ```diff
 # agents/core/src/guardian_outbox_drain_worker.hpp
 @@ in: public:
- 
+
      /// #3953 item 2: fleet sum of both lanes' send-stall counts.
      [[nodiscard]] std::uint64_t send_stall_count() const {
 -        return lifecycle_send_exec_.send_stall_count() + compliance_send_exec_.send_stall_count();
 +        return compliance_send_exec_.send_stall_count();
      }
- 
+
      /// Test-only forwarder to the private wrapped_send() (#3953 item 6) - lets a test
 ```
 
@@ -688,7 +688,7 @@ The retained patches live in a session scratchpad a reviewer cannot read, so eac
 +          if (!g3_seen.insert(rule_id).second)
 +              rg->eval.emit.last_compliant = true; // a re-armed rule inherits "already compliant"
 +      } }
- 
+
      std::uint64_t gen = 0;
      std::shared_ptr<KeyClaim> to_dispatch;  // set iff this call must dispatch it
 ```
@@ -840,6 +840,6 @@ The retained `RB-1noguard-testpart.patch` carries three context lines (a comment
 -        return app.pending.empty() ? RetryDecision::Reapply : RetryDecision::Suppress;
 +        return RetryDecision::Reapply;
      }
- 
+
      // Safety valve (#5459): a decision-count bound on wedge/compensation suppression.
 ```
