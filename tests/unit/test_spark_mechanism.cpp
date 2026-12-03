@@ -30081,4 +30081,388 @@ TEST_CASE("Registry chain (real mechanism): every armed node under a registry li
     }
 }
 
+// ═══ #7877 R3 PR-A commit A-6a part 2: the harvest install, row 10 and the failed-result seam ════
+//
+// What A-6a part 1 changed on the Windows side that a case can see with NO event verification (the
+// launcher is A-6b's): the periodic harvest now INSTALLS an attempted chain where it used to dispose
+// it (so a periodic verification repairs a partial chain and re-arms an Ancestor watch's), the
+// decided branch stages no resync for a periodic harvest, row 10's guarded void leaves a
+// fire-converted PERIODIC verification's debt alone, and the failed-result diagnostic is contained
+// (E4-1). MOVED TO A-6b because each needs an event verification (a snapshot): E4-2 sides 1 and 2
+// on the real harvest (install_failed versus exhausted settling or voiding the debt), the debt
+// settlement cases, W17, W36 and the M4, M5, M9, M43 (the fire-converted EVENT half), M50, M52 and
+// M55 mutations. The debt scalars (`snap`, `due_at`, the floor anchor) have no counter: the only
+// rig-visible debt observable is the `chain_debt_owed_now` gauge, so the row-10 case asserts that
+// and says so.
+namespace {
+
+/// The failed-result seam: counts every call, and throws bad_alloc while `throw_now` is set (a
+/// model of an allocation failure inside the diagnostic). Shared by value into the control.
+struct FailedResultSeam {
+    std::atomic<int> calls{0};
+    std::atomic<bool> throw_now{false};
+};
+
+[[nodiscard]] RegistryMechanismTestControls
+failed_result_controls(std::chrono::milliseconds verify,
+                       const std::shared_ptr<FailedResultSeam>& seam) {
+    auto c = rename_controls(verify);
+    c.failed_result_hook = [seam] {
+        seam->calls.fetch_add(1, std::memory_order_relaxed);
+        if (seam->throw_now.load(std::memory_order_relaxed))
+            throw std::bad_alloc();
+    };
+    return c;
+}
+
+} // namespace
+
+// E4-1 (a defect of R2 that part 1 fixes): a present failed result's diagnostic (the key token and
+// the log line) allocates, and a throw there used to escape the resolve, leaving the watch Pending
+// with no call and nothing to wake it. Now it is contained and `fail_backend_locked` always runs.
+// A deny ACE on the watched key makes the fire's re-arm open answer access denied (a present,
+// failed result); the seam throws bad_alloc from inside the diagnostic. The watch ends Deferred on
+// the backend ladder (the backend failure is counted, a fault edge is reported), the sweeper's pass
+// does not fail, and the lifted ACE lets the retry re-establish. The positive control is the same
+// flow with a seam that counts and does not throw.
+// Mutation pinned: the diagnostic back outside the try, or fail_backend_locked inside it -> the
+// watch strands (no backend failure is ever counted, the pass fails, it never recovers).
+TEST_CASE("Registry chain (real mechanism): a throw while logging a failed re-arm result leaves the "
+          "watch Deferred on the backend ladder, never stranded (#7877 R3 A-6a, E4-1)",
+          "[spark][mechanism][windows][5719][7877]") {
+    const bool throws = GENERATE(false, true);
+    INFO((throws ? "the seam throws bad_alloc" : "positive control: the seam counts and does not throw"));
+    RegRenameRig rig(throws ? "chain_e41_throw" : "chain_e41_ctl");
+    REQUIRE(rig.ok);
+    auto seam = std::make_shared<FailedResultSeam>();
+    RegVerifyHarness h({rig.child}, failed_result_controls(60s, seam));
+    const auto failed0 = h.counters().probe_backend_failed;
+    const auto passes0 = h.counters().sweep_pass_failed;
+    seam->throw_now.store(throws);
+    // The parent is renamed (the held key moves with it, silently) and the original path is
+    // re-created as a NEW key that refuses KEY_NOTIFY. Declared after the rig and the harness: its
+    // destructor lifts the ACE before either goes.
+    REQUIRE(rig.rename_parent() == ERROR_SUCCESS);
+    REQUIRE(rig.create_child());
+    std::optional<DenyNotifyScope> deny;
+    deny.emplace(rig.child);
+    if (!deny->applied)
+        skip_or_fail_registry(
+            "could not set a deny ACE on an HKCU key with this token (no user SID or no WRITE_DAC)");
+    require_notify_open_rc(rig.child, ERROR_ACCESS_DENIED, "the re-arm's target open");
+
+    // A value write on the HELD key (now under the renamed parent) fires the watch; the re-arm then
+    // opens the path, which names the new, refusing key: a present, failed result.
+    const auto fired0 = h.fired();
+    {
+        RegKeyOwner k;
+        REQUIRE(::RegOpenKeyExA(HKEY_CURRENT_USER, (rig.renamed_sub + "\\Child").c_str(), 0,
+                                KEY_SET_VALUE, &k.h) == ERROR_SUCCESS);
+        const DWORD v = 1;
+        REQUIRE(::RegSetValueExA(k.h, "V", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&v),
+                                 sizeof(v)) == ERROR_SUCCESS);
+    }
+    REQUIRE(eventually([&] { return h.fired() > fired0; }, kDeafBound));
+    REQUIRE(eventually([&] { return seam->calls.load() >= 1; }, kDeafBound)); // the diagnostic ran
+    REQUIRE(eventually([&] { return h.counters().probe_backend_failed > failed0; }, kDeafBound));
+    CHECK(h.counters().sweep_pass_failed == passes0); // the throw never reached the pass
+    REQUIRE(eventually([&] { return h.engine.stats().armed_faulted == 1; }, kDeafBound));
+    // On the backend ladder, not stranded: a retry runs (after the base backoff) and fails the same
+    // way, so the failure count keeps climbing while the ACE holds. A watch left Pending with no
+    // call would never be retried and the count would stand still.
+    REQUIRE(eventually([&] { return h.counters().probe_backend_failed >= failed0 + 2; }, kDeafBound));
+    CHECK(h.counters().sweep_pass_failed == passes0);
+    CHECK(seam->calls.load() >= 2); // and the diagnostic ran for the retry's failure too
+
+    // The retry re-establishes once the ACE is lifted: the watch was never stranded.
+    seam->throw_now.store(false);
+    deny->restore();
+    REQUIRE(eventually([&] { return h.all_notification() && h.engine.stats().armed_faulted == 0; },
+                       kDeafBound * 2));
+    CHECK(recovered_events(h) >= 1);
+    CHECK(write_fires(h, rig, 2));
+    h.engine.stop();
+}
+
+// Periodic harvest install, Ancestor mode. The watch shelters on `B` (three chain nodes). Every
+// periodic verification of an Ancestor-mode watch carries a chain (the verdict can move the
+// shelter), and its decided harvest now INSTALLS it: each harvest makes one install visit (the
+// `install` stage), one REPLACE (a repoint then a retire), one more `complete` count, and the
+// installed chain is the same size. No resync is staged (the periodic harvest owes nothing: no
+// synthetic fire, no resync count) and nothing is counted as an event verification.
+// Positive control: with `chain = false` the same intervals install nothing.
+// Mutations pinned: M13 (an Ancestor periodic harvest stages a resync) and the periodic harvest
+// that disposes its chain instead of installing it (the pre-A-6a behaviour).
+TEST_CASE("Registry chain (real mechanism): a decided periodic verification of an Ancestor-mode "
+          "watch replaces its chain and stages no resync (#7877 R3 A-6a, harvest install)",
+          "[spark][mechanism][windows][5719][7877]") {
+    const bool chain_on = GENERATE(true, false);
+    INFO((chain_on ? "chain = true" : "positive control: chain = false"));
+    RegShelterRig rig(chain_on ? "chain_a6_anc" : "chain_a6_anc_off", 0);
+    REQUIRE(rig.ok);
+    auto st = std::make_shared<ChainHookState>();
+    const auto ctl = [&](std::chrono::milliseconds verify) {
+        return chain_controls(verify, st, chain_on, /*strike=*/true);
+    };
+    RegVerifyHarness h({rig.target}, ctl(60s), nullptr, "HKCU", /*wait_healthy=*/false);
+    REQUIRE(await_shelter(h, 0, rig.b));
+    REQUIRE(quiesced(h));
+    const auto c0 = h.counters();
+    CHECK(c0.verify_launched == 0);
+    CHECK(c0.chain_installed_total == (chain_on ? 1u : 0u));
+    st->clear_calls();
+
+    h.apply(ctl(20ms));
+    REQUIRE(eventually([&] { return h.counters().verify_launched >= 4; }, kDeafBound));
+    h.apply(ctl(60s));
+    REQUIRE(quiesced(h));
+    const auto c = h.counters();
+    const std::uint64_t harvests = c.verify_launched;
+    INFO("periodic verifications " << harvests);
+    // Never an event verification, never a resync, whatever the chain does.
+    CHECK(c.synthetic_fires == c0.synthetic_fires);
+    CHECK(c.chain_same_resync == 0);
+    CHECK(c.chain_verify_same == 0);
+    CHECK(c.chain_verify_unverifiable == 0);
+    CHECK(c.verify_ancestor_recommitted == 0); // the same shelter is discarded, never re-committed
+    CHECK(faulted_events(h, 0) == 0);
+    if (chain_on) {
+        CHECK(c.chain_installed_total == 1 + harvests);
+        CHECK(st->count(RegistryChainStage::install) == harvests);
+        CHECK(st->count(RegistryChainStage::repoint) == harvests);
+        CHECK(st->count(RegistryChainStage::retire) == harvests);
+        CHECK(c.chain_nodes_live == 3);
+        CHECK(chain_partial_of(c, registry_chain::ChainCause::complete) == 1 + harvests);
+        CHECK(chain_partial_sum(c) == 1 + harvests);
+        CHECK(c.chain_kept_stale == 0);
+    } else {
+        CHECK(c.chain_installed_total == 0);
+        CHECK(c.chain_nodes_live == 0);
+        CHECK(st->worker_stage_calls() == 0);
+    }
+    h.engine.stop();
+}
+
+// Periodic harvest, Target mode with a complete chain. A periodic verification of a Target watch
+// whose chain is complete carries no chain (want_chain false), so its decided harvest KEEPS: one
+// install visit per harvest (the `install` stage at entry), no REPLACE, no install counter, no
+// arm. And, being periodic, it stages no resync: no synthetic fire, no resync count.
+// Mutation pinned: M12 (a periodic Same stages a resync) -> synthetic fires grow per harvest.
+TEST_CASE("Registry chain (real mechanism): a decided periodic verification of a Target watch keeps "
+          "its complete chain and stages no resync (#7877 R3 A-6a, harvest keep)",
+          "[spark][mechanism][windows][5719][7877]") {
+    ChainRig rig("chain_a6_keep");
+    REQUIRE(rig.ok);
+    auto st = std::make_shared<ChainHookState>();
+    RegVerifyHarness h({rig.path}, chain_controls(60s, st));
+    REQUIRE(quiesced(h));
+    const auto c0 = h.counters();
+    CHECK(c0.chain_installed_total == 1);
+    st->clear_calls();
+    h.apply(chain_controls(20ms, st));
+    REQUIRE(eventually([&] { return h.counters().verify_launched >= 4; }, kDeafBound));
+    h.apply(chain_controls(60s, st));
+    REQUIRE(quiesced(h));
+    const auto c = h.counters();
+    const std::uint64_t harvests = c.verify_launched;
+    INFO("periodic verifications " << harvests);
+    CHECK(c.synthetic_fires == c0.synthetic_fires);
+    CHECK(c.chain_same_resync == 0);
+    CHECK(c.chain_verify_same == 0);
+    CHECK(c.chain_installed_total == 1);                           // nothing replaced
+    CHECK(st->count(RegistryChainStage::install) == harvests);    // one KEEP visit per harvest
+    CHECK(st->count(RegistryChainStage::reserve) == 0);           // and no arm
+    CHECK(st->count(RegistryChainStage::repoint) == 0);
+    CHECK(c.chain_nodes_live == ChainRig::kNodes);
+    CHECK(c.chain_kept_stale == 0);
+    CHECK(faulted_events(h) == 0);
+    h.engine.stop();
+}
+
+// A strike's harvest (row 7) installs only a chain the verification actually attempted. Two held-
+// name reads are blind, so two verifications strike (the streak is two, short of the fault). Section
+// 1, an Ancestor-mode watch (its periodic job carries a chain): every harvest, the two strikes
+// included, installs, so the install count is the establishment plus every verification. Section 2,
+// a Target watch with a complete chain (its periodic job carries none): the two strikes make no
+// install visit at all, the decided harvests keep.
+// Mutation pinned (beyond the plan's list): a strike that installs nothing -> section 1 comes up two
+// installs short.
+TEST_CASE("Registry chain (real mechanism): a strike installs a chain it attempted and only that "
+          "(#7877 R3 A-6a, strike harvest)",
+          "[spark][mechanism][windows][5719][7877]") {
+    ScriptedNameHook names; // before the harness: the hook runs on detached workers
+    auto st = std::make_shared<ChainHookState>();
+    SECTION("an Ancestor-mode watch: strikes install") {
+        RegShelterRig rig("chain_a6_strike_a", 0);
+        REQUIRE(rig.ok);
+        const auto ctl = [&](std::chrono::milliseconds verify) {
+            auto c = chain_controls(verify, st, true, /*strike=*/true);
+            c.name_hook = names.hook();
+            return c;
+        };
+        RegVerifyHarness h({rig.target}, ctl(60s), nullptr, "HKCU", /*wait_healthy=*/false);
+        REQUIRE(await_shelter(h, 0, rig.b));
+        REQUIRE(quiesced(h));
+        st->clear_calls();
+        names.push(rig.target, /*held=*/true, nt_status(kNtUnsuccessful), 2);
+        h.apply(ctl(20ms));
+        REQUIRE(eventually([&] { return names.consumed(rig.target, true) >= 2; }, kDeafBound));
+        REQUIRE(eventually([&] { return h.counters().verify_name_undecided >= 2; }, kDeafBound));
+        REQUIRE(decided_result_after(h));
+        h.apply(ctl(60s));
+        REQUIRE(quiesced(h));
+        const auto c = h.counters();
+        const std::uint64_t harvests = c.verify_launched;
+        CHECK(c.verify_name_undecided == 2);
+        CHECK(c.verify_strike_faults == 0);
+        CHECK(faulted_events(h, 0) == 0);
+        CHECK(c.chain_installed_total == 1 + harvests); // the strikes installed too
+        CHECK(st->count(RegistryChainStage::install) == harvests);
+        CHECK(c.chain_nodes_live == 3);
+        CHECK(c.chain_kept_stale == 0);
+        CHECK(c.chain_same_resync == 0);
+        names.clear();
+        h.engine.stop();
+    }
+    SECTION("a Target watch with a complete chain: strikes make no install visit") {
+        ChainRig rig("chain_a6_strike_t");
+        REQUIRE(rig.ok);
+        const auto ctl = [&](std::chrono::milliseconds verify) {
+            auto c = chain_controls(verify, st, true, /*strike=*/true);
+            c.name_hook = names.hook();
+            return c;
+        };
+        RegVerifyHarness h({rig.path}, ctl(60s));
+        REQUIRE(quiesced(h));
+        st->clear_calls();
+        names.push(rig.path, /*held=*/true, nt_status(kNtUnsuccessful), 2);
+        h.apply(ctl(20ms));
+        REQUIRE(eventually([&] { return names.consumed(rig.path, true) >= 2; }, kDeafBound));
+        REQUIRE(eventually([&] { return h.counters().verify_name_undecided >= 2; }, kDeafBound));
+        REQUIRE(decided_result_after(h));
+        h.apply(ctl(60s));
+        REQUIRE(quiesced(h));
+        const auto c = h.counters();
+        const std::uint64_t harvests = c.verify_launched;
+        CHECK(c.verify_name_undecided == 2);
+        CHECK(c.verify_strike_faults == 0);
+        CHECK(c.chain_installed_total == 1);
+        // Only the decided harvests keep: the two strikes (NotAttempted) never reach the install.
+        CHECK(st->count(RegistryChainStage::install) == harvests - 2);
+        CHECK(c.chain_nodes_live == ChainRig::kNodes);
+        CHECK(c.chain_kept_stale == 0);
+        names.clear();
+        h.engine.stop();
+    }
+}
+
+// A partial Target chain is repaired by its periodic verification (the partial rule: want_chain is
+// true for a partial cause). Establishment with the level-2 node refused leaves a three-node,
+// `denied` chain. Positive control: while the refusal persists, every periodic verification
+// re-installs a partial chain and the watch stays partial. With the refusal lifted, the next
+// periodic verification installs a complete chain: the partial gauge drops to zero, four nodes live.
+// Mutation pinned: the periodic harvest that disposes its chain -> the chain is never repaired.
+TEST_CASE("Registry chain (real mechanism): a periodic verification repairs a partial Target chain "
+          "(#7877 R3 A-6a, repair)",
+          "[spark][mechanism][windows][5719][7877]") {
+    ChainRig rig("chain_a6_repair");
+    REQUIRE(rig.ok);
+    auto st = std::make_shared<ChainHookState>();
+    st->inject_code(RegistryChainStage::open, 2, ERROR_ACCESS_DENIED);
+    RegVerifyHarness h({rig.path}, chain_controls(60s, st));
+    REQUIRE(quiesced(h));
+    {
+        const auto c = h.counters();
+        CHECK(c.chain_nodes_live == ChainRig::kNodes - 1);
+        CHECK(c.chain_partial_now == 1);
+        CHECK(chain_partial_of(c, registry_chain::ChainCause::denied) == 1);
+    }
+    // The refusal persists: the periodic verification attempts a chain each time (the partial rule)
+    // and installs another partial one.
+    h.apply(chain_controls(20ms, st));
+    REQUIRE(eventually([&] { return h.counters().verify_launched >= 3; }, kDeafBound));
+    h.apply(chain_controls(60s, st));
+    REQUIRE(quiesced(h));
+    {
+        const auto c = h.counters();
+        CHECK(c.chain_partial_now == 1);
+        CHECK(c.chain_nodes_live == ChainRig::kNodes - 1);
+        CHECK(c.chain_installed_total >= 3); // the establishment and at least two periodic repairs
+        CHECK(chain_partial_of(c, registry_chain::ChainCause::denied) == c.chain_installed_total);
+        CHECK(chain_partial_of(c, registry_chain::ChainCause::complete) == 0);
+    }
+    // The refusal lifted: the next periodic verification installs a complete chain.
+    st->clear_injections();
+    h.apply(chain_controls(20ms, st));
+    REQUIRE(eventually([&] { return h.counters().chain_partial_now == 0; }, kDeafBound));
+    h.apply(chain_controls(60s, st));
+    REQUIRE(quiesced(h));
+    const auto c = h.counters();
+    CHECK(c.chain_partial_now == 0);
+    CHECK(c.chain_nodes_live == ChainRig::kNodes);
+    CHECK(chain_partial_of(c, registry_chain::ChainCause::complete) >= 1);
+    CHECK(c.chain_kept_stale == 0);
+    CHECK(c.synthetic_fires == 0);
+    CHECK(c.chain_same_resync == 0);
+    CHECK(faulted_events(h) == 0);
+    h.engine.stop();
+}
+
+// Row 10, the periodic half: a PERIODIC verification converted into the re-arm by a fire owed
+// nothing, so it must leave the watch's chain debt alone. A real chain signal (a child created
+// under a chain node) makes the debt owed first; a periodic verification is parked at its fresh
+// name read; a value write fires the watch, converting it; released, the conversion resolves and
+// the watch re-arms. The debt is still owed afterwards (never settled by the conversion), and no
+// event verification, resync or event refusal was counted. WHAT THIS CANNOT SEE: the debt scalars
+// themselves (the snapshot, the earliest-launch stamp, the floor anchor) have no counter, so a
+// stray restamp of them by an unguarded void is invisible at the rig; that half (the unit model,
+// L1 scenario 19, and A-6b's fire-converted EVENT verification) is where it is caught.
+// Positive control: the debt was owed before the park and the verification really was converted
+// (a commit followed it).
+// Mutation pinned (beyond the plan's list): row 10 that clears the whole debt.
+TEST_CASE("Registry chain (real mechanism): a fire-converted periodic verification leaves the chain "
+          "debt owed (#7877 R3 A-6a, row 10)",
+          "[spark][mechanism][windows][5719][7877]") {
+    ChainRig rig("chain_a6_row10");
+    REQUIRE(rig.ok);
+    NameHookGate gate; // before the harness: the hook outlives nothing the engine joins
+    auto st = std::make_shared<ChainHookState>();
+    const auto ctl = [&](std::chrono::milliseconds verify) {
+        auto c = chain_controls(verify, st);
+        c.name_hook = gate.hook();
+        return c;
+    };
+    RegVerifyHarness h({rig.path}, ctl(60s));
+    REQUIRE(quiesced(h));
+    // A real signal: a child created under node 4 (`B`) fires that node's registration.
+    const auto signals0 = h.counters().chain_signals;
+    REQUIRE(rig.make("A\\B\\Sibling"));
+    REQUIRE(eventually([&] { return h.counters().chain_signals > signals0; }, kDeafBound));
+    REQUIRE(eventually([&] { return h.counters().chain_debt_owed_now == 1; }, kDeafBound));
+    const auto c0 = h.counters();
+
+    gate.park_next(false); // the next FRESH read parks: the periodic verification's
+    h.apply(ctl(20ms));
+    REQUIRE(eventually([&] { return gate.parked() >= 1; }, kDeafBound));
+    h.apply(ctl(60s)); // no further verification while the case settles
+    const auto fired0 = h.fired();
+    REQUIRE(rig.write_target(1)); // the live notify fires: the verification becomes the re-arm
+    REQUIRE(eventually([&] { return h.fired() > fired0; }, kDeafBound));
+    gate.release();
+    REQUIRE(eventually([&] { return h.all_notification() && h.engine.stats().armed_faulted == 0; },
+                       kDeafBound));
+    REQUIRE(quiesced(h));
+    const auto c = h.counters();
+    CHECK(c.chain_debt_owed_now == 1); // still owed: the conversion settled nothing
+    CHECK(c.chain_verify_same == 0);
+    CHECK(c.chain_verify_unverifiable == 0);
+    CHECK(c.chain_same_resync == 0);
+    CHECK(c.chain_verify_launched == 0);
+    CHECK(c.chain_verify_refused == 0);
+    CHECK(c.chain_installed_total >= c0.chain_installed_total); // the retried re-arm committed
+    CHECK(c.chain_nodes_live == ChainRig::kNodes);
+    CHECK(faulted_events(h) == 0);
+    h.engine.stop();
+}
+
 #endif // _WIN32

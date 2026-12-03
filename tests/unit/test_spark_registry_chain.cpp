@@ -740,6 +740,10 @@ bool run_row6(Watch& w, ChainTime now, const std::vector<Step>& order, bool inst
               bool throw_at_push) {
     (void)begin_harvest(w);
     const bool event = w.d.snap != 0; // read at the harvest's entry
+    // Row 6 (iii) stages the resync ONLY for a decided harvest of an EVENT verification on a Target
+    // (E5-1): the push below is that harvest's own, never a `needs_resync` restored by an earlier
+    // Emit whose submit threw (that debt belongs to the Idle block and its backoff).
+    const bool stage_resync = event && target;
     bool pushed = false;
     for (const Step s : order) {
         switch (s) {
@@ -759,11 +763,11 @@ bool run_row6(Watch& w, ChainTime now, const std::vector<Step>& order, bool inst
             }
             break;
         case Step::Flag:
-            if (event && target)
+            if (stage_resync)
                 w.needs_resync = true;
             break;
         case Step::Push:
-            if (w.needs_resync) {
+            if (stage_resync) {
                 if (throw_at_push)
                     return false;
                 pushed = true;
@@ -1458,6 +1462,59 @@ TEST_CASE("Registry chain L1 scenario 19 (E3-2): a Deferred periodic verificatio
         CHECK(w.verify_admission_rejected == 1);
         CHECK(w.d == owed_debt);
         CHECK(w.d.due_at == t(10) + kFloor);
+        check_invariants(w);
+    }
+}
+
+TEST_CASE("Registry chain L1 scenario 20 (E5-1): a periodic Same with a restored resync pending pushes no Emit",
+          "[spark][mechanism][7877]") {
+    // Row 6 (v) pushes only the resync THAT harvest's (iii) set (`event && decided && Target`), never
+    // a restored `needs_resync` left by an earlier Emit whose submit threw (A0-1): that debt belongs
+    // to the Idle block and its own backoff, and a periodic Same (snap == 0) does (i), (ii) and (iv)
+    // only. Mutation: the push condition dropped back to `needs_resync` alone, or the `event` term
+    // removed from the staging condition, turns every section red.
+    SECTION("a Target periodic Same, restored resync pending") {
+        Watch w = after_one_cycle();
+        row1_signal(w, t(30)); // owed debt that is not yet due: the next verification is periodic
+        periodic_stage(w, t(4000));
+        build(w, t(4000));
+        row4_launch(w, t(4010));
+        CHECK(w.d.snap == 0);
+        w.needs_resync = true; // restored by an earlier Emit whose submit threw
+        const ChainDebt before = w.d;
+        const auto fires0 = w.synthetic_fires;
+        const auto resync0 = w.chain_same_resync;
+        row6_decided(w, t(4100));
+        CHECK(w.needs_resync);                       // untouched: the Idle block owns it
+        CHECK(w.synthetic_fires == fires0);          // no Emit pushed
+        CHECK(w.chain_same_resync == resync0);
+        CHECK(w.d == before);                        // anchor, floor stamp, gen, settled and snap untouched
+        CHECK(w.probe == Probe::Idle);
+        check_invariants(w);
+    }
+    SECTION("an Ancestor periodic Same, restored resync pending") {
+        Watch w = after_one_cycle();
+        row1_signal(w, t(30));
+        periodic_stage(w, t(4000));
+        build(w, t(4000));
+        row4_launch(w, t(4010));
+        w.needs_resync = true;
+        const ChainDebt before = w.d;
+        const auto fires0 = w.synthetic_fires;
+        REQUIRE(run_row6(w, t(4100), planned_order(), true, /*target=*/false, false));
+        CHECK(w.needs_resync);
+        CHECK(w.synthetic_fires == fires0);
+        CHECK(w.d == before);
+        check_invariants(w);
+    }
+    SECTION("positive control: an EVENT Same on a Target still stages and pushes its own resync") {
+        Watch w = after_one_cycle();
+        row1_signal(w, t(5100));
+        stage_build_launch(w, t(5100));
+        const auto fires0 = w.synthetic_fires;
+        row6_decided(w, t(5200));
+        CHECK_FALSE(w.needs_resync); // set by (iii), pushed by (v), cleared
+        CHECK(w.synthetic_fires == fires0 + 1);
         check_invariants(w);
     }
 }
