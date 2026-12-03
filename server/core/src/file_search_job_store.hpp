@@ -199,9 +199,10 @@ private:
     bool checked(Dir dir, const char* op, const pg::PgResult& res) const;
     /// `checked` and a row came back. No row is a guarded miss, never a degrade.
     bool changed(Dir dir, const char* op, const pg::PgResult& res) const;
-    /// One transaction; a lease that never came is a pool timeout, a transaction
-    /// that began and did not commit is a query error, a body that returned false
-    /// (a guarded miss it counted itself) is neither.
+    /// One transaction. No lease in time is a pool timeout; a BEGIN that was
+    /// refused, or a body that returned true and did not commit, is a query error;
+    /// a body that returned false is a guarded miss or a statement failure it
+    /// already counted itself.
     bool run_txn(const std::function<bool(pg_conn*)>& body);
 
     pg::PgPool& pool_;
