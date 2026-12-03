@@ -120,9 +120,9 @@ enum class RulePlacement {
 /// watch() and logged, and where a refused arm lands under prefer_spark is a
 /// flip-time check (design doc R5.7 (g)(5), the #8985 owner ruling). A stalled or
 /// bus-lost Service worker is inert but still accepts watch(). This filter reads
-/// boot_inert only, by design. Callers therefore pass the BOOT-INERT-filtered
-/// set, never the heartbeat's own (union) inert-filtered set. CRITICAL: the discriminator is
-/// capability membership, NEVER the text of an arm() rejection message
+/// boot_inert only, by design. Callers therefore pass the BOOT-INERT-filtered set,
+/// never the heartbeat's own (union) inert-filtered set. CRITICAL: the discriminator
+/// is capability membership, NEVER the text of an arm() rejection message
 /// (ADR-0021 platform-rejection) - a string match would silently misfile a
 /// rejection the day the message wording changes.
 [[nodiscard]] inline RulePlacement classify(std::string_view spark_type_token,

@@ -224,7 +224,10 @@ public:
         // exits that clear started_ this way: the two run() catch blocks and the poll() failure
         // branch. The guard therefore has the same resource-conjunction shape as stop()'s, so a
         // dead-but-unjoined mechanism is refused until stop() has joined it and released the
-        // resources. A boot-inert start() leaves started_ set, so it returns here too.
+        // resources. A boot-inert start() leaves started_ set, so it returns here too. The
+        // conjunction ORDER is load-bearing: started_ and joinable() are tested before bus_ so
+        // that bus_, which a live worker rewrites on every reopen, is never read while the
+        // thread is alive.
         if (started_ || thread_.joinable() || bus_ || wake_fd_ >= 0)
             return; // idempotent
         emit_ = std::move(emit);
@@ -1091,7 +1094,7 @@ private:
                     subscribe();
                     bus_ok_ = true;
                     // Don't declare "recovered" until the re-arm pass below
-                    // actually confirms the connection is still usable — a
+                    // has actually been survived by the connection: a
                     // bus that reopens but is dead-on-first-use would
                     // otherwise flap recovered→faulted within the same
                     // dispatch batch (governance Gate-6 sre finding).
@@ -1124,7 +1127,7 @@ private:
                         // dead.
                         backend_down_.store(false, std::memory_order_release);
                         reopen_failure_logged_ = false;
-                        fault_all(false, "recovered", faults); // only now confirmed still up
+                        fault_all(false, "recovered", faults); // only now seen to survive the re-arm pass
                         spdlog::info("spark_service: system bus reconnected");
                     }
                     dispatch(emits, faults, established);
@@ -1176,8 +1179,8 @@ private:
         // the documented common-case meaning) — flipping it here would misreport a
         // worker-thread-death fault as a boot-time bus-unavailable condition, a
         // DIFFERENT false diagnostic. The death is published through worker_dead_ above
-        // instead. started_ is unpublished and mu_-guarded like every other write to it
-        // in this class.
+        // instead. started_ is unpublished and every write to it holds mu_ (start() and
+        // stop() also hold teardown_mu_).
         {
             std::lock_guard lk(mu_);
             started_ = false;
@@ -1200,8 +1203,8 @@ private:
         // the BOOT-time bind failure and is what boot_inert publishes — flipping it here
         // would misreport a worker-thread-death fault as a boot-time bus-unavailable
         // condition, a DIFFERENT false diagnostic. The death is published through
-        // worker_dead_ above instead. started_ is unpublished and mu_-guarded like every
-        // other write to it in this class.
+        // worker_dead_ above instead. started_ is unpublished and every write to it holds
+        // mu_ (start() and stop() also hold teardown_mu_).
         {
             std::lock_guard lk(mu_);
             started_ = false;

@@ -4386,6 +4386,13 @@ bool reads_healthy_8985(const ISparkMechanism& mech) {
     return !s.stalled && !s.inert;
 }
 
+/// `eventually` for the hidden 8985 child processes: the bound is stretched under a sanitizer
+/// (kSpinScale), like every other deadline in the 8985 cases.
+template <typename Pred>
+bool eventually_8985(Pred pred, std::chrono::milliseconds deadline = 5000ms) {
+    return eventually(std::move(pred), deadline * yuzu::test::kSpinScale);
+}
+
 } // namespace
 
 TEST_CASE("Service mechanism (Linux, direct): a poll thread stuck in its first pass reads stalled "
@@ -4692,11 +4699,11 @@ TEST_CASE(YUZU_SPARK_8985_POLLFAIL_CHILD_CASE_NAME, "[.][8985-pollfail-child]") 
     // The private bus has no org.freedesktop.systemd1, so the unit reads as absent: Stopped plus
     // Poll coverage.
     REQUIRE(mech->watch("k-8985-pollfail", absent_unit_params_8985()).has_value());
-    REQUIRE(eventually([&] { return poll_coverage.load(std::memory_order_acquire); }));
+    REQUIRE(eventually_8985([&] { return poll_coverage.load(std::memory_order_acquire); }));
     // The first pass has reported its coverage. reads_healthy is only `!stalled && !inert`, so
     // it is also true during the first deadline of an active pass; it does not prove the
     // worker is parked in poll().
-    REQUIRE(eventually([&] { return reads_healthy_8985(*mech); }));
+    REQUIRE(eventually_8985([&] { return reads_healthy_8985(*mech); }));
     deaf_child_report(report_fd, "R\n");
 
     // The window: nothing here opens a file or a socket, and plain locals carry the results out
@@ -4712,10 +4719,10 @@ TEST_CASE(YUZU_SPARK_8985_POLLFAIL_CHILD_CASE_NAME, "[.][8985-pollfail-child]") 
         limit_lowered = limit.lowered();
         if (limit_lowered) {
             mech->unwatch("no-such-key"); // wakes the worker; its NEXT poll fails with EINVAL
-            dead = eventually([&] { return mech->stats().worker_dead; });
+            dead = eventually_8985([&] { return mech->stats().worker_dead; });
             seen = mech->stats();
             // worker_dead is stored a moment before started_ clears, so poll for the refusal.
-            refused = eventually([&] {
+            refused = eventually_8985([&] {
                 auto r = mech->watch("k-8985-fresh", absent_unit_params_8985("fresh"));
                 if (r.has_value())
                     return false;
@@ -4805,7 +4812,7 @@ TEST_CASE("Service mechanism (Linux, private bus): a poll() failure stops accept
     CHECK(log.find("spark_service: poll failed") != std::string::npos);
 }
 
-// ── #8985: a lost system bus reads inert until the bus is confirmed again ────────────────────
+// ── #8985: a lost system bus reads inert until a reconnect passes the check ────────────────────
 //
 // A hidden child arms an absent unit on a private bus, with the test-only retry constant
 // (`absent_retry`) lowered so the reopen is attempted within a fraction of a second rather
@@ -4844,12 +4851,12 @@ TEST_CASE(YUZU_SPARK_8985_BUSLOSS_CHILD_CASE_NAME, "[.][8985-busloss-child]") {
         FAIL("service mechanism reported inert on the private bus");
     }
     REQUIRE(mech->watch("k-8985-busloss", absent_unit_params_8985("bus")).has_value());
-    REQUIRE(eventually([&] { return poll_coverage.load(std::memory_order_acquire); }));
-    REQUIRE(eventually([&] { return reads_healthy_8985(*mech); }));
+    REQUIRE(eventually_8985([&] { return poll_coverage.load(std::memory_order_acquire); }));
+    REQUIRE(eventually_8985([&] { return reads_healthy_8985(*mech); }));
     deaf_child_report(report_fd, "R\n");
 
     // The parent now kills the daemon: the socket hangup wakes the worker (liveness only).
-    const bool lost = eventually(
+    const bool lost = eventually_8985(
         [&] {
             const auto s = mech->stats();
             return s.backend_down && s.inert && !s.worker_dead && !s.boot_inert;
@@ -4860,7 +4867,7 @@ TEST_CASE(YUZU_SPARK_8985_BUSLOSS_CHILD_CASE_NAME, "[.][8985-busloss-child]") {
         deaf_child_report(report_fd, "B\n");
 
     // The parent now restarts the daemon on the same socket; the next retry reopens the bus.
-    const bool recovered = eventually(
+    const bool recovered = eventually_8985(
         [&] {
             const auto s = mech->stats();
             return !s.backend_down && !s.inert;
@@ -4925,11 +4932,18 @@ TEST_CASE("Service mechanism (Linux, private bus): a lost system bus reads inert
     });
     int status = 0;
     const bool exited = yuzu::test::spin_until([&] { return child.try_reap(status); }, 10000ms);
-    INFO("child tokens: " << reports << "\nchild output:\n" << slurp(child_log));
+    const std::string log = slurp(child_log);
+    INFO("child tokens: " << reports << "\nchild output:\n" << log);
     CHECK(reports.find('R') != std::string::npos); // armed and healthy
     CHECK(reports.find('B') != std::string::npos); // backend_down and inert after the daemon died
     CHECK(reports.find('C') != std::string::npos); // healthy again after the daemon came back
     CHECK(reports.find('T') != std::string::npos); // stop() returned
+    // One outage, one recovery: the reconnect line is logged exactly once (HP-1).
+    std::size_t reconnected_lines = 0;
+    for (auto at = log.find("system bus reconnected"); at != std::string::npos;
+         at = log.find("system bus reconnected", at + 1))
+        ++reconnected_lines;
+    CHECK(reconnected_lines == 1);
     REQUIRE(exited);
     CHECK(WIFEXITED(status));
     CHECK(WEXITSTATUS(status) == 0);
@@ -4948,16 +4962,17 @@ TEST_CASE("Service mechanism (Linux, private bus): a lost system bus reads inert
 // Tokens: "R" armed and healthy; "B" bus lost (backend_down, inert); "K" CPU/wall < 0.5 (paced);
 // "S" CPU/wall >= 0.5 (spinning); "T" stop() returned; "I" inert at start.
 //
-// Zero-unit reopen (UP-2): the clear is no longer vacuous. The unit is unwatched while the bus is
-// down (zero units, so the re-arm pass has nothing to find), then the daemon returns: the bus
-// answers the GetId probe, `backend_down` clears, and the "system bus reconnected" line is logged
+// Zero-unit recovery (UP-2): a pin that a reopen with nothing to re-arm still recovers. The unit
+// is unwatched while the bus is down (zero units, so the re-arm pass has nothing to find), then
+// the daemon returns: `backend_down` clears and the "system bus reconnected" line is logged
 // exactly then. Tokens: "R", "B", "U" unit unwatched while down, "C" recovered, "T", "I".
-// A connection that accepts and then fails every call cannot be produced with a stock
-// dbus-daemon, so the probe's FAILURE branch is argued by reading, not driven here.
+// This case does NOT prove the probe: a connection that accepts and then fails every call cannot
+// be produced with a stock dbus-daemon, so the probe's FAILURE branch is argued by reading, not
+// driven here, and a mutant that skipped the probe would survive this case.
 #define YUZU_SPARK_8985_PACING_CHILD_CASE_NAME \
     "Service 8985 child: reopen retries are paced while the bus stays down"
 #define YUZU_SPARK_8985_ZEROUNIT_CHILD_CASE_NAME \
-    "Service 8985 child: a reopen with zero units clears after a bus-level probe"
+    "Service 8985 child: a reopen with zero units recovers and logs the reconnect"
 
 namespace {
 double process_cpu_seconds_8985() {
@@ -4993,14 +5008,14 @@ struct ReopenChild8985 {
             FAIL("service mechanism reported inert on the private bus");
         }
         REQUIRE(mech->watch(key, absent_unit_params_8985("reopen")).has_value());
-        REQUIRE(eventually([&] { return poll_coverage.load(std::memory_order_acquire); }));
-        REQUIRE(eventually([&] { return reads_healthy_8985(*mech); }));
+        REQUIRE(eventually_8985([&] { return poll_coverage.load(std::memory_order_acquire); }));
+        REQUIRE(eventually_8985([&] { return reads_healthy_8985(*mech); }));
         deaf_child_report(report_fd, "R\n");
     }
 
     /// True once the daemon's death reads as a lost bus; reports "B".
     bool await_lost() {
-        const bool lost = eventually(
+        const bool lost = eventually_8985(
             [&] {
                 const auto s = mech->stats();
                 return s.backend_down && s.inert && !s.worker_dead && !s.boot_inert;
@@ -5053,7 +5068,7 @@ TEST_CASE(YUZU_SPARK_8985_ZEROUNIT_CHILD_CASE_NAME, "[.][8985-zerounit-child]") 
     deaf_child_report(ch.report_fd, "U\n");
 
     // The parent now restarts the daemon on the same socket; the next retry reopens the bus.
-    const bool recovered = eventually(
+    const bool recovered = eventually_8985(
         [&] {
             const auto s = ch.mech->stats();
             return !s.backend_down && !s.inert;
@@ -5143,8 +5158,8 @@ TEST_CASE("Service mechanism (Linux, private bus): a dead bus is retried every a
     CHECK(WEXITSTATUS(status) == 0);
 }
 
-TEST_CASE("Service mechanism (Linux, private bus): a reopen with zero units clears backend_down "
-          "after a bus-level probe and logs the reconnect exactly then (#8985)",
+TEST_CASE("Service mechanism (Linux, private bus): a reopen with zero units recovers, clearing "
+          "backend_down, and logs the reconnect exactly once (#8985)",
           "[spark][mechanism][linux][8985][reopen]") {
     ReopenRig8985 rig;
     rig.start(YUZU_SPARK_8985_ZEROUNIT_CHILD_CASE_NAME);
@@ -5223,7 +5238,7 @@ TEST_CASE(YUZU_SPARK_8985_RESTART_CHILD_CASE_NAME, "[.][8985-restart-child]") {
         CHECK(linux_thread_count() == threads);
         expect_all_stats_false_8985(mech->stats());
         REQUIRE(mech->watch("k-8985-restart-h", absent_unit_params_8985("rh")).has_value());
-        REQUIRE(eventually([&] { return first.n.load(std::memory_order_relaxed) >= 1; }));
+        REQUIRE(eventually_8985([&] { return first.n.load(std::memory_order_relaxed) >= 1; }));
         CHECK(second.n.load(std::memory_order_relaxed) == 0);
         mech->stop();
         deaf_child_report(report_fd, "H\n");
@@ -5245,8 +5260,8 @@ TEST_CASE(YUZU_SPARK_8985_RESTART_CHILD_CASE_NAME, "[.][8985-restart-child]") {
         mech->start(first.fn(), no_fault);
         REQUIRE_FALSE(mech->stats().boot_inert);
         REQUIRE(mech->watch("k-8985-restart-d", absent_unit_params_8985("rd")).has_value());
-        REQUIRE(eventually([&] { return poll_coverage.load(std::memory_order_acquire); }));
-        REQUIRE(eventually([&] { return reads_healthy_8985(*mech); }));
+        REQUIRE(eventually_8985([&] { return poll_coverage.load(std::memory_order_acquire); }));
+        REQUIRE(eventually_8985([&] { return reads_healthy_8985(*mech); }));
         deaf_child_report(report_fd, "R\n");
 
         bool limit_lowered = false;
@@ -5256,14 +5271,14 @@ TEST_CASE(YUZU_SPARK_8985_RESTART_CHILD_CASE_NAME, "[.][8985-restart-child]") {
             limit_lowered = limit.lowered();
             if (limit_lowered) {
                 mech->unwatch("no-such-key"); // wakes the worker; its NEXT poll fails
-                dead = eventually([&] { return mech->stats().worker_dead; });
+                dead = eventually_8985([&] { return mech->stats().worker_dead; });
             }
         } // the limit is restored here: the second start() must not fail for want of descriptors
         REQUIRE(limit_lowered);
         REQUIRE(dead);
         // started_ clears a moment after worker_dead is published.
         std::string refusal;
-        REQUIRE(eventually([&] {
+        REQUIRE(eventually_8985([&] {
             auto r = mech->watch("k-8985-restart-d2", absent_unit_params_8985("rd2"));
             if (r.has_value())
                 return false;
@@ -5287,7 +5302,7 @@ TEST_CASE(YUZU_SPARK_8985_RESTART_CHILD_CASE_NAME, "[.][8985-restart-child]") {
         mech->start(fresh.fn(), no_fault);
         REQUIRE_FALSE(mech->stats().boot_inert);
         REQUIRE(mech->watch("k-8985-restart-a", absent_unit_params_8985("ra")).has_value());
-        CHECK(eventually([&] { return fresh.n.load(std::memory_order_relaxed) >= 1; }));
+        CHECK(eventually_8985([&] { return fresh.n.load(std::memory_order_relaxed) >= 1; }));
         expect_all_stats_false_8985(mech->stats());
         mech->stop();
         deaf_child_report(report_fd, "A\n");

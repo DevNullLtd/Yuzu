@@ -149,9 +149,14 @@ history:
     of retrying at once. Limits added: a flaky bus can flap `service` in and out of the fleet series
     with no hysteresis (no Service alert, #8988); a pause longer than the stall deadline that is not a
     suspend (`SIGSTOP`, a container freeze, a virtual machine snapshot) can read as a stalled pass on
-    Linux too; after a worker dies the refusal of new watches starts a moment after the inert reading,
-    and a watch in that window is queued and never served; an agent not yet upgraded still advertises
-    a dead Service worker. Found by reading, not run: at the `prefer_spark` flip Guardian withdraws the
+    Linux too; after a worker dies the refusal of new watches starts a moment after the inert reading;
+    that window is exact only for the exception exits, where a watch queued in it is never served and gets
+    no fault either, whereas on the Linux poll() failure exit the queued additions are faulted
+    ("mechanism thread terminating") under the same lock that clears started_; stop() waits for the
+    worker, and a bus daemon that accepts a connection but never authenticates can hold the worker (the
+    reopen probe, and the subscribe() after the swap) and so stop()'s join for about 90 s (the sd-bus
+    connect and authentication timeout, measured, ENOTCONN; below the 180 s stall deadline); an agent
+    not yet upgraded still advertises a dead Service worker. Found by reading, not run: at the `prefer_spark` flip Guardian withdraws the
     legacy guard before attaching the Spark rule, so a dead worker's refused arm would leave a rule with
     neither (a flip-gate item; `prefer_spark` is never true in production today).
 ---

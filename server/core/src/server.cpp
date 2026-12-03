@@ -3389,8 +3389,8 @@ public:
                           "of them lists it: unsupported on that OS or build (e.g. no file on "
                           "linux), failed to register, failed at start, degraded at runtime (File "
                           "worker, Registry sweeper), its Service worker (Linux or Windows) is dead "
-                          "or stalled, or (Linux Service) the system bus is lost and not yet "
-                          "confirmed again", "gauge");
+                          "or stalled, or (Linux Service) the system bus is lost and no "
+                          "reconnect has yet passed", "gauge");
         metrics_.describe("yuzu_fleet_spark_armed_faulted",
                           "Fleet sum (per `os`) of armed spark watches a mechanism reported deaf "
                           "(a live gauge, not cumulative). > 0 means detection is silently down "
