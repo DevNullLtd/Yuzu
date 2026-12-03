@@ -540,3 +540,14 @@ TEST_CASE("operate pages: the schedule action controller keeps its guards",
     CHECK(has(js, "title: 'Create this schedule?'"));
     CHECK(has(js, "'/api/schedules', { json: body }"));
 }
+
+TEST_CASE("operate pages: the cancel dialog says nothing is sent to devices (#3844)",
+          "[ui][operate][pages]") {
+    // Cancel marks the tracker record only, so the dialog must not promise that any device
+    // stops or never starts the work.
+    const auto& js = yuzu::server::kYuzuOperateJs;
+    CHECK(has(js, "This only marks the record cancelled. It sends nothing to devices"));
+    CHECK(has(js, "and does not '"));
+    CHECK(has(js, "'stop or recall a command."));
+    CHECK_FALSE(has(js, "will not run it"));
+}

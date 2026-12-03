@@ -21,6 +21,7 @@
 // Return conventions (ADR-0033 §1): `std::nullopt` = unfiltered (whole fleet); a present-EMPTY set
 // = deny-all. A degraded or absent store narrows to empty, never to `nullopt`.
 
+#include "authz_gates.hpp"
 #include "authz_model.hpp"
 #include "management_group_store.hpp"
 #include "rbac_store.hpp"
@@ -44,6 +45,37 @@ namespace yuzu::server::visibility {
     return rbac != nullptr &&
            rbac->check_permission(std::string(principal), std::string(securable),
                                   std::string(authz::to_string(op)));
+}
+
+/// `dispatch_permission` for a caller that may be a SERVICE-SCOPED API token (#9162). The dispatch
+/// chokepoint decides a pair on the MINTER's grant and never sees the token's scope, so a bundle
+/// step reached through a service-scoped token must also clear the ITServiceOwner CEILING
+/// (`authz::service_ceiling_check`, the one shared check): the token never exceeds what that role
+/// grants, whatever its minter holds. FAILS CLOSED: a ceiling that cannot be read (Degraded), an
+/// unavailable store and any verdict but an explicit Admit refuse the step. A caller that is not
+/// service-scoped is decided exactly as `dispatch_permission` decides it.
+///
+/// `degrade_reason` (optional): set to the closed `yuzu_server_rbac_read_degrade_total` label when
+/// the ceiling could not be READ (an outage, not a refusal), so the caller can count and log it; the
+/// store deliberately counts nothing here and the verdict is otherwise indistinguishable from a deny.
+[[nodiscard]] inline bool dispatch_permission_for_caller(const RbacStore* rbac,
+                                                         std::string_view principal,
+                                                         std::string_view securable,
+                                                         authz::Operation op, bool service_scoped,
+                                                         const char** degrade_reason = nullptr) {
+    if (service_scoped) {
+        if (rbac == nullptr)
+            return false;
+        const auto ceiling = authz::service_ceiling_check(*rbac, std::string(securable),
+                                                          std::string(authz::to_string(op)));
+        if (ceiling.verdict != authz::CeilingVerdict::Admit) {
+            if (degrade_reason != nullptr && ceiling.verdict == authz::CeilingVerdict::Degraded)
+                *degrade_reason = ceiling.degrade_reason != nullptr ? ceiling.degrade_reason
+                                                                    : "query_error";
+            return false;
+        }
+    }
+    return dispatch_permission(rbac, principal, securable, op);
 }
 
 /// The single per-agent Response:Read predicate. FAILS CLOSED on a load-failed store

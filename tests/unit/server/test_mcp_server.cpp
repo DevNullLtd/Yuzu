@@ -28,6 +28,7 @@
 #include "mcp_stream_bridge.hpp"   // 2f PR 3a
 
 #include "agent_registry.hpp"
+#include "engine_aware_visibility.hpp" // #9162: dispatch_permission_for_caller, the production binder
 #include "device_routes.hpp" // #2240: device_agent_row_json, the REST builder the MCP rows mirror
 #include "guardian_backend_fleet_tags.hpp" // #2240: the closed token table the device schema enums mirror
 #include "guardian_push_builder.hpp" // kKnownGuardPairs: the refusal remediation names every pair
@@ -1468,6 +1469,8 @@ struct McpTestServer {
     std::shared_ptr<yuzu::server::test::JsonDeviceApi> device_api_for_test_;
     /// Leaves build_handler's DeviceApi null, for the tools' wiring-fault branch.
     bool device_api_unwired_for_test{false};
+    /// Registry entries added to the two mock agents (the live read's device-OS lookup reads them).
+    std::vector<nlohmann::json> extra_agents_for_test;
     /// #2240: agent_id -> guardian_backend token the DeviceApi double reports for that agent.
     /// Empty (the default) means no agent has reported one, so every row reads null.
     std::map<std::string, std::string> guardian_backend_for_test;
@@ -1569,6 +1572,10 @@ struct McpTestServer {
     /// get_device_live's #7110 re-decision reads. Empty (the default) leaves the re-decision on
     /// `scoped_perm_fn_for_test`, where every refusal reads as a denial.
     yuzu::server::mcp::McpServer::ScopedGateFn scoped_gate_fn_for_test{};
+
+    /// The service-token ceiling the live tool holds (`McpServer::set_service_ceiling_fn`): a
+    /// harness leaves it empty, where a service-scoped session on get_device_live is refused.
+    yuzu::server::live::ServiceCeilingFn service_ceiling_fn_for_test{};
 
     /// MCP Streamable HTTP transport (2f). Wire a registry to turn streaming ON
     /// (sessions minted on initialize, GET/DELETE functional). streaming_disabled_
@@ -1773,6 +1780,8 @@ private:
                                                   {"os", "windows"},
                                                   {"arch", "x64"},
                                                   {"agent_version", "0.1.3"}}});
+            for (const auto& extra : extra_agents_for_test)
+                agents.push_back(extra);
             // #2240: the DeviceApi double reads an optional guardian_backend per agent.
             for (auto& a : agents)
                 if (const auto it = guardian_backend_for_test.find(a["agent_id"].get<std::string>());
@@ -2085,6 +2094,8 @@ private:
             mcp.set_draining_fn(draining_for_test);
         if (scoped_gate_fn_for_test)
             mcp.set_scoped_gate_fn(scoped_gate_fn_for_test);
+        if (service_ceiling_fn_for_test)
+            mcp.set_service_ceiling_fn(service_ceiling_fn_for_test);
         if (workflow_digest_for_test)
             mcp.set_workflow_digest_fn(workflow_digest_for_test);
         mcp.set_workflow_reauthorize_retry_delay(workflow_reauth_retry_for_test);
@@ -2705,6 +2716,9 @@ TEST_CASE("MCP 2g PR2: every tool advertises all four spec hints, coherent with 
         // Converges every agent behind the new generation to the current rule set,
         // replacing what that agent holds.
         {"raise_guardian_policy_generation", true},
+        // Refuses every removals consumer holding the old epoch; each call yields a further new
+        // epoch, so it is not idempotent.
+        {"bump_device_removals_epoch", true},
         {"open_access_review", false}, // additive
         {"record_attestation", true},      {"close_access_review", true}, // was false-safe
     };
@@ -13502,6 +13516,15 @@ struct LiveDispatchProbe {
     yuzu::server::DispatchCaller caller;
     yuzu::server::ConfinedDispatchOutcome result{.sent = 1, .command_id = "live-cmd-1"};
     std::function<void()> on_dispatch; // sampled or thrown from inside the dispatch
+    /// A two-command kind (process_tree): every dispatch in order, with the caller it carried, a
+    /// per-plugin answer that replaces `result` for that plugin, and plugins whose dispatch throws.
+    struct Call {
+        std::string plugin, action;
+        yuzu::server::DispatchCaller caller;
+    };
+    std::vector<Call> all_calls;
+    std::map<std::string, yuzu::server::ConfinedDispatchOutcome> by_plugin;
+    std::set<std::string> throw_plugins;
 
     yuzu::server::mcp::McpServer::DispatchFn fn() {
         return [this](const std::string& p, const std::string& a, const std::vector<std::string>& ids,
@@ -13517,8 +13540,13 @@ struct LiveDispatchProbe {
             params = prm;
             execution_id = exec_id;
             caller = c;
+            all_calls.push_back({p, a, c});
             if (on_dispatch)
                 on_dispatch();
+            if (throw_plugins.contains(p))
+                throw std::runtime_error("dispatch threw");
+            if (const auto it = by_plugin.find(p); it != by_plugin.end())
+                return it->second;
             return result;
         };
     }
@@ -13564,6 +13592,19 @@ double mcp_live_count(yuzu::MetricsRegistry& m, const std::string& kind, const s
         .value();
 }
 
+// The budget holds no lease and the gauge mirror says so: asserted on every early exit, since each
+// leaves the handler by a path the happy path never takes (CS-F2).
+template <class Fixture>
+bool mcp_lease_returned(Fixture& f) {
+    return f.budget.active() == 0 &&
+           f.metrics.gauge(std::string(yuzu::server::live::kLiveInFlightMetric)).value() == 0.0;
+}
+
+// A registry entry of the mock device list (the shape AgentRegistry::to_json_obj() gives).
+nlohmann::json live_agent(const std::string& id, const std::string& os) {
+    return {{"agent_id", id}, {"hostname", id}, {"os", os}, {"arch", "x64"}, {"agent_version", "0.1.3"}};
+}
+
 // A fixture for every case that reaches the dispatch: a real ResponseStore, the ONE shared
 // budget, a metrics registry, the dispatch probe, a caller that carries its identity (and a
 // deliberately stamped approval ticket, which the tool must strip) and a scoped gate that records
@@ -13584,6 +13625,19 @@ struct LiveMcpFixture {
     /// UNWIRED case clears this before start(), a test of a specific refusal sets
     /// `ts.scoped_gate_fn_for_test` itself.
     bool wire_typed_gate = true;
+    /// The service-token ceiling the tool holds, as a recording stand-in that writes the response a
+    /// refusal writes in production (the real reader is `AuthRoutes::service_ceiling_pair`, driven
+    /// by the REAL-gate cases below). `ceiling_calls` lists every pair asked, as "Securable:Op" with a
+    /// trailing `!` for a verdict-only call; `ceiling_answer` answers per pair (admit by default).
+    /// Only a service-scoped session (`ts.mock_token_scope_service`) ever reaches it.
+    std::vector<std::string> ceiling_calls;
+    std::function<yuzu::server::ScopedGateOutcome(const std::string& pair)> ceiling_answer;
+    /// When set, a refusing stand-in writes NO response (a misbehaving function): the handler must
+    /// still answer a refusal, never an empty 200.
+    bool ceiling_silent = false;
+    /// false: the ceiling function is never wired (a harness that forgot it): a service-scoped
+    /// session must then be refused, never admitted.
+    bool wire_ceiling = true;
     McpTestServer ts;
 
     explicit LiveMcpFixture(const std::string& dsn)
@@ -13592,6 +13646,8 @@ struct LiveMcpFixture {
         ts.response_store_for_test = &store;
         ts.metrics_for_test = &metrics;
         ts.stream_budget_for_test = &budget;
+        // WS-1 is a registered Linux device: the services read looks its OS up after the gates.
+        ts.extra_agents_for_test.push_back(live_agent("WS-1", "linux"));
         ts.scoped_perm_fn_for_test = [this](const httplib::Request&, httplib::Response& res,
                                             const std::string& securable, const std::string& op,
                                             const std::string& agent) -> bool {
@@ -13616,6 +13672,24 @@ struct LiveMcpFixture {
     }
 
     void start(const std::string& tier = "operator") {
+        if (wire_ceiling && !ts.service_ceiling_fn_for_test) {
+            ts.service_ceiling_fn_for_test =
+                [this](const httplib::Request&, httplib::Response& res, const auth::Session&,
+                       const std::string& securable, const std::string& op,
+                       yuzu::server::live::CeilingWrite write) -> yuzu::server::ScopedGateOutcome {
+                const std::string pair = securable + ":" + op;
+                ceiling_calls.push_back(
+                    pair + (write == yuzu::server::live::CeilingWrite::kVerdictOnly ? "!" : ""));
+                const auto got = ceiling_answer ? ceiling_answer(pair)
+                                                : yuzu::server::ScopedGateOutcome::Admitted;
+                if (got != yuzu::server::ScopedGateOutcome::Admitted &&
+                    write == yuzu::server::live::CeilingWrite::kWriteResponse && !ceiling_silent) {
+                    res.status = got == yuzu::server::ScopedGateOutcome::Unavailable ? 503 : 403;
+                    res.set_content(R"({"error":{"message":"ceiling"}})", "application/json");
+                }
+                return got;
+            };
+        }
         if (wire_typed_gate && !ts.scoped_gate_fn_for_test) {
             ts.scoped_gate_fn_for_test =
                 [this](const httplib::Request& req, httplib::Response& res,
@@ -13751,10 +13825,10 @@ TEST_CASE("MCP get_device_live processes: dispatches processes/list_hashed, pars
     CHECK(mcp_live_count(f.metrics, "processes", "ok") == 1.0);
 }
 
-// The nine kinds added after uptime and processes: each dispatches its own (plugin, action) as the
+// The kinds added after uptime and processes: each dispatches its own (plugin, action) as the
 // caller, audits its own per-kind verb, and answers the generic or disk shape with notes.
 namespace {
-// The nine kinds C1 added to the MCP tool: the dispatched pair, one well-formed data row and a cell
+// The kinds C1 and C2 added to the MCP tool: the dispatched pair, one well-formed data row and a cell
 // of it, and an answer that is a status line only with the per-kind rule for it (a count 0 answer
 // carrying the line as a note, or a device_error). The same table is in test_rest_guaranteed_state.cpp.
 struct McpLiveKindCase {
@@ -13787,10 +13861,30 @@ const McpLiveKindCase kMcpLiveKindCases[] = {
      "smart|-|-|unknown|unknown|unsupported|-|-|drive health is not implemented", true},
     {"volumes", "disk_actions", "volumes", "volume|C:|C:/|PhysicalDrive0|NTFS|248158093312|-",
      "/rows/0/0", "C:", "volume|-|-|-|-|-|not implemented", true},
+    // C2: services (WS-1 is a registered Linux device), then the eight kinds served on the
+    // Infrastructure:Read and UserManagement:Read pairs.
+    {"services", "services", "list", "svc|sshd.service|running|OpenSSH server daemon", "/rows/0/2",
+     "OpenSSH server daemon", "svc|__truncated__|-|512|-", false},
+    {"users", "users", "logged_on", "user|alice|HOST-A|console|1", "/rows/0/0", "alice",
+     "warning|no sessions", true},
+    {"netconfig", "network_config", "ip_addresses", "ip|eth0|10.0.0.5|24|10.0.0.1", "/rows/0/1",
+     "10.0.0.5", "warning|gateway unresolved", true},
+    {"arp", "network_config", "arp", "arp|eth0|10.0.0.1|aa:bb:cc:dd:ee:ff|dynamic", "/rows/0/2",
+     "aa:bb:cc:dd:ee:ff", "warning|arp row cap reached", true},
+    {"dns_cache", "network_config", "dns_cache", "cache_entry|example.com|A|0|", "/rows/0/0",
+     "example.com", "dns_cache|empty", true},
+    {"listening", "network_diag", "listening", "listen|tcp|0.0.0.0|22|1234", "/rows/0/2", "22",
+     "warning|nothing listening", true},
+    {"connections", "network_diag", "connections", "conn|tcp|10.0.0.5|51234|93.184.216.34|443|4321",
+     "/rows/0/3", "93.184.216.34", "warning|nothing established", true},
+    {"adapters", "network_config", "adapters", "adapter|eth0|aa:bb:cc:dd:ee:ff|1000|up", "/rows/0/0",
+     "eth0", "adapter|No adapters found|-|0|unknown", false},
+    {"wifi", "wifi", "connected", "connected|Home|-52|WPA2|AA:BB:CC:DD:EE:FF|Intel AX201", "/rows/0/0",
+     "Home", "connected|none|Not connected|0|none|none", true},
 };
 } // namespace
 
-TEST_CASE("MCP get_device_live: each of the nine hardware and disk kinds dispatches its own pair, audits its own "
+TEST_CASE("MCP get_device_live: every served kind but uptime and processes dispatches its own pair, audits its own "
           "verb and answers its own shape",
           "[pg][mcp][integration][live][2146][kinds]") {
     YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
@@ -14037,6 +14131,12 @@ TEST_CASE("MCP get_device_live: every answer carries the plugin's typed result_s
         {"smart", "smart|-|-|unknown|unknown|unsupported|-|-|x", 4, "constrained"},
         {"volumes", "volume|C:|C:/|PhysicalDrive0|NTFS|1|-", 1, "ok"},
         {"hw_disks", "disk|0|Samsung SSD 980|931|nvme|nvme", 0, "undeclared"},
+        // C2: a Linux DNS cache that cannot be read, and a Wi-Fi state that could not be determined,
+        // are 200 count 0 answers carrying `unavailable`, never a clean empty answer.
+        {"dns_cache", "dns_cache|not_available|no systemd-resolved", 2, "unavailable"},
+        {"wifi", "connected|unknown|Wi-Fi connection state could not be determined (x)|0|none|none", 2,
+         "unavailable"},
+        {"listening", "listen|tcp|0.0.0.0|22|1234", 1, "ok"},
     };
     for (const auto& c : cases) {
         DYNAMIC_SECTION(c.kind << " " << c.expected) {
@@ -14063,10 +14163,39 @@ TEST_CASE("MCP get_device_live: every answer carries the plugin's typed result_s
     }
 }
 
+// C2 ruling 2: users, netconfig, arp, listening and connections write NO line on a device with nothing
+// to report, so a terminal success with no output is a normal count 0 answer there (the residual: a
+// read that failed silently reads the same, which is why result_status stays on the body). The REST
+// twin answers the same (test_rest_guaranteed_state.cpp).
+TEST_CASE("MCP get_device_live: a no-output kind answers count 0 when the device wrote no line at all",
+          "[pg][mcp][integration][live][2146][kinds][no_output]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    for (const char* kind : {"users", "netconfig", "arp", "listening", "connections"}) {
+        DYNAMIC_SECTION(kind) {
+            LiveMcpFixture f{db.dsn()};
+            CHECK(yuzu::server::live::resolve_rest_kind(kind)->no_output_is_normal);
+            f.probe.result.command_id = std::string("live-cmd-nooutput-") + kind;
+            f.put_row(f.probe.result.command_id, "WS-1", 1, "", {}, 0, 1);
+            f.start();
+            const auto p = live_payload(f.call("WS-1", kind));
+            CHECK(p["kind"] == kind);
+            CHECK(p["count"] == 0);
+            CHECK(p["rows"].empty());
+            CHECK(p["notes"].empty());
+            CHECK(p["truncated"] == false);
+            CHECK(p["result_status"] == "ok");
+            CHECK(mcp_live_count(f.metrics, kind, "ok") == 1.0);
+            CHECK(mcp_live_count(f.metrics, kind, "device_error") == 0.0);
+            CHECK(f.ts.audit_log.back() == "mcp.get_device_live|success");
+        }
+    }
+}
+
 TEST_CASE("MCP get_device_live: a kind where no data row is normal still refuses an answer with no line at all",
           "[pg][mcp][integration][live][2146][kinds][status]") {
     YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
-    for (const char* kind : {"hw_drivers", "battery", "thermal", "smart", "volumes"}) {
+    for (const char* kind : {"hw_drivers", "battery", "thermal", "smart", "volumes", "wifi", "dns_cache",
+                             "adapters"}) {
         DYNAMIC_SECTION(kind) {
             LiveMcpFixture f{db.dsn()};
             f.probe.result.command_id = std::string("live-cmd-noline-") + kind;
@@ -14195,10 +14324,14 @@ TEST_CASE("MCP get_device_live: the served description states the lease limits t
     REQUIRE(res);
     const auto body = nlohmann::json::parse(res->body);
     std::string description;
+    std::string kind_description; // inputSchema.properties.kind.description: no size pin
     for (const auto& t : body["result"]["tools"])
-        if (t["name"] == "get_device_live")
+        if (t["name"] == "get_device_live") {
             description = t["description"].get<std::string>();
+            kind_description = t["inputSchema"]["properties"]["kind"]["description"].get<std::string>();
+        }
     REQUIRE_FALSE(description.empty());
+    REQUIRE_FALSE(kind_description.empty());
     // "(at most N per principal, M server-wide; ..." is the wording; a changed constant must
     // change the text, and a changed text must change the constant.
     const std::string expected =
@@ -14226,17 +14359,19 @@ TEST_CASE("MCP get_device_live: the served description states the lease limits t
           std::string::npos);
     CHECK(description.find("a retry returns the same") != std::string::npos);
     // The third grant, which is not a scoped gate: the pair's own global grant, decided by the dispatch
-    // chokepoint. All eleven served pairs are Inventory:Read (test_engine_aware_visibility.cpp runs the
-    // real chokepoint over them). The description no longer says the two scoped gates are the whole
-    // requirement.
-    CHECK(description.find("and a global Inventory:Read, decided by the dispatch chokepoint") !=
-          std::string::npos);
+    // chokepoint. It is per kind (Inventory:Read for twelve kinds, Infrastructure:Read for nine,
+    // UserManagement:Read for users; test_engine_aware_visibility.cpp runs the real chokepoint over
+    // all twenty-two). The description names the three securables and points at the kind schema, which
+    // carries the per-kind assignment. It no longer says the two scoped gates are the whole requirement.
+    CHECK(description.find("and the kind's own global grant (Inventory:Read, Infrastructure:Read or "
+                           "UserManagement:Read; see the kind schema), decided by the dispatch "
+                           "chokepoint") != std::string::npos);
+    CHECK(description.find("and a global Inventory:Read, decided by the dispatch chokepoint") ==
+          std::string::npos); // the C1 wording, wrong for ten kinds
     CHECK(description.find("Needs BOTH") == std::string::npos);
-    // The kinds the dashboard offers and this tool does not serve.
-    CHECK(description.find("the other " +
-                           std::to_string(yuzu::server::live::dashboard_kind_tokens().size() -
-                                          yuzu::server::live::rest_kind_tokens().size()) +
-                           " dashboard kinds are not served") != std::string::npos);
+    // All 22 kinds are served; the description counts them only through "kind picks one of N reads"
+    // (asserted below), and says nothing of a kind that is not served.
+    CHECK(description.find("dashboard kinds are not served") == std::string::npos);
     // The typed result status is described, with its closed vocabulary in severity order.
     CHECK(description.find("'result_status' grades the plugin's answer (undeclared, ok, constrained, "
                            "unavailable, permission_denied, least to most severe)") !=
@@ -14271,37 +14406,125 @@ TEST_CASE("MCP get_device_live: the served description states the lease limits t
     // retry_after_ms), so an agentic worker is never told to retry it.
     CHECK(description.find("Never retry quarantined, plugin_not_found, kill_switched_os, no_targets, ") !=
           std::string::npos);
+    // The budget: the description stays under the 4096-byte pin AND keeps at least 150 bytes of
+    // headroom (owner ruling 2026-11-29); per-kind facts live in inputSchema.properties.kind.description,
+    // which has no size pin.
     CHECK(description.size() < 4096);
-    // A2/CA-5: the sentence that names the kinds where no data row is a normal answer is exactly the
-    // table's `empty_is_normal` set, in table order, and the number of reads is the table's.
+    CHECK(description.size() + 150 <= 4096);
     {
-        const std::string lead = "No data row is count 0 for ";
-        const std::string tail = " (device_error if no line at all)";
-        const auto start = description.find(lead);
-        const auto end = description.find(tail);
-        REQUIRE(start != std::string::npos);
-        REQUIRE(end != std::string::npos);
-        std::string list = description.substr(start + lead.size(), end - start - lead.size());
-        std::vector<std::string> named;
-        for (std::size_t pos = 0; pos < list.size();) {
-            const auto comma = list.find(", ", pos);
-            const auto and_ = list.find(" and ", pos);
-            const auto cut = std::min(comma, and_);
-            if (cut == std::string::npos) {
-                named.push_back(list.substr(pos));
-                break;
-            }
-            named.push_back(list.substr(pos, cut - pos));
-            pos = cut + (cut == comma ? 2 : 5);
-        }
-        std::vector<std::string> expected_named;
-        for (const auto& k : yuzu::server::live::rest_kind_tokens())
-            if (yuzu::server::live::resolve_rest_kind(k)->empty_is_normal)
-                expected_named.push_back(k);
-        CHECK(named == expected_named);
-        CHECK(description.find("kind picks one of " +
-                               std::to_string(yuzu::server::live::rest_kind_tokens().size()) +
+        namespace live = yuzu::server::live;
+        CHECK(description.find("kind picks one of " + std::to_string(live::rest_kind_tokens().size()) +
                                " reads") != std::string::npos);
+        // The description defers to the kind schema for the empty rule and the retry class.
+        CHECK(description.find("depends on the kind (see the kind schema)") != std::string::npos);
+        CHECK(description.find("120000 ms for a slow kind, see the kind schema") != std::string::npos);
+        CHECK(description.find("every kind but uptime and disk") == std::string::npos);
+        CHECK(description.find("No data row is count 0 for") == std::string::npos);
+        // The processes caveat moved to the schema (the pins on its wording follow it there).
+        CHECK(description.find("hash_unavailable") == std::string::npos);
+        // An unreadable device OS (services) is a retryable error with a named reason, said where the
+        // retryable errors are listed; the per-OS columns live in the kind schema.
+        CHECK(description.find("an unreadable device OS (services; unavailable)") != std::string::npos);
+        CHECK(description.find("last_exit_status") == std::string::npos);
+    }
+    // A2/CA-5: the kind schema's sentences name the kinds by the table's own flags, in table order.
+    {
+        namespace live = yuzu::server::live;
+        const auto named_after = [&](const std::string& lead, const std::string& tail) {
+            const auto start = kind_description.find(lead);
+            REQUIRE(start != std::string::npos);
+            const auto end = kind_description.find(tail, start);
+            REQUIRE(end != std::string::npos);
+            const std::string list = kind_description.substr(start + lead.size(), end - start - lead.size());
+            std::vector<std::string> named;
+            for (std::size_t pos = 0; pos < list.size();) {
+                const auto comma = list.find(", ", pos);
+                const auto and_ = list.find(" and ", pos);
+                const auto cut = std::min(comma, and_);
+                if (cut == std::string::npos) {
+                    named.push_back(list.substr(pos));
+                    break;
+                }
+                named.push_back(list.substr(pos, cut - pos));
+                pos = cut + (cut == comma ? 2 : 5);
+            }
+            return named;
+        };
+        std::vector<std::string> empty_normal, no_output, slow;
+        for (const auto& k : live::rest_kind_tokens()) {
+            const auto lk = live::resolve_rest_kind(k);
+            if (lk->empty_is_normal)
+                empty_normal.push_back(k);
+            if (lk->no_output_is_normal)
+                no_output.push_back(k);
+            if (lk->slow)
+                slow.push_back(k);
+        }
+        CHECK(named_after("No data row is count 0 for ", " (device_error for every other kind)") ==
+              empty_normal);
+        CHECK(named_after("No line at all is also count 0 for ", " (a read that failed silently") ==
+              no_output);
+        CHECK(named_after("Slow kinds (retry_after_ms 120000, others 2000, 3000 or 25000): ", ". No data row") ==
+              slow);
+        // The per-kind grant sentences: the three securables each lead a list.
+        for (const char* lead_in : {"Inventory:Read: ", "Infrastructure:Read: ", "UserManagement:Read: "})
+            CHECK(kind_description.find(lead_in) != std::string::npos);
+        for (const auto& k : live::rest_kind_tokens())
+            CHECK(kind_description.find(k) != std::string::npos);
+        // services: the OS decides the columns, the answer echoes it, macOS never derives a state, and
+        // an unreadable OS is said. capture_sources: the tri-state and what `rows` counts.
+        CHECK(kind_description.find("services (the device's services; the answer carries os and its "
+                                    "columns differ per OS: windows name, display_name, status, startup; "
+                                    "linux name, status, description; darwin label, pid, "
+                                    "last_exit_status, startup") != std::string::npos);
+        CHECK(kind_description.find("so no running or stopped state is derived") != std::string::npos);
+        // process_tree: the flat list, the second command and its grant, the OS rule, and that an
+        // omission is not an error (so a caller does not retry the whole hashing tree for it).
+        CHECK(kind_description.find("process_tree (the same processes as a flat depth-first list with "
+                                    "ppid and depth") != std::string::npos);
+        CHECK(kind_description.find("A SECOND command, network_diag/connections, needs "
+                                    "Infrastructure:Read and joins each process's established TCP "
+                                    "connections by pid on Windows and macOS only") != std::string::npos);
+        CHECK(kind_description.find("the tree is still returned with connections_omitted true and a "
+                                    "connections_omitted_reason: not an error") != std::string::npos);
+        CHECK(kind_description.find("retrying the whole tree to get connections re-hashes every image") !=
+              std::string::npos);
+        // The three causes of an unusable OS are told apart where the caller reads the kind.
+        CHECK(kind_description.find("an offline device answers no_agents_reached, an OS read that failed "
+                                    "answers unavailable (retry), an OS outside windows, linux and darwin "
+                                    "answers os_unsupported with no retry hint") != std::string::npos);
+        // A service-scoped token is held to the ITServiceOwner role on the kind's own pair: users is
+        // outside it, so a caller reading the kind schema learns the refusal before it asks.
+        CHECK(kind_description.find("a service-scoped token also needs the ITServiceOwner role to hold it: "
+                                    "users is outside that ceiling, so it answers 403") !=
+              std::string::npos);
+        CHECK(kind_description.find("(or outside a service token's ceiling)") != std::string::npos);
+        CHECK(kind_description.find("capture_sources (Echo capture sources: sources[] of name, enabled "
+                                    "true, false or errored, and rows, the row count of the source's "
+                                    "finest storage tier)") != std::string::npos);
+        // Both sit in the Infrastructure:Read list, before the UserManagement:Read one.
+        {
+            const auto infra = kind_description.find("Infrastructure:Read: ");
+            const auto users = kind_description.find("UserManagement:Read: ");
+            REQUIRE(infra != std::string::npos);
+            REQUIRE(users != std::string::npos);
+            for (const char* k : {"services (", "capture_sources ("}) {
+                const auto at = kind_description.find(k);
+                CHECK(at > infra);
+                CHECK(at < users);
+            }
+        }
+        // The processes caveat and its pins (PX-1) live in the kind schema now.
+        CHECK(kind_description.find("hash_unavailable:<cause>") != std::string::npos);
+        CHECK(kind_description.find("threads have no executable link even for a privileged agent") !=
+              std::string::npos);
+        CHECK(kind_description.find("hash every row") == std::string::npos);
+        // Personal data is named per kind, with the Linux inode and the DNS limit stated.
+        CHECK(kind_description.find("socket inode on Linux") != std::string::npos);
+        CHECK(kind_description.find("macOS and the one Linux host observed (systemd 259) return no names") != std::string::npos);
+        // The residual of the no-output rule is stated where the rule is.
+        CHECK(kind_description.find("a read that failed silently reads the same: read result_status and "
+                                    "notes") != std::string::npos);
     }
     // F2: the reason and retry statements are the ones the handler makes. MCP stamps the denial
     // TOKEN, never `dispatch_denied`, and says which refusals carry no reason; a quick kind's
@@ -14314,13 +14537,10 @@ TEST_CASE("MCP get_device_live: the served description states the lease limits t
     CHECK(description.find("25 second deadline") != std::string::npos);
     CHECK(yuzu::server::mcp::kLiveReadIncompleteRetryMs == 25000);
     // PX-1: the per-OS claim is exact. No OS hashes every row, so the description must not say so.
-    CHECK(description.find("hash every row") == std::string::npos);
-    CHECK(description.find("hash_unavailable:<cause>") != std::string::npos);
-    CHECK(description.find("threads have no executable link even for a privileged agent") != std::string::npos);
 }
 
-TEST_CASE("MCP get_device_live: a kind that is not served (a dashboard-only kind, an unknown name, "
-          "another case) is -32602, counted bad_kind, with no row and no dispatch",
+TEST_CASE("MCP get_device_live: a kind that is not served (an unknown name, another case) is -32602, "
+          "counted bad_kind, with no row and no dispatch",
           "[mcp][integration][live][2146]") {
     yuzu::MetricsRegistry metrics;
     LiveDispatchProbe probe;
@@ -14329,7 +14549,7 @@ TEST_CASE("MCP get_device_live: a kind that is not served (a dashboard-only kind
     ts.scoped_perm_fn_for_test = [](const httplib::Request&, httplib::Response&, const std::string&,
                                     const std::string&, const std::string&) { return true; };
     ts.start_with_dispatch(probe.fn(), "operator");
-    for (const char* kind : {"services", "adapters", "process_tree", "bogus", "Uptime", "uptime ", ""}) {
+    for (const char* kind : {"Process_Tree", "bogus", "Uptime", "uptime ", ""}) {
         INFO(kind);
         auto res = ts.call(live_req(live_args("WS-1", kind)));
         const auto err = live_error(res);
@@ -14341,12 +14561,10 @@ TEST_CASE("MCP get_device_live: a kind that is not served (a dashboard-only kind
     }
     CHECK(probe.calls == 0);
     CHECK(ts.audit_log.empty());
-    // A text that is one of the 22 kind names but not served yet is counted under its own name
-    // (never under the raw text); any other text is `unknown`.
-    CHECK(mcp_live_count(metrics, "services", "bad_kind") == 1.0);
-    CHECK(mcp_live_count(metrics, "adapters", "bad_kind") == 1.0);
-    CHECK(mcp_live_count(metrics, "process_tree", "bad_kind") == 1.0);
-    CHECK(mcp_live_count(metrics, "unknown", "bad_kind") == 4.0);
+    // Every one of the 22 kind names is served now, so every refused text is `unknown` (never the
+    // raw text), and process_tree is never counted bad_kind.
+    CHECK(mcp_live_count(metrics, "process_tree", "bad_kind") == 0.0);
+    CHECK(mcp_live_count(metrics, "unknown", "bad_kind") == 5.0);
 }
 
 TEST_CASE("MCP get_device_live: the served schemas pin the kind enum to the REST subset and bound the input",
@@ -14379,20 +14597,65 @@ TEST_CASE("MCP get_device_live: the served schemas pin the kind enum to the REST
     for (const auto& k : (*tool)["outputSchema"]["properties"]["kind"]["enum"])
         out_enum.push_back(k.get<std::string>());
     CHECK(out_enum == yuzu::server::live::rest_kind_tokens());
-    CHECK(served.size() == 11);
+    CHECK(served.size() == 22);
     for (const auto& k : served)
         CHECK(yuzu::server::live::resolve_rest_kind(k).has_value());
-    for (const char* k : {"services", "process_tree", "adapters", "wifi", "disks"})
-        CHECK_FALSE(yuzu::server::live::resolve_rest_kind(k).has_value());
+    CHECK_FALSE(yuzu::server::live::resolve_rest_kind("disks").has_value());
+    for (const char* k : {"services", "capture_sources", "process_tree"})
+        CHECK(yuzu::server::live::resolve_rest_kind(k).has_value());
     CHECK(in["required"] == nlohmann::json::array({"agent_id", "kind"}));
     // Typed output, bounded.
     const auto& out = (*tool)["outputSchema"];
-    CHECK(out["properties"]["processes"]["maxItems"] == 1000);
+    // `processes` is shared by two kinds: the base bound is the larger (process_tree, 2000) and an
+    // allOf branch lowers it to the table value for kind=processes (1000).
+    CHECK(out["properties"]["processes"]["maxItems"] == 2000);
     CHECK(out["properties"]["truncated"]["type"] == "boolean");
     // Every served kind's row cap in the schema is the kind table's `mcp_max_rows`: the typed
     // arrays carry their own maxItems, and the generic kinds get `rows` / `raw_rows` maxItems from
     // the default or from the allOf entry that names the kind.
-    CHECK(out["properties"]["processes"]["maxItems"] == yuzu::server::live::resolve_rest_kind("processes")->mcp_max_rows);
+    CHECK(out["properties"]["processes"]["maxItems"] == yuzu::server::live::resolve_rest_kind("process_tree")->mcp_max_rows);
+    {
+        std::size_t processes_cap = out["properties"]["processes"]["maxItems"].get<std::size_t>();
+        for (const auto& clause : out["allOf"]) {
+            const auto& ks = clause["if"]["properties"]["kind"];
+            if (ks.contains("const") && ks["const"] == "processes")
+                processes_cap = clause["then"]["properties"]["processes"]["maxItems"].get<std::size_t>();
+        }
+        CHECK(processes_cap == yuzu::server::live::resolve_rest_kind("processes")->mcp_max_rows);
+    }
+    // process_tree: bespoke fields, each node's connections bounded by the table's per-node cap, the
+    // omission fields typed, and the grading enum the same closed vocabulary as result_status.
+    {
+        const auto& item = out["properties"]["processes"]["items"];
+        CHECK(item["required"] == nlohmann::json::array({"pid", "name", "sha256", "path"}));
+        CHECK(item["properties"]["ppid"]["type"] == "integer");
+        CHECK(item["properties"]["depth"]["type"] == "integer");
+        CHECK(item["properties"]["connections"]["maxItems"].get<std::size_t>() ==
+              yuzu::server::live::kLiveTreeMaxConnsPerNode);
+        CHECK(item["properties"]["connections"]["items"]["required"] ==
+              nlohmann::json::array({"local_port", "remote_addr", "remote_port"}));
+        CHECK(item["properties"]["connections_total"]["type"] == "integer");
+        CHECK(out["properties"]["connections_omitted"]["type"] == "boolean");
+        CHECK(out["properties"]["connections_omitted_reason"]["type"] == "string");
+        // Every reason the second command's poll can end in is named, including the three that a
+        // store fault, a shutdown and a refused scope produce.
+        for (const char* reason : {"store_degraded", "shutting_down", "invalid_scope", "no_pid_attribution"})
+            CHECK(out["properties"]["connections_omitted_reason"]["description"]
+                      .get<std::string>().find(reason) != std::string::npos);
+        CHECK(out["properties"]["connections_unattributed"]["type"] == "integer");
+        CHECK(out["properties"]["connections_result_status"]["enum"] ==
+              out["properties"]["result_status"]["enum"]);
+        // The builder always emits connections_omitted for a tree (and rest-api.md says so), so the
+        // schema requires it for that kind, beside the existing per-kind allOf branches (CA-4).
+        bool tree_requires_omitted = false;
+        for (const auto& clause : out["allOf"]) {
+            const auto& ks = clause["if"]["properties"]["kind"];
+            if (ks.contains("const") && ks["const"] == "process_tree")
+                tree_requires_omitted =
+                    clause["then"]["required"] == nlohmann::json::array({"connections_omitted"});
+        }
+        CHECK(tree_requires_omitted);
+    }
     CHECK(out["properties"]["filesystems"]["maxItems"] == yuzu::server::live::resolve_rest_kind("disk")->mcp_max_rows);
     CHECK(out["properties"]["notes"]["maxItems"] == yuzu::server::live::kLiveMaxNotes);
     CHECK(out["properties"]["notes"]["items"]["maxLength"] == yuzu::server::live::kLiveNoteMaxBytes);
@@ -14420,6 +14683,46 @@ TEST_CASE("MCP get_device_live: the served schemas pin the kind enum to the REST
         CHECK(rows_cap == lk->mcp_max_rows);
         CHECK(raw_cap == lk->mcp_max_rows);
         CHECK(out["properties"]["columns"]["maxItems"].get<std::size_t>() >= lk->columns.size());
+    }
+    // services: the columns come from the OS shapes, so the generic loop above skipped it. Its row
+    // caps are the base ones (1000, the table value); every shape fits the columns bound; and the
+    // answer's `os` is exactly the agent's vocabulary.
+    {
+        const auto sv = yuzu::server::live::resolve_rest_kind("services");
+        REQUIRE(sv);
+        CHECK(sv->mcp_max_rows == out["properties"]["rows"]["maxItems"].get<std::size_t>());
+        CHECK(sv->mcp_max_rows == out["properties"]["raw_rows"]["maxItems"].get<std::size_t>());
+        for (const auto& clause : out["allOf"]) {
+            const auto& ks = clause["if"]["properties"]["kind"];
+            if (ks.contains("const"))
+                CHECK(ks["const"] != "services");
+            else
+                for (const auto& e : ks["enum"])
+                    CHECK(e != "services");
+        }
+        REQUIRE_FALSE(sv->os_shapes.empty());
+        for (const auto& shape : sv->os_shapes)
+            CHECK(out["properties"]["columns"]["maxItems"].get<std::size_t>() >= shape.columns.size());
+        CHECK(out["properties"]["os"]["type"] == "string");
+        std::vector<std::string> os_enum;
+        for (const auto& v : out["properties"]["os"]["enum"])
+            os_enum.push_back(v.get<std::string>());
+        std::vector<std::string> shapes;
+        for (const auto& shape : sv->os_shapes)
+            shapes.push_back(shape.os);
+        CHECK(os_enum == shapes);
+    }
+    // capture_sources: a bespoke `sources` array bounded by the table's cap, each item the three
+    // typed fields, the tri-state as a closed enum.
+    {
+        const auto cs = yuzu::server::live::resolve_rest_kind("capture_sources");
+        REQUIRE(cs);
+        const auto& sources = out["properties"]["sources"];
+        CHECK(sources["type"] == "array");
+        CHECK(sources["maxItems"].get<std::size_t>() == cs->mcp_max_rows);
+        CHECK(sources["items"]["required"] == nlohmann::json::array({"name", "enabled", "rows"}));
+        CHECK(sources["items"]["properties"]["enabled"]["enum"] == nlohmann::json::array({"true", "false", "errored"}));
+        CHECK(sources["items"]["properties"]["rows"]["type"] == nlohmann::json::array({"integer", "null"}));
     }
     CHECK(out["required"] == nlohmann::json::array({"agent_id", "kind", "result_status", "count", "truncated"}));
     // result_status: a bounded enum that is exactly the closed vocabulary, in severity order.
@@ -15511,6 +15814,14 @@ TEST_CASE("MCP get_device_live: a service-scoped token through the REAL scoped g
                    ? yuzu::server::ScopedGateOutcome::Admitted
                    : yuzu::server::ScopedGateOutcome::Denied;
     };
+    // The REAL service-token ceiling, exactly as server.cpp binds it (AuthRoutes::service_ceiling_pair).
+    ts.service_ceiling_fn_for_test = [&](const httplib::Request& req, httplib::Response& res,
+                                         const auth::Session& session, const std::string& sec,
+                                         const std::string& op,
+                                         yuzu::server::live::CeilingWrite write) {
+        return r.auth->service_ceiling_pair(
+            req, res, session, sec, op, write == yuzu::server::live::CeilingWrite::kWriteResponse);
+    };
     ts.start_with_dispatch(probe.fn(), "operator");
     {
         yuzu::server::StoredResponse row;
@@ -15546,6 +15857,400 @@ TEST_CASE("MCP get_device_live: a service-scoped token through the REAL scoped g
         CHECK(out->status == 403);
         CHECK(probe.calls == 0);
         CHECK(live_domain_rows(ts).empty());
+    }
+}
+
+// ── the service-token ceiling over the pairs a kind dispatches (UP-10 / CH-4), end to end ──────────
+//
+// The dispatch chokepoint decides a kind's own pair on the MINTER's grant and never sees the token's
+// scope. Here the minter holds UserManagement:Read, Infrastructure:Read and Inventory:Read GLOBALLY,
+// and the dispatch is the REAL binder (`classify_and_authorize_dispatch` over the rig's real
+// RbacStore) in front of the probe, so a read that reaches the probe is one the chokepoint admitted.
+// Without the ceiling a service-scoped token would read `users` here; with it the tool refuses before
+// the `requested` row. The gates, the session and the ceiling reader are all real.
+
+namespace {
+struct CeilingRig {
+    yuzu::test::ExecutionOwnerRig r;
+    yuzu::server::ResponseStore store;
+    yuzu::server::detail::StreamBudget budget{{.global_cap = 8}};
+    yuzu::MetricsRegistry metrics;
+    LivePollSeamGuard poll_seam{2, 1};
+    LiveDispatchProbe probe;
+    McpTestServer ts;
+    int chokepoint_denied = 0;
+
+    explicit CeilingRig(const std::string& dsn) : r{dsn}, store{r.pool} {
+        REQUIRE(store.is_open());
+        // The minter's own grants: what the two scoped gates need, plus every kind's pair.
+        REQUIRE(r.rbac.create_role({"LiveReader2146", "", false, 0}).has_value());
+        for (const auto& [sec, op] : std::vector<std::pair<const char*, const char*>>{
+                 {"GuaranteedState", "Read"}, {"Execution", "Execute"}, {"Inventory", "Read"},
+                 {"Infrastructure", "Read"}, {"UserManagement", "Read"}})
+            REQUIRE(r.rbac.set_permission({"LiveReader2146", sec, op, "allow"}).has_value());
+        REQUIRE(r.rbac.assign_role({"user", "mina", "LiveReader2146"}).has_value());
+        r.wire_mcp(ts);
+        ts.response_store_for_test = &store;
+        ts.metrics_for_test = &metrics;
+        ts.stream_budget_for_test = &budget;
+        ts.scoped_perm_fn_for_test = [this](const httplib::Request& req, httplib::Response& res,
+                                            const std::string& sec, const std::string& op,
+                                            const std::string& agent) {
+            return r.auth->require_scoped_permission(req, res, sec, op, agent);
+        };
+        ts.scoped_gate_fn_for_test = [this](const httplib::Request& req, httplib::Response& res,
+                                            const std::string& sec, const std::string& op,
+                                            const std::string& agent) {
+            return r.auth->require_scoped_permission_outcome(req, res, sec, op, agent);
+        };
+        ts.service_ceiling_fn_for_test = [this](const httplib::Request& req, httplib::Response& res,
+                                                const auth::Session& session, const std::string& sec,
+                                                const std::string& op,
+                                                yuzu::server::live::CeilingWrite write) {
+            return r.auth->service_ceiling_pair(
+                req, res, session, sec, op, write == yuzu::server::live::CeilingWrite::kWriteResponse);
+        };
+        ts.caller_fn_for_test = [](const auth::Session& s) {
+            return yuzu::server::DispatchCaller{.principal = s.username,
+                                                .principal_role = "user",
+                                                .exec_visible = std::nullopt,
+                                                .principal_is_admin = false};
+        };
+        // The server's RBAC store, so handlers that read the enforcement state (the service-scoped
+        // bundle refusal while RBAC is off) see the rig's real one.
+        ts.rbac_store_for_test = &r.rbac;
+        // The dry run `execute_bundle` runs per step: the same real chokepoint decision and binder.
+        ts.authorize_dispatch_fn_for_test =
+            [this](const yuzu::server::DispatchCaller& caller, std::string_view plugin,
+                   std::string_view action)
+            -> std::expected<yuzu::server::CommandCapability, yuzu::server::detail::DispatchDenial> {
+            static const yuzu::server::CommandCapabilityRegistry registry{
+                YUZU_ALL_CAPABILITY_FRAGMENTS};
+            return yuzu::server::detail::classify_and_authorize_dispatch(
+                registry, caller, plugin, action,
+                [this, &caller](std::string_view principal, std::string_view sec,
+                                yuzu::server::authz::Operation op) {
+                    return yuzu::server::visibility::dispatch_permission_for_caller(
+                        &r.rbac, principal, sec, op, caller.service_scoped);
+                });
+        };
+        // The probe, behind the real chokepoint. A refusal is the outcome the chokepoint reports.
+        ts.start_with_dispatch(
+            [this](const std::string& plugin, const std::string& action,
+                   const std::vector<std::string>& ids, const std::string& scope,
+                   const std::unordered_map<std::string, std::string>& prm, const std::string& exec_id,
+                   const yuzu::server::DispatchCaller& caller)
+                -> yuzu::server::ConfinedDispatchOutcome {
+                static const yuzu::server::CommandCapabilityRegistry registry{
+                    YUZU_ALL_CAPABILITY_FRAGMENTS};
+                // The production binder (`ServerImpl::dispatch_has_permission`): the minter's
+                // grant, plus the ITServiceOwner ceiling for a service-scoped caller (#9162).
+                const auto has_permission = [this, &caller](std::string_view principal,
+                                                            std::string_view sec,
+                                                            yuzu::server::authz::Operation op) {
+                    return yuzu::server::visibility::dispatch_permission_for_caller(
+                        &r.rbac, principal, sec, op, caller.service_scoped);
+                };
+                const auto admitted = yuzu::server::detail::classify_and_authorize_dispatch(
+                    registry, caller, plugin, action, has_permission);
+                if (!admitted) {
+                    ++chokepoint_denied;
+                    return {.command_id = "live-cmd-1", .denied = admitted.error()};
+                }
+                return probe.fn()(plugin, action, ids, scope, prm, exec_id, caller);
+            },
+            "operator");
+        yuzu::server::StoredResponse row;
+        row.instruction_id = "live-cmd-1";
+        row.agent_id = "a1";
+        row.status = 1;
+        row.output = "uptime_display|9d\nuser|alice|HOST-A|console|1\n"
+                     "arp|eth0|10.0.0.1|aa:bb:cc:dd:ee:ff|dynamic\n";
+        store.store(row);
+    }
+    std::string service_token() { return r.mint("mina", "A", "operator"); }
+    std::string plain_token() { return r.mint("mina", {}, "operator"); }
+    std::unique_ptr<httplib::Response> call(const std::string& token, const std::string& kind,
+                                            const std::string& agent = "a1") {
+        return ts.call_raw("POST", live_req(live_args(agent, kind)),
+                           {{"Authorization", "Bearer " + token}});
+    }
+};
+} // namespace
+
+TEST_CASE("MCP get_device_live: a service-scoped token cannot read `users` through its minter's grant: 403 before the requested row, nothing dispatched",
+          "[pg][mcp][integration][live][scope][ceiling][2146]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
+    CeilingRig c{db.dsn()};
+    SECTION("the service-scoped token: refused by the ceiling") {
+        const auto res = c.call(c.service_token(), "users");
+        REQUIRE(res);
+        CHECK(res->status == 403);
+        CHECK(res->body.find("\"permission\"") == std::string::npos); // clause 5
+        CHECK(res->body.find("dispatch_denied") != std::string::npos);
+        CHECK(c.probe.calls == 0);
+        CHECK(c.chokepoint_denied == 0); // the dispatch was never reached, not even the real binder
+        CHECK(live_domain_rows(c.ts).empty()); // no `requested` row
+        CHECK(mcp_live_count(c.metrics, "users", "dispatch_denied") == 1.0);
+        CHECK(mcp_lease_returned(c));
+        // The ceiling's own audit row is the evidence of the refusal.
+        const auto rows = c.r.audit("auth.scoped_permission_required");
+        REQUIRE_FALSE(rows.empty());
+        CHECK(rows.back().find("UserManagement:Read") != std::string::npos);
+    }
+    SECTION("control: the SAME minter as a non-service session reaches the dispatch, through the real chokepoint") {
+        const auto res = c.call(c.plain_token(), "users");
+        const auto p = live_payload(res);
+        CHECK(p["kind"] == "users");
+        CHECK(c.probe.calls == 1);
+        CHECK(c.chokepoint_denied == 0);
+        CHECK(live_domain_rows(c.ts) == std::vector<std::string>{"device.live.users|requested"});
+    }
+    SECTION("control: a service-scoped uptime is admitted (Inventory:Read is an ITServiceOwner pair)") {
+        const auto res = c.call(c.service_token(), "uptime");
+        const auto p = live_payload(res);
+        CHECK(p["uptime_display"] == "9d");
+        CHECK(c.probe.calls == 1);
+    }
+}
+
+TEST_CASE("MCP execute_bundle: a service-scoped token's steps are held to its ceiling through the real chokepoint (#9162)",
+          "[pg][mcp][integration][bundle][scope][ceiling][9162]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
+    CeilingRig c{db.dsn()};
+    const auto bundle = [](const char* plugin, const char* action) {
+        return std::string(R"({"jsonrpc":"2.0","method":"tools/call","id":9162,"params":{"name":"execute_bundle","arguments":{"agent_id":"a1","steps":[{"plugin":")") +
+               plugin + R"(","action":")" + action + R"("}]}}})";
+    };
+    const auto run = [&](const std::string& token, const std::string& body) {
+        return c.ts.call_raw("POST", body, {{"Authorization", "Bearer " + token}});
+    };
+    SECTION("a pair outside the ceiling is refused before anything is sent, though the minter holds it") {
+        const auto res = run(c.service_token(), bundle("users", "logged_on"));
+        REQUIRE(res);
+        CHECK(res->body.find("service-scoped token does not grant this step") != std::string::npos);
+        CHECK(res->body.find("\"permission\"") == std::string::npos); // clause 5: no grant is named
+        CHECK(c.probe.calls == 0);
+    }
+    SECTION("control: the SAME minter without a service scope reaches the dispatch") {
+        const auto res = run(c.plain_token(), bundle("users", "logged_on"));
+        REQUIRE(res);
+        CHECK(res->body.find("bundle_id") != std::string::npos);
+        CHECK(c.probe.calls == 1);
+    }
+    SECTION("control: a pair inside the ceiling is dispatched for the service-scoped token") {
+        const auto res = run(c.service_token(), bundle("network_diag", "connections"));
+        REQUIRE(res);
+        CHECK(res->body.find("bundle_id") != std::string::npos);
+        CHECK(c.probe.calls == 1);
+    }
+    SECTION("with RBAC enforcement off a service-scoped token is refused outright, as the REST twin does") {
+        const auto token = c.service_token();
+        c.r.rbac.set_rbac_enabled(false);
+        const auto res = run(token, bundle("network_diag", "connections"));
+        REQUIRE(res);
+        CHECK(res->status == 403);
+        CHECK(res->body.find("require RBAC to be enabled") != std::string::npos);
+        CHECK(c.probe.calls == 0);
+    }
+    SECTION("Execution:Execute revoked from the ceiling refuses the whole call, the minter keeps it") {
+        REQUIRE(c.r.rbac.remove_permission("ITServiceOwner", "Execution", "Execute").has_value());
+        const auto res = run(c.service_token(), bundle("network_diag", "connections"));
+        REQUIRE(res);
+        CHECK(res->status == 403);
+        CHECK(c.probe.calls == 0);
+        CHECK_FALSE(c.r.audit("auth.scoped_permission_required").empty());
+        const auto control = run(c.plain_token(), bundle("network_diag", "connections"));
+        REQUIRE(control);
+        CHECK(c.probe.calls == 1);
+    }
+}
+
+TEST_CASE("MCP get_device_live: a pair revoked from ITServiceOwner refuses a service-scoped read though the minter keeps the grant; before the row and at the re-decision",
+          "[pg][mcp][integration][live][scope][ceiling][2146]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
+    CeilingRig c{db.dsn()};
+    SECTION("before the requested row") {
+        REQUIRE(c.r.rbac.remove_permission("ITServiceOwner", "Infrastructure", "Read").has_value());
+        const auto res = c.call(c.service_token(), "arp");
+        REQUIRE(res);
+        CHECK(res->status == 403);
+        CHECK(c.probe.calls == 0);
+        CHECK(live_domain_rows(c.ts).empty());
+        // The minter keeps the grant: the same read as a non-service session is served.
+        const auto control = c.call(c.plain_token(), "arp");
+        CHECK(live_payload(control)["kind"] == "arp");
+        CHECK(c.probe.calls == 1);
+    }
+    SECTION("at the re-decision: revoked while the requested row is written, a permission_denied envelope and a failure row") {
+        bool revoked = false;
+        c.ts.audit_succeeds_for_action_ = [&](const std::string& action) {
+            if (action == "device.live.arp" && !revoked) {
+                revoked = true;
+                REQUIRE(c.r.rbac.remove_permission("ITServiceOwner", "Infrastructure", "Read")
+                            .has_value());
+            }
+            return true;
+        };
+        const auto err = live_error(c.call(c.service_token(), "arp"));
+        CHECK(revoked);
+        CHECK(err["code"] == yuzu::server::mcp::kPermissionDenied);
+        CHECK(err["data"]["reason"] == "dispatch_denied");
+        CHECK(err["data"]["retry_after_ms"].is_null());
+        CHECK(c.probe.calls == 0);
+        CHECK(live_domain_rows(c.ts) ==
+              std::vector<std::string>{"device.live.arp|requested", "device.live.arp|failure"});
+        CHECK(mcp_live_count(c.metrics, "arp", "dispatch_denied") == 1.0);
+        CHECK(mcp_lease_returned(c)); // the lease was HELD at the re-decision
+    }
+}
+
+TEST_CASE("MCP get_device_live: with RBAC off a service-scoped token is refused before any kind is evaluated (regression pin: the scoped gate's own refusal)",
+          "[pg][mcp][integration][live][scope][ceiling][2146]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
+    CeilingRig c{db.dsn()};
+    const auto token = c.service_token();
+    c.r.rbac.set_rbac_enabled(false);
+    for (const char* kind : {"users", "uptime", "arp"}) {
+        INFO(kind);
+        const auto res = c.call(token, kind);
+        REQUIRE(res);
+        CHECK(res->status == 403);
+        CHECK(c.probe.calls == 0);
+        CHECK(live_domain_rows(c.ts).empty());
+    }
+}
+
+TEST_CASE("MCP get_device_live: the ceiling asks about every pair of every kind, and a kind outside it is refused whatever the minter holds",
+          "[pg][mcp][integration][live][ceiling][2146]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    // Adding a kind whose pair is outside the ceiling fails here until it is listed on purpose.
+    const std::set<std::string> kRefused{"users"};
+    for (const auto& kind : yuzu::server::live::dashboard_kind_tokens()) {
+        DYNAMIC_SECTION(kind) {
+            LiveMcpFixture f{db.dsn()};
+            f.ts.mock_token_scope_service = "A";
+            f.ceiling_answer = [&](const std::string& pair) {
+                return pair == "UserManagement:Read" ? yuzu::server::ScopedGateOutcome::Denied
+                                                     : yuzu::server::ScopedGateOutcome::Admitted;
+            };
+            f.start();
+            const auto res = f.call("WS-1", kind);
+            REQUIRE(res);
+            std::vector<std::string> one;
+            bool first = true;
+            for (const auto& p : yuzu::server::live::kind_grant_pairs(kind)) {
+                one.push_back(std::string(p.securable) + ":" + std::string(p.operation) +
+                              (first ? "" : "!"));
+                first = false;
+            }
+            if (kRefused.count(kind)) {
+                CHECK(res->status == 403);
+                CHECK(f.probe.calls == 0);
+                CHECK(f.ceiling_calls == one); // the first decision refused: asked once
+                CHECK(live_domain_rows(f.ts).empty());
+            } else {
+                CHECK(res->status == 200);
+                CHECK(f.probe.calls >= 1);
+                auto twice = one;
+                twice.insert(twice.end(), one.begin(), one.end());
+                CHECK(f.ceiling_calls == twice); // before the row and again at the re-decision
+            }
+            CHECK(mcp_lease_returned(f));
+        }
+    }
+}
+
+TEST_CASE("MCP get_device_live: an unreadable ceiling is a retryable refusal at both decisions, a missing function or a silent one refuses, never admits",
+          "[pg][mcp][integration][live][ceiling][2146]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    SECTION("before the row: 503 and no row") {
+        LiveMcpFixture f{db.dsn()};
+        f.ts.mock_token_scope_service = "A";
+        f.ceiling_answer = [](const std::string&) { return yuzu::server::ScopedGateOutcome::Unavailable; };
+        f.start();
+        const auto res = f.call("WS-1", "arp");
+        REQUIRE(res);
+        CHECK(res->status == 503);
+        CHECK(f.probe.calls == 0);
+        CHECK(live_domain_rows(f.ts).empty());
+        CHECK(mcp_live_count(f.metrics, "arp", "gate_unreadable") == 1.0);
+        CHECK(mcp_lease_returned(f));
+    }
+    SECTION("at the re-decision: a retryable gate_unreadable envelope with a retry hint, a failure row") {
+        LiveMcpFixture f{db.dsn()};
+        f.ts.mock_token_scope_service = "A";
+        int asked = 0;
+        f.ceiling_answer = [&](const std::string&) {
+            return ++asked == 1 ? yuzu::server::ScopedGateOutcome::Admitted
+                                : yuzu::server::ScopedGateOutcome::Unavailable;
+        };
+        f.start();
+        const auto err = live_error(f.call("WS-1", "arp"));
+        CHECK(err["code"] == yuzu::server::mcp::kInternalError);
+        CHECK(err["data"]["reason"] == "gate_unreadable");
+        CHECK(err["data"]["retry_after_ms"] == yuzu::server::mcp::kMcpStoreFaultRetryMs);
+        CHECK(f.probe.calls == 0);
+        CHECK(live_domain_rows(f.ts) ==
+              std::vector<std::string>{"device.live.arp|requested", "device.live.arp|failure"});
+        CHECK(mcp_lease_returned(f));
+    }
+    SECTION("no ceiling function wired: a service-scoped session is refused with the non-retryable internal error an unwired scope gate gives, never admitted") {
+        LiveMcpFixture f{db.dsn()};
+        f.wire_ceiling = false;
+        f.ts.mock_token_scope_service = "A";
+        f.start();
+        const auto res = f.call("WS-1", "uptime");
+        REQUIRE(res);
+        const auto err = live_error(res);
+        CHECK(err["code"] == yuzu::server::mcp::kInternalError);
+        CHECK(err["message"].get<std::string>().find("ceiling not configured") != std::string::npos);
+        CHECK(err["data"]["retry_after_ms"].is_null()); // a misconfiguration: retrying will not help
+        CHECK(f.probe.calls == 0);
+        CHECK(live_domain_rows(f.ts).empty());
+        CHECK(mcp_live_count(f.metrics, "uptime", "not_configured") == 1.0);
+        CHECK(mcp_live_count(f.metrics, "uptime", "gate_unreadable") == 0.0);
+        CHECK(mcp_lease_returned(f));
+    }
+    SECTION("the ceiling runs before the lease: a denied service-scoped read is refused (403) even with the global cap at zero; an admitted one meets the cap (429)") {
+        yuzu::server::detail::StreamBudget zero{{.global_cap = 0}};
+        LiveMcpFixture f{db.dsn()};
+        f.ts.stream_budget_for_test = &zero;
+        f.ts.mock_token_scope_service = "A";
+        f.ceiling_answer = [](const std::string& pair) {
+            return pair == "UserManagement:Read" ? yuzu::server::ScopedGateOutcome::Denied
+                                                 : yuzu::server::ScopedGateOutcome::Admitted;
+        };
+        f.start();
+        const auto denied = f.call("WS-1", "users");
+        REQUIRE(denied);
+        CHECK(denied->status == 403);
+        CHECK(mcp_live_count(f.metrics, "users", "dispatch_denied") == 1.0);
+        CHECK(mcp_live_count(f.metrics, "users", "over_budget_global") == 0.0);
+        const auto capped = f.call("WS-1", "uptime");
+        REQUIRE(capped);
+        CHECK(capped->status == 429);
+        CHECK(f.probe.calls == 0);
+    }
+    SECTION("no ceiling function wired: a session that is not service-scoped is unaffected") {
+        LiveMcpFixture f{db.dsn()};
+        f.wire_ceiling = false;
+        f.probe.result.command_id = "live-cmd-1";
+        f.put_row("live-cmd-1", "WS-1", 1, "uptime_display|1d");
+        f.start();
+        CHECK(live_payload(f.call("WS-1", "uptime"))["uptime_display"] == "1d");
+    }
+    SECTION("a refusing function that writes no response still produces a refusal, never an empty 200") {
+        LiveMcpFixture f{db.dsn()};
+        f.ts.mock_token_scope_service = "A";
+        f.ceiling_silent = true;
+        f.ceiling_answer = [](const std::string&) { return yuzu::server::ScopedGateOutcome::Denied; };
+        f.start();
+        const auto res = f.call("WS-1", "uptime");
+        REQUIRE(res);
+        CHECK(res->status == 403);
+        CHECK_FALSE(res->body.empty());
+        CHECK(f.probe.calls == 0);
     }
 }
 
@@ -21162,6 +21867,24 @@ TEST_CASE("MCP list_workflow_executions: a store failure is a retryable error ne
     CHECK(body["error"]["data"]["retry_after_ms"].get<int>() == yuzu::server::mcp::kMcpStoreFaultRetryMs);
     CHECK(body["error"]["message"].get<std::string>().find("statement timeout") == std::string::npos);
     CHECK_FALSE(body.contains("result"));
+}
+
+TEST_CASE("MCP execute_instruction: the description says a late final result has no counts "
+          "(#3844)",
+          "[mcp][execution]") {
+    McpTestServer ts;
+    ts.start();
+    auto res = ts.call(R"({"jsonrpc":"2.0","method":"tools/list","id":3844})");
+    REQUIRE(res);
+    const auto listed = nlohmann::json::parse(res->body);
+    std::string description;
+    for (const auto& t : listed.at("result").at("tools"))
+        if (t.at("name") == "execute_instruction")
+            description = t.at("description").get<std::string>();
+    CHECK(description.find("A final result carries neither count when the write that finished "
+                           "the run was reported failed, or when the run was cancelled or reaped "
+                           "(a run the server finds stuck is cancelled), whoever the caller is") !=
+          std::string::npos);
 }
 
 TEST_CASE("MCP list_workflow_executions: advertised read-only with a bounded input schema",
@@ -30179,6 +30902,114 @@ TEST_CASE("MCP execute_bundle threads the caller's principal_is_admin into Dispa
         R"({"jsonrpc":"2.0","method":"tools/call","id":1398,"params":{"name":"execute_bundle","arguments":{"agent_id":"agent-A","steps":[{"plugin":"os_info","action":"uptime"}]}}})");
     REQUIRE(res);
     CHECK(captured_admin);
+}
+
+// ── #9162: execute_bundle holds a service-scoped token to its ITServiceOwner ceiling ────────────
+TEST_CASE("MCP execute_bundle: a service-scoped token clears the Execution:Execute ceiling and "
+          "its steps carry service_scoped (#9162)",
+          "[pg][mcp][bundle][9162]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    yuzu::server::ResponseStore store(pool);
+    REQUIRE(store.is_open());
+    const auto call_bundle = R"({"jsonrpc":"2.0","method":"tools/call","id":9162,"params":{"name":"execute_bundle","arguments":{"agent_id":"agent-A","steps":[{"plugin":"os_info","action":"uptime"}]}}})";
+    const auto configure = [&](McpTestServer& ts) {
+        ts.response_store_for_test = &store;
+        ts.mock_token_scope_service = "payments";
+        ts.caller_fn_for_test = [](const auth::Session&) -> yuzu::server::DispatchCaller {
+            std::unordered_set<std::string> s{"agent-A"};
+            return yuzu::server::DispatchCaller{.exec_visible = yuzu::server::authz::VisibleSet{s},
+                                                .principal_is_admin = true};
+        };
+    };
+    SECTION("admitted: the steps reach dispatch flagged, and the ceiling was asked for the call") {
+        McpTestServer ts;
+        configure(ts);
+        std::vector<std::string> asked;
+        ts.service_ceiling_fn_for_test =
+            [&](const httplib::Request&, httplib::Response&, const auth::Session&,
+                const std::string& securable, const std::string& op,
+                yuzu::server::live::CeilingWrite) {
+                asked.push_back(securable + ":" + op);
+                return yuzu::server::ScopedGateOutcome::Admitted;
+            };
+        bool flagged = false;
+        ts.start_with_dispatch([&](const std::string&, const std::string&,
+                                   const std::vector<std::string>&, const std::string&,
+                                   const std::unordered_map<std::string, std::string>&,
+                                   const std::string&, const yuzu::server::DispatchCaller& caller)
+                                   -> yuzu::server::ConfinedDispatchOutcome {
+            flagged = caller.service_scoped;
+            return {.sent = 1, .command_id = "cmd"};
+        });
+        auto res = ts.call(call_bundle);
+        REQUIRE(res);
+        CHECK(flagged);
+        CHECK(asked == std::vector<std::string>{"Execution:Execute"});
+    }
+    SECTION("a ceiling that refuses Execution:Execute sends nothing") {
+        McpTestServer ts;
+        configure(ts);
+        ts.service_ceiling_fn_for_test =
+            [&](const httplib::Request&, httplib::Response& res, const auth::Session&,
+                const std::string&, const std::string&, yuzu::server::live::CeilingWrite) {
+                res.status = 403;
+                return yuzu::server::ScopedGateOutcome::Denied;
+            };
+        int dispatched = 0;
+        ts.start_with_dispatch([&](const std::string&, const std::string&,
+                                   const std::vector<std::string>&, const std::string&,
+                                   const std::unordered_map<std::string, std::string>&,
+                                   const std::string&, const yuzu::server::DispatchCaller&)
+                                   -> yuzu::server::ConfinedDispatchOutcome {
+            ++dispatched;
+            return {.sent = 1, .command_id = "cmd"};
+        });
+        auto res = ts.call(call_bundle);
+        REQUIRE(res);
+        CHECK(dispatched == 0);
+    }
+    SECTION("an unwired ceiling function refuses a service-scoped token (fail closed)") {
+        McpTestServer ts;
+        configure(ts); // service_ceiling_fn_for_test left empty
+        int dispatched = 0;
+        ts.start_with_dispatch([&](const std::string&, const std::string&,
+                                   const std::vector<std::string>&, const std::string&,
+                                   const std::unordered_map<std::string, std::string>&,
+                                   const std::string&, const yuzu::server::DispatchCaller&)
+                                   -> yuzu::server::ConfinedDispatchOutcome {
+            ++dispatched;
+            return {.sent = 1, .command_id = "cmd"};
+        });
+        auto res = ts.call(call_bundle);
+        REQUIRE(res);
+        CHECK(dispatched == 0);
+    }
+    SECTION("an ordinary session never asks the ceiling and its steps are not flagged") {
+        McpTestServer ts;
+        configure(ts);
+        ts.mock_token_scope_service.clear();
+        int asked = 0;
+        ts.service_ceiling_fn_for_test =
+            [&](const httplib::Request&, httplib::Response&, const auth::Session&,
+                const std::string&, const std::string&, yuzu::server::live::CeilingWrite) {
+                ++asked;
+                return yuzu::server::ScopedGateOutcome::Admitted;
+            };
+        bool flagged = true;
+        ts.start_with_dispatch([&](const std::string&, const std::string&,
+                                   const std::vector<std::string>&, const std::string&,
+                                   const std::unordered_map<std::string, std::string>&,
+                                   const std::string&, const yuzu::server::DispatchCaller& caller)
+                                   -> yuzu::server::ConfinedDispatchOutcome {
+            flagged = caller.service_scoped;
+            return {.sent = 1, .command_id = "cmd"};
+        });
+        auto res = ts.call(call_bundle);
+        REQUIRE(res);
+        CHECK_FALSE(flagged);
+        CHECK(asked == 0);
+    }
 }
 
 // ── #3893 fix round (Doomgoose review, blocking finding 1) ────────────────
@@ -40108,6 +40939,9 @@ TEST_CASE("MCP 2405: every served schema compiles and the gated set is fully cov
         {"raise_guardian_policy_generation",
          nlohmann::json::parse(
              R"({"target_generation":5,"acknowledge_rule_set_replaced":true})")},
+        // Device removals epoch bump: Security:Write-driven gate, like the raise above.
+        {"bump_device_removals_epoch",
+         nlohmann::json::parse(R"({"acknowledge_consumers_rebaseline":true})")},
         // KEK rotation (#2395 track C): both take zero arguments.
         {"rotate_kek", nlohmann::json::parse(R"({})")},
         {"rewrap_secrets", nlohmann::json::parse(R"({})")},
@@ -54068,6 +54902,43 @@ TEST_CASE("MCP cancel_execution / record_execution_rerun: each publishes its leg
     }
 }
 
+TEST_CASE("MCP cancel_execution / record_execution_rerun: an unconfirmed or thrown write sends the "
+          "caller to check before another call (#3844)",
+          "[mcp][execution][2146]") {
+    using Tracker = yuzu::server::ExecutionTracker;
+    for (const std::string tool : {"cancel_execution", "record_execution_rerun"}) {
+        for (const bool threw : {false, true}) {
+            INFO(tool << " threw=" << threw);
+            McpExecFake fs;
+            fs.exec = mcp_exec("alice", 1);
+            if (threw) {
+                fs.effect_throws = 1;
+            } else {
+                fs.cancel_outcome = Tracker::MarkCancelledOutcome::kFailed;
+                fs.rerun_result = std::unexpected(Tracker::RerunError::kWriteFailed);
+            }
+            McpTestServer ts;
+            ts.execution_mutation_ports_for_test = fs.ports();
+            ts.start("operator");
+            auto res = exec_tool_call(ts, tool, R"({"execution_id":"exec-1"})");
+            REQUIRE(res);
+            const auto body = nlohmann::json::parse(res->body);
+            const auto advice = body.at("error").at("data").value("remediation", std::string{});
+            if (!threw) {
+                CHECK(body.at("error").value("message", std::string{}).find("could not be confirmed") !=
+                      std::string::npos);
+            }
+            // A rerun never changes the original, so only its children show a stored record.
+            const bool rerun = tool == "record_execution_rerun";
+            CHECK((advice.find("get_execution_children") != std::string::npos) == rerun);
+            if (!rerun) {
+                CHECK(advice.find(threw ? "read the execution" : "get_execution_status") !=
+                      std::string::npos);
+            }
+        }
+    }
+}
+
 TEST_CASE("MCP cancel_execution: at the SUPERVISED tier it needs no approval ticket (tracker-only, "
           "owner ruling 2026-10-30); record_execution_rerun still does",
           "[mcp][execution][mutation][approval][2146]") {
@@ -54471,13 +55342,17 @@ TEST_CASE("MCP cancel_execution / record_execution_rerun: a throwing effect is -
                                   !body["error"]["data"]["retry_after_ms"].is_null();
             CHECK_FALSE(has_hint);
             // The A4 data object is sent (not a bare error_response): `retry_after_ms` is present
-            // and null, and the remediation tells the agent to read the execution first.
+            // and null, and the remediation says what to check first: the execution for a
+            // cancel, the original's children for a rerun, which never changes it (#3844).
             REQUIRE(body["error"].contains("data"));
             REQUIRE(body["error"]["data"].contains("retry_after_ms"));
             CHECK(body["error"]["data"]["retry_after_ms"].is_null());
             REQUIRE(body["error"]["data"]["remediation"].is_string());
             const auto remediation = body["error"]["data"]["remediation"].get<std::string>();
-            CHECK(remediation.find("read the execution") != std::string::npos);
+            const std::string check_first = std::string(tool) == "cancel_execution"
+                                                ? "read the execution"
+                                                : "get_execution_children";
+            CHECK(remediation.find(check_first) != std::string::npos);
             CHECK(remediation.find("retry") == std::string::npos);
             // The wire key is `retry_after_ms`, so the prose is checked field by field.
             CHECK(body["error"]["message"].get<std::string>().find("retry") == std::string::npos);
@@ -65381,5 +66256,718 @@ TEST_CASE("MCP sync_hardware_software: a whole-fleet run writes its pre-dispatch
         CHECK(r["error"]["code"] == yuzu::server::mcp::kInternalError);
         CHECK(r["error"]["data"]["retry_after_ms"].get<int>() > 0);
         CHECK(rig.dispatches == 0); // nothing sent when the row could not be stored
+    }
+}
+
+
+// ── services (the columns follow the device OS) and capture_sources ──────────────────────────────
+
+TEST_CASE("MCP get_device_live services: the answer follows the device OS and echoes it, pipes stay in their column",
+          "[pg][mcp][integration][live][services][2146]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    struct Os {
+        const char* agent;
+        const char* os;
+        const char* rows;
+        nlohmann::json columns;
+        nlohmann::json second_row;
+    };
+    const Os cases[] = {
+        {"WS-win", "windows",
+         "svc|wuauserv|Windows Update|running|automatic\nsvc|Fabrikam|Fab|rikam Sync | Service|stopped|manual\n",
+         {"name", "display_name", "status", "startup"},
+         {"Fabrikam", "Fab|rikam Sync | Service", "stopped", "manual"}},
+        {"WS-1", "linux",
+         "svc|sshd.service|running|OpenSSH server daemon\nsvc|odd.service|exited|a | b | c\n",
+         {"name", "status", "description"},
+         {"odd.service", "exited", "a | b | c"}},
+        {"WS-mac", "darwin",
+         "svc|com.apple.Finder|421|0|automatic\nsvc|com.vendor.job|-|-9|disabled\n",
+         {"label", "pid", "last_exit_status", "startup"},
+         {"com.vendor.job", "-", "-9", "disabled"}},
+    };
+    for (const auto& c : cases) {
+        DYNAMIC_SECTION(c.os) {
+            LiveMcpFixture f{db.dsn()};
+            f.ts.extra_agents_for_test.push_back(live_agent("WS-win", "windows"));
+            f.ts.extra_agents_for_test.push_back(live_agent("WS-mac", "darwin"));
+            f.probe.result.command_id = "live-cmd-svc";
+            f.put_row("live-cmd-svc", c.agent, 1, c.rows);
+            f.start();
+            const auto res = f.call(c.agent, "services");
+            const auto p = live_payload(res);
+            CHECK(f.probe.plugin == "services");
+            CHECK(f.probe.action == "list");
+            CHECK(f.probe.calls == 1);
+            CHECK(p["kind"] == "services");
+            CHECK(p["os"] == c.os);
+            CHECK(p["columns"] == c.columns);
+            CHECK(p["count"] == 2);
+            CHECK(p["rows"][1] == c.second_row);
+            CHECK(p["truncated"] == false);
+            CHECK(f.ts.device_api_for_test_->lookup_calls == 1);
+            REQUIRE(live_domain_rows(f.ts).size() == 1);
+            CHECK(live_domain_rows(f.ts)[0] == "device.live.services|requested");
+            CHECK(f.ts.audit_log.back() == "mcp.get_device_live|success");
+            CHECK(mcp_live_count(f.metrics, "services", "ok") == 1.0);
+            // The macOS answer exposes pid and last_exit_status and states no state.
+            if (std::string_view(c.os) == "darwin") {
+                for (const auto& col : p["columns"])
+                    CHECK(col != "status");
+                CHECK_FALSE(p.contains("state"));
+            }
+        }
+    }
+}
+
+TEST_CASE("MCP get_device_live services: an offline device, a failed OS read and an unsupported OS are told apart, nothing sent, audited",
+          "[pg][mcp][integration][live][services][2146]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    // Three causes that used to read as one `os_unknown`. The outcome label stays `unavailable` for
+    // all three (the metric series are unchanged); the reason, the code, the retry hint and the
+    // audit `reason=` differ. The permanent one has its own reason, `os_unsupported`, apart from the
+    // retryable `unavailable`.
+    struct Case {
+        const char* name;
+        std::function<void(LiveMcpFixture&)> shape;
+        const char* agent;
+        bool degrade;
+        int code;
+        const char* reason;
+        bool retryable;
+        const char* audit_reason;
+    };
+    using yuzu::server::mcp::kInternalError;
+    using yuzu::server::mcp::kInvalidParams;
+    const Case cases[] = {
+        {"the device is not connected (not in the registry): answered as any other kind answers an unreachable device",
+         [](LiveMcpFixture&) {}, "WS-none", false, kInternalError, "no_agents_reached", true, "os_offline"},
+        {"the detail read is degraded: a failed lookup, retryable",
+         [](LiveMcpFixture&) {}, "WS-1", true, kInternalError, "unavailable", true, "os_lookup_failed"},
+        {"the device seam is not wired: no lookup could be made, retryable",
+         [](LiveMcpFixture& f) { f.ts.device_api_unwired_for_test = true; }, "WS-1", false,
+         kInternalError, "unavailable", true, "os_lookup_failed"},
+        {"the OS is empty: permanent",
+         [](LiveMcpFixture& f) { f.ts.extra_agents_for_test.push_back(live_agent("WS-x", "")); }, "WS-x",
+         false, kInvalidParams, "os_unsupported", false, "os_unsupported"},
+        {"the OS is the unknown marker: permanent",
+         [](LiveMcpFixture& f) { f.ts.extra_agents_for_test.push_back(live_agent("WS-x", "?")); }, "WS-x",
+         false, kInvalidParams, "os_unsupported", false, "os_unsupported"},
+        {"the OS is outside the agent's vocabulary: permanent",
+         [](LiveMcpFixture& f) { f.ts.extra_agents_for_test.push_back(live_agent("WS-x", "freebsd")); },
+         "WS-x", false, kInvalidParams, "os_unsupported", false, "os_unsupported"},
+        {"the OS is spelled macos: permanent",
+         [](LiveMcpFixture& f) { f.ts.extra_agents_for_test.push_back(live_agent("WS-x", "macos")); },
+         "WS-x", false, kInvalidParams, "os_unsupported", false, "os_unsupported"},
+    };
+    for (const auto& c : cases) {
+        DYNAMIC_SECTION(c.name) {
+            LiveMcpFixture f{db.dsn()};
+            c.shape(f);
+            f.start();
+            if (c.degrade)
+                f.ts.device_api_for_test_->degrade = true;
+            const auto err = live_error(f.call(c.agent, "services"));
+            CHECK(err["code"] == c.code);
+            CHECK(err["data"]["reason"] == c.reason);
+            if (c.retryable)
+                CHECK(err["data"]["retry_after_ms"] == yuzu::server::mcp::kMcpStoreFaultRetryMs);
+            else
+                CHECK(err["data"]["retry_after_ms"].is_null()); // permanent: no hint (X5)
+            CHECK(f.probe.calls == 0); // nothing was sent
+            // The requested row, then one failure row naming the cause and the call's id.
+            CHECK(live_domain_rows(f.ts) ==
+                  std::vector<std::string>{"device.live.services|requested", "device.live.services|failure"});
+            CHECK(f.ts.audit_details.back().find(std::string("reason=") + c.audit_reason) !=
+                  std::string::npos);
+            CHECK(f.ts.audit_details.back().find("cid=") != std::string::npos);
+            CHECK(mcp_lease_returned(f));
+            CHECK(mcp_live_count(f.metrics, "services", "unavailable") == 1.0);
+            CHECK(mcp_live_count(f.metrics, "services", "ok") == 0.0);
+        }
+    }
+}
+
+TEST_CASE("MCP get_device_live services: the OS is read only after the gates, the tier checks, the audit row and the re-decision",
+          "[pg][mcp][integration][live][services][2146]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    SECTION("a refused scoped gate never triggers the lookup") {
+        for (const char* op : {"Read", "Execute"}) {
+            DYNAMIC_SECTION(op) {
+                LiveMcpFixture f{db.dsn()};
+                f.gate_admits = [op](const std::string&, const std::string& o) { return o != op; };
+                f.start();
+                const auto r = f.call("WS-1", "services");
+                REQUIRE(r);
+                CHECK(r->status == 403); // the gate wrote its own refusal
+                CHECK(f.ts.device_api_for_test_->lookup_calls == 0);
+                CHECK(f.probe.calls == 0);
+                CHECK(live_domain_rows(f.ts).empty());
+            }
+        }
+    }
+    SECTION("a supervised token, a readonly token and read-only mode never trigger the lookup") {
+        for (const char* tier : {"supervised", "readonly"}) {
+            DYNAMIC_SECTION(tier) {
+                LiveMcpFixture f{db.dsn()};
+                f.start(tier);
+                const auto err = live_error(f.call("WS-1", "services"));
+                CHECK(err["code"] == yuzu::server::mcp::kTierDenied);
+                CHECK(f.ts.device_api_for_test_->lookup_calls == 0);
+                CHECK(f.probe.calls == 0);
+            }
+        }
+        LiveMcpFixture f{db.dsn()};
+        f.ts.read_only_mode_ = true;
+        f.start();
+        const auto err = live_error(f.call("WS-1", "services"));
+        CHECK(err["code"] == yuzu::server::mcp::kTierDenied);
+        CHECK(f.ts.device_api_for_test_->lookup_calls == 0);
+    }
+    SECTION("a lost requested row never triggers the lookup") {
+        LiveMcpFixture f{db.dsn()};
+        f.ts.audit_fail_action_result_ = "device.live.services|requested";
+        f.start();
+        const auto err = live_error(f.call("WS-1", "services"));
+        CHECK(err["code"] == yuzu::server::mcp::kInternalError);
+        CHECK(f.ts.device_api_for_test_->lookup_calls == 0);
+        CHECK(f.probe.calls == 0);
+    }
+    SECTION("a grant withdrawn while the requested row is written never triggers the lookup") {
+        LiveMcpFixture f{db.dsn()};
+        f.ts.scoped_gate_fn_for_test = [&](const httplib::Request&, httplib::Response&,
+                                           const std::string&, const std::string&,
+                                           const std::string&) {
+            return yuzu::server::ScopedGateOutcome::Denied; // the re-decision refuses
+        };
+        f.start();
+        const auto err = live_error(f.call("WS-1", "services"));
+        CHECK(err["data"]["reason"] == "permission_revoked");
+        CHECK(f.ts.device_api_for_test_->lookup_calls == 0);
+        CHECK(f.probe.calls == 0);
+    }
+    SECTION("a kind that does not need the OS never reads it") {
+        for (const char* kind : {"uptime", "users", "capture_sources", "hw_memory", "wifi"}) {
+            DYNAMIC_SECTION(kind) {
+                LiveMcpFixture f{db.dsn()};
+                f.probe.result.command_id = "live-cmd-nolookup";
+                f.put_row("live-cmd-nolookup", "WS-1", 1, "uptime_display|1d");
+                f.start();
+                (void)f.call("WS-1", kind);
+                CHECK(f.probe.calls == 1);
+                CHECK(f.ts.device_api_for_test_->lookup_calls == 0);
+            }
+        }
+    }
+}
+
+TEST_CASE("MCP get_device_live capture_sources: dispatches echo/status and reports the agent's tri-state",
+          "[pg][mcp][integration][live][capture][2146]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    SECTION("an answer with errored and unknown counts") {
+        LiveMcpFixture f{db.dsn()};
+        f.probe.result.command_id = "live-cmd-cap";
+        f.put_row("live-cmd-cap", "WS-1", 1,
+                  "storage_state|ok\nconfig|process_enabled|true\nconfig|process_rows|120\n"
+                  "config|dns_enabled|errored\nconfig|dns_rows|7\nconfig|usage_enabled|false\n",
+                  {}, 0, /*plugin_result_status=*/1);
+        f.start();
+        const auto res = f.call("WS-1", "capture_sources");
+        const auto p = live_payload(res);
+        CHECK(f.probe.plugin == "echo");
+        CHECK(f.probe.action == "status");
+        CHECK(p["kind"] == "capture_sources");
+        CHECK(p["result_status"] == "ok");
+        CHECK(p["count"] == 3);
+        CHECK(p["truncated"] == false);
+        REQUIRE(p["sources"].size() == 3);
+        CHECK(p["sources"][0] == nlohmann::json({{"name", "process"}, {"enabled", "true"}, {"rows", 120}}));
+        CHECK(p["sources"][1]["enabled"] == "errored"); // the real state, not off
+        CHECK(p["sources"][2]["rows"].is_null());
+        CHECK_FALSE(p.contains("columns"));
+        CHECK(live_domain_rows(f.ts) == std::vector<std::string>{"device.live.capture_sources|requested"});
+        CHECK(f.ts.device_api_for_test_->lookup_calls == 0);
+        CHECK(mcp_live_count(f.metrics, "capture_sources", "ok") == 1.0);
+        CHECK(nlohmann::json::parse(res->body)["result"]["structuredContent"] == p);
+    }
+    SECTION("more sources than the cap are cut and flagged truncated") {
+        LiveMcpFixture f{db.dsn()};
+        f.probe.result.command_id = "live-cmd-cap2";
+        std::string rows;
+        for (int i = 0; i < 70; ++i)
+            rows += "config|s" + std::to_string(i) + "_enabled|true\n";
+        f.put_row("live-cmd-cap2", "WS-1", 1, rows);
+        f.start();
+        const auto p = live_payload(f.call("WS-1", "capture_sources"));
+        CHECK(p["sources"].size() == 64);
+        CHECK(p["count"] == 64);
+        CHECK(p["truncated"] == true);
+    }
+    SECTION("no source is a device_error") {
+        LiveMcpFixture f{db.dsn()};
+        f.probe.result.command_id = "live-cmd-cap3";
+        f.put_row("live-cmd-cap3", "WS-1", 1, "storage_state|ok\nrecord_count|3\n");
+        f.start();
+        const auto err = live_error(f.call("WS-1", "capture_sources"));
+        CHECK(err["data"]["reason"] == "device_error");
+        CHECK(mcp_live_count(f.metrics, "capture_sources", "device_error") == 1.0);
+    }
+}
+
+// ── process_tree: the tree plus a SECOND command (network_diag/connections) joined by pid ─────────
+//
+// The same shape as the REST route: one request, one lease, the SAME caller on both dispatches, the
+// connections sent on Windows and macOS only, and any secondary failure omits them with a reason
+// and a `partial` row without failing the call.
+
+namespace {
+const char* const kMcpTreeRows =
+    "proc|1|0|init|h1|/sbin/init\n"
+    "proc|420|1|svc|h2|/usr/bin/svc\n"
+    "proc|900|420|child|h3|/usr/bin/child\n";
+const char* const kMcpConnRows =
+    "conn|tcp|10.0.0.5|51000|93.184.216.34|443|420\n"
+    "conn|tcp|10.0.0.5|51001|93.184.216.35|80|420\n"
+    "conn|tcp|10.0.0.5|51002|1.1.1.1|53|4242\n";
+
+// A fixture with the three devices of the OS rule and a distinct command id per plugin.
+struct TreeMcp {
+    LiveMcpFixture f;
+    explicit TreeMcp(const std::string& dsn) : f{dsn} {
+        f.ts.extra_agents_for_test.push_back(live_agent("WS-win", "windows"));
+        f.ts.extra_agents_for_test.push_back(live_agent("WS-mac", "darwin"));
+        f.probe.by_plugin["processes"] = {.sent = 1, .command_id = "live-cmd-tree"};
+        f.probe.by_plugin["network_diag"] = {.sent = 1, .command_id = "live-cmd-conn"};
+    }
+    void answer(const std::string& agent, const char* tree = kMcpTreeRows, const char* conns = kMcpConnRows) {
+        f.put_row("live-cmd-tree", agent, 1, tree);
+        if (conns != nullptr)
+            f.put_row("live-cmd-conn", agent, 1, conns);
+    }
+};
+} // namespace
+
+TEST_CASE("MCP get_device_live process_tree: Windows and macOS dispatch both commands as one request with the identical caller and join by pid",
+          "[pg][mcp][integration][live][tree][2146]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    for (const char* agent : {"WS-win", "WS-mac"}) {
+        DYNAMIC_SECTION(agent) {
+            TreeMcp t{db.dsn()};
+            t.answer(agent);
+            std::vector<std::size_t> leases;
+            t.f.probe.on_dispatch = [&] {
+                leases.push_back(t.f.budget.active_for(yuzu::server::detail::SseSurface::kLiveRead, "test-user"));
+            };
+            t.f.start();
+            const auto res = t.f.call(agent, "process_tree");
+            const auto p = live_payload(res);
+            REQUIRE(t.f.probe.all_calls.size() == 2);
+            CHECK(t.f.probe.all_calls[0].plugin == "processes");
+            CHECK(t.f.probe.all_calls[0].action == "list_tree");
+            CHECK(t.f.probe.all_calls[1].plugin == "network_diag");
+            CHECK(t.f.probe.all_calls[1].action == "connections");
+            const auto& a = t.f.probe.all_calls[0].caller;
+            const auto& b = t.f.probe.all_calls[1].caller;
+            CHECK(a.principal == "test-user");
+            CHECK(a.principal_is_admin == true); // the FIRST caller is pinned, not only the pair's equality
+            CHECK(a.principal_role == "administrator");
+            CHECK(b.principal == a.principal);
+            CHECK(b.principal_role == a.principal_role);
+            CHECK(b.principal_is_admin == a.principal_is_admin);
+            CHECK(b.approval_provenance == a.approval_provenance);
+            CHECK(b.approval_provenance == yuzu::server::ApprovalProvenance::None); // the stamped Ticket is stripped
+            CHECK(b.exec_visible == a.exec_visible);
+            CHECK(leases == std::vector<std::size_t>{1, 1}); // one lease for the whole call
+            CHECK(t.f.budget.active() == 0);
+            CHECK(p["kind"] == "process_tree");
+            CHECK(p["count"] == 3);
+            CHECK(p["truncated"] == false);
+            CHECK(p["connections_omitted"] == false);
+            CHECK(p["connections_unattributed"] == 1);
+            CHECK(p["processes"][1]["connections"].size() == 2);
+            CHECK(p["processes"][1]["connections_total"] == 2);
+            CHECK(p["processes"][2]["depth"] == 2);
+            CHECK(t.f.ts.device_api_for_test_->lookup_calls == 1);
+            // One `requested` row naming both pairs, then the generic success row: nothing omitted.
+            REQUIRE(t.f.ts.audit_log.size() == 2);
+            CHECK(t.f.ts.audit_log[0] == "device.live.process_tree|requested");
+            CHECK(t.f.ts.audit_details[0].find("MCP live processes/list_tree + network_diag/connections cid=") == 0);
+            CHECK(t.f.ts.audit_log[1] == "mcp.get_device_live|success");
+            CHECK(t.f.ts.audit_details[1].find("connections_omitted") == std::string::npos);
+            CHECK(mcp_live_count(t.f.metrics, "process_tree", "ok") == 1.0);
+        }
+    }
+}
+
+TEST_CASE("MCP get_device_live process_tree: Linux and an unreadable OS serve the tree without connections and say why",
+          "[pg][mcp][integration][live][tree][2146]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    struct Case {
+        const char* name;
+        const char* agent;
+        const char* reason;
+        const char* os_cause; ///< the partial row's os_cause=, empty when the OS was usable
+        bool degrade = false;
+    };
+    // WS-1 is the linux device; an agent id the registry does not hold has no OS to read.
+    const Case cases[] = {
+        {"linux", "WS-1", "no_pid_attribution", ""},
+        {"not in the registry", "WS-ghost", "os_unknown", "os_offline"},
+        {"the detail read is degraded", "WS-win", "os_unknown", "os_lookup_failed", true},
+    };
+    for (const auto& c : cases) {
+        DYNAMIC_SECTION(c.name) {
+            TreeMcp t{db.dsn()};
+            t.answer(c.agent); // a connections answer exists: it must never be read
+            t.f.start();
+            if (c.degrade)
+                t.f.ts.device_api_for_test_->degrade = true;
+            const auto p = live_payload(t.f.call(c.agent, "process_tree"));
+            CHECK(t.f.probe.all_calls.size() == 1);
+            CHECK(p["count"] == 3);
+            CHECK(p["connections_omitted"] == true);
+            CHECK(p["connections_omitted_reason"] == c.reason);
+            for (const auto& proc : p["processes"])
+                CHECK_FALSE(proc.contains("connections"));
+            REQUIRE(t.f.ts.audit_log.size() == 3);
+            CHECK(t.f.ts.audit_log[0] == "device.live.process_tree|requested");
+            CHECK(t.f.ts.audit_details[0].find("MCP live processes/list_tree + network_diag/connections cid=") == 0);
+            // The generic success row names the omission; the kind's own verb carries the reason.
+            CHECK(t.f.ts.audit_log[1] == "mcp.get_device_live|success");
+            CHECK(t.f.ts.audit_details[1].find("connections_omitted=true") != std::string::npos);
+            CHECK(t.f.ts.audit_log[2] == "device.live.process_tree|partial");
+            // The body's vocabulary is unchanged; the audit row names the OS cause when there is one.
+            CHECK(t.f.ts.audit_details[2].find(
+                      std::string("connections_omitted reason=") + c.reason +
+                      (std::string_view(c.os_cause).empty() ? std::string{}
+                                                            : std::string(" os_cause=") + c.os_cause) +
+                      " cid=") == 0);
+            CHECK(mcp_live_count(t.f.metrics, "process_tree", "ok") == 1.0);
+            CHECK_FALSE(p.contains("audit_persisted"));
+            CHECK(mcp_lease_returned(t.f));
+        }
+    }
+}
+
+TEST_CASE("MCP get_device_live process_tree: a second pair that is refused or reaches no device omits the connections, the call stays ok",
+          "[pg][mcp][integration][live][tree][2146]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    struct Case {
+        const char* name;
+        std::function<void(yuzu::server::ConfinedDispatchOutcome&)> shape;
+        const char* token;
+    };
+    const Case cases[] = {
+        {"the chokepoint refuses it (no Infrastructure:Read)",
+         [](auto& o) {
+             o.denied = yuzu::server::detail::DispatchDenial{
+                 yuzu::server::detail::DispatchDenialReason::Forbidden, "Infrastructure",
+                 yuzu::server::authz::Operation::Read};
+         },
+         "dispatch_denied"},
+        {"plugin_not_found", [](auto& o) { o.unknown_plugin_count = 1; }, "plugin_not_found"},
+        {"kill_switched_os", [](auto& o) { o.kill_switched_os_count = 1; }, "kill_switched_os"},
+        {"quarantined", [](auto& o) { o.denied_quarantined_count = 1; }, "quarantined"},
+        {"offline", [](auto&) {}, "unavailable"},
+    };
+    for (const auto& c : cases) {
+        DYNAMIC_SECTION(c.name) {
+            TreeMcp t{db.dsn()};
+            t.answer("WS-win", kMcpTreeRows, nullptr);
+            yuzu::server::ConfinedDispatchOutcome o;
+            o.sent = 0;
+            o.command_id = "live-cmd-conn";
+            c.shape(o);
+            t.f.probe.by_plugin["network_diag"] = o;
+            t.f.start();
+            const auto p = live_payload(t.f.call("WS-win", "process_tree"));
+            CHECK(t.f.probe.all_calls.size() == 2);
+            CHECK(p["count"] == 3);
+            CHECK(p["connections_omitted"] == true);
+            CHECK(p["connections_omitted_reason"] == c.token);
+            CHECK(live_domain_rows(t.f.ts) ==
+                  std::vector<std::string>{"device.live.process_tree|requested", "device.live.process_tree|partial"});
+            if (std::string_view(c.token) == "dispatch_denied") // SRE-8: the chokepoint's own reason
+                CHECK(t.f.ts.audit_details.back().find("connections_omitted reason=dispatch_denied denial=forbidden cid=") == 0);
+            CHECK(mcp_live_count(t.f.metrics, "process_tree", "ok") == 1.0);
+            CHECK(mcp_lease_returned(t.f));
+        }
+    }
+    SECTION("a second dispatch that throws: served, and the WARN says it is the secondary") {
+        TreeMcp t{db.dsn()};
+        t.answer("WS-win", kMcpTreeRows, nullptr);
+        t.f.probe.throw_plugins.insert("network_diag");
+        t.f.start();
+        yuzu::test::LogCapture capture;
+        const auto p = live_payload(t.f.call("WS-win", "process_tree"));
+        capture.stop();
+        CHECK(p["connections_omitted_reason"] == "internal");
+        CHECK(mcp_live_count(t.f.metrics, "process_tree", "ok") == 1.0);
+        CHECK(mcp_lease_returned(t.f));
+        // CPP-6 / SRE-2: the swallowed exception is logged once, as the secondary, tokenised.
+        const auto text = capture.text();
+        CHECK(text.find("[warning] live read: secondary dispatch threw role=secondary kind=process_tree "
+                        "agent_id=WS-win what=dispatch_threw") != std::string::npos);
+        std::size_t lines = 0;
+        for (auto at = text.find("secondary dispatch threw"); at != std::string::npos;
+             at = text.find("secondary dispatch threw", at + 1))
+            ++lines;
+        CHECK(lines == 1);
+    }
+}
+
+TEST_CASE("MCP get_device_live process_tree: a late, partial or failed second command omits the connections, the tree is served",
+          "[pg][mcp][integration][live][tree][2146]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    const int saved_grace = yuzu::server::detail::live_pair_grace_ms().load();
+    yuzu::server::detail::live_pair_grace_ms().store(5);
+    struct Restore {
+        int v;
+        ~Restore() { yuzu::server::detail::live_pair_grace_ms().store(v); }
+    } restore{saved_grace};
+    SECTION("no connections row: timeout") {
+        TreeMcp t{db.dsn()};
+        t.answer("WS-win", kMcpTreeRows, nullptr);
+        t.f.start();
+        const auto p = live_payload(t.f.call("WS-win", "process_tree"));
+        CHECK(p["connections_omitted_reason"] == "timeout");
+        CHECK(p["count"] == 3);
+    }
+    SECTION("output with no terminal row: incomplete, never joined") {
+        TreeMcp t{db.dsn()};
+        t.answer("WS-win", kMcpTreeRows, nullptr);
+        t.f.put_row("live-cmd-conn", "WS-win", 0, kMcpConnRows);
+        t.f.start();
+        const auto p = live_payload(t.f.call("WS-win", "process_tree"));
+        CHECK(p["connections_omitted_reason"] == "incomplete");
+        CHECK_FALSE(p["processes"][1].contains("connections"));
+    }
+    SECTION("the connections command failed: device_failed") {
+        TreeMcp t{db.dsn()};
+        t.answer("WS-win", kMcpTreeRows, nullptr);
+        t.f.put_row("live-cmd-conn", "WS-win", 2, "", "access denied");
+        t.f.start();
+        CHECK(live_payload(t.f.call("WS-win", "process_tree"))["connections_omitted_reason"] == "device_failed");
+    }
+    SECTION("the connections command answered error|: device_error") {
+        TreeMcp u{db.dsn()};
+        u.answer("WS-win", kMcpTreeRows, "error|socket table unreadable\n");
+        u.f.start();
+        CHECK(live_payload(u.f.call("WS-win", "process_tree"))["connections_omitted_reason"] == "device_error");
+    }
+    SECTION("a lost partial row flags the answer and withholds nothing") {
+        TreeMcp t{db.dsn()};
+        t.answer("WS-1", kMcpTreeRows, nullptr);
+        t.f.ts.audit_fail_action_result_ = "device.live.process_tree|partial";
+        t.f.start();
+        const auto p = live_payload(t.f.call("WS-1", "process_tree"));
+        CHECK(p["count"] == 3);
+        CHECK(p["audit_persisted"] == false);
+        CHECK(mcp_lease_returned(t.f));
+    }
+}
+
+TEST_CASE("MCP get_device_live process_tree: a failed tree is the call's answer, refusals before the dispatch send neither command",
+          "[pg][mcp][integration][live][tree][2146]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    SECTION("the tree's pair is refused: -32003 and the second is never sent") {
+        TreeMcp t{db.dsn()};
+        t.f.probe.by_plugin["processes"] = {.denied = yuzu::server::detail::DispatchDenial{
+                                                yuzu::server::detail::DispatchDenialReason::Forbidden,
+                                                "Inventory", yuzu::server::authz::Operation::Read}};
+        t.f.start();
+        const auto err = live_error(t.f.call("WS-win", "process_tree"));
+        CHECK(err["code"] == yuzu::server::mcp::kPermissionDenied);
+        CHECK(t.f.probe.all_calls.size() == 1);
+        CHECK(live_domain_rows(t.f.ts) ==
+              std::vector<std::string>{"device.live.process_tree|requested", "device.live.process_tree|failure"});
+        CHECK(mcp_live_count(t.f.metrics, "process_tree", "dispatch_denied") == 1.0);
+        CHECK(mcp_lease_returned(t.f));
+    }
+    SECTION("the tree failed on the device: the request fails whatever the connections say") {
+        TreeMcp t{db.dsn()};
+        t.f.put_row("live-cmd-tree", "WS-win", 2, "", "list_tree failed");
+        t.f.put_row("live-cmd-conn", "WS-win", 1, kMcpConnRows);
+        t.f.start();
+        const auto err = live_error(t.f.call("WS-win", "process_tree"));
+        CHECK(err["data"]["reason"] == "device_failed");
+        CHECK(live_domain_rows(t.f.ts) == std::vector<std::string>{"device.live.process_tree|requested"});
+        CHECK(mcp_lease_returned(t.f));
+    }
+    SECTION("a supervised token, a readonly token and read-only mode send neither command") {
+        for (const char* tier : {"supervised", "readonly"}) {
+            DYNAMIC_SECTION(tier) {
+                TreeMcp t{db.dsn()};
+                t.f.start(tier);
+                const auto err = live_error(t.f.call("WS-win", "process_tree"));
+                CHECK(err["code"] == yuzu::server::mcp::kTierDenied);
+                CHECK(t.f.probe.all_calls.empty());
+                CHECK(t.f.ts.device_api_for_test_->lookup_calls == 0);
+            }
+        }
+    }
+    SECTION("a lost requested row (fail closed) sends neither command and never reads the OS") {
+        TreeMcp t{db.dsn()};
+        t.f.ts.audit_fail_action_result_ = "device.live.process_tree|requested";
+        t.f.start();
+        const auto err = live_error(t.f.call("WS-win", "process_tree"));
+        CHECK(err["code"] == yuzu::server::mcp::kInternalError);
+        CHECK(t.f.probe.all_calls.empty());
+        CHECK(t.f.ts.device_api_for_test_->lookup_calls == 0);
+    }
+    SECTION("a refused scoped gate never reads the OS") {
+        for (const char* op : {"Read", "Execute"}) {
+            DYNAMIC_SECTION(op) {
+                TreeMcp t{db.dsn()};
+                t.f.gate_admits = [op](const std::string&, const std::string& o) { return o != op; };
+                t.f.start();
+                const auto r = t.f.call("WS-win", "process_tree");
+                REQUIRE(r);
+                CHECK(r->status == 403);
+                CHECK(t.f.ts.device_api_for_test_->lookup_calls == 0);
+                CHECK(t.f.probe.all_calls.empty());
+            }
+        }
+    }
+    SECTION("a grant withdrawn while the requested row is written sends neither command") {
+        TreeMcp t{db.dsn()};
+        t.f.ts.scoped_gate_fn_for_test = [](const httplib::Request&, httplib::Response&, const std::string&,
+                                            const std::string&, const std::string&) {
+            return yuzu::server::ScopedGateOutcome::Denied;
+        };
+        t.f.start();
+        const auto err = live_error(t.f.call("WS-win", "process_tree"));
+        CHECK(err["data"]["reason"] == "permission_revoked");
+        CHECK(t.f.probe.all_calls.empty());
+        CHECK(t.f.ts.device_api_for_test_->lookup_calls == 0);
+    }
+}
+
+TEST_CASE("MCP get_device_live process_tree: the node cap and the parser bounds flag truncated; a connection cut does not",
+          "[pg][mcp][integration][live][tree][2146]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    const std::size_t cap = yuzu::server::live::resolve_rest_kind("process_tree")->mcp_max_rows;
+    SECTION("cap + 1 nodes: a depth-first prefix of exactly the cap, truncated") {
+        TreeMcp t{db.dsn()};
+        std::string rows;
+        for (std::size_t i = 0; i < cap + 1; ++i)
+            rows += "proc|" + std::to_string(i + 1) + "|0|n|\n";
+        t.f.put_row("live-cmd-tree", "WS-1", 1, rows);
+        t.f.start();
+        const auto p = live_payload(t.f.call("WS-1", "process_tree"));
+        CHECK(p["processes"].size() == cap);
+        CHECK(p["count"] == cap);
+        CHECK(p["truncated"] == true);
+        CHECK(t.f.ts.audit_details[1].find("truncated=true") != std::string::npos);
+        CHECK(mcp_lease_returned(t.f));
+    }
+    SECTION("a flood of non-data lines past the parser bound is truncated") {
+        TreeMcp t{db.dsn()};
+        std::string rows = "proc|1|0|a|\n";
+        for (std::size_t i = 0; i < yuzu::server::live::kMaxLiveRows + 3; ++i)
+            rows += "noise\n";
+        t.f.put_row("live-cmd-tree", "WS-1", 1, rows);
+        t.f.start();
+        const auto p = live_payload(t.f.call("WS-1", "process_tree"));
+        CHECK(p["truncated"] == true);
+        CHECK(p["notes"].size() == yuzu::server::live::kLiveMaxNotes);
+    }
+    SECTION("a process with more connections than the per-node cap keeps the true total, and is not truncated") {
+        TreeMcp t{db.dsn()};
+        std::string conns;
+        for (int i = 0; i < 40; ++i)
+            conns += "conn|tcp|10.0.0.5|" + std::to_string(6000 + i) + "|1.1.1.1|443|420\n";
+        t.answer("WS-win", kMcpTreeRows, conns.c_str());
+        t.f.start();
+        const auto p = live_payload(t.f.call("WS-win", "process_tree"));
+        CHECK(p["processes"][1]["connections"].size() == yuzu::server::live::kLiveTreeMaxConnsPerNode);
+        CHECK(p["processes"][1]["connections_total"] == 40);
+        CHECK(p["truncated"] == false);
+    }
+}
+
+TEST_CASE("MCP get_device_live process_tree: the connections pair is optional data under the ceiling, the tree's own pair is not",
+          "[pg][mcp][integration][live][ceiling][tree][2146]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, responsestore_tpl);
+    SECTION("the second pair refused: the tree is served with connections_omitted dispatch_denied, one dispatch") {
+        TreeMcp t{db.dsn()};
+        t.f.ts.mock_token_scope_service = "A";
+        t.f.ceiling_answer = [](const std::string& pair) {
+            return pair == "Infrastructure:Read" ? yuzu::server::ScopedGateOutcome::Denied
+                                                 : yuzu::server::ScopedGateOutcome::Admitted;
+        };
+        t.answer("WS-win", kMcpTreeRows, nullptr);
+        t.f.start();
+        const auto p = live_payload(t.f.call("WS-win", "process_tree"));
+        CHECK(p["count"] == 3);
+        CHECK(p["connections_omitted"] == true);
+        CHECK(p["connections_omitted_reason"] == "dispatch_denied");
+        REQUIRE(t.f.probe.all_calls.size() == 1); // the second command was never sent
+        CHECK(t.f.probe.all_calls[0].plugin == "processes");
+        CHECK(live_domain_rows(t.f.ts) ==
+              std::vector<std::string>{"device.live.process_tree|requested", "device.live.process_tree|partial"});
+        CHECK(mcp_live_count(t.f.metrics, "process_tree", "ok") == 1.0);
+        CHECK(mcp_lease_returned(t.f));
+    }
+    SECTION("the second pair's ceiling unreadable: the tree is served, connections_omitted gate_unreadable") {
+        TreeMcp t{db.dsn()};
+        t.f.ts.mock_token_scope_service = "A";
+        t.f.ceiling_answer = [](const std::string& pair) {
+            return pair == "Infrastructure:Read" ? yuzu::server::ScopedGateOutcome::Unavailable
+                                                 : yuzu::server::ScopedGateOutcome::Admitted;
+        };
+        t.answer("WS-win", kMcpTreeRows, nullptr);
+        t.f.start();
+        const auto p = live_payload(t.f.call("WS-win", "process_tree"));
+        CHECK(p["connections_omitted_reason"] == "gate_unreadable");
+        CHECK(t.f.probe.all_calls.size() == 1);
+    }
+    SECTION("the second pair revoked BETWEEN the two decisions: the re-decision omits the connections, one dispatch (#9164 review)") {
+        TreeMcp t{db.dsn()};
+        t.f.ts.mock_token_scope_service = "A";
+        int infra_asks = 0;
+        t.f.ceiling_answer = [&](const std::string& pair) {
+            // Admitted at the first decision (before the requested row), refused at the re-decision.
+            if (pair == "Infrastructure:Read" && ++infra_asks >= 2)
+                return yuzu::server::ScopedGateOutcome::Denied;
+            return yuzu::server::ScopedGateOutcome::Admitted;
+        };
+        t.answer("WS-win", kMcpTreeRows, nullptr);
+        t.f.start();
+        const auto p = live_payload(t.f.call("WS-win", "process_tree"));
+        CHECK(infra_asks == 2);
+        CHECK(p["count"] == 3);
+        CHECK(p["connections_omitted"] == true);
+        CHECK(p["connections_omitted_reason"] == "dispatch_denied");
+        REQUIRE(t.f.probe.all_calls.size() == 1); // the second command was never sent
+        CHECK(t.f.probe.all_calls[0].plugin == "processes");
+        CHECK(mcp_lease_returned(t.f));
+    }
+    SECTION("the tree's own pair refused: the call is refused, nothing is dispatched, the second is not asked") {
+        TreeMcp t{db.dsn()};
+        t.f.ts.mock_token_scope_service = "A";
+        t.f.ceiling_answer = [](const std::string& pair) {
+            return pair == "Inventory:Read" ? yuzu::server::ScopedGateOutcome::Denied
+                                            : yuzu::server::ScopedGateOutcome::Admitted;
+        };
+        t.f.start();
+        const auto res = t.f.call("WS-win", "process_tree");
+        REQUIRE(res);
+        CHECK(res->status == 403);
+        CHECK(t.f.probe.all_calls.empty());
+        CHECK(t.f.ceiling_calls == std::vector<std::string>{"Inventory:Read"});
+        CHECK(live_domain_rows(t.f.ts).empty());
+    }
+    SECTION("Linux keeps its own reason: a refused second pair does not replace no_pid_attribution") {
+        TreeMcp t{db.dsn()};
+        t.f.ts.mock_token_scope_service = "A";
+        t.f.ceiling_answer = [](const std::string& pair) {
+            return pair == "Infrastructure:Read" ? yuzu::server::ScopedGateOutcome::Denied
+                                                 : yuzu::server::ScopedGateOutcome::Admitted;
+        };
+        t.answer("WS-1", kMcpTreeRows, nullptr);
+        t.f.start();
+        CHECK(live_payload(t.f.call("WS-1", "process_tree"))["connections_omitted_reason"] ==
+              "no_pid_attribution");
     }
 }

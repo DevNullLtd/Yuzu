@@ -179,6 +179,8 @@ inline constexpr McpStepUpPolicyEntry kMcpStepUpPolicy[] = {
     step_up_mcp_detail::pending("mint_engine_credential",               "POST",   R"(/api/v1/engine-principals/([^/]+)/credentials)"),
     // On kMcpPendingBecauseRestTwinRequired: added after the baseline was frozen; the twin is kRequired.
     step_up_mcp_detail::pending("raise_guardian_policy_generation",     "POST",   R"(/api/v1/guaranteed-state/policy-generation/raise)"),
+    // Device removals feed epoch bump, likewise added after the baseline was frozen; the twin is kRequired.
+    step_up_mcp_detail::pending("bump_device_removals_epoch",           "POST",   R"(/api/v1/inventory/removals/epoch-bump)"),
     // ADR-0070 R1 (slice 2b-1a), likewise added after the baseline was frozen; each twin is kRequired.
     step_up_mcp_detail::pending("register_revocation_source",           "POST",   R"(/api/v1/crypto/revocation-sources)"),
     step_up_mcp_detail::pending("remove_revocation_source",             "DELETE", R"(/api/v1/crypto/revocation-sources/([0-9]+))"),
@@ -220,7 +222,8 @@ inline constexpr std::size_t kMcpPendingBaselineMax = 44;
 /// kRequired cannot be listed here and must be kExempt. Many baseline tools also have a kRequired
 /// twin; this list is not the only such group. The class of these entries needs a maintainer
 /// ruling once an MCP step-up consumer exists. Sorted, unique.
-inline constexpr std::array<std::string_view, 6> kMcpPendingBecauseRestTwinRequired = {
+inline constexpr std::array<std::string_view, 7> kMcpPendingBecauseRestTwinRequired = {
+    "bump_device_removals_epoch",
     "raise_guardian_policy_generation",
     "register_revocation_source",
     "remove_revocation_source",
