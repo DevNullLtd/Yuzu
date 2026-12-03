@@ -648,8 +648,10 @@ plugin's `actions[]`. `os_mask` says where an entry applies (`YUZU_SESSION_OS_LI
    intersect, no name is shared between their `{result_action, cancel_action}` sets. Routing therefore
    never depends on table order.
 3. **Reserved parameters.** `session_user` and `answer_window_minutes` are the host's on a session
-   action and are not passed to the plugin. `answer_window_minutes` on an action with no
-   `deferred_collector` is refused.
+   action and are not passed to the plugin. That holds where the action is a session action on this
+   OS; on an OS outside the action's `os_mask` the action runs in the daemon with its parameters as
+   sent, and the plugin receives these two as ordinary parameters. `answer_window_minutes` on an
+   action with no `deferred_collector` is refused.
 4. **The result and cancel actions are served by the agent core** from its store, on every OS where the
    collector is declared. The plugin's own `execute` sees them only elsewhere; it should answer a
    plain error, as `interaction` does.
