@@ -50,7 +50,11 @@ def main() -> int:
     t = g.canonical(raw)
 
     expect(g.problems_canonical(t) == [], "the real server.cpp must pass the gate")
-    expect(len(g.REQUIRED) >= 39, "the required-statement list must not shrink silently")
+    expect(len(g.REQUIRED) >= 42, "the required-statement list must not shrink silently")
+    # The sessionless consumer's three statements are named here, so no row can be dropped.
+    expect({"file-search-job-admin-read", "file-search-job-visibility", "file-search-job-read"}
+           <= {r[0] for r in g.REQUIRED},
+           "the file search job tick's admin read, visibility and read bindings must stay required")
 
     # Delete each required statement's key text.
     for rid, pat, _why in g.REQUIRED:
@@ -250,6 +254,10 @@ def main() -> int:
         "resolver-no-mgmt-store-token": ("forensics_visibility.cpp", "if (!deps.mgmt_store) return x;"),
         "resolver-no-rbac-store-token": ("forensics_visibility.cpp", "if (!deps.rbac_store) return x;"),
         "resolver-deps-no-stores": ("forensics_visibility.hpp", "const RbacStore* rbac_store{nullptr};"),
+        "stored-resolver-no-scoped-lookup": ("forensics_visibility_stored.hpp",
+                                             "auto v = rbac->visible_agents_for_permission(u, s, op, m);"),
+        "stored-resolver-no-mgmt-store-token": ("forensics_visibility_stored.hpp",
+                                                "if (!mgmt_store) return x;"),
         "filter-no-exempt-agents": ("response_tier_filter.hpp", "std::vector<std::string> exempt_agents_;"),
         "store-no-exempt-agents": ("response_store.cpp", "const auto& e = tier.exempt_agents();"),
     }
