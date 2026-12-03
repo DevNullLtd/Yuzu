@@ -1096,30 +1096,41 @@ void SessionBridge::Impl::run_purge_locked(std::int64_t now_w) {
                      plan.facts.prev_unusable, plan.facts.no_anchor);
         return;
     }
-    if (plan.ids.empty())
+    // A survey with a live collector or an answer the store has not taken is never purged here,
+    // whatever the clock says (a skewed one can get past the guard's repeat-decline); a later pass
+    // finds it again.
+    std::vector<std::string> ids;
+    for (const auto& id : plan.ids)
+        if (const auto it = open.find(id); it == open.end() || !live_or_staged(it->second))
+            ids.push_back(id);
+    if (ids.empty())
         return;
     std::vector<std::string> keys;
-    for (const auto& id : plan.ids)
+    for (const auto& id : ids)
         keys.push_back(std::string{kStreamPrefix} + id);
     // The delete is one transaction: a positive count is a commit, so every listed key is gone
     // however many were there. Zero is a failure or nothing there, and the listing says which.
     std::set<std::string> gone;
     if (store.del_keys(kBridgeKvNamespace, keys) > 0) {
-        gone.insert(plan.ids.begin(), plan.ids.end());
+        gone.insert(ids.begin(), ids.end());
     } else if (const auto left = store.list_keys_sized(kBridgeKvNamespace, kStreamPrefix)) {
         std::set<std::string> stored;
         for (const auto& k : *left)
             stored.insert(k.key);
-        for (const auto& id : plan.ids)
+        for (const auto& id : ids)
             if (!stored.contains(std::string{kStreamPrefix} + id))
                 gone.insert(id);
     }
+    std::string removed; // survey ids are random hex: no answer or account name is in the line
     for (const auto& id : gone) {
         index.erase(id);
         open.erase(id);
         deferred.erase(id);
+        removed += (removed.empty() ? "" : ", ") + id;
     }
-    if (gone.size() != plan.ids.size())
+    if (!gone.empty())
+        spdlog::info("session bridge: purged {} survey(s) past retention: {}", gone.size(), removed);
+    if (gone.size() != ids.size())
         count(BridgeEvent::store_failed); // some stay; the next pass finds them again
 }
 

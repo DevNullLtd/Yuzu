@@ -2256,6 +2256,47 @@ TEST_CASE("session bridge: a survey that ended long ago is purged, behind its cl
     }
 }
 
+TEST_CASE("session bridge: a purge leaves a survey whose answer the store has not taken",
+          "[session_bridge][stream][purge]") {
+    std::atomic<bool> fail_streams{false};
+    Harness h{one_user(), {}, [&](yuzu::test::FakeJournalStore& store) {
+                  store.on_set = [&](std::string_view plugin, std::string_view key) -> std::optional<bool> {
+                      return fail_streams && is_stream_write(plugin, key) ? std::optional{false} : std::nullopt;
+                  };
+                  stream::RetentionMeta meta;
+                  meta.present = true;
+                  meta.anchor_s = test_wall() - 100;
+                  store.set("__bridge__", "retention", stream::meta_to_json(meta));
+              }};
+    // Two surveys, one collector each on the session's helper.
+    const std::string idle = stream_id_in(h.defer({}, "cmd-idle"));
+    const auto pipe = h.backend->pipe(0);
+    REQUIRE(wait_stream_starts(pipe, 1));
+    const std::string held = stream_id_in(h.defer({}, "cmd-held"));
+    REQUIRE(wait_stream_starts(pipe, 2));
+    const auto starts = pipe->sent_of<wire::StreamStart>();
+    const auto answer = [&](std::size_t n) { // the n-th collector says yes and ends
+        pipe->push(starts[n].first, wire::Row{"answer|yes"});
+        pipe->push(starts[n].first, wire::StreamEnd{YUZU_COLLECT_DONE});
+    };
+    // One survey answered and stored; the other's answer the store refuses, so it is held.
+    answer(0);
+    REQUIRE(yuzu::test::spin_until([&] { return state_in(h.result_of(idle)) == "complete"; }, kHang));
+    fail_streams = true;
+    answer(1);
+    REQUIRE(yuzu::test::spin_until([&] { return h.events("store_failed") >= 1; }, kHang));
+
+    // The clock goes past both retention dates: the first pass is held back by the guard, the second
+    // (it finds the same readings) goes ahead and takes the idle survey only.
+    advance(31 * 24h);
+    h.bridge->poke();
+    REQUIRE(yuzu::test::spin_until([&] { return h.events("purge_declined") >= 1; }, kHang));
+    advance(kPurgeEvery + 1s);
+    h.bridge->poke();
+    REQUIRE(h.watch.until([&] { return !h.store.get_entry("__bridge__", "stream/" + idle)->has_value(); }));
+    CHECK(h.store.get_entry("__bridge__", "stream/" + held)->has_value()); // still there to be written
+}
+
 TEST_CASE("session bridge: a purge of rows that are already gone clears them from memory too",
           "[session_bridge][stream][purge]") {
     yuzu::test::FakeJournalStore store;
