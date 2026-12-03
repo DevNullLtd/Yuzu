@@ -256,48 +256,48 @@ The gap causes `network_mount` and `private_namespace` are reserved: this versio
 ## Sample output
 
 <!-- BEGIN GENERATED: plugin-doc-gen samples -->
-**Windows** — captured: windows Windows 10.0.26200 x86_64 · bare-metal · 2026-11-28 · interactive user (elevated) · leg-hash d2997fe1071a
+**Windows** — captured: windows Windows 10.0.26200 x86_64 · bare-metal · 2026-12-03 · interactive user (elevated) · leg-hash 55c14474cdf3
 
 ```
-== action=search root=C:\yuzu-dev\snr-8786\fixture pattern=yuzu-fs-control-* kinds=both
-match|/C:/yuzu-dev/snr-8786/fixture/level01/level02/level03/level04/level05/level06/level07/level08/level09/level10/level11/yuzu-fs-control-depth12.dat|file|342805ea2805abc4:001f000000065632|262144|1795881335|system
-extents|342805ea2805abc4:001f000000065632|ok|1|0:635335651328:262144:-
-match|/C:/yuzu-dev/snr-8786/fixture/yuzu-fs-control-depth1.dat|file|342805ea2805abc4:0028000000065626|262144|1795881335|system
-extents|342805ea2805abc4:0028000000065626|ok|1|0:624997658624:262144:-
-match|/C:/yuzu-dev/snr-8786/fixture/yuzu-fs-control-dir|directory|342805ea2805abc4:0045000000065633|-|-|system
-volume|/C:|NTFS|complete|none|extents=collected|entries=16
+== action=search root=C:\yuzu-dev\yuzu_test_file_search_sample pattern=yuzu-fs-control-* kinds=both
+match|/C:/yuzu-dev/yuzu_test_file_search_sample/n1/n2/n3/n4/n5/n6/n7/n8/n9/n10/n11/yuzu-fs-control-d12.bin|file|342805ea2805abc4:00220000000b190e|2|1796293752|system
+extents|342805ea2805abc4:00220000000b190e|ok|1|0:0:2:resident
+match|/C:/yuzu-dev/yuzu_test_file_search_sample/yuzu-fs-control-d1.bin|file|342805ea2805abc4:00260000000b1911|2|1796293752|system
+extents|342805ea2805abc4:00260000000b1911|ok|1|0:0:2:resident
+match|/C:/yuzu-dev/yuzu_test_file_search_sample/yuzu-fs-control-dir|directory|342805ea2805abc4:002b0000000b1913|-|-|system
+volume|/C:|NTFS|complete|none|extents=collected|entries=14
 coverage|complete|slices=1|prior_gaps=0|consistency=single_pass|load_busy=none|load_unchecked=none
-search|ok|none|windows_upcase_v1|seq=0|q=47d62f5d|links_skipped=1
+search|ok|none|windows_upcase_v1|seq=0|q=4efbf165|links_skipped=0
 [result_status] OK / FULL
 ```
 
-**macOS** — captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-11-28 · euid 501 · leg-hash d2997fe1071a
+**macOS** — captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-12-03 · euid 501 · leg-hash 55c14474cdf3
 
 ```
 == action=search root=/private/tmp/yuzu_test_file_search_sample pattern=yuzu-fs-control-* kinds=both
-match|/private/tmp/yuzu_test_file_search_sample/n1/n2/n3/n4/n5/n6/n7/n8/n9/n10/n11/yuzu-fs-control-d12.bin|file|0000000001000011:000000003bdca86a|2|1795869671|system
-extents|0000000001000011:000000003bdca86a|ok|1|0:8080384000:2:-
-match|/private/tmp/yuzu_test_file_search_sample/yuzu-fs-control-d1.bin|file|0000000001000011:000000003bdca86b|2|1795869671|system
-extents|0000000001000011:000000003bdca86b|ok|1|0:8080957440:2:-
-match|/private/tmp/yuzu_test_file_search_sample/yuzu-fs-control-dir|directory|0000000001000011:000000003bdca86c|-|-|system
-volume|/|apfs|complete|none|extents=collected|entries=16
+match|/private/tmp/yuzu_test_file_search_sample/n1/n2/n3/n4/n5/n6/n7/n8/n9/n10/n11/yuzu-fs-control-d12.bin|file|0000000001000011:000000003d5d2978|2|1796293769|system
+extents|0000000001000011:000000003d5d2978|ok|1|0:24896417792:2:-
+match|/private/tmp/yuzu_test_file_search_sample/yuzu-fs-control-d1.bin|file|0000000001000011:000000003d5d2979|2|1796293769|system
+extents|0000000001000011:000000003d5d2979|ok|1|0:24896421888:2:-
+match|/private/tmp/yuzu_test_file_search_sample/yuzu-fs-control-dir|directory|0000000001000011:000000003d5d297a|-|-|system
+volume|/|apfs|complete|none|extents=collected|entries=14
 coverage|complete|slices=1|prior_gaps=0|consistency=single_pass|load_busy=none|load_unchecked=none
-search|ok|none|macos_nfc_casefold_v1|seq=0|q=f25c9ba4|links_skipped=1
+search|ok|none|macos_nfc_casefold_v1|seq=0|q=f25c9ba4|links_skipped=0
 [result_status] OK / FULL
 ```
 
-**Linux** — captured: linux Ubuntu 26.04.1 LTS x86_64 · vm · 2026-11-28 · euid 0 · leg-hash d2997fe1071a
+**Linux** — captured: linux Ubuntu 26.04.1 LTS x86_64 · vm · 2026-12-03 · euid 0 · leg-hash 55c14474cdf3
 
 ```
 == action=search root=/tmp/yuzu_test_file_search_sample pattern=yuzu-fs-control-* kinds=both
-match|/tmp/yuzu_test_file_search_sample/n1/n2/n3/n4/n5/n6/n7/n8/n9/n10/n11/yuzu-fs-control-d12.bin|file|0000000000000830:00000000000774c2|8|1795872193|system
-extents|0000000000000830:00000000000774c2|ok|1|0:0:4096:delalloc
-match|/tmp/yuzu_test_file_search_sample/yuzu-fs-control-d1.bin|file|0000000000000830:00000000000774c3|8|1795872193|system
-extents|0000000000000830:00000000000774c3|ok|1|0:0:4096:delalloc
-match|/tmp/yuzu_test_file_search_sample/yuzu-fs-control-dir|directory|0000000000000830:000000000007725c|-|-|system
-volume|/tmp|ext4|complete|none|extents=collected|entries=16
+match|/tmp/yuzu_test_file_search_sample/n1/n2/n3/n4/n5/n6/n7/n8/n9/n10/n11/yuzu-fs-control-d12.bin|file|0000000000000830:00000000000f8db8|2|1796293775|system
+extents|0000000000000830:00000000000f8db8|ok|1|0:0:4096:delalloc
+match|/tmp/yuzu_test_file_search_sample/yuzu-fs-control-d1.bin|file|0000000000000830:00000000000f8db9|2|1796293775|system
+extents|0000000000000830:00000000000f8db9|ok|1|0:0:4096:delalloc
+match|/tmp/yuzu_test_file_search_sample/yuzu-fs-control-dir|directory|0000000000000830:00000000000f8dba|-|-|system
+volume|/tmp|ext4|complete|none|extents=collected|entries=14
 coverage|complete|slices=1|prior_gaps=0|consistency=single_pass|load_busy=none|load_unchecked=none
-search|ok|none|bytes|seq=0|q=a3032aca|links_skipped=1
+search|ok|none|bytes|seq=0|q=a3032aca|links_skipped=0
 [result_status] OK / FULL
 ```
 <!-- END GENERATED -->
