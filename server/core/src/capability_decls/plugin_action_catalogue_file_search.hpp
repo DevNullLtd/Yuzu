@@ -14,7 +14,8 @@
 /// `search` is ReadOnly/None -- the plugin never writes, signals or changes a file. It walks the
 /// local disks of one device from a caller-named root, compares leaf names against one pattern,
 /// and reports for each match the name, type, size, times and the extents of the file. A matched
-/// file is opened and never read, and no file content is read or hashed. One call is one slice of the
+/// file is opened, and a bounded read of its executable header happens only when a version or
+/// product filter is present; no file content is returned or hashed. One call is one slice of the
 /// search; the caller loops on the cursor.
 ///
 /// `package_files` is ReadOnly/None too: it reads the dpkg and rpm databases for one package name and
@@ -22,7 +23,7 @@
 /// read). Its row is the `search` row's but for CONTINUATION, below: the same securable, risk tier, gate
 /// and stored-row tier, so what it names is withheld exactly as a search's results are.
 ///
-/// ONE row covers each action at the top tier: data above this contract (file contents, hashes)
+/// ONE row covers each action at the top tier: data above this contract (file contents returned, hashes)
 /// is a NEW action with its own row here, never a new mode of one of these.
 ///
 /// DISPATCH securable: `FileRetrieval`, the securable the filesystem plugin's file operations

@@ -1724,3 +1724,76 @@ stop: one blocked listing or read is not interrupted. The hard per-cycle stop is
 wait, which arrives with the daily-report section. No figure here is a measurement of `sweep` on a
 host: how long a cycle takes, how many entries it examines and how often each bound is reached are not
 measured.
+
+## Update (2026-11-29) — components ride the installed-software report, on by default, with a fleet-wide opt-out
+
+**Decision 3, as built.** The daily-report section is not a separate sync source. Components ride the
+`installed_software` report as one more section, the `component_inventory` facet, produced from one
+dispatch of `sweep` per collection (ADR-0016, entry of the same date). The facet is the only component
+section; there is no second source key. The 45 second and 400,000-entry limits hold per collection
+cycle, as the 2026-11-26 ruling set. Chunked reports (Decision 3) are not built: the row and byte
+caps bound one cycle. This supersedes Decision 3's chunked reports and its no-conflation and
+keep-prior-state sentences: a section that cannot ship whole is cut and read partial, and the unreached
+rows of a partial kind are deleted.
+
+**Decision 7's `first_seen`, as built.** The store does not yet preserve a component's `first_seen`
+across a full section: a full section deletes the device's component rows and inserts them again
+(ADR-0016), and a delta keeps `first_seen` for the rows it does not name. Decision 7 stands; its
+preserving upsert is not built (#9037).
+
+**All kinds are on by default.** `component_inventory.native` is no longer seeded switched off, which
+reverses the 2026-11-17 default-off. No `component_inventory.native` row exists unless an operator
+sets one; a switch an operator set is kept, in either direction.
+
+**The permanent opt-out of Decision 2 is the kill switch, carried to the agents.** The plugin-wide
+switch, or the switch of the `sweep` action, stops the daily collection on every device whatever
+action-level rows exist; the stored rows are kept and read `disabled`. A switch on one kind's action
+(`scan`, `python`, `node`, `native`) stops that kind, and its rows leave the device's list at its next
+report. The four on-demand actions follow the kill-switch precedence, so an action with its own enabled
+row still answers until that action is switched off too. Only all-OS switches are carried: a per-OS
+switch is not, and a per-group switch is a later change.
+
+**Decision 4's truncated flag is the section token.** A kind whose walk stopped at a bound is marked
+`<kind>=part`, and a section cut at its row or byte limit carries `cut=rows` or `cut=bytes`; `lim=1`
+says the shared time or entry budget ended the walk. A device with such a section reads `unconfirmed`
+on every read and is listed by the coverage filter of the hosts read (`component_coverage=incomplete`).
+`=off`, `=na` and `lim=1` are not partial markers. The server never reads a flagged section as
+`current`.
+
+**Unreached rows are removed.** When a walk stops at a limit, the rows it did not reach this time are
+removed from that device's list, and all of a kind's rows when it reached none; they return when a
+later walk reaches them. They are not retained, because the agent holds acknowledged hashes only and
+cannot vouch for a row it did not read. One shared budget for all kinds makes this more frequent on
+large hosts. Absence from a component search is not proof for a flagged device.
+
+**The first collection of a new device sends none.** A newly enrolled device's first collection sends
+the facet `not_collected` with the token `awaiting_settings`, so a device never walks a kind that is
+switched off fleet-wide before its settings arrive; its components arrive at its second collection. A
+restarted agent whose acknowledged sets are stored is not held. The hold relies on one heartbeat
+reaching a healthy server before the second collection; delivering the switches at registration is a
+protocol change, not built (#9054).
+
+**Bounds, per collection cycle, as shipped.**
+
+| Bound | Value |
+|---|---|
+| Time, one deadline for all kinds | 45 seconds (`SweepLimits::max_wall`), checked between calls; the caller's hard stop is 60 seconds |
+| Directory entries, one counter | 400,000 (`SweepLimits::max_entries`) |
+| Entries read from one directory | 50,000 (`max_dir_entries`) |
+| Depth from each kind's own root | 32; 8 for Python; at most 8 nested `node_modules` |
+| Rows per application folder | 3,000 |
+| Rows per kind | 20,000; 5,000 for native |
+| Rows and row text of the cycle | 20,000 rows and 3 MiB, a sixteenth of each budget kept for every walked kind (`SharedBudget`), so with four kinds walked one dense kind gets at most 13/16 |
+| One section | 20,000 rows and the report's byte budget, then cut |
+
+An on-demand action is a separate walk of one kind with its own 45 seconds and 400,000 entries.
+
+**Not built.** A count of devices with incomplete coverage on the component search, and the MCP and UI
+legs of the coverage filter (the REST filter ships; the MCP twin is a recorded exception).
+
+**What is not measured.** How long a cycle takes on a real host, how many entries it examines and how
+often each bound is reached are not measured, and no pilot figure or percentile is claimed. The cost of
+the last cycle is published per device (`cycle_entries`, `cycle_ms`) and the share of devices at a limit
+is the gauge `yuzu_software_facet_devices_at_limit`, behind the warning alert
+`YuzuInventoryComponentCycleAtLimit`, which is the kill criterion for the daily collection. The
+reference is [The Daily Sync](../user-manual/daily-sync.md).

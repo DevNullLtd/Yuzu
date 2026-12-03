@@ -2205,6 +2205,35 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
      - Wire reference: `docs/user-manual/mcp.md` (row 246) and
        `docs/user-manual/rest-api.md`; audit rows: `docs/user-manual/audit-log.md`.
      - Recorded by the change author; ADR-owner acceptance pending.
+   - **2026-11-29 - the hosts read gains a component coverage filter (REST
+     only, the MCP twin is a recorded exception).** `GET
+     /api/v1/inventory/software/hosts` gains `component_coverage=incomplete`,
+     which lists the devices that report installed software but have no
+     `component_inventory` facet row reading `current` (a device that never
+     sent the section, one whose collector is disabled, one whose last section
+     was status-only or carried a partial marker, and a newly enrolled device
+     until its second collection), and `component_kind` (java, native, python
+     or node), which also lists the devices whose current section marks that
+     kind partial, off or not applicable. It is a filter on the existing read,
+     not a route: the response shape and the audit verb `inventory.software.hosts`
+     are unchanged. The MCP tool `list_software_hosts` accepts neither
+     parameter.
+     - **No MCP twin of the filter - tracked follow-up, not a permanent
+       exception.** Why REST first: the owner ruled (2026-11-26) that the REST
+       leg rides with the change that turns the component producer on, so a
+       partial inventory is never invisible; the MCP twin and the UI follow.
+       Tracked by issue **#8793**. **Revisit by 2027-01-31.** This entry retires
+       when `list_software_hosts` accepts the two parameters; the unit test that
+       pins the refusal is then replaced by the REST equality check. The parity
+       ledger (`docs/api-parity-ledger.md`, "Known asymmetry on the component
+       coverage filter") points here.
+     - **The exception relaxes no control.** The route keeps `Inventory:Read`
+       through the fleet-read check as its sole gate, the composed
+       management-group and service scope is applied to every page, the cursor
+       is bound to the filter, a degraded read is a `503`, and the audit row now
+       names the filter (`component_coverage=incomplete`, `component_kind=<kind>`).
+       Wire reference: the OpenAPI operation `getInventorySoftwareHosts`.
+     - Recorded by the change author; ADR-owner acceptance pending.
 
    - **2026-11-28 - the per-device live read serves eleven of the 22 kinds on REST
      and MCP (nine more), with a typed `result_status` and bounded `notes` on

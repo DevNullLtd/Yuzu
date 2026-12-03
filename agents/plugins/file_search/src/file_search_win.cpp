@@ -14,6 +14,11 @@
  * root path included, with confined_fs::open_dir_at: parent-handle-relative, no reparse followed, long paths
  * work. The only file open is confined_fs::open_file_attributes_at. No label is ever handed to the OS.
  *
+ * A MATCHED FILE IS READ ONLY WHEN A FILTER ASKS, and not here: with a `version` or `product` filter the leg
+ * hands the unit's volume root, the directory's label components and the entry's name to one bounded agent-core
+ * call (yuzu::agent::read_binary_version, made once, in WinFs::version), which re-opens the file itself
+ * (attribute-only first, then the one data open) and reads its header. This plugin spells no data right.
+ *
  * WHAT KEEPS A SEARCH FROM RECALLING A CLOUD PLACEHOLDER (measured; the invariant, stated once). No open flag
  * is relied on: FILE_OPEN_NO_RECALL was measured to protect nothing (a read on such a handle hydrated the
  * file, and enumerating such a directory handle populated it) and is sent on no open. Safety rests on four
@@ -54,6 +59,7 @@
 #include <bounded_wait.hpp>
 #include <user_profile_model.hpp>
 #include <win_profiles.hpp>
+#include <win_placeholder_view.hpp>
 #include <win_str.hpp>
 #include <win_thread_error_mode.hpp>
 
@@ -104,31 +110,6 @@ bool os_draw_cursor_key(CursorKey& key) noexcept {
 
 // ---- the worker ----
 
-namespace {
-
-/// `RtlSetThreadPlaceholderCompatibilityMode` (ntdll, Windows 10 1709 on): sets the calling thread's cloud-files
-/// view and returns the previous one, or a negative value on failure. Resolved once the way confined_fs_win.cpp
-/// resolves NtCreateFile; null where the export is absent, and then the slice runs in the default view.
-using SetPlaceholderModeFn = CHAR(NTAPI*)(CHAR);
-
-SetPlaceholderModeFn resolve_set_placeholder_mode() {
-    static const SetPlaceholderModeFn resolved = []() -> SetPlaceholderModeFn {
-        const HMODULE ntdll = ::GetModuleHandleW(L"ntdll.dll");
-        if (ntdll == nullptr)
-            return nullptr;
-        return reinterpret_cast<SetPlaceholderModeFn>(
-            reinterpret_cast<void*>(::GetProcAddress(ntdll, "RtlSetThreadPlaceholderCompatibilityMode")));
-    }();
-    return resolved;
-}
-
-/// PHCM_EXPOSE_PLACEHOLDERS: cloud files are shown as they are. In the default view the system hides the cloud
-/// reparse tag and the sparse and offline bits from every process whose main image is not under %systemroot%,
-/// so a fully local cloud file could never be told apart from an ordinary one.
-constexpr CHAR kExposePlaceholders = 2;
-
-} // namespace
-
 /// Runs inside the worker thread for the whole call of `body`: hard-error dialogs suppressed for this thread
 /// (a not-ready volume would otherwise block it), background priority for the thread's CPU and I/O, and the
 /// thread's cloud-files view set to exposed (never the process-wide switch, which the source tripwire forbids).
@@ -147,26 +128,7 @@ void os_in_worker_environment(const std::function<void()>& body) {
                 (void)::SetThreadPriority(::GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
         }
     } background;
-    struct PlaceholderView {
-        SetPlaceholderModeFn set{nullptr}; // non-null only while the exposed view is on
-        CHAR before{0};
-        PlaceholderView() {
-            const SetPlaceholderModeFn fn = resolve_set_placeholder_mode();
-            if (fn == nullptr)
-                return;
-            const CHAR previous = fn(kExposePlaceholders);
-            if (previous >= 0) { // a negative return is a failure and changed nothing
-                set = fn;
-                before = previous;
-            }
-        }
-        PlaceholderView(const PlaceholderView&) = delete; // a copy would restore the mode twice
-        PlaceholderView& operator=(const PlaceholderView&) = delete;
-        ~PlaceholderView() {
-            if (set != nullptr)
-                (void)set(before);
-        }
-    } view;
+    const yuzu::win::ScopedExposedPlaceholderView view;
     body();
 }
 
@@ -491,6 +453,34 @@ public:
         return f;
     }
 
+    /// The header read of a name match, when the search carries a filter. Decided from the LISTING first, as
+    /// `facts` is: a placeholder is never handed to the reader (it answers placeholder here, with no call). The
+    /// reader gets the unit's volume root exactly as this leg holds it, the label components of the directory
+    /// and the entry's name, and re-opens the file itself through confined_fs: this plugin builds no native
+    /// path and hands no label to the OS. The identity is passed only where ids are stable (NTFS).
+    [[nodiscard]] VersionFacts version(const std::string& dir, const ci::DirEntry& entry, fsr::FileIdentity id) const {
+        const auto attributes = static_cast<std::uint32_t>(entry.leg_hint >> 32);
+        const auto tag = static_cast<std::uint32_t>(entry.leg_hint & 0xFFFFFFFFu);
+        VersionFacts out;
+        if (!wr::extents_decision(attributes, wr::classify(attributes, tag).family).open) {
+            out.completed = true;
+            out.facts.outcome = yuzu::shared::binary_version::Outcome::placeholder;
+            return out;
+        }
+        auto label = wr::split_label(dir);
+        if (!label)
+            return out; // not a label of this unit: no answer, so a gap
+        yuzu::agent::BinaryVersionRequest request;
+        request.volume_root = root_field_;
+        request.components = std::move(label->components);
+        request.leaf = entry.name;
+        if (stable_) {
+            request.expected_dev = id.dev;
+            request.expected_id = id.file_id;
+        }
+        return version_facts_of(yuzu::agent::read_binary_version(request, yuzu::agent::kBinaryVersionDeadline));
+    }
+
 private:
     /// A directory of the current path: its handle, or why it could not be had.
     struct Acquired {
@@ -635,6 +625,9 @@ UnitLeg os_make_leg(const Unit& unit) {
     leg.ops.open_file = [](const std::string&) -> std::optional<ci::FileView> { return std::nullopt; }; // never read
     leg.ops.now = [] { return std::chrono::steady_clock::now(); };
     leg.facts = [fs](const std::string& dir, const ci::DirEntry& entry) { return fs->facts(dir, entry); };
+    leg.version = [fs](const std::string& dir, const ci::DirEntry& entry, fsr::FileIdentity id) {
+        return fs->version(dir, entry, id);
+    };
     leg.root_state = [fs](const std::string&) { return fs->root_state(); };
     return leg;
 }
@@ -680,6 +673,11 @@ std::vector<std::string> os_user_roots(const Unit& unit) {
 
 PackageProbeFactory os_make_package_probe() {
     return {}; // package_files is Linux only
+}
+
+/// A PE declares a product name: a Windows search can answer a product filter.
+bool os_product_filter_supported() noexcept {
+    return true;
 }
 
 } // namespace yuzu::file_search

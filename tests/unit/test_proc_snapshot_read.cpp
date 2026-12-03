@@ -1,7 +1,8 @@
 /**
  * test_proc_snapshot_read.cpp -- yuzu::agent::read_proc_snapshot_bounded (SRE-1).
  *
- * Load-bearing cases: a normal read returns its numbers; a reader that NEVER returns still gives
+ * Load-bearing cases: a normal read returns its numbers (the Windows fields included); on Windows
+ * one real read of the test's own pid fills them; a reader that NEVER returns still gives
  * the caller its thread back (TimedOut), a second call while it is blocked is Abandoned without a
  * second reader being started, and once the reader returns the next call reads normally again; a
  * second call while a HEALTHY read is in flight is Busy (not Abandoned); a Rejected admission
@@ -29,25 +30,51 @@
 #include <memory>
 #include <type_traits>
 
+#ifdef _WIN32
+#include <process.h> // _getpid
+#endif
+
 using namespace std::chrono_literals;
 using yuzu::agent::ProcSnapshot;
 using yuzu::agent::ProcSnapshotStatus;
 using yuzu::agent::read_proc_snapshot_bounded_for_test;
 
-TEST_CASE("ProcSnapshot carries numbers only", "[proc_snapshot][agent]") {
+TEST_CASE("ProcSnapshot carries numbers and flags only", "[proc_snapshot][agent]") {
     // A further member (a process-name field, say) breaks this structured binding.
     ProcSnapshot s;
-    const auto& [err, start_sec, start_usec, nice, start_abstime] = s;
+    const auto& [err, start_sec, start_usec, nice, start_abstime, win_open_err, win_opened_pid,
+                 win_wait_failed, win_exited_before, win_exited_after, win_creation_filetime,
+                 win_priority_class, win_affinity_ok, win_process_affinity, win_system_affinity] = s;
     static_assert(std::is_same_v<decltype(ProcSnapshot::err), int>);
     static_assert(std::is_same_v<decltype(ProcSnapshot::start_sec), std::uint64_t>);
     static_assert(std::is_same_v<decltype(ProcSnapshot::start_usec), std::uint64_t>);
     static_assert(std::is_same_v<decltype(ProcSnapshot::nice), std::int32_t>);
     static_assert(std::is_same_v<decltype(ProcSnapshot::start_abstime), std::uint64_t>);
+    static_assert(std::is_same_v<decltype(ProcSnapshot::win_open_err), std::uint32_t>);
+    static_assert(std::is_same_v<decltype(ProcSnapshot::win_opened_pid), std::uint32_t>);
+    static_assert(std::is_same_v<decltype(ProcSnapshot::win_wait_failed), bool>);
+    static_assert(std::is_same_v<decltype(ProcSnapshot::win_exited_before), bool>);
+    static_assert(std::is_same_v<decltype(ProcSnapshot::win_exited_after), bool>);
+    static_assert(std::is_same_v<decltype(ProcSnapshot::win_creation_filetime), std::uint64_t>);
+    static_assert(std::is_same_v<decltype(ProcSnapshot::win_priority_class), std::uint32_t>);
+    static_assert(std::is_same_v<decltype(ProcSnapshot::win_affinity_ok), bool>);
+    static_assert(std::is_same_v<decltype(ProcSnapshot::win_process_affinity), std::uint64_t>);
+    static_assert(std::is_same_v<decltype(ProcSnapshot::win_system_affinity), std::uint64_t>);
     CHECK(err == 0);
     CHECK(start_sec == 0);
     CHECK(start_usec == 0);
     CHECK(nice == 0);
     CHECK(start_abstime == 0);
+    CHECK(win_open_err == 0);
+    CHECK(win_opened_pid == 0);
+    CHECK_FALSE(win_wait_failed);
+    CHECK_FALSE(win_exited_before);
+    CHECK_FALSE(win_exited_after);
+    CHECK(win_creation_filetime == 0);
+    CHECK(win_priority_class == 0);
+    CHECK_FALSE(win_affinity_ok);
+    CHECK(win_process_affinity == 0);
+    CHECK(win_system_affinity == 0);
 }
 
 TEST_CASE("read_proc_snapshot_bounded returns the reader's numbers", "[proc_snapshot][agent]") {
@@ -69,6 +96,61 @@ TEST_CASE("read_proc_snapshot_bounded returns the reader's numbers", "[proc_snap
     CHECK(r.snap.nice == 7);
     CHECK(r.snap.start_abstime == 99);
 }
+
+TEST_CASE("read_proc_snapshot_bounded passes the Windows fields through unchanged",
+          "[proc_snapshot][agent]") {
+    const auto r = read_proc_snapshot_bounded_for_test(4240, 5000ms, [](int) {
+        ProcSnapshot s;
+        s.win_open_err = 5;
+        s.win_opened_pid = 4240;
+        s.win_wait_failed = true;
+        s.win_exited_before = true;
+        s.win_exited_after = true;
+        s.win_creation_filetime = 133000000000000001ULL;
+        s.win_priority_class = 0x8000;
+        s.win_affinity_ok = true;
+        s.win_process_affinity = 0x15;
+        s.win_system_affinity = 0xFF;
+        return s;
+    });
+    REQUIRE(r.status == ProcSnapshotStatus::Completed);
+    CHECK(r.snap.win_open_err == 5);
+    CHECK(r.snap.win_opened_pid == 4240);
+    CHECK(r.snap.win_wait_failed);
+    CHECK(r.snap.win_exited_before);
+    CHECK(r.snap.win_exited_after);
+    CHECK(r.snap.win_creation_filetime == 133000000000000001ULL);
+    CHECK(r.snap.win_priority_class == 0x8000);
+    CHECK(r.snap.win_affinity_ok);
+    CHECK(r.snap.win_process_affinity == 0x15);
+    CHECK(r.snap.win_system_affinity == 0xFF);
+}
+
+#ifdef _WIN32
+// The one real-API case: this process reads itself, so nothing is spawned and no host value is
+// pinned.
+TEST_CASE("read_proc_snapshot_bounded reads the test's own process on Windows",
+          "[proc_snapshot][agent]") {
+    const int own = _getpid();
+    const auto r = yuzu::agent::read_proc_snapshot_bounded(own, yuzu::agent::kProcSnapshotDeadline);
+    REQUIRE(r.status == ProcSnapshotStatus::Completed);
+    CHECK(r.snap.win_open_err == 0);
+    CHECK(r.snap.win_opened_pid == static_cast<std::uint32_t>(own));
+    CHECK_FALSE(r.snap.win_wait_failed);
+    CHECK_FALSE(r.snap.win_exited_before);
+    CHECK_FALSE(r.snap.win_exited_after);
+    CHECK(r.snap.win_creation_filetime != 0);
+    const auto cls = r.snap.win_priority_class;
+    CHECK((cls == yuzu::agent::kWinIdlePriorityClass ||
+           cls == yuzu::agent::kWinBelowNormalPriorityClass ||
+           cls == yuzu::agent::kWinNormalPriorityClass ||
+           cls == yuzu::agent::kWinAboveNormalPriorityClass ||
+           cls == yuzu::agent::kWinHighPriorityClass ||
+           cls == yuzu::agent::kWinRealtimePriorityClass));
+    CHECK(r.snap.win_affinity_ok);
+    CHECK(r.snap.win_process_affinity != 0);
+}
+#endif
 
 TEST_CASE("a reader's errno passes through a Completed call", "[proc_snapshot][agent]") {
     const auto r = read_proc_snapshot_bounded_for_test(1, 5000ms, [](int) {

@@ -170,9 +170,9 @@ status:
 
 ## ---- native ----
 ## Versioned shared libraries shipped inside applications: ELF .so files on Linux, Mach-O .dylib
-## files on macOS, PE .dll files on Windows. Read-only, zero subprocess. SWITCHED OFF BY DEFAULT: the server refuses this
-## action until an operator enables it with PUT /api/v1/plugin-config/component_inventory/kill-switch
-## and action=native (an action-level row; component_inventory.scan is unaffected).
+## files on macOS, PE .dll files on Windows. Read-only, no subprocess. ON BY DEFAULT: an operator
+## switches it off with PUT /api/v1/plugin-config/component_inventory/kill-switch and action=native
+## (an action-level row; component_inventory.scan is unaffected).
 ##
 ## SHIPPED LEGS: Linux, macOS and Windows, machine-wide roots only. The Windows leg is declared
 ## supported on the measured scope (one host, Windows 11 build 26200, elevated administrator session)
@@ -235,9 +235,8 @@ metadata:
     Windows) shipped inside
     applications under the machine-wide application roots: one row per library (name, version and
     where the version came from, path, size, modification time and the application folder it sits
-    under), at most 5,000 rows. This action is switched off until an operator enables it with PUT
-    /api/v1/plugin-config/component_inventory/kill-switch and action=native; until then the server
-    refuses it. Linux reads /opt and /usr/local/lib and never the package manager's own trees;
+    under), at most 5,000 rows. This action is on by default; an operator switches it off with PUT
+    /api/v1/plugin-config/component_inventory/kill-switch and action=native. Linux reads /opt and /usr/local/lib and never the package manager's own trees;
     macOS reads /Applications, /usr/local and /opt/homebrew and does not enter the Homebrew Cellar
     trees, naming that in the package_tree_skipped token; Windows reads Program Files and Program
     Files (x86) on fixed drives, takes the version from the file's fixed file version, does not
@@ -359,7 +358,7 @@ metadata:
     16 KiB of a METADATA, PKG-INFO or single-file .egg-info is read, and nothing inside a
     distribution's own source tree is listed. Per-user locations are not read; Windows is not read
     yet. No process is started and no Python code is run. This action ships enabled and is dispatched
-    by an operator; it is not part of the daily report.
+    by an operator; its rows are also sent with the daily software sync.
     A `supported` status means the scan finished with no bound reached; a `constrained` status
     means a bound was hit or something could not be read in full, so the list may be incomplete,
     and it names its one cause. A metadata file that cannot be read gets a row anyway, with
@@ -473,8 +472,8 @@ metadata:
     node_modules are listed down to 8 levels of node_modules; a package's own source tree and .bin
     are not read. At most 64 KiB of a package.json is read. Packages packed into an asar archive and
     per-user installs are not read; Windows is not read yet. No process is started and no script is
-    run. This action ships enabled and is dispatched by an operator; it is not part of the daily
-    report.
+    run. This action ships enabled and is dispatched by an operator; its rows are also sent with the
+    daily software sync.
     A `supported` status means the scan finished with no bound reached; a `constrained` status
     means a bound was hit or something could not be read in full, so the list may be incomplete,
     and it names its one cause. A metadata file that cannot be read gets a row anyway, with

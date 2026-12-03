@@ -63527,6 +63527,23 @@ TEST_CASE("MCP SAM-35 reads: the payload equals the REST route's data object for
     }
 }
 
+TEST_CASE("MCP SAM-35 reads: list_software_hosts has no component coverage filter yet",
+          "[mcp][inventory][software]") {
+    // A deliberate, recorded gap: component_coverage and component_kind are REST-only, tracked by
+    // issue #8793 and the 2026-11-29 entry in the ADR-1005 exception ledger (revisit by
+    // 2027-01-31). When the MCP twin lands, replace this case with the equality check against
+    // the REST route.
+    Sam35ReadRig rig;
+    for (const char* args : {R"({"component_coverage":"incomplete"})",
+                             R"({"component_coverage":"incomplete","component_kind":"java"})"}) {
+        const auto body = mcp_tool_call(rig.ts, "list_software_hosts", args);
+        INFO(args << " -> " << body.dump());
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] == yuzu::server::mcp::kInvalidParams);
+    }
+    CHECK(rig.fakes.reads == 0);
+}
+
 TEST_CASE("MCP SAM-35 reads: a confined caller sees only its scope; out-of-scope equals unknown",
           "[mcp][inventory][software][security]") {
     Sam35ReadRig rig(VisibleSet{std::unordered_set<std::string>{"a1"}});

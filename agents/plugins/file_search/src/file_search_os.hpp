@@ -17,6 +17,8 @@
  *                          long as `body`.
  *   os_name_semantics      the OS's name rule.
  *   os_normalise_root      the OS's root normaliser (the request parser's RootNormaliser).
+ *   os_product_filter_supported  whether this OS's shell can answer a `product` filter (the product name only
+ *                          a PE declares: Windows).
  *   os_user_roots          profile directories of the unit's volume that the built-in `/home`-style rule does
  *                          not reach, as labels in the unit's own namespace. Called on the slice's worker; a
  *                          failure returns none.
@@ -33,11 +35,14 @@
 #include <file_search_query.hpp>
 #include <network_fstype.hpp>
 
+#include <yuzu/agent/binary_version_read.hpp>
+
 #include <expected>
 #include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace yuzu::file_search {
@@ -68,6 +73,13 @@ struct PackageProbe {
 /// Empty: this OS has no package_files leg.
 using PackageProbeFactory = std::function<PackageProbe()>;
 
+/// What a leg answers for the bounded header read it made through agent core: `completed` only when the call
+/// returned an answer (not on a timeout, a refused worker, or a read in flight or abandoned). Shared by both
+/// OS shells, each of which makes exactly one such call.
+[[nodiscard]] inline VersionFacts version_facts_of(yuzu::agent::BinaryVersionRead read) {
+    return {read.status == yuzu::agent::BoundedStatus::Completed, std::move(read.facts)};
+}
+
 extern const Os kOs;
 extern const std::string_view kExceptionProvenance;
 
@@ -79,5 +91,6 @@ void os_in_worker_environment(const std::function<void()>& body);
 [[nodiscard]] std::expected<std::string, RequestError> os_normalise_root(std::string_view raw);
 [[nodiscard]] std::vector<std::string> os_user_roots(const Unit& unit);
 [[nodiscard]] PackageProbeFactory os_make_package_probe();
+[[nodiscard]] bool os_product_filter_supported() noexcept;
 
 } // namespace yuzu::file_search

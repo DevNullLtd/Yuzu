@@ -8,7 +8,7 @@
 # status it expects, never "not 200".
 #
 #   DEFAULT          (no metrics flag)
-#     d1  no credential, direct loopback peer      401, JSON error body, application/json
+#     d1  no credential, direct loopback peer      401, A4 JSON error body, X-Correlation-Id, WWW-Authenticate: Bearer
 #     d2  wrong bearer token                       401, the same JSON body
 #     d3  no credential, peer 127.0.0.2            401 (a peer other than 127.0.0.1 is refused)
 #     d4  a signed-in cookie session               200 (the gate does not refuse a real session)
@@ -229,19 +229,27 @@ expect_peer2() { # LABEL WANT [CURL-ARGS...]
   if [ "$PEER2_OK" = 1 ]; then expect "$1" "$2" --interface 127.0.0.2 "${@:3}"; else skip "$1"; fi
 }
 
-JSON_BODY='{"error":{"code":401,"message":"unauthorized"},"meta":{"api_version":"v1"}}'
+# The 401 answer: an A4 envelope whose correlation id equals the X-Correlation-Id header, plus the
+# bearer challenge. $1 label, remaining args: extra curl arguments.
+check_401_answer() {
+  local label="$1"; shift
+  local hdrs body cid hdr_cid
+  hdrs="$(curl -s -D - -o "$TMP/401.body" --max-time 5 "$@" "http://127.0.0.1:$WEB/metrics" | tr -d '\r' || true)"
+  body="$(cat "$TMP/401.body" 2>/dev/null || true)"
+  cid="$(printf '%s' "$body" | sed -n 's/^{"error":{"code":401,"message":"unauthorized","correlation_id":"\(req-[0-9a-f]*-[0-9a-f]*\)","retry_after_ms":null},"meta":{"api_version":"v1"}}$/\1/p')"
+  hdr_cid="$(printf '%s\n' "$hdrs" | sed -n 's/^[Xx]-[Cc]orrelation-[Ii]d: //p')"
+  if [ -n "$cid" ]; then pass "$label body is the A4 401 envelope"; else fail "$label body was: ${body:0:200}"; fi
+  if [ -n "$cid" ] && [ "$cid" = "$hdr_cid" ]; then pass "$label X-Correlation-Id header matches the body"; else fail "$label X-Correlation-Id header was '$hdr_cid', body id '$cid'"; fi
+  if printf '%s\n' "$hdrs" | grep -qi '^www-authenticate: Bearer$'; then pass "$label WWW-Authenticate is Bearer"; else fail "$label WWW-Authenticate missing or not Bearer"; fi
+  if printf '%s\n' "$hdrs" | grep -qi '^content-type: application/json'; then pass "$label content type is application/json"; else fail "$label content type was not application/json"; fi
+}
 
 echo "== default configuration =="
 boot default
-body="$(curl -s --max-time 5 "http://127.0.0.1:$WEB/metrics" || true)"
-ctype="$(curl -s -o /dev/null -w '%{content_type}' --max-time 5 "http://127.0.0.1:$WEB/metrics" || true)"
 expect "d1 no credential, direct loopback peer" 401
-if [ "$body" = "$JSON_BODY" ]; then pass "d1 body is the 401 JSON error"; else fail "d1 body was: ${body:0:200}"; fi
-case "$ctype" in application/json*) pass "d1 content type is application/json" ;;
-  *) fail "d1 content type was: $ctype" ;; esac
+check_401_answer "d1"
 expect "d2 wrong bearer token" 401 -H "Authorization: Bearer not-a-real-token"
-body="$(curl -s --max-time 5 -H "Authorization: Bearer not-a-real-token" "http://127.0.0.1:$WEB/metrics" || true)"
-if [ "$body" = "$JSON_BODY" ]; then pass "d2 body is the 401 JSON error"; else fail "d2 body was: ${body:0:200}"; fi
+check_401_answer "d2" -H "Authorization: Bearer not-a-real-token"
 expect_peer2 "d3 no credential, peer 127.0.0.2" 401
 login="$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 -c "$TMP/jar" -X POST \
   "http://127.0.0.1:$WEB/login" -d "username=admin&password=$ADMIN_PASS" || true)"
