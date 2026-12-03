@@ -15571,12 +15571,13 @@ private:
         // authorization and the kill switch (a denied dispatch records nothing and sends
         // nothing) and BEFORE any frame is sent (a sub-millisecond loopback agent can reply
         // before any later registration). Both ingest paths label a response with the RECORDED
-        // plugin and stamp the recorded execution id; a response whose command id has no record
-        // (a forged or never-issued id, a failed write, a reaped record) is stored and treated as
-        // unverified, i.e. Forensics-tier (response_provenance.hpp). The plugin is the wire
-        // plugin the agent will be sent (the catalogue's canonical spelling), not the caller's raw
-        // string. One upsert, one attempt, never refused or retried on failure (a failure is
-        // counted: yuzu_exec_correlation_write_degrade_total).
+        // plugin and stamp the recorded execution id (the dashboard live result poll is a third
+        // reader of the record: it reads the plugin AND the action); a response whose command id
+        // has no record (a forged or never-issued id, a failed write, a reaped record) is stored
+        // and treated as unverified, i.e. Forensics-tier (response_provenance.hpp). The plugin is
+        // the wire plugin the agent will be sent (the catalogue's canonical spelling), not the
+        // caller's raw string. One upsert, one attempt, never refused or retried on failure (a
+        // failure is counted: yuzu_exec_correlation_write_degrade_total).
         //
         // Its latency is bounded, but only for the lease acquire and only per call. A single
         // dispatch keeps the tracker's ordinary lease budget (2 s). `record_latch`
@@ -15591,8 +15592,8 @@ private:
         // statement_timeout (30 s) for every caller (a held lock on the table was measured
         // blocking the upsert for 10.04 s before it failed): that residual is once per latched
         // loop, and once per call otherwise. Honest limit: the record proves the server issued
-        // this command id for this plugin; an endpoint it was sent to can still replay that id
-        // on a frame of its own, and the content of a frame is not validated.
+        // this command id for this plugin and action; an endpoint it was sent to can still replay
+        // that id on a frame of its own, and the content of a frame is not validated.
         agent_service_.record_command_dispatch(command_id, finalized->wire().plugin(),
                                                finalized->wire().action(), execution_id,
                                                record_latch);
@@ -22198,8 +22199,11 @@ private:
         // The result poll reads a stored row only for a command id whose SERVER dispatch record
         // binds the kind's plugin and action (the record `build_classified_command` writes before
         // any frame is sent). `execution_tracker_` is read per call: it outlives every handler
-        // (web_server_->stop() runs before it is reset) and is null only when the tracker never
-        // opened, which is reported as a degrade so the poll reads nothing.
+        // because stop() joins the web thread (and force-exits on a 15 s wedge) before it
+        // resets the tracker. It is null only when no Postgres pool was built, in which case
+        // startup is refused. The lambda reports that as a degrade so the poll reads nothing;
+        // "tracker_unavailable" is a third degrade reason beyond pool_exhausted and query_failed,
+        // harmless because the route reads only whether the reason is empty.
         device_routes_->set_command_record_fn(
             [this](const std::string& command_id,
                    std::string* degrade_reason) -> std::optional<CommandRecord> {

@@ -23,10 +23,10 @@
 /// filter and every sink with no per-consumer code: fail closed, by the existing mechanism.
 ///
 /// What this does NOT prove (do not oversell it in docs or reviews): the record proves "the server
-/// minted this command id for this plugin". An endpoint that was legitimately sent a command (or
-/// was inside a broadcast of it) can still replay that id on a frame of its own and so label that
-/// frame with that command's plugin. The record is not bound to the endpoint (a per-target row
-/// would be needed) and the output's semantic content is not validated.
+/// minted this command id for this plugin and action". An endpoint that was legitimately sent a
+/// command (or was inside a broadcast of it) can still replay that id on a frame of its own and
+/// so label that frame with that command's plugin. The record is not bound to the endpoint (a
+/// per-target row would be needed) and the output's semantic content is not validated.
 ///
 /// Header-only and dependency-free so it is unit-testable over a fake lookup.
 

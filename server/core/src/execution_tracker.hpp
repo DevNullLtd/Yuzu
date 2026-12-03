@@ -811,20 +811,22 @@ public:
     // section 5 names `cmd_execution_ids_` as a required PG migration to close.
 
     /// Records the SERVER-AUTHORED dispatch record of one command id: the plugin and the action
-    /// the server dispatched it as, and the execution id the responses should be stamped with (empty when the
-    /// dispatch is not a tracked execution). Written once per dispatch at the single chokepoint
-    /// `ServerImpl::build_classified_command`, BEFORE any frame is sent (closes the fast-agent race
-    /// where a sub-millisecond loopback agent replies before a post-dispatch registration). Both
-    /// ingest paths resolve it through `lookup_command_record`; a response whose command id has no
-    /// record is labelled `kUnverifiedProvenanceLabel` (response_provenance.hpp), never trusted
-    /// from the id the agent echoes.
+    /// the server dispatched it as, and the execution id the responses should be stamped with
+    /// (empty when the dispatch is not a tracked execution). Written once per dispatch at the
+    /// single chokepoint `ServerImpl::build_classified_command`, BEFORE any frame is sent (closes
+    /// the fast-agent race where a sub-millisecond loopback agent replies before a post-dispatch
+    /// registration). Both ingest paths resolve it through `lookup_command_record`; a response
+    /// whose command id has no record is labelled `kUnverifiedProvenanceLabel`
+    /// (response_provenance.hpp), never trusted from the id the agent echoes. The dashboard live
+    /// result poll is a third reader (it reads the plugin AND the action).
     ///
     /// ONE upsert, never a DELETE. Semantics on a repeated `command_id` (an outbox re-drive reuses
     /// the id of the same occurrence; a fan-out shares one id): the PLUGIN AND THE ACTION ARE
     /// IMMUTABLE once recorded (first writer wins: a later write can never relabel responses
     /// already in flight, and a later write with a different or empty action never replaces the
-    /// first one, nor fills in an action first recorded empty), a non-empty `execution_id` replaces the stored one, an empty `execution_id` KEEPS the stored
-    /// one (so a re-drive that does not carry it cannot erase the correlation), and `created_at`
+    /// first one, nor fills in an action first recorded empty), a non-empty `execution_id`
+    /// replaces the stored one, an empty `execution_id` KEEPS the stored one (so a re-drive that
+    /// does not carry it cannot erase the correlation), and `created_at`
     /// is refreshed so a re-driven command is not reaped under a live dispatch.
     ///
     /// Best-effort by design: a write failure never FAILS the dispatch that is calling this. The

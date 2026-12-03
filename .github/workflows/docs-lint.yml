@@ -319,12 +319,6 @@ jobs:
       - name: Bundle service-token ceiling wiring gate (#9162)
         run: python3 -I tests/test_bundle_service_ceiling_wiring_lexical.py
 
-      # Every DispatchCaller construction site is a recorded stamped/unstamped decision for
-      # `service_scoped` (the service-token ceiling); a new hand-built caller fails here until
-      # someone adds a row with a reason. Its self-test mutates the real sources in memory.
-      - name: DispatchCaller stamping sites gate (#9193)
-        run: python3 -I tests/test_dispatch_caller_stamping_sites_lexical.py
-
       # The one set_known_plugins(...) line in server.cpp bounds the yuzu_fleet_plugin_init_failed
       # label; no unit test builds ServerImpl, so dropping it leaves every test green.
       - name: Plugin init failed wiring gate
@@ -588,6 +582,14 @@ jobs:
       # scratch copy. Stdlib only.
       - name: Vendored NOTICE hashes
         run: python3 -I tests/test_vendored_notice_hashes.py
+
+      # Every DispatchCaller construction site is a recorded stamped/unstamped decision for
+      # `service_scoped` (the service-token ceiling); a new hand-built caller fails here until
+      # someone adds a row with a reason. Its self-test mutates the real sources in memory
+      # (about 10 s; kept in this shard because the wiring-tripwires shard has little headroom
+      # under its 5 minute timeout).
+      - name: DispatchCaller stamping sites gate (#9193)
+        run: python3 -I tests/test_dispatch_caller_stamping_sites_lexical.py
 
   changelog-order:
     name: CHANGELOG order

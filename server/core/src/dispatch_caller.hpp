@@ -178,7 +178,7 @@ struct DispatchCaller {
     /// confinement on the minter's grant alone. It is threaded
     /// unchanged through `BundleOrchestrator::dispatch`, which rebuilds the caller per step and
     /// must pass it on (the #1398 defect class: a rebuild that drops a field silently defeats its
-    /// gate). NOT carried by every caller built by hand rather than derived from a session (the REST
+    /// gate). NOT carried by the callers built by hand rather than derived from a session (the REST
     /// `caller_from_session` helpers, the REST result-set create literal,
     /// `DeploymentRoutes::caller_from_session`, `caller_for_stored_username` (the schedule fire
     /// path), headless and `system` callers do not stamp it; MCP `quarantine_caller` and the REST

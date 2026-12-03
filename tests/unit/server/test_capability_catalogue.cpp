@@ -452,6 +452,10 @@ TEST_CASE("capability catalogue: every live-read pair is ReadOnly, Mutability::N
         INFO(plugin << "/" << action);
         const auto row = registry.classify(plugin, action);
         REQUIRE(row.has_value());
+        // classify() folds case, but the live route compares the dispatch record's plugin and
+        // action exactly: a kind spelled in another case must fail here, not never render.
+        CHECK(row->plugin == plugin);
+        CHECK(row->action == action);
         CHECK(row->dispatch_class == DispatchClass::ReadOnly);
         CHECK(row->mutability == Mutability::None);
         CHECK(row->execute_gate == ExecuteGate::None);

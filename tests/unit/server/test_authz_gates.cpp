@@ -2001,6 +2001,9 @@ TEST_CASE("dashboard live result: a service-scoped session is held to the ceilin
         plain.record_override["echo-test"] = CommandRecord{.plugin = "echo", .action = "sql"};
         REQUIRE(plain.result("capture_sources", "echo"));
         CHECK(plain.responses_read == 0); // the record check applies to every session
+        plain.record_override["echo-test"] = CommandRecord{.plugin = "echo", .action = "status"};
+        REQUIRE(plain.result("capture_sources", "echo"));
+        CHECK(plain.responses_read == 1); // control: the same session reads the bound record
     }
     SECTION("an unwired record function reads nothing, whatever the session") {
         DashRig unwired{r, /*wire_ceiling=*/true, /*wire_record=*/false};

@@ -116,6 +116,8 @@ struct LiveHarness {
     std::unordered_map<std::string, CommandRecord> recorded; // command id -> dispatched record
     std::unordered_map<std::string, std::optional<CommandRecord>> record_override; // nullopt = miss
     std::set<std::string> record_degraded;                   // command ids whose read degrades
+    // Command ids whose read reports a degrade reason AND still hands back the matching record.
+    std::set<std::string> record_degraded_bound;
     std::string last_kind;                                   // `kind` of the latest request
 
     LiveHarness() {
@@ -155,6 +157,7 @@ struct LiveHarness {
                 if (degrade) *degrade = "query_failed";
                 return std::nullopt;
             }
+            if (record_degraded_bound.contains(cmd) && degrade) *degrade = "query_failed";
             if (auto o = record_override.find(cmd); o != record_override.end()) return o->second;
             if (auto d = recorded.find(cmd); d != recorded.end()) return d->second;
             const std::string prefix = cmd.substr(0, cmd.find('-'));
@@ -673,6 +676,30 @@ TEST_CASE("device live result: the dispatch record must bind the kind's plugin a
         h.record_degraded.clear();
         h.record_override["echo-test"] = CommandRecord{.plugin = "echo", .action = "status"};
         CHECK(rendered(h.sink.Get(url))); // control
+    }
+    SECTION("a degraded read that still returns a BOUND record does not render") {
+        // Pins the `degrade.empty()` clause of record_binds: the record matches the kind, so only
+        // the degrade reason keeps the row from rendering.
+        LiveHarness h;
+        seed(h);
+        h.record_override["echo-test"] = CommandRecord{.plugin = "echo", .action = "status"};
+        h.record_degraded_bound.insert("echo-test");
+        std::unique_ptr<httplib::Response> r;
+        REQUIRE_NOTHROW(r = h.sink.Get(url));
+        REQUIRE(r);
+        CHECK(r->status == 200);
+        CHECK_FALSE(rendered(r));
+        h.record_degraded_bound.clear();
+        CHECK(rendered(h.sink.Get(url))); // control: the same record, no degrade
+    }
+    SECTION("rows of another device under a bound command id are not rendered") {
+        // A fan-out id reaches many devices; the route post-filters on the polled agent id.
+        LiveHarness h;
+        h.record_override["echo-test"] = CommandRecord{.plugin = "echo", .action = "status"};
+        h.fake_rows = {{"a-2", 1, "config|process_enabled|true\nconfig|process_rows|7654321", ""}};
+        CHECK_FALSE(rendered(h.sink.Get(url)));
+        h.fake_rows = {{"a-1", 1, "config|process_enabled|true\nconfig|process_rows|7654321", ""}};
+        CHECK(rendered(h.sink.Get(url))); // control: the polled device's own row
     }
     SECTION("an unwired record seam answers the unavailable note and reads nothing") {
         LiveHarness h;

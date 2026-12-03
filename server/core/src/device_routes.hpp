@@ -47,7 +47,7 @@
 #include "dex_view_types.hpp"  // DexDispatchFn/DexResponsesFn/DexAuditFn/DexAgentResponse (store-free)
 #include "live_model.hpp"      // Live* row models + the live kind table/parsers (pure; #2146)
 #include "live_service_ceiling.hpp" // ServiceCeilingFn: the service-token ceiling over a live kind's pairs
-#include "response_provenance.hpp"  // CommandRecordLookupFn: the server's dispatch record of a command id
+#include "response_provenance.hpp"  // CommandRecordLookupFn: the dispatch record of a command id
 
 #include <httplib.h>
 #include <nlohmann/json.hpp>
