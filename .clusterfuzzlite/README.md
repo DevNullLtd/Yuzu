@@ -2,7 +2,7 @@
 
 `cflite-pr.yml` builds this directory's `Dockerfile` + `build.sh` on any PR
 touching the fuzzed compile closure — the parser families under `server/core/src/`
-and `agents/shared/`, the component_inventory ZIP reader, ordered walker and native-library (ELF and Mach-O) adapter under
+and `agents/shared/` (the ordered walker, `fs_walk*.hpp`, among them), the component_inventory ZIP reader and native-library (ELF and Mach-O) adapter under
 `agents/plugins/component_inventory/src/`, and the file_search sources under
 `agents/plugins/file_search/src/`, plus `tests/fuzz/` and `.clusterfuzzlite/` (see the
 workflow's `paths:`) — and fuzzes **what the PR changed** for a short budget

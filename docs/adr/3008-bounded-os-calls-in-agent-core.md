@@ -158,11 +158,21 @@ covers the wait for the slot and the call together.
 `yuzu::agent::read_device_load` (`agents/core/src/device_load_read.hpp`, `kDeviceLoadDeadline` 1000 ms,
 `g_load_slot`) bounds one device load reading on every OS.
 
+`yuzu::agent::read_file_content_chunk` (`agents/core/include/yuzu/agent/file_content_read.hpp`,
+`kFileContentDeadline` 5000 ms, `g_content_slot`) bounds one chunk of a file's content, at most 1 MiB, on every
+OS. One deadline covers the path acquisition, the open or opens, the two stamps and the one read; the worker
+opens the file again through the shared walker legs on every call and returns copied bytes. A multi-chunk read
+(`yuzu::shared::fs_read::read_bounded`) checks its own deadline between calls and does not pass the remainder
+down, so a read can end one chunk call past its deadline: a caller that needs a hard bound sets its deadline one
+chunk deadline early.
+
 The time of `read_usn_enum_page` grows with the unused records one call passes, not with its buffer,
 so its constant covers a limited gap only: the header states how large, and a caller that must cover
 more passes a longer deadline.
 
 Measurement for `read_physical_drives` (PR #8939, 2026-11-28, one bare-metal Windows 11 host with one NVMe drive, MSVC debug build, measured while another build was running): five runs of the whole `hardware.disks` action, which includes two WMI queries and the process start of the capture tool, took 73 to 80 ms. The 5000 ms deadline is about 60 times the worst of them.
+
+Measurement for `read_file_content_chunk` (2026-12-03, the macOS development host: Apple M4, macOS 27.2, debug build, idle, a 3 MiB file in the page cache): 400 sequential calls per size, each including the worker hand-off and the open through the legs. A 262,144-byte chunk took p50 0.13 ms, p95 0.15 ms, worst 1.49 ms; a 1,048,576-byte chunk took p50 0.15 ms, p95 0.17 ms, worst 0.21 ms. The 5000 ms deadline is more than 3,000 times the worst of them. A cold file, a network or spinning disk, and Linux and Windows hosts are not covered by this figure; D6 needs the deadline at least four times the worst healthy read on a real host, so a host that measures a chunk over 1,250 ms raises the constant.
 
 
 ### D7. Not covered; stays in #3925
