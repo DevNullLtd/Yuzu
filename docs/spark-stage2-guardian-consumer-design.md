@@ -142,9 +142,8 @@ history:
     not proven covered. No Service alert (#8988). This change does not resolve the liveness remainder
     for any other mechanism (R5.7 (g)(5)).
   - 2026-12-03 - #8985 (governance round; no design change): the Linux bus-lost cause clears only when
-    the reopen connected, the bus answered a bus-level `org.freedesktop.DBus.GetId` probe, and the re-arm
-    pass saw no transport failure. A bus with no `systemd1` owner is unit absence by design, not a bus
-    fault, so it counts as recovered and every unit reads Stopped. A failed open, a failed probe or a
+    the reopen connected, the bus answered a bus-level probe (a `GetId` call in that round; replaced the
+    same day, see the next entry), and the re-arm pass saw no transport failure. A failed open, a failed probe or a
     re-arm pass that finds the bus dead again now waits for the next retry (30 s in production) instead
     of retrying at once. Limits added: a flaky bus can flap `service` in and out of the fleet series
     with no hysteresis (no Service alert, #8988); a pause longer than the stall deadline that is not a
@@ -159,6 +158,20 @@ history:
     not yet upgraded still advertises a dead Service worker. Found by reading, not run: at the `prefer_spark` flip Guardian withdraws the
     legacy guard before attaching the Spark rule, so a dead worker's refused arm would leave a rule with
     neither (a flip-gate item; `prefer_spark` is never true in production today).
+  - 2026-12-03 - #8985 (owner ruling, behaviour change): a system bus with no `org.freedesktop.systemd1`
+    owner is not capable of serving Service sparks. That round had left it as a stated residual (such a
+    bus counted as healthy, every unit read Stopped, and `service` stayed advertised); the residual is
+    gone. One bus-level probe, `org.freedesktop.DBus.NameHasOwner("org.freedesktop.systemd1")` sent to
+    the bus daemon (HasOwner, NoOwner or NoAnswer), replaces `GetId`. `start()` runs it on the freshly
+    opened bus before using it: NoOwner or NoAnswer is boot-inert, exactly like a bus that could not be
+    opened, so `boot_inert` is set, `watch()` is refused, `service` is never advertised and Guardian
+    reports the rules Unsupported. The reopen runs the same probe: a reopened bus with no owner is handled
+    like a failed open and stays down, retried every `absent_retry`, with a reason that says which in the
+    once-per-outage info line. The probe is a bus-level call, so the 90 s limit on a daemon that never
+    authenticates now also applies inside `start()`. The check is made once at start: systemd starting
+    after the agent needs an agent restart. Runtime absence of one unit on a bus that has an owner
+    (`ServiceUnknown`, `NoSuchUnit`) is unchanged: it reads Stopped by design. Windows has no bus concept
+    and is untouched.
 ---
 
 # Spark Stage 2 — Guardian as the first SparkEngine consumer
@@ -1972,8 +1985,10 @@ consumer of `inert` needs and two further recorded limits.
    **Status (2026-12-02, #8985, Service mechanisms on Linux and Windows).** The Service mechanism now leaves
    `yuzu.spark_mechs` while its worker thread is dead (the Linux poll thread, the Windows SCM thread;
    until the agent restarts), its system bus is lost and no reconnect has yet passed (Linux only: the
-   reopen connected, the bus answered a bus-level probe and the re-arm pass saw no transport failure; a
-   bus with no systemd1 owner is unit absence by design, not a bus fault), or one pass has run past 180 s. No alert reads the Service series (#8988): the shipped
+   reopen connected, the bus answered the bus-level owner probe with an owner for systemd1 and the re-arm
+   pass saw no transport failure; a reopened bus with no systemd1 owner stays down), or one pass has run
+   past 180 s. A bus with no systemd1 owner at start makes the mechanism boot-inert (the ruling of
+   2026-12-03, see the entry above). No alert reads the Service series (#8988): the shipped
    `Yuzu*MechanismInert` rules are File and Registry only. A brief single-agent episode can be missed
    by one-minute sampling, and the alert hold applies to the fleet deficit, not to one endpoint.
    Accepted limits: a worker that dies or wedges while parked in its idle wait is not detected;

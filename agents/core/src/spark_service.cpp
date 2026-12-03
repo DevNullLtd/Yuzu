@@ -260,11 +260,11 @@ public:
         const SystemdOwner owner = probe_systemd1_owner(cand.get(), why);
         if (owner != SystemdOwner::HasOwner) {
             if (owner == SystemdOwner::NoOwner)
-                spdlog::warn("spark_service: the system bus has no org.freedesktop.systemd1 owner "
-                             "— service sparks inert on this host (non-systemd host or container)");
+                spdlog::warn("spark_service: the system bus has no org.freedesktop.systemd1 owner; "
+                             "service sparks inert on this host (non-systemd host or container)");
             else
                 spdlog::warn("spark_service: the system bus did not answer the "
-                             "org.freedesktop.systemd1 owner check ({}) — service sparks inert on "
+                             "org.freedesktop.systemd1 owner check ({}); service sparks inert on "
                              "this host",
                              why);
             inert_.store(true, std::memory_order_release);
@@ -318,7 +318,7 @@ public:
         if (!started_)
             return std::unexpected("service mechanism not started");
         if (inert_)
-            return std::unexpected("system bus unavailable or without a systemd1 owner — service "
+            return std::unexpected("system bus unavailable or without a systemd1 owner; service "
                                    "sparks unsupported on this host");
         pending_.push_back(Cmd{Cmd::Add, key, normalize_unit_name(sp->service_name), incarnation});
         wake();
@@ -427,8 +427,10 @@ public:
     /// slow-op are ReadDirectoryChangesW-specific — #1979/#1980/#1982); its own
     /// fault-tiering and retry counters are tracked separately (#1929/#1931). What it
     /// MUST publish is `inert`, so the fleet can tell a service mechanism that is a
-    /// capability from one that is not. `inert_` is ENTIRELY boot-time (#4685: the system
-    /// bus never opened, the container case), and that alone is `.boot_inert`. `.inert` is
+    /// capability from one that is not. `inert_` is ENTIRELY boot-time, and that alone is
+    /// `.boot_inert`. It has two boot reasons (#4685, #8985): the system bus never opened (the
+    /// container case), or it opened but has no org.freedesktop.systemd1 owner (a host or
+    /// container without systemd), so the mechanism could never serve a unit. `.inert` is
     /// the union of that and the three runtime causes (#8985): the poll thread died
     /// (`worker_dead_`), the system bus was lost and no reconnect has yet passed
     /// (`backend_down_`), or the poll thread has been inside one pass past the stall

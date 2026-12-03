@@ -3872,9 +3872,9 @@ TEST_CASE(YUZU_SPARK_5719_SERVICE_CHILD_CASE_NAME, "[.][5719-service-child]") {
     REQUIRE(c.has_value());
     engine.start();
 
-    // The private bus has no org.freedesktop.systemd1, so LoadUnit answers
-    // ServiceUnknown, which the mechanism reads as an absent unit: Stopped
-    // plus Poll coverage, not a fault.
+    // The private bus carries a fake org.freedesktop.systemd1 owner that answers every Manager
+    // call with NoSuchUnit, which the mechanism reads as an absent unit: Stopped plus Poll
+    // coverage, not a fault.
     const std::string name = "yuzu-5719-nosuch-" + std::to_string(::getpid()) + ".service";
     auto sub = engine.arm(*c, service_spec(name));
     if (!sub.has_value()) {
@@ -4948,8 +4948,8 @@ TEST_CASE(YUZU_SPARK_8985_POLLFAIL_CHILD_CASE_NAME, "[.][8985-pollfail-child]") 
         mech->stop();
         FAIL("service mechanism reported inert on the private bus");
     }
-    // The private bus has no org.freedesktop.systemd1, so the unit reads as absent: Stopped plus
-    // Poll coverage.
+    // The private bus's fake systemd1 owner answers NoSuchUnit, so the unit reads as absent:
+    // Stopped plus Poll coverage.
     REQUIRE(mech->watch("k-8985-pollfail", absent_unit_params_8985()).has_value());
     REQUIRE(eventually_8985([&] { return poll_coverage.load(std::memory_order_acquire); }));
     // The first pass has reported its coverage. reads_healthy is only `!stalled && !inert`, so
@@ -5236,9 +5236,9 @@ TEST_CASE("Service mechanism (Linux, private bus): a lost system bus reads inert
 // is unwatched while the bus is down (zero units, so the re-arm pass has nothing to find), then
 // the daemon returns: `backend_down` clears and the "system bus reconnected" line is logged
 // exactly then. Tokens: "R", "B", "U" unit unwatched while down, "C" recovered, "T", "I".
-// This case does NOT prove the probe: a connection that accepts and then fails every call cannot
-// be produced with a stock dbus-daemon, so the probe's FAILURE branch is argued by reading, not
-// driven here, and a mutant that skipped the probe would survive this case.
+// This case does NOT prove the probe. The probe's NoOwner branch is driven by the no-owner cases
+// further down; its NoAnswer branch (a connection that accepts and then fails every call) cannot
+// be produced with a stock dbus-daemon, so it is argued by reading, not driven.
 #define YUZU_SPARK_8985_PACING_CHILD_CASE_NAME \
     "Service 8985 child: reopen retries are paced while the bus stays down"
 #define YUZU_SPARK_8985_ZEROUNIT_CHILD_CASE_NAME \

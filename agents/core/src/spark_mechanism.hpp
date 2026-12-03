@@ -193,9 +193,10 @@ struct SparkMechanismStats {
     /// TRUE when the mechanism is registered but is not currently a capability. Two
     /// cases, and only the first refuses watch():
     ///  - BOOT-TIME: start() could NOT bind its OS facility (no systemd system bus, e.g. in
-    ///    a container: Dockerfile.agent ships libsystemd0, but a container has no bus;
-    ///    OpenSCManager denied; the IOCP/threadpool could not be created), so every
-    ///    watch() is refused. Known at start(), NOT at arm(), which is why it lands at rung 1
+    ///    a container: Dockerfile.agent ships libsystemd0, but a container has no bus; a
+    ///    system bus that opens but has no org.freedesktop.systemd1 owner, a second boot
+    ///    reason (#8985); OpenSCManager denied; the IOCP/threadpool could not be created), so
+    ///    every watch() is refused. Known at start(), NOT at arm(), which is why it lands at rung 1
     ///    rather than waiting on #2084's armed-but-deaf liveness (governance Gate-3
     ///    cross-platform + Gate-6 sre, reached independently). Mirrored by `boot_inert`
     ///    below (#4685).
@@ -211,10 +212,11 @@ struct SparkMechanismStats {
     ///    They also raise it while one pass of that worker has run longer than the stall
     ///    deadline (`stalled`; the Windows SCM thread's alertable wait is its one parked
     ///    stretch), and the Linux one while its system bus is lost and no reconnect has yet
-    ///    passed (`backend_down`: the reopen connected, the bus answered a bus-level probe,
-    ///    and the re-arm pass saw no transport failure; a bus with no systemd1 owner is unit
-    ///    absence by design, not a bus fault). Neither of those refuses watch(), and each
-    ///    clears itself.
+    ///    passed (`backend_down`: the reopen connected, the bus answered the bus-level
+    ///    NameHasOwner probe with an owner for org.freedesktop.systemd1, and the re-arm pass
+    ///    saw no transport failure; a reopened bus with no systemd1 owner is refused at the
+    ///    probe like a failed open, so it stays down). Neither of those refuses watch(), and
+    ///    each clears itself.
     /// The mechanism stays REGISTERED in both cases (so a boot-time refusal is an honest
     /// rejection rather than "unknown type"), which is exactly why this bit is needed:
     /// without it, `registered` and `functional` are indistinguishable on the wire, and an
@@ -258,9 +260,10 @@ struct SparkMechanismStats {
     /// Folded into `inert`, never into `boot_inert`. Today only the Service mechanisms report it.
     bool worker_dead{false};
     /// The Linux Service mechanism has lost its system-bus connection and no reconnect has
-    /// yet passed (#8985): the reopen connected, the bus answered a bus-level probe, and the
-    /// re-arm pass saw no transport failure. A bus with no systemd1 owner is unit absence by
-    /// design, not a bus fault. Folded into `inert`, never into `boot_inert`.
+    /// yet passed (#8985): the reopen connected, the bus answered the bus-level NameHasOwner
+    /// probe with an owner for org.freedesktop.systemd1, and the re-arm pass saw no transport
+    /// failure. A reopened bus with no systemd1 owner is refused at the probe, so it stays
+    /// down. Folded into `inert`, never into `boot_inert`.
     /// Always false for every other mechanism: Windows has no bus concept.
     bool backend_down{false};
 };
