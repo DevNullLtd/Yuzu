@@ -308,7 +308,7 @@ The gap causes `network_mount` and `private_namespace` are reserved for a search
 ## Sample output
 
 <!-- BEGIN GENERATED: plugin-doc-gen samples -->
-**Windows** — captured: windows Windows 10.0.26200 x86_64 · bare-metal · 2026-12-02 · interactive user (elevated) · leg-hash 897e39a9c8b0
+**Windows** — captured: windows Windows 10.0.26200 x86_64 · bare-metal · 2026-12-02 · interactive user (elevated) · leg-hash 722a0243aaf8
 
 ```
 == action=search root=C:\yuzu-dev\yuzu_test_file_search_sample pattern=yuzu-fs-control-* kinds=both
@@ -328,7 +328,7 @@ search|failed|unsupported|-|seq=0|q=-|links_skipped=0
 [result_status] UNAVAILABLE / UNKNOWN / file_search:unsupported
 ```
 
-**macOS** — captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-12-02 · euid 501 · leg-hash 897e39a9c8b0
+**macOS** — captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-12-02 · euid 501 · leg-hash 722a0243aaf8
 
 ```
 == action=search root=/private/tmp/yuzu_test_file_search_sample pattern=yuzu-fs-control-* kinds=both
@@ -339,7 +339,7 @@ extents|0000000001000011:000000003d52491f|ok|1|0:456829886464:2:-
 match|/private/tmp/yuzu_test_file_search_sample/yuzu-fs-control-dir|directory|0000000001000011:000000003d524921|-|-|system
 volume|/|apfs|complete|none|extents=collected|entries=17
 coverage|complete|slices=1|prior_gaps=0|consistency=single_pass|load_busy=none|load_unchecked=none
-search|ok|none|macos_nfc_casefold_v1|seq=0|q=4d21e8b1|links_skipped=1
+search|ok|none|macos_nfc_casefold_v1|seq=0|q=f25c9ba4|links_skipped=1
 [result_status] OK / FULL
 
 == action=package_files package=tar
@@ -348,19 +348,18 @@ search|failed|unsupported|-|seq=0|q=-|links_skipped=0
 [result_status] UNAVAILABLE / UNKNOWN / file_search:unsupported
 ```
 
-**Linux** — captured: linux Ubuntu 26.04.1 LTS x86_64 · vm · 2026-12-02 · euid 0 · leg-hash 897e39a9c8b0
+**Linux** — captured: linux Ubuntu 26.04.1 LTS x86_64 · vm · 2026-12-02 · euid 0 · leg-hash 722a0243aaf8
 
 ```
-== action=search root=/tmp/yuzu_test_file_search_sample pattern=yuzu-fs-control-* version=>=1.2
-match|/tmp/yuzu_test_file_search_sample/n1/yuzu-fs-control-pe.bin|file|0000000000000830:000000000007725d|3072|1796064012|system
-extents|0000000000000830:000000000007725d|ok|1|0:130970386432:4096:-
-version|0000000000000830:000000000007725d|pe_fixed|1.2.3.4|5.6.7.8|Yuzu Fixture|signature=not_checked
-match|/tmp/yuzu_test_file_search_sample/yuzu-fs-control-elf.bin|file|0000000000000830:00000000000774b3|15112|1796064012|system
-extents|0000000000000830:00000000000774b3|ok|1|0:130970390528:16384:-
-version|0000000000000830:00000000000774b3|elf_soname|1.2.3|-|-|signature=not_checked
-volume|/tmp|ext4|complete|none|extents=collected|entries=6
+== action=search root=/tmp/yuzu_test_file_search_sample pattern=yuzu-fs-control-* kinds=both
+match|/tmp/yuzu_test_file_search_sample/n1/n2/n3/n4/n5/n6/n7/n8/n9/n10/n11/yuzu-fs-control-d12.bin|file|0000000000000830:00000000000774c2|8|1795872193|system
+extents|0000000000000830:00000000000774c2|ok|1|0:0:4096:delalloc
+match|/tmp/yuzu_test_file_search_sample/yuzu-fs-control-d1.bin|file|0000000000000830:00000000000774c3|8|1795872193|system
+extents|0000000000000830:00000000000774c3|ok|1|0:0:4096:delalloc
+match|/tmp/yuzu_test_file_search_sample/yuzu-fs-control-dir|directory|0000000000000830:000000000007725c|-|-|system
+volume|/tmp|ext4|complete|none|extents=collected|entries=16
 coverage|complete|slices=1|prior_gaps=0|consistency=single_pass|load_busy=none|load_unchecked=none
-search|ok|none|bytes|seq=0|q=0ce46485|links_skipped=1
+search|ok|none|bytes|seq=0|q=a3032aca|links_skipped=1
 [result_status] OK / FULL
 
 == action=package_files package=tar
