@@ -19375,6 +19375,7 @@ private:
                              .schedule_engine = schedule_engine_.get(),
                              .execution_tracker = execution_tracker_.get(),
                              .command_outbox_store = command_outbox_store_.get(), // WS-3 3.3
+                             .file_search_job_store = file_search_job_store_.get(),
                              .api_token_store = api_token_store_.get(),
                              .engine_principal_store = engine_principal_store_.get(),
                              .custom_properties_store = custom_properties_store_.get(),
