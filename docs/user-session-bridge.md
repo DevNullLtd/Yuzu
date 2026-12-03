@@ -114,6 +114,15 @@ argument, refuses anything else, and opens the pipe at **anonymous impersonation
 daemon can never act as the user through it. It proceeds only if the pipe's owner is LocalSystem or the
 agent service's own SID and the server end of the pipe is in session 0.
 
+**Which plugin files the helper loads.** Only the files in the daemon's `Hello`: the plugins the agent
+itself loaded, each by the absolute path it loaded from (its `--plugin-dir`) and the SHA-256 it
+hashed. The helper opens that same path as the signed-in user, requires an absolute path ending in
+`.dll`, a regular file and a matching hash, and unloads a plugin that declares nothing for this OS or
+whose `init()` fails. A plugin the helper did not load answers `bridge:plugin_not_loaded`. So the file
+must sit where the agent loads it, be readable and executable by the signed-in user (the helper runs
+with a Users-group token), and not change after the agent started. This guide specifies no ACL beyond
+that.
+
 **What is deliberately not used.** No `ImpersonateNamedPipeClient`, no `WTSQueryUserToken`, no
 `CreateProcessAsUser`, no token of the user's ever held by the daemon, no process id, no executable
 path or signature check of the peer. The agent therefore needs neither `SeImpersonatePrivilege` nor
