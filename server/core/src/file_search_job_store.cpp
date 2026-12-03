@@ -201,6 +201,13 @@ bool FileSearchJobStore::changed(Dir dir, const char* op, const pg::PgResult& re
 }
 
 bool FileSearchJobStore::run_txn(const std::function<bool(PGconn*)>& body) {
+    // The lease is taken here, not inside with_txn_for, so "no lease" is told apart from
+    // "BEGIN refused": the pool returns false before calling the body for both.
+    auto lease = pool_.try_acquire_for(kWriteTimeout);
+    if (!lease) {
+        note_degrade(Dir::write, kReasonPoolTimeout);
+        return false;
+    }
     bool began = false;
     bool body_ok = false;
     const bool committed = pool_.with_txn_on(std::move(lease), [&](PGconn* conn) -> bool {
@@ -213,13 +220,6 @@ bool FileSearchJobStore::run_txn(const std::function<bool(PGconn*)>& body) {
     // counted its own statement failure, or was a guarded miss.
     if (!committed && (!began || body_ok))
         note_degrade(Dir::write, kReasonQueryError);
-    // The lease is taken here, not inside with_txn_for, so "no lease" is told apart from
-    // "BEGIN refused": the pool returns false before calling the body for both.
-    auto lease = pool_.try_acquire_for(kWriteTimeout);
-    if (!lease) {
-        note_degrade(Dir::write, kReasonPoolTimeout);
-        return false;
-    }
     return committed;
 }
 
