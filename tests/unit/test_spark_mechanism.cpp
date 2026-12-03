@@ -29821,9 +29821,11 @@ TEST_CASE("Registry chain (real mechanism): a rename landing in a re-arm's confi
     REQUIRE(quiesced(h));
     const auto c = h.counters();
     CHECK(c.chain_nodes_live == 4);                          // a complete chain over the new path
-    CHECK(c.chain_installed_total == 2);                     // the establishment and the retry only
-    CHECK(chain_partial_of(c, registry_chain::ChainCause::complete) == 2);
-    CHECK(chain_partial_sum(c) == 2);
+    // The establishment and the retry, and (A-6b) possibly an event verification: the rename above
+    // the key signals the chain, so owed debt is verified and its decided harvest installs too.
+    CHECK(c.chain_installed_total >= 2);
+    CHECK(chain_partial_of(c, registry_chain::ChainCause::complete) == c.chain_installed_total);
+    CHECK(chain_partial_sum(c) == c.chain_installed_total);
     CHECK(c.chain_kept_stale == 0);
     CHECK(faulted_events(h) == 0);
     CHECK(write_fires(h, rig, 2)); // the watch is on the NEW key, not deaf on the renamed tree
@@ -30427,12 +30429,20 @@ TEST_CASE("Registry chain (real mechanism): a fire-converted periodic verificati
     REQUIRE(rig.ok);
     NameHookGate gate; // before the harness: the hook outlives nothing the engine joins
     auto st = std::make_shared<ChainHookState>();
+    // A-6b: owed debt is verified at the floor by an event verification. The floor is long (30 s)
+    // and anchored by one event verification first, so the debt made below stays owed (and is not
+    // launched) for the whole case, as the case's premise needs.
     const auto ctl = [&](std::chrono::milliseconds verify) {
         auto c = chain_controls(verify, st);
         c.name_hook = gate.hook();
+        c.chain_floor = 30000ms;
         return c;
     };
     RegVerifyHarness h({rig.path}, ctl(60s));
+    REQUIRE(quiesced(h));
+    REQUIRE(rig.make("A\\B\\Anchor")); // the first signal: due at once, anchors the floor
+    REQUIRE(eventually([&] { return h.counters().chain_verify_launched >= 1; }, kDeafBound));
+    REQUIRE(eventually([&] { return h.counters().chain_debt_owed_now == 0; }, kDeafBound));
     REQUIRE(quiesced(h));
     // A real signal: a child created under node 4 (`B`) fires that node's registration.
     const auto signals0 = h.counters().chain_signals;
@@ -30454,14 +30464,1254 @@ TEST_CASE("Registry chain (real mechanism): a fire-converted periodic verificati
     REQUIRE(quiesced(h));
     const auto c = h.counters();
     CHECK(c.chain_debt_owed_now == 1); // still owed: the conversion settled nothing
-    CHECK(c.chain_verify_same == 0);
-    CHECK(c.chain_verify_unverifiable == 0);
-    CHECK(c.chain_same_resync == 0);
-    CHECK(c.chain_verify_launched == 0);
-    CHECK(c.chain_verify_refused == 0);
+    CHECK(c.chain_verify_same == c0.chain_verify_same); // nothing moved since the debt was made
+    CHECK(c.chain_verify_unverifiable == c0.chain_verify_unverifiable);
+    CHECK(c.chain_same_resync == c0.chain_same_resync);
+    CHECK(c.chain_verify_launched == c0.chain_verify_launched); // and none was launched: the floor holds
+    CHECK(c.chain_verify_refused == c0.chain_verify_refused);
     CHECK(c.chain_installed_total >= c0.chain_installed_total); // the retried re-arm committed
     CHECK(c.chain_nodes_live == ChainRig::kNodes);
     CHECK(faulted_events(h) == 0);
+    h.engine.stop();
+}
+
+// ═══ #7877 R3 PR-A commit A-6b part 2: the chain's EVENT verifications ═══════════════════════════
+//
+// With `chain = true` and an interval above 0 the sweeper turns owed chain debt (a chain node fired)
+// into ONE event verification at the floor, counted apart from the periodic ones. These cases drive
+// that end to end through real registry changes. Rules (plan 8.1, E3-7):
+//   - the chain registers HKCU\Software (node 1), which every other job of the host shares: any
+//     count a shared signal can feed (`chain_signals`, `chain_verify_launched`, `chain_same_resync`,
+//     the synthetic fires) is asserted as a LOWER bound, or against another counter that moves with
+//     it; the counters nothing shared can feed (`notifications_consumed`, `verify_launched`, the
+//     admission counters of the ordinary lane) are exact;
+//   - the floor is shrunk with the `chain_floor` control (200 ms, or longer where a case needs a
+//     window it can observe); the interval is 86400 s where no periodic sample may run;
+//   - the verification worker is PARKED where a case must change the registry between a signal and
+//     the verification's read (a gate on the probe hook, before any OS call), never the sweeper;
+//   - a hook that parks does so for 10 s at most (the worker) or 2 s at most (the install stage, on
+//     the sweeper: the stall deadline of the sweeper pulse must not trip on a test), and the case
+//     releases it the moment its barrier is reached.
+namespace {
+
+/// A gate on the probe hook of ONE subkey. While closed it parks every call of that subkey before
+/// any OS call (a verification worker, or a re-arm); every call, parked or not, is stamped. A
+/// worker released by a closed-then-opened gate can be told to throw (a worker that failed).
+struct VerGate {
+    struct State {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool open{true};
+        std::atomic<int> parked{0};
+        std::atomic<bool> throw_on_release{false};
+        std::atomic<bool> timed_out{false};
+        std::vector<std::chrono::steady_clock::time_point> starts;
+    };
+    std::shared_ptr<State> st{std::make_shared<State>()};
+    VerGate() = default;
+    VerGate(const VerGate&) = delete;
+    VerGate& operator=(const VerGate&) = delete;
+    ~VerGate() { release(); }
+
+    [[nodiscard]] std::function<void(std::string_view)> hook(std::string match) const {
+        return [st = this->st, match = std::move(match)](std::string_view sub) {
+            if (sub != match)
+                return;
+            bool thr = false;
+            {
+                std::unique_lock lk(st->mu);
+                st->starts.push_back(std::chrono::steady_clock::now());
+                if (!st->open) {
+                    st->parked.fetch_add(1, std::memory_order_acq_rel);
+                    if (!st->cv.wait_for(lk, 10s, [&] { return st->open; }))
+                        st->timed_out.store(true, std::memory_order_release);
+                    thr = st->throw_on_release.load(std::memory_order_acquire);
+                }
+            }
+            if (thr) // never under the lock: the unwind must not hold it
+                throw std::runtime_error("verification worker failed (scripted test hook)");
+        };
+    }
+    void close() {
+        std::lock_guard lk(st->mu);
+        st->open = false;
+    }
+    void release() {
+        {
+            std::lock_guard lk(st->mu);
+            st->open = true;
+        }
+        st->cv.notify_all();
+    }
+    [[nodiscard]] int parked() const { return st->parked.load(std::memory_order_acquire); }
+    [[nodiscard]] std::vector<std::chrono::steady_clock::time_point> starts() const {
+        std::lock_guard lk(st->mu);
+        return st->starts;
+    }
+};
+
+/// chain_controls for the event cases: the floor, and a short backend retry unless `strike` asks
+/// for the wide one.
+[[nodiscard]] RegistryMechanismTestControls
+ev_controls(std::chrono::milliseconds verify, const std::shared_ptr<ChainHookState>& st,
+            std::chrono::milliseconds floor, bool chain = true, bool strike = false) {
+    auto c = chain_controls(verify, st, chain, strike);
+    c.chain_floor = floor;
+    return c;
+}
+
+/// ChainRig plus the registry changes the event cases make: a sibling under node A, and the
+/// rename of A or of T away and back (RegRenameKey).
+struct EvRig : ChainRig {
+    RegRenameKeyFn rename_key{resolve_reg_rename_key()};
+    explicit EvRig(const char* tag) : ChainRig(tag) { ok = ok && rename_key != nullptr; }
+    [[nodiscard]] bool add_sibling(const std::string& name) const { return make("A\\" + name); }
+    [[nodiscard]] bool remove_sibling(const std::string& name) const {
+        return remove_leaf("A\\" + name);
+    }
+    [[nodiscard]] LONG rename_rel(const std::string& from_rel, const std::wstring& to_leaf) const {
+        const std::string f = full(from_rel);
+        const std::wstring wf(f.begin(), f.end());
+        return rename_key(HKEY_CURRENT_USER, wf.c_str(), to_leaf.c_str());
+    }
+    [[nodiscard]] LONG rename_a_away() const { return rename_rel("A", L"A_away"); }
+    [[nodiscard]] LONG rename_a_back() const { return rename_rel("A_away", L"A"); }
+    [[nodiscard]] LONG rename_t_away() const { return rename_rel("A\\B\\T", L"T_away"); }
+    [[nodiscard]] LONG rename_t_back() const { return rename_rel("A\\B\\T_away", L"T"); }
+    [[nodiscard]] std::string path_n(int n) const { return full("A\\B\\T" + std::to_string(n)); }
+};
+
+} // namespace
+
+// W2 (the inverted away-and-back residual): the parent chain above a key is renamed away and back
+// inside one window. No watched handle sees it, no sample can run (86400 s), yet the chain node
+// signals, the event verification finds the same path and the same name, and a Target watch owes a
+// resync: a synthetic fire reaches the sink, the watch never faults and stays Notification-covered.
+// A SECOND round trip after the first settles yields a second resync (the chain wait was re-pointed
+// by the first harvest's install). The verification worker is parked while the rename pair happens
+// so the verification cannot read the path in between.
+// Positive control: with interval 0 the chain is off (one switch) and nothing is detected.
+// Mutations pinned: M3 (the wait never re-pointed: the second round trip is lost), M2 (on_chain_fire
+// emits or clears armed), M29 (the event verification counted as periodic).
+TEST_CASE("Registry chain (real mechanism): a rename away and back above the key is found by an "
+          "event verification and resynced, twice (#7877 R3 A-6b, W2)",
+          "[spark][mechanism][windows][5719][7877]") {
+    SECTION("positive control: interval 0 keeps the chain off") {
+        EvRig rig("chain_w2_off");
+        REQUIRE(rig.ok);
+        auto st = std::make_shared<ChainHookState>();
+        RegVerifyHarness h({rig.path}, ev_controls(0ms, st, 200ms));
+        REQUIRE(rig.rename_a_away() == ERROR_SUCCESS);
+        REQUIRE(rig.rename_a_back() == ERROR_SUCCESS);
+        std::this_thread::sleep_for(600ms);
+        const auto c = h.counters();
+        CHECK(c.chain_nodes_live == 0);
+        CHECK(c.chain_signals == 0);
+        CHECK(c.chain_verify_launched == 0);
+        CHECK(c.chain_same_resync == 0);
+        CHECK(h.fired() == 0);
+        h.engine.stop();
+    }
+    SECTION("two round trips, each resynced") {
+        EvRig rig("chain_w2");
+        REQUIRE(rig.ok);
+        VerGate gate; // before the harness: the hook runs on detached workers
+        auto st = std::make_shared<ChainHookState>();
+        const auto ctl = [&] {
+            auto c = ev_controls(86400s, st, 200ms);
+            c.probe_hook = gate.hook(rig.path);
+            return c;
+        };
+        RegVerifyHarness h({rig.path}, ctl());
+        REQUIRE(quiesced(h));
+        for (int round = 1; round <= 2; ++round) {
+            INFO("round trip " << round);
+            const auto base = h.counters();
+            const auto fired0 = h.fired();
+            gate.close(); // the next verification worker parks before any OS call
+            REQUIRE(rig.rename_a_away() == ERROR_SUCCESS);
+            REQUIRE(eventually([&] { return gate.parked() >= round; }, kDeafBound));
+            REQUIRE(rig.rename_a_back() == ERROR_SUCCESS);
+            gate.release();
+            REQUIRE(eventually(
+                [&] { return h.counters().chain_same_resync > base.chain_same_resync; }, kDeafBound));
+            REQUIRE(eventually([&] { return h.fired() > fired0; }, kDeafBound)); // reached the sink
+            REQUIRE(eventually([&] { return h.counters().chain_debt_owed_now == 0; }, kDeafBound));
+            REQUIRE(quiesced(h));
+            CHECK(h.engine.stats().armed_faulted == 0);
+            CHECK(faulted_events(h) == 0);
+            CHECK(h.all_notification());
+        }
+        const auto c = h.counters();
+        CHECK(c.verify_launched == 0); // never counted as a periodic verification
+        CHECK(c.chain_verify_launched >= 2);
+        CHECK(c.chain_signals >= 2);
+        h.engine.stop();
+    }
+}
+
+// W3: `A` is renamed away and the path re-created while the verification worker is parked: the
+// event verification, not a periodic sample (86400 s), finds the held key moved, faults the watch
+// with the existing name verdict's reason, and the retry recovers onto the re-created path. The
+// event verification is counted apart: `chain_verify_launched` grows, `verify_launched` stays 0.
+// Positive control: with `chain = false` the same change is never noticed (nothing can detect it).
+// Mutation pinned: M29 (event verifications counted in verify_launched). The case is also the net
+// for the silent omission of the `event` field of a launch.
+TEST_CASE("Registry chain (real mechanism): a renamed ancestor with the path re-created is found by "
+          "event, not by a periodic sample (#7877 R3 A-6b, W3)",
+          "[spark][mechanism][windows][5719][7877]") {
+    SECTION("positive control: chain = false notices nothing") {
+        EvRig rig("chain_w3_off");
+        REQUIRE(rig.ok);
+        auto st = std::make_shared<ChainHookState>();
+        RegVerifyHarness h({rig.path}, ev_controls(86400s, st, 200ms, /*chain=*/false));
+        REQUIRE(rig.rename_a_away() == ERROR_SUCCESS);
+        REQUIRE(rig.make(rig.rel));
+        std::this_thread::sleep_for(800ms);
+        CHECK(faulted_events(h) == 0);
+        CHECK(h.counters().chain_verify_launched == 0);
+        CHECK(h.all_notification()); // deaf in truth, and nothing reports it
+        h.engine.stop();
+    }
+    SECTION("chain = true: detected by event, recovered onto the re-created path") {
+        EvRig rig("chain_w3");
+        REQUIRE(rig.ok);
+        VerGate gate;
+        auto st = std::make_shared<ChainHookState>();
+        const auto ctl = [&] {
+            auto c = ev_controls(86400s, st, 200ms);
+            c.probe_hook = gate.hook(rig.path);
+            return c;
+        };
+        RegVerifyHarness h({rig.path}, ctl());
+        REQUIRE(quiesced(h));
+        gate.close();
+        REQUIRE(rig.rename_a_away() == ERROR_SUCCESS);
+        REQUIRE(eventually([&] { return gate.parked() >= 1; }, kDeafBound));
+        REQUIRE(rig.make(rig.rel)); // the original path resolves again, to a DIFFERENT key
+        gate.release();
+        REQUIRE(eventually([&] { return faulted_events(h) >= 1; }, kDeafBound));
+        CHECK(first_fault_reason(h) == kRegReasonMoved);
+        CHECK(h.counters().chain_verify_launched >= 1);
+        CHECK(h.counters().verify_launched == 0);
+        REQUIRE(eventually(
+            [&] { return recovered_events(h) >= 1 && h.all_notification() &&
+                         h.engine.stats().armed_faulted == 0; },
+            kDeafBound * 2));
+        const auto recorded = registry_committed_name_for_test(*h.raw, spark_key(h.specs[0]));
+        REQUIRE(recorded.has_value());
+        CHECK(name_names_key(*recorded, rig.path));
+        h.engine.stop();
+    }
+}
+
+// W4, two windows. Sibling churn under node A. Window 1 (2 s of creates and deletes, floor 200 ms):
+// the target's own notification is never consumed (the decisive assertion: with the nodes on the
+// target event every sibling change would consume it), coverage never leaves Notification, a
+// resync is staged, every Fired the sink saw for T is such a resync (`fired() <= chain_same_resync`
+// at every sample, equal once drained), the event verifications repeat but stay under the floor
+// (at least three, at most one per floor and a little more), and every launch of the case is an
+// event verification (`probe_launched - chain_verify_launched` constant) with no ordinary launch
+// refused. Window 2, after the drain: a value write on T yields a Fired and consumes exactly one
+// notification.
+// Mutations pinned: M1 (nodes on the target event), M2 (on_chain_fire emits or clears armed), M10
+// (the floor read from the interval or zero), M45 (a verification refusal counted in an ordinary
+// admission counter, with W5).
+TEST_CASE("Registry chain (real mechanism): sibling churn under a chain node resyncs by event and "
+          "never consumes the target's notification (#7877 R3 A-6b, W4)",
+          "[spark][mechanism][windows][5719][7877]") {
+    EvRig rig("chain_w4");
+    REQUIRE(rig.ok);
+    auto st = std::make_shared<ChainHookState>();
+    RegVerifyHarness h({rig.path}, ev_controls(86400s, st, 200ms));
+    REQUIRE(quiesced(h));
+    const auto c0 = h.counters();
+    const auto fired_base = h.fired();
+
+    bool healthy = true;
+    bool fired_bounded = true;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; std::chrono::steady_clock::now() - t0 < 2s; ++i) {
+        if (i % 2 == 0)
+            REQUIRE(rig.add_sibling("Churn"));
+        else
+            REQUIRE(rig.remove_sibling("Churn"));
+        const auto f = h.fired() - fired_base; // read BEFORE the counters: a Fired follows its resync
+        const auto c = h.counters();
+        if (f > c.chain_same_resync - c0.chain_same_resync)
+            fired_bounded = false;
+        if (!h.all_notification())
+            healthy = false;
+        std::this_thread::sleep_for(25ms);
+    }
+    const auto churn_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now() - t0)
+                              .count();
+    REQUIRE(quiesced(h));
+    REQUIRE(eventually([&] { return h.counters().chain_debt_owed_now == 0; }, kDeafBound));
+    REQUIRE(quiesced(h));
+    const auto c = h.counters();
+    INFO("churn " << churn_ms << " ms, event verifications " << c.chain_verify_launched);
+    CHECK(c.notifications_consumed == c0.notifications_consumed); // exact: nothing shared feeds it
+    CHECK(healthy);
+    CHECK(fired_bounded);
+    CHECK(c.chain_same_resync >= 1);
+    CHECK((h.fired() - fired_base) == (c.chain_same_resync - c0.chain_same_resync));
+    CHECK(c.chain_verify_launched >= 3); // the floor lets them repeat
+    CHECK(c.chain_verify_launched <= static_cast<std::uint64_t>(churn_ms / 200) + 6);
+    CHECK(c.probe_launched - c.chain_verify_launched ==
+          c0.probe_launched - c0.chain_verify_launched); // every launch was an event verification
+    CHECK(c.probe_admission_rejected == c0.probe_admission_rejected);
+    CHECK(c.probe_launch_failed == c0.probe_launch_failed);
+    CHECK(c.verify_launched == 0);
+    CHECK(h.engine.stats().armed_faulted == 0);
+
+    // Window 2: the target's own notification is still live and counts exactly once.
+    const auto f2 = h.fired();
+    REQUIRE(rig.write_target(1));
+    REQUIRE(eventually([&] { return h.fired() > f2; }, kDeafBound));
+    REQUIRE(eventually([&] { return h.counters().notifications_consumed == c0.notifications_consumed + 1; },
+                       kDeafBound));
+    REQUIRE(eventually([&] { return h.all_notification(); }, kDeafBound));
+    h.engine.stop();
+}
+
+// W5: refusals and the herd. Section 1, a deterministic refusal (`verify_lane_fail_launch`): the
+// event verification is refused (counted as a chain refusal and as a verification admission
+// rejection, never as an ordinary admission or launch failure), the debt stays owed and nothing
+// is resynced while the refusals last; lifting the control lets the retry launch and the debt
+// settles. Section 2, the herd: twelve dependents on one salted ancestor, one sibling add, a verify
+// lane of two: the lane never exceeds two workers, every dependent is eventually resynced, no
+// dependent's ordinary admission count moves.
+// Positive control (both): before the change nothing was launched or refused.
+// Mutation pinned: M45 (a verification refusal counted in probe_admission_rejected or
+// probe_launch_failed).
+TEST_CASE("Registry chain (real mechanism): a refused event verification keeps the debt and is "
+          "never an ordinary admission failure (#7877 R3 A-6b, W5)",
+          "[spark][mechanism][windows][5719][7877]") {
+    SECTION("a refusal, then the retry after the refusal is lifted") {
+        EvRig rig("chain_w5r");
+        REQUIRE(rig.ok);
+        auto st = std::make_shared<ChainHookState>();
+        const auto ctl = [&](bool fail) {
+            auto c = ev_controls(86400s, st, 200ms);
+            c.verify_lane_fail_launch = fail;
+            c.admission_backoff_seed = 20ms;
+            return c;
+        };
+        RegVerifyHarness h({rig.path}, ctl(true));
+        REQUIRE(quiesced(h));
+        const auto c0 = h.counters();
+        CHECK(c0.chain_verify_refused == 0);
+        CHECK(c0.chain_verify_launched == 0);
+        REQUIRE(rig.add_sibling("Sib"));
+        REQUIRE(eventually([&] { return h.counters().chain_verify_refused >= 1; }, kDeafBound));
+        std::this_thread::sleep_for(300ms); // several refusals
+        const auto c = h.counters();
+        CHECK(c.verify_admission_rejected > c0.verify_admission_rejected);
+        CHECK(c.probe_admission_rejected == c0.probe_admission_rejected);
+        CHECK(c.probe_launch_failed == c0.probe_launch_failed);
+        CHECK(c.chain_verify_launched == 0);
+        CHECK(c.chain_same_resync == 0);
+        CHECK(c.chain_debt_owed_now == 1);
+        // The refusal lifted: the retry launches the same event verification and settles the debt.
+        h.apply(ctl(false));
+        REQUIRE(eventually([&] { return h.counters().chain_same_resync >= 1; }, kDeafBound));
+        REQUIRE(eventually([&] { return h.counters().chain_debt_owed_now == 0; }, kDeafBound));
+        CHECK(h.counters().chain_verify_launched >= 1);
+        CHECK(h.engine.stats().armed_faulted == 0);
+        h.engine.stop();
+    }
+    SECTION("the herd: twelve dependents, a lane of two") {
+        EvRig rig("chain_w5h");
+        REQUIRE(rig.ok);
+        std::vector<std::string> keys{rig.path};
+        for (int n = 1; n < 12; ++n) {
+            REQUIRE(rig.make("A\\B\\T" + std::to_string(n)));
+            keys.push_back(rig.path_n(n));
+        }
+        auto st = std::make_shared<ChainHookState>();
+        auto ctl = ev_controls(86400s, st, 200ms);
+        ctl.verify_lane_cap = 2;
+        ctl.admission_backoff_seed = 20ms;
+        RegVerifyHarness h(keys, ctl);
+        REQUIRE(quiesced(h));
+        const auto c0 = h.counters();
+        CHECK(c0.chain_verify_launched == 0);
+        REQUIRE(rig.add_sibling("Sib"));
+        bool lane_bounded = true;
+        REQUIRE(eventually(
+            [&] {
+                const auto c = h.counters();
+                if (c.verify_workers_active > 2)
+                    lane_bounded = false;
+                return c.chain_same_resync >= 12;
+            },
+            20s));
+        CHECK(lane_bounded);
+        REQUIRE(quiesced(h));
+        const auto c = h.counters();
+        CHECK(c.probe_admission_rejected == c0.probe_admission_rejected);
+        CHECK(c.probe_launch_failed == c0.probe_launch_failed);
+        for (const auto& k : keys) {
+            const auto adm = registry_watch_admission_for_test(
+                *h.raw, spark_key(registry_spec("HKCU", k)));
+            REQUIRE(adm.has_value());
+            CHECK(adm->admission_attempts == 0);
+        }
+        CHECK(h.engine.stats().armed_faulted == 0);
+        h.engine.stop();
+    }
+}
+
+// W17: a fire-converted EVENT verification. An event verification is parked at its fresh name read;
+// a value write on T fires the target during the park, which converts the verification into the
+// re-arm. Released, the converted result is retried as an ordinary re-arm (the confirming read:
+// `commit_capture_retry` grows) and commits, and the debt is STILL owed (the conversion voided the
+// snapshot and settled nothing); the floor is long enough (1.5 s) for the case to see that. Then
+// the next event verification at the floor decides and settles it, and the resync is staged.
+// Mutation pinned: M4 (debt settled at the commit, the staging or a refusal).
+TEST_CASE("Registry chain (real mechanism): a fire-converted event verification leaves the debt "
+          "owed until a decided harvest settles it (#7877 R3 A-6b, W17)",
+          "[spark][mechanism][windows][5719][7877]") {
+    EvRig rig("chain_w17");
+    REQUIRE(rig.ok);
+    NameHookGate gate; // before the harness: the hook outlives nothing the engine joins
+    auto st = std::make_shared<ChainHookState>();
+    const auto ctl = [&] {
+        auto c = ev_controls(86400s, st, 1500ms);
+        c.name_hook = gate.hook();
+        c.health_grace = 30000ms;
+        return c;
+    };
+    RegVerifyHarness h({rig.path}, ctl());
+    REQUIRE(quiesced(h));
+    const auto c0 = h.counters();
+    gate.park_next(false); // the next FRESH read parks: the event verification's
+    REQUIRE(rig.add_sibling("Sib"));
+    REQUIRE(eventually([&] { return gate.parked() >= 1; }, kDeafBound));
+    const auto retry0 = h.counters().commit_capture_retry;
+    const auto launched_at_park = h.counters().chain_verify_launched; // the converted one
+    const auto fired0 = h.fired();
+    REQUIRE(rig.write_target(1)); // fires the target: the verification becomes the re-arm
+    REQUIRE(eventually([&] { return h.fired() > fired0; }, kDeafBound));
+    gate.release();
+    REQUIRE(eventually([&] { return h.counters().commit_capture_retry > retry0; }, kDeafBound));
+    REQUIRE(eventually([&] { return h.all_notification() && h.engine.stats().armed_faulted == 0; },
+                       kDeafBound));
+    CHECK(h.counters().chain_debt_owed_now == 1); // still owed after the commit
+    CHECK(h.counters().chain_same_resync == c0.chain_same_resync); // nothing was resynced yet
+    {
+        // The floor holds across the conversion: the snapshot's void restamped the earliest launch
+        // from the converted verification's own launch, so no second event verification starts
+        // inside it (a void that kept the staging backoff would launch one within about 50 ms).
+        std::this_thread::sleep_for(600ms);
+        CHECK(h.counters().chain_verify_launched == launched_at_park);
+    }
+    // The next event verification, due at the floor, decides and settles it.
+    REQUIRE(eventually([&] { return h.counters().chain_debt_owed_now == 0; }, 20s));
+    CHECK(h.counters().chain_same_resync >= 1);
+    CHECK(h.counters().chain_verify_launched >= 2); // the converted one and the one that settled
+    h.engine.stop();
+}
+
+// W18: a strike result installs the chain and leaves the debt owed. One held-name read is blind, so
+// the event verification strikes: it is counted as unverifiable, its chain is installed (it
+// attempted one), and the debt stays owed with no resync staged (the floor is 1.5 s so the case can
+// see it). The next event verification decides and settles, and it launches no sooner than one
+// floor after the struck one (the worker stamps).
+// Mutation pinned: M5 (debt settled on a strike), and a strike that installs nothing.
+TEST_CASE("Registry chain (real mechanism): a struck event verification installs its chain and "
+          "leaves the debt owed, one attempt per floor (#7877 R3 A-6b, W18)",
+          "[spark][mechanism][windows][5719][7877]") {
+    EvRig rig("chain_w18");
+    REQUIRE(rig.ok);
+    ScriptedNameHook names; // before the harness: the hook runs on detached workers
+    VerGate stamps;         // open: it only stamps every launch
+    auto st = std::make_shared<ChainHookState>();
+    const auto ctl = [&] {
+        auto c = ev_controls(86400s, st, 1500ms);
+        c.name_hook = names.hook();
+        c.probe_hook = stamps.hook(rig.path);
+        return c;
+    };
+    RegVerifyHarness h({rig.path}, ctl());
+    REQUIRE(quiesced(h));
+    const auto c0 = h.counters();
+    names.push(rig.path, /*held=*/true, nt_status(kNtUnsuccessful), 1);
+    REQUIRE(rig.add_sibling("Sib"));
+    REQUIRE(eventually([&] { return h.counters().chain_verify_unverifiable >= 1; }, kDeafBound));
+    REQUIRE(eventually([&] { return h.counters().verify_name_undecided >= 1; }, kDeafBound));
+    std::this_thread::sleep_for(200ms);
+    {
+        const auto c = h.counters();
+        CHECK(c.chain_debt_owed_now == 1);                       // a strike settles nothing
+        CHECK(c.chain_same_resync == c0.chain_same_resync);      // and stages no resync
+        CHECK(c.chain_installed_total > c0.chain_installed_total); // but it installed its chain
+        CHECK(c.chain_nodes_live == ChainRig::kNodes);
+        CHECK(faulted_events(h) == 0); // one strike is not a fault
+    }
+    REQUIRE(eventually([&] { return h.counters().chain_debt_owed_now == 0; }, 20s));
+    CHECK(h.counters().chain_same_resync >= c0.chain_same_resync + 1);
+    // One attempt per floor: the stamps are [establishment, struck, deciding].
+    const auto starts = stamps.starts();
+    REQUIRE(starts.size() >= 3);
+    CHECK(starts[2] - starts[1] >= 1400ms);
+    names.clear();
+    h.engine.stop();
+}
+
+// W19: an Ancestor watch, a signal above the shelter: the event verification finds the same shelter
+// (Discard), installs its chain and settles the debt, and stages NO resync (an Ancestor watch has no
+// key to have changed): no synthetic fire, coverage stays None. Positive control: a Target watch
+// given the same kind of signal stages exactly the resync it is owed.
+// Mutations pinned: M13 (an Ancestor Same stages a resync), M12/M43/M52 via the event harvests.
+TEST_CASE("Registry chain (real mechanism): an Ancestor watch's event verification settles with no "
+          "resync, a Target's stages one (#7877 R3 A-6b, W19)",
+          "[spark][mechanism][windows][5719][7877]") {
+    SECTION("an Ancestor-mode watch: Discard, settled, no resync") {
+        RegShelterRig rig("chain_w19a", 0);
+        REQUIRE(rig.ok);
+        auto st = std::make_shared<ChainHookState>();
+        RegVerifyHarness h({rig.target}, ev_controls(86400s, st, 200ms, true, /*strike=*/true), nullptr,
+                           "HKCU", /*wait_healthy=*/false);
+        REQUIRE(await_shelter(h, 0, rig.b));
+        REQUIRE(quiesced(h));
+        const auto c0 = h.counters();
+        REQUIRE(rig.make("A\\Sib")); // above the shelter B: fires node A
+        REQUIRE(eventually([&] { return h.counters().chain_verify_same >= 1; }, kDeafBound));
+        REQUIRE(eventually([&] { return h.counters().chain_debt_owed_now == 0; }, kDeafBound));
+        REQUIRE(quiesced(h));
+        const auto c = h.counters();
+        CHECK(c.chain_verify_launched >= 1);
+        CHECK(c.chain_same_resync == 0);                   // an Ancestor watch never stages one
+        CHECK(c.synthetic_fires == c0.synthetic_fires);
+        CHECK(c.chain_installed_total > c0.chain_installed_total);
+        CHECK(c.verify_ancestor_recommitted == 0);
+        CHECK(stays_sheltered(h, 0, 200ms));
+        CHECK(faulted_events(h, 0) == 0);
+        h.engine.stop();
+    }
+    SECTION("positive control: a Target watch stages exactly the resync it is owed") {
+        EvRig rig("chain_w19t");
+        REQUIRE(rig.ok);
+        auto st = std::make_shared<ChainHookState>();
+        RegVerifyHarness h({rig.path}, ev_controls(86400s, st, 200ms));
+        REQUIRE(quiesced(h));
+        const auto c0 = h.counters();
+        REQUIRE(rig.add_sibling("Sib"));
+        REQUIRE(eventually([&] { return h.counters().chain_same_resync > c0.chain_same_resync; },
+                           kDeafBound));
+        REQUIRE(eventually([&] { return h.counters().chain_debt_owed_now == 0; }, kDeafBound));
+        REQUIRE(quiesced(h));
+        const auto c = h.counters();
+        CHECK(c.synthetic_fires - c0.synthetic_fires == c.chain_same_resync - c0.chain_same_resync);
+        h.engine.stop();
+    }
+}
+
+// W36: the fifth fire-converted resolution (10e). The event verification's worker is parked; the
+// target fires during the park (the watch is no longer armed); released, the worker THROWS (no
+// result). The watch ends on the backend ladder (one backend failure, the fault reason of a probe
+// that threw, coverage lost) and the debt is KEPT; after the retry commits and the chain is
+// re-installed, the next event verification settles it and stages the resync.
+// Mutation pinned: M43 (row 10's void removed): the snapshot stays set, no event verification can
+// ever be staged again and the debt never settles.
+TEST_CASE("Registry chain (real mechanism): an event verification whose worker throws after a fire "
+          "keeps the debt and a later one settles it (#7877 R3 A-6b, W36)",
+          "[spark][mechanism][windows][5719][7877]") {
+    EvRig rig("chain_w36");
+    REQUIRE(rig.ok);
+    VerGate gate;
+    auto st = std::make_shared<ChainHookState>();
+    const auto ctl = [&] {
+        auto c = ev_controls(86400s, st, 200ms);
+        c.probe_hook = gate.hook(rig.path);
+        c.backend_retry_base = 200ms;
+        c.health_grace = 30000ms;
+        return c;
+    };
+    RegVerifyHarness h({rig.path}, ctl());
+    REQUIRE(quiesced(h));
+    const auto c0 = h.counters();
+    gate.close();
+    REQUIRE(rig.add_sibling("Sib"));
+    REQUIRE(eventually([&] { return gate.parked() >= 1; }, kDeafBound));
+    const auto fired0 = h.fired();
+    REQUIRE(rig.write_target(1)); // the target fires during the park
+    REQUIRE(eventually([&] { return h.fired() > fired0; }, kDeafBound));
+    gate.st->throw_on_release.store(true);
+    gate.release(); // the worker throws: no result
+    REQUIRE(eventually([&] { return h.counters().probe_backend_failed > c0.probe_backend_failed; },
+                       kDeafBound));
+    REQUIRE(eventually([&] { return faulted_events(h) >= 1; }, kDeafBound));
+    CHECK(first_fault_reason(h) == "registry probe threw");
+    gate.st->throw_on_release.store(false);
+    // The retry (the gate is open again) commits and re-installs a chain; the debt was kept.
+    REQUIRE(eventually(
+        [&] { return h.all_notification() && h.engine.stats().armed_faulted == 0; }, kDeafBound * 2));
+    CHECK(h.counters().chain_installed_total > c0.chain_installed_total);
+    CHECK(h.counters().chain_kept_stale == c0.chain_kept_stale); // 10e never commits the verification
+    REQUIRE(eventually([&] { return h.counters().chain_debt_owed_now == 0; }, 20s));
+    CHECK(h.counters().chain_same_resync >= 1);
+    CHECK(h.counters().chain_verify_launched >= 2);
+    h.engine.stop();
+}
+
+// E4-2, the two sides on the real harvest, and W34 section 2 (the event half of the full-to-empty
+// replacement). Side 1: an event verification whose chain arm throws bad_alloc at its reserve
+// attempted a chain with zero nodes; that chain IS installed (replacing the full one: the recorded
+// order is [disarm, retire]), so the decided harvest settles the debt and stages the resync. The
+// chain is now empty and deaf; a later PERIODIC verification (the partial rule) restores a complete
+// one ([repoint, retire]) and a sibling change signals again (the wait was re-pointed). Side 2: an
+// install that throws at its entry is NOT installed: the decided harvest keeps the debt owed (the
+// resync is still staged), the watch's own chain is kept, and the retries run one per floor; when
+// the throw is lifted the next event verification installs and settles.
+// Mutations pinned: M55 (a decided harvest settles when its install returned false), the installed
+// partial that voids instead of settling, and M3 (the wait never re-pointed).
+TEST_CASE("Registry chain (real mechanism): an installed empty chain settles the debt, a failed "
+          "install keeps it owed (#7877 R3 A-6b, E4-2 and W34 section 2)",
+          "[spark][mechanism][windows][5719][7877]") {
+    SECTION("side 1: reserve throws at the event verification, then a periodic repair") {
+        EvRig rig("chain_e42s1");
+        REQUIRE(rig.ok);
+        auto st = std::make_shared<ChainHookState>();
+        RegVerifyHarness h({rig.path}, ev_controls(86400s, st, 200ms));
+        REQUIRE(quiesced(h));
+        const auto c0 = h.counters();
+        CHECK(c0.chain_nodes_live == ChainRig::kNodes);
+        st->throw_at(RegistryChainStage::reserve);
+        st->clear_calls();
+        REQUIRE(rig.add_sibling("Sib"));
+        REQUIRE(eventually([&] { return h.counters().chain_same_resync > c0.chain_same_resync; },
+                           kDeafBound));
+        REQUIRE(eventually([&] { return h.counters().chain_debt_owed_now == 0; }, kDeafBound)); // settled
+        REQUIRE(quiesced(h));
+        {
+            const auto c = h.counters();
+            CHECK(c.chain_nodes_live == 0);
+            CHECK(c.chain_partial_now == 1);
+            CHECK(chain_partial_of(c, registry_chain::ChainCause::exhausted) >= 1);
+            CHECK(c.chain_installed_total > c0.chain_installed_total); // installed, partial
+            const auto seq = st->record_sequence();
+            REQUIRE(seq.size() >= 2);
+            CHECK(seq[0] == RegistryChainStage::disarm); // the wait is disarmed BEFORE the retire
+            CHECK(seq[1] == RegistryChainStage::retire);
+        }
+        // The periodic verification repairs it: a complete chain, the wait re-pointed.
+        st->clear_injections();
+        st->clear_calls();
+        h.apply(ev_controls(20ms, st, 200ms));
+        REQUIRE(eventually([&] { return h.counters().chain_partial_now == 0; }, kDeafBound));
+        h.apply(ev_controls(86400s, st, 200ms));
+        REQUIRE(quiesced(h));
+        {
+            const auto seq = st->record_sequence();
+            REQUIRE(seq.size() >= 2);
+            CHECK(seq[0] == RegistryChainStage::repoint);
+            CHECK(seq[1] == RegistryChainStage::retire);
+        }
+        CHECK(h.counters().chain_nodes_live == ChainRig::kNodes);
+        const auto signals0 = h.counters().chain_signals;
+        REQUIRE(rig.remove_sibling("Sib")); // a sibling change is signalled again
+        REQUIRE(eventually([&] { return h.counters().chain_signals > signals0; }, kDeafBound));
+        h.engine.stop();
+    }
+    SECTION("side 2: the install throws at its entry, one retry per floor, then it installs") {
+        EvRig rig("chain_e42s2");
+        REQUIRE(rig.ok);
+        auto st = std::make_shared<ChainHookState>();
+        RegVerifyHarness h({rig.path}, ev_controls(86400s, st, 200ms));
+        REQUIRE(quiesced(h));
+        const auto c0 = h.counters();
+        st->throw_at(RegistryChainStage::install);
+        REQUIRE(rig.add_sibling("Sib"));
+        REQUIRE(eventually([&] { return h.counters().chain_same_resync > c0.chain_same_resync; },
+                           kDeafBound)); // the resync is staged whatever the install did
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto launched0 = h.counters().chain_verify_launched;
+        std::this_thread::sleep_for(1200ms);
+        {
+            const auto c = h.counters();
+            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now() - t0)
+                                .count();
+            CHECK(c.chain_debt_owed_now == 1);                       // not settled: the install failed
+            CHECK(c.chain_nodes_live == ChainRig::kNodes);           // the watch's own chain is kept
+            CHECK(chain_partial_of(c, registry_chain::ChainCause::install_failed) >= 1);
+            CHECK(c.chain_installed_total == c0.chain_installed_total); // nothing was installed
+            // One attempt per floor: no more launches than floors elapsed (plus the one in flight).
+            CHECK(c.chain_verify_launched - launched0 <= static_cast<std::uint64_t>(ms / 200) + 2);
+            CHECK(c.chain_verify_launched - launched0 >= 2); // and the retries do keep coming
+        }
+        st->clear_injections();
+        REQUIRE(eventually([&] { return h.counters().chain_debt_owed_now == 0; }, 20s));
+        REQUIRE(quiesced(h));
+        const auto c = h.counters();
+        CHECK(c.chain_installed_total > c0.chain_installed_total);
+        CHECK(c.chain_partial_now == 0); // the cause returns to complete
+        CHECK(c.chain_nodes_live == ChainRig::kNodes);
+        h.engine.stop();
+    }
+}
+
+// W10c, the recovery half: a refused chain wait left every node armed under the cause `no_wait`; the
+// next PERIODIC verification (the partial rule) re-creates the wait, installs, and the cause is
+// complete again, with no notification consumed on the target. Positive control: before the repair
+// the cause is no_wait and the node count is the full four.
+// Mutation pinned: M51 (the cause chosen count-first) is the establishment half's; this half is red
+// when a periodic harvest does not install.
+TEST_CASE("Registry chain (real mechanism): a periodic verification re-creates a refused chain wait "
+          "and the cause returns to complete (#7877 R3 A-6b, W10c recovery)",
+          "[spark][mechanism][windows][5719][7877]") {
+    EvRig rig("chain_w10c_rec");
+    REQUIRE(rig.ok);
+    auto st = std::make_shared<ChainHookState>();
+    st->inject_code(RegistryChainStage::wait, 0, ERROR_NOT_ENOUGH_MEMORY);
+    RegVerifyHarness h({rig.path}, ev_controls(86400s, st, 200ms));
+    REQUIRE(quiesced(h));
+    const auto c0 = h.counters();
+    CHECK(chain_partial_of(c0, registry_chain::ChainCause::no_wait) == 1);
+    CHECK(c0.chain_nodes_live == ChainRig::kNodes);
+    CHECK(c0.chain_partial_now == 1);
+    st->clear_injections();
+    h.apply(ev_controls(20ms, st, 200ms));
+    REQUIRE(eventually([&] { return h.counters().chain_partial_now == 0; }, kDeafBound));
+    h.apply(ev_controls(86400s, st, 200ms));
+    REQUIRE(quiesced(h));
+    const auto c = h.counters();
+    CHECK(c.chain_nodes_live == ChainRig::kNodes);
+    CHECK(chain_partial_of(c, registry_chain::ChainCause::complete) >= 1);
+    CHECK(c.notifications_consumed == c0.notifications_consumed); // no target notification
+    CHECK(faulted_events(h) == 0);
+    // The re-created wait works: a sibling change is signalled.
+    const auto signals0 = c.chain_signals;
+    REQUIRE(rig.add_sibling("Sib"));
+    REQUIRE(eventually([&] { return h.counters().chain_signals > signals0; }, kDeafBound));
+    h.engine.stop();
+}
+
+namespace {
+
+/// A park for the chain hook's `install` stage, which runs on the SWEEPER under the mechanism's
+/// lock: bounded at 2 s so a stall deadline of the sweeper pulse never trips on a test, and opened
+/// by the case the moment its barrier is reached. Armed only after the establishment committed (a
+/// park armed earlier would park the test thread inside its own watch() call).
+struct InstallPark {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool armed{false};
+    bool open{true};
+    std::atomic<int> parked{0};
+    std::atomic<bool> timed_out{false};
+    void arm() {
+        std::lock_guard lk(mu);
+        armed = true;
+        open = false;
+    }
+    void release() {
+        {
+            std::lock_guard lk(mu);
+            armed = false;
+            open = true;
+        }
+        cv.notify_all();
+    }
+    ~InstallPark() { release(); }
+};
+
+[[nodiscard]] RegistryChainHook parking_chain_hook(const std::shared_ptr<ChainHookState>& st,
+                                                   const std::shared_ptr<InstallPark>& park) {
+    auto inner = ChainHookState::hook(st);
+    return [inner, park](RegistryChainStage s, std::size_t level) -> std::optional<long> {
+        auto r = inner(s, level);
+        if (s == RegistryChainStage::install) {
+            std::unique_lock lk(park->mu);
+            if (park->armed && !park->open) {
+                park->parked.fetch_add(1, std::memory_order_acq_rel);
+                if (!park->cv.wait_for(lk, 2s, [&] { return park->open; }))
+                    park->timed_out.store(true, std::memory_order_release);
+            }
+        }
+        return r;
+    };
+}
+
+} // namespace
+
+// W33: a stale chain callback, with a CALLBACK BARRIER. The chain hook's install stage parks the
+// RE-ARM's install at its ENTRY on the sweeper (under the mechanism's lock, before the repoint); the
+// re-arm's job armed a NEW chain, but the chain wait still points at the OLD event. During the park a
+// sibling change under A fires the OLD chain's registration: the pool thread enters the chain wait
+// callback and blocks on the lock. The case waits for `chain_callbacks_entered` to grow, read ONLY
+// through the lock-free accessor (counters() would deadlock against the parked sweeper) and calls
+// nothing that takes the lock until it releases the park. Released, the install repoints and
+// retires, the blocked callback records a trailing signal, the debt it records is verified and
+// settled, and nothing crashes or fails a pass. Every signal assertion is a lower bound (the new
+// chain's registration on the same node can fire on the same change too).
+// Positive control: before the park armed, the accessor counts a callback after a plain change.
+// Mutation pinned: M46 (chain_callbacks_entered_ incremented after the lock is taken: the barrier is
+// never reached inside its bound).
+TEST_CASE("Registry chain (real mechanism): a chain callback blocked behind a parked install records "
+          "a trailing signal and nothing fails (#7877 R3 A-6b, W33)",
+          "[spark][mechanism][windows][5719][7877]") {
+    EvRig rig("chain_w33");
+    REQUIRE(rig.ok);
+    auto park = std::make_shared<InstallPark>();
+    auto st = std::make_shared<ChainHookState>();
+    const auto ctl = [&] {
+        auto c = ev_controls(86400s, st, 200ms);
+        c.chain_hook = parking_chain_hook(st, park);
+        return c;
+    };
+    RegVerifyHarness h({rig.path}, ctl());
+    REQUIRE(quiesced(h));
+    // The positive control: the lock-free accessor does count a callback (before any park).
+    const auto e0 = registry_chain_callbacks_entered_for_test(*h.raw);
+    REQUIRE(e0.has_value());
+    REQUIRE(rig.add_sibling("Warm"));
+    REQUIRE(eventually(
+        [&] { return registry_chain_callbacks_entered_for_test(*h.raw).value_or(0) > *e0; }, kDeafBound));
+    REQUIRE(eventually([&] { return h.counters().chain_debt_owed_now == 0; }, kDeafBound));
+    REQUIRE(quiesced(h));
+    const auto c0 = h.counters();
+
+    park->arm();
+    // Released on every exit of the case, before the harness (declared first) goes.
+    struct Release {
+        InstallPark& p;
+        ~Release() { p.release(); }
+    } release_on_exit{*park};
+    REQUIRE(rig.write_target(1)); // the re-arm: its install parks at entry
+    REQUIRE(eventually([&] { return park->parked.load(std::memory_order_acquire) >= 1; }, kDeafBound));
+    const auto entered = registry_chain_callbacks_entered_for_test(*h.raw);
+    REQUIRE(entered.has_value());
+    REQUIRE(rig.add_sibling("Stale")); // fires the OLD chain's registration
+    // The barrier: the callback was entered (and is blocked on the lock the parked sweeper holds).
+    const bool reached = eventually(
+        [&] { return registry_chain_callbacks_entered_for_test(*h.raw).value_or(0) > *entered; }, 1500ms);
+    park->release();
+    REQUIRE(reached);
+    CHECK_FALSE(park->timed_out.load());
+    // Only now may the counters be read.
+    REQUIRE(eventually([&] { return h.counters().chain_signals > c0.chain_signals; }, kDeafBound));
+    REQUIRE(eventually([&] { return h.counters().chain_debt_owed_now == 0; }, 20s));
+    REQUIRE(quiesced(h));
+    const auto c = h.counters();
+    CHECK(c.chain_verify_launched > c0.chain_verify_launched);
+    CHECK(c.sweep_pass_failed == c0.sweep_pass_failed);
+    CHECK(c.chain_nodes_live == ChainRig::kNodes);
+    CHECK_FALSE(h.raw->stats().inert);
+    CHECK(faulted_events(h) == 0);
+    h.engine.stop();
+}
+
+// W15: never-throw. The chain arm's reserve throws bad_alloc at every periodic verification of a
+// partial watch (interval 200 ms through the control, which bypasses the clamp: about a second of
+// case time): every one installs an exhausted, empty chain and degrades, and no sweeper pass fails,
+// the mechanism never reports inert. Positive control: a sweep hook that throws once DOES count a
+// pass failure, so the counter could have moved.
+// Mutation pinned: M30 (a chain partial writes degraded_: the mechanism would report inert).
+TEST_CASE("Registry chain (real mechanism): a chain that throws at every periodic verification never "
+          "fails a pass or degrades the mechanism (#7877 R3 A-6b, W15)",
+          "[spark][mechanism][windows][5719][7877]") {
+    SECTION("five consecutive reserve failures") {
+        EvRig rig("chain_w15");
+        REQUIRE(rig.ok);
+        auto st = std::make_shared<ChainHookState>();
+        st->throw_at(RegistryChainStage::reserve);
+        RegVerifyHarness h({rig.path}, ev_controls(200ms, st, 200ms));
+        REQUIRE(eventually(
+            [&] { return chain_partial_of(h.counters(), registry_chain::ChainCause::exhausted) >= 6; },
+            kDeafBound));
+        const auto c = h.counters();
+        CHECK(c.sweep_pass_failed == 0);
+        const auto stats = h.raw->stats();
+        CHECK_FALSE(stats.inert);
+        CHECK_FALSE(stats.boot_inert);
+        CHECK(c.chain_partial_now == 1);
+        CHECK(faulted_events(h) == 0);
+        h.engine.stop();
+    }
+    SECTION("positive control: a sweep hook that throws once counts one pass failure") {
+        EvRig rig("chain_w15_ctl");
+        REQUIRE(rig.ok);
+        auto st = std::make_shared<ChainHookState>();
+        auto thrown = std::make_shared<std::atomic<bool>>(false);
+        auto ctl = ev_controls(86400s, st, 200ms);
+        ctl.sweep_hook = [thrown] {
+            if (!thrown->exchange(true))
+                throw std::runtime_error("sweep hook failure (scripted test hook)");
+        };
+        RegVerifyHarness h({rig.path}, ctl);
+        REQUIRE(eventually([&] { return h.counters().sweep_pass_failed >= 1; }, kDeafBound));
+        CHECK(h.counters().sweep_pass_failed == 1);
+        h.engine.stop();
+    }
+}
+
+// W21: stop() while an event verification is parked. The orphan is counted as quarantined, stop()
+// returns, and the worker, released later, returns into the dead mechanism's captures only (nothing
+// crashes). Positive control: a stop with no verification in flight quarantines nothing. Second
+// half: unwatch() while an event verification is outstanding: the result is discarded (counted),
+// and installs no chain.
+// Mutations pinned: M18 and M19 (stop() / unwatch() not disarming the chain wait) are RECORDED as
+// equivalent at the rig: drain_watch disarms the chain wait first itself, so the earlier disarm only
+// narrows a window between two victims' drains that no case can hold open.
+TEST_CASE("Registry chain (real mechanism): stop and unwatch with an event verification outstanding "
+          "orphan or discard it and install nothing (#7877 R3 A-6b, W21)",
+          "[spark][mechanism][windows][5719][7877]") {
+    SECTION("positive control: a stop with nothing in flight quarantines nothing") {
+        EvRig rig("chain_w21_ctl");
+        REQUIRE(rig.ok);
+        auto st = std::make_shared<ChainHookState>();
+        RegVerifyHarness h({rig.path}, ev_controls(86400s, st, 200ms));
+        REQUIRE(quiesced(h));
+        h.engine.stop();
+        CHECK(h.raw->stats().quarantined_total == 0);
+    }
+    SECTION("stop() with a parked event verification") {
+        EvRig rig("chain_w21_stop");
+        REQUIRE(rig.ok);
+        VerGate gate;
+        auto st = std::make_shared<ChainHookState>();
+        const auto ctl = [&] {
+            auto c = ev_controls(86400s, st, 200ms);
+            c.probe_hook = gate.hook(rig.path);
+            return c;
+        };
+        RegVerifyHarness h({rig.path}, ctl());
+        REQUIRE(quiesced(h));
+        gate.close();
+        REQUIRE(rig.add_sibling("Sib"));
+        REQUIRE(eventually([&] { return gate.parked() >= 1; }, kDeafBound));
+        h.engine.stop(); // returns with the worker still parked
+        CHECK(h.raw->stats().quarantined_total >= 1);
+        gate.release();
+        std::this_thread::sleep_for(300ms); // the worker returns into its own captures
+    }
+    SECTION("unwatch() with an event verification outstanding: discarded, nothing installed") {
+        EvRig rig("chain_w21_unwatch");
+        REQUIRE(rig.ok);
+        VerGate gate;
+        auto st = std::make_shared<ChainHookState>();
+        auto mech = make_registry_mechanism();
+        REQUIRE(mech != nullptr);
+        auto ctl = ev_controls(86400s, st, 200ms);
+        ctl.caller_wait_budget = 5000ms;
+        ctl.probe_hook = gate.hook(rig.path);
+        REQUIRE(set_registry_test_controls_for_test(*mech, std::move(ctl)));
+        mech->start([](const std::string&, SparkData) {},
+                    [](const std::string&, bool, std::string_view) {});
+        const auto spec = registry_spec("HKCU", rig.path);
+        const std::string key = spark_key(spec);
+        REQUIRE(mech->watch(key, spec.params).has_value());
+        const auto counters = [&] {
+            return registry_debug_counters_for_test(*mech).value_or(RegistryMechanismDebugCounters{});
+        };
+        gate.close();
+        REQUIRE(rig.add_sibling("Sib"));
+        REQUIRE(eventually([&] { return gate.parked() >= 1; }, kDeafBound));
+        const auto c0 = counters();
+        mech->unwatch(key);
+        gate.release();
+        REQUIRE(eventually([&] { return counters().probe_discarded > c0.probe_discarded; }, kDeafBound));
+        const auto c = counters();
+        CHECK(c.chain_installed_total == c0.chain_installed_total); // no install after the unwatch
+        CHECK(c.chain_nodes_live == 0);
+        mech->stop();
+    }
+}
+
+// W35, the install counts (the arm counts are A-5's): a root-sheltered Ancestor watch arms no node,
+// but each of its periodic verifications installs a fresh zero-node chain (one chain event per
+// interval, cause root, no open), so the installs grow by exactly one per verification while no
+// worker stage ever runs. Positive control: after the establishment the install count is exactly one.
+// Mutation pinned: a periodic harvest that disposes its chain (the install count stays at one).
+TEST_CASE("Registry chain (real mechanism): a root-sheltered watch installs a zero-node chain at every "
+          "periodic verification (#7877 R3 A-6b, W35 install counts)",
+          "[spark][mechanism][windows][5719][7877]") {
+    RegRootShelterRig rig("chain_w35c", 1);
+    auto st = std::make_shared<ChainHookState>();
+    auto ctl = [&](std::chrono::milliseconds verify) {
+        auto c = root_shelter_controls();
+        c.path_verify_interval = verify;
+        c.chain = true;
+        c.chain_hook = ChainHookState::hook(st);
+        return c;
+    };
+    RegVerifyHarness h(rig.targets(), ctl(60s), nullptr, "HKCU", /*wait_healthy=*/false);
+    RootStopGuard stop_on_exit(h);
+    establish_root_sheltered(h, 1);
+    CHECK(h.counters().chain_installed_total == 1);
+    h.apply(ctl(20ms));
+    REQUIRE(eventually([&] { return h.counters().verify_launched >= 4; }, kDeafBound));
+    h.apply(ctl(60s));
+    REQUIRE(quiesced(h));
+    const auto c = h.counters();
+    CHECK(c.chain_installed_total == 1 + c.verify_launched); // one install per verification
+    CHECK(chain_partial_of(c, registry_chain::ChainCause::root) == c.chain_installed_total);
+    CHECK(st->worker_stage_calls() == 0);
+    CHECK(c.chain_nodes_live == 0);
+    CHECK(c.chain_partial_now == 0);
+}
+
+// W6: the tree above the watched keys is deleted and re-created. Section (a), unforced, with two
+// dependents on one salted ancestor: whatever the transient state (a fault from the path verdict
+// when an event verification wins, or an Ancestor-mode re-arm with coverage lost when the target's
+// own notification wins; both are accepted), every dependent CONVERGES after the re-creation
+// (coverage Notification on the re-created path, a complete chain, no leak of handles), and the
+// row-11 tripwire (`chain_kept_stale`) fires at most once per dependent. Sections (b) and (c), the
+// FORCED variants with one dependent: a periodic verification is parked on its worker (a complete
+// chain: it carries no chain), the tree is deleted (b) or T alone is renamed away (c) during the
+// park, the case waits until the target's own notification was consumed, then releases. The keep
+// check then trips EXACTLY once (the fire-converted periodic job carries no chain, so its commit
+// keeps the old one at a different held depth), and the chain is made complete again; the positive
+// control (the same park with no change) leaves the count untouched.
+TEST_CASE("Registry chain (real mechanism): deleting and re-creating the tree above the watches "
+          "converges, and a forced change trips the keep check once (#7877 R3 A-6b, W6)",
+          "[spark][mechanism][windows][5719][7877]") {
+    SECTION("(a) the unforced delete, two dependents") {
+        EvRig rig("chain_w6a");
+        REQUIRE(rig.ok);
+        REQUIRE(rig.make("A\\B\\T1"));
+        const std::vector<std::string> keys{rig.path, rig.path_n(1)};
+        auto st = std::make_shared<ChainHookState>();
+        RegVerifyHarness h(keys, ev_controls(50ms, st, 200ms));
+        REQUIRE(quiesced(h));
+        const auto c0 = h.counters();
+        const DWORD handles0 = process_handle_count();
+        REQUIRE(::RegDeleteTreeA(HKEY_CURRENT_USER, rig.full("A").c_str()) == ERROR_SUCCESS);
+        std::this_thread::sleep_for(300ms);
+        REQUIRE(rig.make(rig.rel));
+        REQUIRE(rig.make("A\\B\\T1"));
+        REQUIRE(eventually([&] { return h.all_notification() && h.engine.stats().armed_faulted == 0; },
+                           kDeafBound * 3));
+        REQUIRE(eventually([&] { return h.counters().chain_partial_now == 0; }, kDeafBound * 2));
+        REQUIRE(quiesced(h));
+        const auto c = h.counters();
+        CHECK(c.chain_kept_stale - c0.chain_kept_stale <= 2);
+        CHECK(c.chain_nodes_live == 2 * ChainRig::kNodes);
+        h.engine.stop();
+        const DWORD handles1 = process_handle_count();
+        INFO("process handles before " << handles0 << ", after " << handles1);
+        CHECK(handles1 <= handles0 + 12);
+    }
+    SECTION("(b)/(c) forced: a parked periodic verification and a change") {
+        const bool forced_rename = GENERATE(false, true);
+        const bool change = GENERATE(true, false);
+        INFO((forced_rename ? "(c) T renamed away" : "(b) the tree deleted")
+             << (change ? "" : " [positive control: no change]"));
+        EvRig rig(forced_rename ? "chain_w6c" : "chain_w6b");
+        REQUIRE(rig.ok);
+        VerGate gate;
+        auto st = std::make_shared<ChainHookState>();
+        const auto ctl = [&](std::chrono::milliseconds verify) {
+            auto c = ev_controls(verify, st, 200ms);
+            c.probe_hook = gate.hook(rig.path);
+            c.health_grace = 30000ms;
+            return c;
+        };
+        RegVerifyHarness h({rig.path}, ctl(86400s));
+        REQUIRE(quiesced(h));
+        const auto c0 = h.counters();
+        gate.close();
+        h.apply(ctl(50ms)); // a periodic verification launches and parks on its worker
+        REQUIRE(eventually([&] { return gate.parked() >= 1; }, kDeafBound));
+        h.apply(ctl(86400s)); // no further one while the case settles
+        if (change) {
+            if (forced_rename)
+                REQUIRE(rig.rename_t_away() == ERROR_SUCCESS);
+            else
+                REQUIRE(::RegDeleteTreeA(HKEY_CURRENT_USER, rig.full("A").c_str()) == ERROR_SUCCESS);
+            // The target's own notification must have been consumed before the worker is released.
+            REQUIRE(eventually(
+                [&] { return h.counters().notifications_consumed > c0.notifications_consumed; },
+                kDeafBound));
+        }
+        gate.release();
+        if (change) {
+            if (forced_rename)
+                REQUIRE(rig.rename_t_back() == ERROR_SUCCESS);
+            else
+                REQUIRE(rig.make(rig.rel));
+        }
+        REQUIRE(eventually([&] { return h.all_notification() && h.engine.stats().armed_faulted == 0; },
+                           kDeafBound * 3));
+        REQUIRE(eventually([&] { return h.counters().chain_partial_now == 0; }, kDeafBound * 2));
+        REQUIRE(quiesced(h));
+        const auto c = h.counters();
+        INFO("chain_kept_stale " << c.chain_kept_stale - c0.chain_kept_stale);
+        if (change)
+            CHECK(c.chain_kept_stale - c0.chain_kept_stale == 1);
+        else
+            CHECK(c.chain_kept_stale == c0.chain_kept_stale); // the positive control: untouched
+        CHECK(c.chain_nodes_live == ChainRig::kNodes);
+        h.engine.stop();
+    }
+}
+
+// E2-1, the event variants of W26 (the two fire-conversion sites). The verify lane refuses every
+// launch (`verify_lane_fail_launch`, backoff seed 500 ms, so the stored retry deadlines are far
+// beyond the case's bounds). Section A, site 1 (the Deferred arm): an event verification staged by a
+// sibling change is refused and waits Deferred on its backoff; a value write on T fires the target,
+// which converts it into the re-arm AT ONCE: the re-arm launches promptly, long before the stored
+// deadline, the debt survives (still owed), and with the refusal lifted the next event
+// verification resumes, resyncs and settles it. Section B, site 2 (the staged-Pending window): the
+// sweeper is parked after it staged the launch (the emit bookkeeping hook runs on the pass that
+// staged a launch, after the launch loop, so the refusal has happened), the target fires during the
+// park, and on release the reconcile converts it the same way. The never-launched branch of site 2
+// has no seam between staging and reconcile and is review-pinned only.
+// Positive control: before the change the lane refused nothing.
+// Mutations pinned: M33a (site 1 removed) red on A, M33b (site 2 removed) red on B, M45.
+TEST_CASE("Registry chain (real mechanism): a refused event verification is converted by a fire at "
+          "both sites and the debt survives (#7877 R3 A-6b, W26 event variants)",
+          "[spark][mechanism][windows][5719][7877]") {
+    EvRig rig("chain_w26ev");
+    REQUIRE(rig.ok);
+    auto st = std::make_shared<ChainHookState>();
+    ParkGate pass_park; // before the harness: the hook runs on the sweeper
+    auto park_next_pass = std::make_shared<std::atomic<bool>>(false);
+    const auto ctl = [&](bool fail) {
+        auto c = ev_controls(86400s, st, 200ms);
+        c.verify_lane_fail_launch = fail;
+        c.admission_backoff_seed = 500ms;
+        c.health_grace = 30000ms;
+        c.emit_bookkeeping_hook = [&pass_park, park_next_pass] {
+            if (park_next_pass->exchange(false))
+                pass_park.park();
+        };
+        return c;
+    };
+    RegVerifyHarness h({rig.path}, ctl(true));
+    REQUIRE(quiesced(h));
+    const auto c0 = h.counters();
+    CHECK(c0.chain_verify_refused == 0);
+
+    SECTION("site 1: the Deferred arm") {
+        REQUIRE(rig.add_sibling("Sib"));
+        REQUIRE(eventually([&] { return h.counters().chain_verify_refused >= 2; }, kDeafBound));
+        {
+            const auto adm = registry_watch_admission_for_test(*h.raw, spark_key(h.specs[0]));
+            REQUIRE(adm.has_value());
+            CHECK(adm->probe == RegistryWatchAdmission::Probe::Deferred);
+            CHECK(adm->verify_probe);
+            CHECK(adm->verify_admission_attempts >= 2);
+        }
+        const auto launched0 = h.counters().probe_launched;
+        const auto fired0 = h.fired();
+        REQUIRE(rig.write_target(1)); // fires the target: the Deferred verification becomes the re-arm
+        REQUIRE(eventually([&] { return h.fired() > fired0; }, kDeafBound));
+        // Promptly (the stored deadline is at least a second away): the re-arm launches.
+        CHECK(eventually([&] { return h.counters().probe_launched > launched0; }, 600ms));
+        REQUIRE(eventually([&] { return h.all_notification() && h.engine.stats().armed_faulted == 0; },
+                           kDeafBound));
+        CHECK(h.counters().chain_debt_owed_now == 1); // the debt survived the conversion
+        CHECK(h.counters().chain_same_resync == c0.chain_same_resync);
+        // The refusal lifted: the next event verification resumes, resyncs and settles.
+        h.apply(ctl(false));
+        REQUIRE(eventually([&] { return h.counters().chain_same_resync > c0.chain_same_resync; }, 20s));
+        REQUIRE(eventually([&] { return h.counters().chain_debt_owed_now == 0; }, 20s));
+        h.engine.stop();
+    }
+    SECTION("site 2: the staged-Pending window") {
+        park_next_pass->store(true);
+        REQUIRE(rig.add_sibling("Sib")); // the pass that stages the launch parks AFTER the launch loop
+        REQUIRE(pass_park.wait_entered(5000ms));
+        const auto launched0 = h.counters().probe_launched; // (the sweeper is parked off the lock)
+        const auto fired0 = h.fired();
+        REQUIRE(rig.write_target(1)); // fires the target during the park
+        REQUIRE(eventually([&] { return h.fired() > fired0; }, kDeafBound));
+        pass_park.release();
+        CHECK(eventually([&] { return h.counters().probe_launched > launched0; }, 600ms));
+        REQUIRE(eventually([&] { return h.all_notification() && h.engine.stats().armed_faulted == 0; },
+                           kDeafBound));
+        CHECK(h.counters().chain_verify_refused >= 1); // the refusal was counted first
+        CHECK(h.counters().chain_debt_owed_now == 1);
+        h.apply(ctl(false));
+        REQUIRE(eventually([&] { return h.counters().chain_debt_owed_now == 0; }, 20s));
+        h.engine.stop();
+    }
+}
+
+// Starvation: owed debt that is due but finds no room on the verify lane for three floors is counted
+// once per episode, and a launch ends the episode, so a second starvation counts again. Four
+// dependents on one tree fill the lane (their event verifications are parked on the workers); a
+// fifth watch on its own tree owes debt that cannot launch. Released, it launches (the episode
+// ends); the lane is filled again and a second starvation is counted.
+// Recorded: the part 1 mutation "a launch does not end the starvation episode" is EQUIVALENT in this
+// choreography, because the debt SETTLING also ends the episode (chain_due_locked resets it when
+// nothing is owed); only a launch whose harvest leaves the debt owed (a strike, or a newer signal)
+// would see it, and that needs the lane full again at the exact floor, which no deterministic seam
+// holds. The Linux harness covers it.
+TEST_CASE("Registry chain (real mechanism): debt that finds no room on the verify lane is counted "
+          "once per episode (#7877 R3 A-6b, starvation)",
+          "[spark][mechanism][windows][5719][7877]") {
+    EvRig x("chain_starve_x");
+    EvRig y("chain_starve_y");
+    REQUIRE(x.ok);
+    REQUIRE(y.ok);
+    for (int n = 1; n < 4; ++n)
+        REQUIRE(x.make("A\\B\\T" + std::to_string(n)));
+    std::vector<std::string> keys{x.path, x.path_n(1), x.path_n(2), x.path_n(3), y.path};
+    // Parks the verification workers of the four X watches only.
+    struct State {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool open{true};
+        std::atomic<int> parked{0};
+    };
+    auto gate = std::make_shared<State>();
+    struct GateOpen {
+        std::shared_ptr<State> g;
+        ~GateOpen() {
+            {
+                std::lock_guard lk(g->mu);
+                g->open = true;
+            }
+            g->cv.notify_all();
+        }
+    } gate_open{gate};
+    auto st = std::make_shared<ChainHookState>();
+    auto ctl = ev_controls(86400s, st, 200ms);
+    ctl.probe_hook = [gate, ypath = y.path](std::string_view sub) {
+        if (sub == ypath)
+            return;
+        std::unique_lock lk(gate->mu);
+        if (gate->open)
+            return;
+        gate->parked.fetch_add(1, std::memory_order_acq_rel);
+        gate->cv.wait_for(lk, 10s, [&] { return gate->open; });
+    };
+    RegVerifyHarness h(keys, ctl);
+    REQUIRE(quiesced(h));
+    const auto fill_lane_and_starve = [&](int episode) {
+        INFO("episode " << episode);
+        const int parked0 = gate->parked.load();
+        {
+            std::lock_guard lk(gate->mu);
+            gate->open = false;
+        }
+        REQUIRE(x.add_sibling("Sib" + std::to_string(episode))); // four event verifications park
+        REQUIRE(eventually([&] { return gate->parked.load() >= parked0 + 4; }, kDeafBound));
+        const auto starved0 = h.counters().chain_debt_starved;
+        REQUIRE(y.add_sibling("Sib" + std::to_string(episode))); // Y's debt: due, no room
+        REQUIRE(eventually([&] { return h.counters().chain_debt_starved > starved0; }, kDeafBound));
+        std::this_thread::sleep_for(500ms);
+        CHECK(h.counters().chain_debt_starved == starved0 + 1); // once per episode
+        CHECK(h.counters().chain_debt_owed_now >= 1);
+        {
+            std::lock_guard lk(gate->mu);
+            gate->open = true;
+        }
+        gate->cv.notify_all();
+        REQUIRE(eventually([&] { return h.counters().chain_debt_owed_now == 0; }, 20s)); // Y launched
+        REQUIRE(quiesced(h));
+    };
+    fill_lane_and_starve(1);
+    const auto after_first = h.counters().chain_debt_starved;
+    fill_lane_and_starve(2);
+    CHECK(h.counters().chain_debt_starved == after_first + 1); // the second episode counts again
     h.engine.stop();
 }
 
