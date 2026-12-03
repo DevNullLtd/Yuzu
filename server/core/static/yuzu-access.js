@@ -453,6 +453,7 @@
                      ' Other servers may take a few seconds to follow.' +
                      (typeof d.post_transition_administrators === 'number'
                        ? ' Administrators who keep access: ' + d.post_transition_administrators + '.' : '');
+          say('ok', ''); // clear the page-top line: an earlier Assign note may say enforcement is off
           return sayAfterSwap('acc-enforcement', 'ok', text);
         }
         if (unknown(r)) {

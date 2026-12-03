@@ -3943,11 +3943,12 @@ Revoke a fleet-wide RBAC role grant from a human user. Idempotent —
 unassigning a role the principal did not hold still returns success.
 
 Two address forms, one handler. The path form takes a local username
-(`[A-Za-z0-9._-]`, 1–64 chars; a longer id is `400` on both forms). An OpenID Connect or SAML principal id
+(`[A-Za-z0-9._-]`; a local username is 1–64 chars). An OpenID Connect or SAML principal id
 (`oidc:...`, `saml:...`) contains `:`, `/` or `#` and cannot be a path segment, so
 it uses the query form with a percent-encoded `principal_id`; the parameter must
 be present exactly once (otherwise `400`). The query form takes any id the `POST`
-route accepts. Permission, MFA step-up, audit rows and the guards below are the same
+route accepts. The path form applies no length check of its own, so it is also the removal route for a stored plain
+id longer than 64 bytes, which the query form and the `POST` refuse. Permission, MFA step-up, audit rows and the guards below are the same
 for both forms; each form is a separate MFA step-up row.
 
 Percent-encode the whole id, `#` as `%23` (and `:` as `%3A`, `/` as `%2F`, which a client may leave

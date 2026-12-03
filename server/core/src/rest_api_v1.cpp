@@ -9746,35 +9746,37 @@ void RestApiV1::register_routes(
                 return;
 
             const std::string role_name = req.matches[1].str();
-            // Path form: the URL regex (`[A-Za-z0-9._-]+`) constrains the character class only.
-            // Query form: the value is caller-controlled text (httplib has percent-decoded it)
-            // and a repeated parameter is refused rather than resolved by position. Both forms
-            // are then validated by the shared A2 helper below.
+            // Path form: the URL regex (`[A-Za-z0-9._-]+`) fixes only the character class, not
+            // the 64-byte username limit. The path form is deliberately the removal route that
+            // accepts a stored id the other forms refuse (a stored plain id longer than 64 bytes
+            // can only be cleared here); the owner (RbacAdminAuthorityOwner) still vets the text
+            // via rbac_text_is_clean. Query form: the value is caller-controlled text (httplib
+            // has percent-decoded it), so it is validated by the shared A2 helper, and a
+            // repeated parameter is refused rather than resolved by position.
             const std::string principal_id =
                 path_form ? req.matches[2].str() : req.get_param_value("principal_id");
             // CWE-117: every audit and log embed below uses this, never the raw value.
             const std::string audit_target_id = audit_token(principal_id);
-            if (!path_form &&
-                (principal_id.empty() || req.get_param_value_count("principal_id") != 1)) {
-                (void)detail::emit_behavioral_audit(audit_fn, req, res, "rbac.role.unassigned",
-                                                    "denied", "User", audit_target_id,
-                                                    "principal_id missing or repeated");
-                res.status = 400;
-                res.set_content(detail::a4_error(res, "principal_id is required (exactly one "
-                                                      "principal_id query parameter)"),
-                                "application/json");
-                return;
-            }
-            // Both forms: the path pattern fixes only the character class, not the 64-byte
-            // username limit, so the shared A2 helper decides here (one answer on every form).
-            if (!is_rbac_assignable_principal(principal_id)) {
-                (void)detail::emit_behavioral_audit(audit_fn, req, res, "rbac.role.unassigned",
-                                                    "denied", "User", audit_target_id,
-                                                    "invalid principal_id format");
-                res.status = 400;
-                res.set_content(detail::a4_error(res, "invalid principal_id format"),
-                                "application/json");
-                return;
+            if (!path_form) {
+                if (principal_id.empty() || req.get_param_value_count("principal_id") != 1) {
+                    (void)detail::emit_behavioral_audit(audit_fn, req, res, "rbac.role.unassigned",
+                                                        "denied", "User", audit_target_id,
+                                                        "principal_id missing or repeated");
+                    res.status = 400;
+                    res.set_content(detail::a4_error(res, "principal_id is required (exactly one "
+                                                          "principal_id query parameter)"),
+                                    "application/json");
+                    return;
+                }
+                if (!is_rbac_assignable_principal(principal_id)) {
+                    (void)detail::emit_behavioral_audit(audit_fn, req, res, "rbac.role.unassigned",
+                                                        "denied", "User", audit_target_id,
+                                                        "invalid principal_id format");
+                    res.status = 400;
+                    res.set_content(detail::a4_error(res, "invalid principal_id format"),
+                                    "application/json");
+                    return;
+                }
             }
 
             // Self-target guard (#397/#403 — third call site, per that

@@ -231,7 +231,7 @@ int guard_waiters(PGconn* conn) {
 /// the guard. Only when `parked` reports both waiting is the lock released, so the loser is decided
 /// by the guard and never by the caller gate. A guard that took no such lock would never park, and
 /// `parked` would stay false: the test fails instead of passing by luck. Every wait is bounded
-/// (the guard's own lock_timeout is 2000 ms, so the park window stays well inside it).
+/// (the guard's own lock_timeout is 2000 ms per waiter, counted from its arrival at the lock).
 struct ParkedRace {
     MutualRace m;
     bool locked = false; ///< the test connection took the row lock
@@ -272,15 +272,27 @@ ParkedRace race_mutual_removal_parked(RbacRoleHarness& h) {
             throw;
         }
     }()};
-    if (out.locked) {
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds{1500};
-        while (std::chrono::steady_clock::now() < deadline) {
-            if (guard_waiters(c) == 2) {
-                out.parked = true;
-                break;
+    // The lock is released on EVERY exit from the poll, including an exception, so a worker is
+    // never left parked behind a lock this thread still holds.
+    try {
+        if (out.locked) {
+            // A long window is safe: the guard's 2 s lock_timeout starts per waiter when it ARRIVES
+            // at the lock, not when this test starts polling, and the poll stops at the first
+            // sample that sees both parked. The extra time is paid only by a run that fails.
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+            while (std::chrono::steady_clock::now() < deadline) {
+                // At least two: a stray lock waiter elsewhere in the database must not make a
+                // genuine park read as a miss. The 409 assertions still prove the guard decided.
+                if (guard_waiters(c) >= 2) {
+                    out.parked = true;
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds{5});
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds{5});
         }
+    } catch (...) {
+        (void)pg::exec_params(c, "ROLLBACK", std::vector<std::string>{});
+        throw;
     }
     (void)pg::exec_params(c, "ROLLBACK", std::vector<std::string>{});
     t0.join();

@@ -106,7 +106,11 @@ TEST_CASE("access glue: Remove routes a dot-only name to the query form, and the
           // silent.
           "function enforcementOff()", "document.querySelector('#acc-enforcement input.sw')",
           "return !!sw && !sw.checked;",
-          "Enforcement is off, so the grant has no effect until it is enabled."}) {
+          "(enforcementOff() ? ' Enforcement is off, so the grant has no effect until it is "
+          "enabled.' : '')",
+          // A successful enforcement change clears the page-top line first, so a stale Assign
+          // note cannot read "Enforcement is off" above a panel that now says On.
+          "say('ok', ''); // clear the page-top line"}) {
         INFO(token);
         CHECK_THAT(js, ContainsSubstring(token));
     }

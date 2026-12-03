@@ -59,6 +59,7 @@
 #include "mfa_step_up.hpp"          // StepUpFn, the step-up seam the REST routes call
 #include "openapi_spec_access.hpp" // openapi_spec_json: the served spec the DELETE schema is pinned to
 #include "pg/pg_raii.hpp"           // PgConn/PgResult — the list-route query-failure test
+#include "pg/pg_exec.hpp"           // exec_params: direct grant-row insert for over-length ids
 #include "rbac_admin_predicate.hpp" // kRbacAdminGateUnavailableAuditReason
 #include "rbac_assignable_principal.hpp" // the ONE principal_id validator under test
 #include "rbac_assignable_roles.hpp"
@@ -3643,45 +3644,65 @@ TEST_CASE("REST DELETE ?principal_id=: a malformed-UTF-8 id is 400 (a caller mis
     CHECK(holds_role(h, kOidcId, "Operator"));
 }
 
-TEST_CASE("REST assign and both DELETE forms: a plain id over 64 bytes is the same 400 on every "
-          "form, audited neutralised, while a 64-byte plain id is still accepted",
+TEST_CASE("REST DELETE: the path form is the removal route for a stored plain id over 64 bytes "
+          "(the query form and POST refuse it), and a 64-byte plain id works on both DELETE forms",
           "[pg][rest][rbac][a2][sso][validation]") {
     RbacRoleHarness h;
     h.make_caller_admin(/*rbac_on=*/false);
     const std::string at_limit(64, 'a');
     REQUIRE(h.rbac->assign_role({"user", at_limit, "Operator"}).has_value());
 
-    // The path form's URL pattern fixes only the character class, so the 64-byte username limit
-    // has to be enforced by the shared helper on that form too (65 and 255 bytes both reach it).
+    // The path form's URL pattern fixes only the character class, so it deliberately does not run
+    // the 64-byte username check: a stored id the other forms refuse can be cleared only here.
+    // The over-length rows are inserted directly because assign_role-level routes refuse them.
     for (const size_t len : {size_t{65}, size_t{255}}) {
         const std::string id(len, 'a');
         INFO("plain id of " << len << " bytes");
-
-        for (const bool path_form : {true, false}) {
-            INFO((path_form ? "path form" : "query form"));
-            h.audit_log.clear();
-            auto res = path_form ? h.unassign_rest("Operator", id)
-                                 : h.unassign_rest_by_query("Operator", id);
-            REQUIRE(res);
-            CHECK(res->status == 400);
-            CHECK(res->body.find("invalid principal_id format") != std::string::npos);
-            CHECK_FALSE(any_success_row(h));
-            const auto* row = audit_find(h, "rbac.role.unassigned", "denied", audit_token(id));
-            REQUIRE(row != nullptr);
-            CHECK(row->detail == "invalid principal_id format");
+        {
+            auto lease = h.auth_db.pool().acquire();
+            REQUIRE(lease);
+            auto ins = yuzu::server::pg::exec_params(
+                lease.get(),
+                "INSERT INTO rbac_store.principal_roles (principal_type, principal_id, role_name) "
+                "VALUES ('user', $1, 'Operator')",
+                std::vector<std::string>{id});
+            REQUIRE(ins.status() == PGRES_COMMAND_OK);
         }
+        REQUIRE(holds_role(h, id, "Operator"));
 
+        // Query form: refused, audited neutralised, the row is untouched.
+        h.audit_log.clear();
+        auto q = h.unassign_rest_by_query("Operator", id);
+        REQUIRE(q);
+        CHECK(q->status == 400);
+        CHECK(q->body.find("invalid principal_id format") != std::string::npos);
+        CHECK_FALSE(any_success_row(h));
+        const auto* qrow = audit_find(h, "rbac.role.unassigned", "denied", audit_token(id));
+        REQUIRE(qrow != nullptr);
+        CHECK(qrow->detail == "invalid principal_id format");
+        CHECK(holds_role(h, id, "Operator"));
+
+        // POST: refused.
         h.audit_log.clear();
         auto post = h.assign_rest(
             "Operator", nlohmann::json{{"principal_type", "user"}, {"principal_id", id}}.dump());
         REQUIRE(post);
         CHECK(post->status == 400);
-        CHECK(h.rbac->get_principal_roles("user", id).empty());
         const auto* prow = audit_find(h, "rbac.role.assigned", "denied", audit_token(id));
         REQUIRE(prow != nullptr);
         CHECK(prow->detail == "invalid principal_id format");
+        CHECK(holds_role(h, id, "Operator"));
+
+        // Path form: removes it, with a success audit row.
+        h.audit_log.clear();
+        auto p = h.unassign_rest("Operator", id);
+        REQUIRE(p);
+        CHECK(p->status == 200);
+        CHECK(unassign_data(*p) == nlohmann::json({{"unassigned", true}, {"removed", true}}));
+        CHECK_FALSE(holds_role(h, id, "Operator"));
+        CHECK(any_success_row(h));
     }
-    // The grant at the limit is untouched by the refusals above.
+    // The grant at the limit is untouched by everything above.
     CHECK(holds_role(h, at_limit, "Operator"));
 
     // A 64-byte plain id is accepted on both forms (path form first, then re-granted for query).
