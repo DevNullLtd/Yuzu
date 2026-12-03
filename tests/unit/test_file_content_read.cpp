@@ -17,8 +17,13 @@
  *    fails the limits case.
  *  - refusals: following a link, opening a FIFO blocking, or reading a directory or a device fails the
  *    refusal case; skipping the refused-mount check fails its row.
- *  - macOS guard: not holding the dataless guard across the read, or reading when it failed, fails the macOS case.
- *  - Windows: a data handle opened without the attribute probe, or a junction followed, fails the Windows case.
+ *  - macOS guard: not constructing the guard on the worker thread fails the policy case (a seam function reads
+ *    the thread's policy from inside the worker); reading when the guard could not be engaged fails the refusal
+ *    case. That the guard is held across the OS open and the read is one scope in the worker lambda: no test
+ *    here stages a dataless file, so none shows it.
+ *  - Windows: following a junction at an ancestor or as the leaf, or reading a directory, fails the Windows
+ *    case. The order of the attribute-only probe and the data open is NOT shown here (the refusal rule is
+ *    tested in test_fs_walk_win.cpp; the order is the real-host placeholder run).
  */
 #include <catch2/catch_test_macros.hpp>
 
@@ -323,6 +328,30 @@ TEST_CASE("file content read: a request over 1 MiB is cut, and an empty or out-o
 
 #if defined(__APPLE__)
 
+namespace {
+
+std::atomic<int> g_policy_seen{-1};
+
+// A seam function runs on the worker: it records the dataless policy of the thread it runs on.
+[[nodiscard]] fr::Chunk policy_probe_chunk(const std::string& path, std::uint64_t offset, std::size_t max_bytes) {
+    g_policy_seen = ::getiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD);
+    return fixed_chunk(path, offset, max_bytes);
+}
+
+} // namespace
+
+TEST_CASE("file content read: a seam function runs on the worker under the dataless guard, and the caller's policy is untouched",
+          "[fs_read][file_content_read]") {
+    yuzu::test::ScopeExit restore{[] { agent::detail::set_file_content_for_test(nullptr, false); }};
+    agent::detail::set_file_content_for_test(&policy_probe_chunk, true);
+    const int caller_before = ::getiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD);
+    g_policy_seen = -1;
+    const agent::FileContentRead r = agent::read_file_content_chunk("/anything", {}, 0, 16, kPatient);
+    REQUIRE(r.status == BoundedStatus::Completed);
+    CHECK(g_policy_seen.load() == IOPOL_MATERIALIZE_DATALESS_FILES_OFF); // the worker thread's policy is OFF
+    CHECK(::getiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD) == caller_before);
+}
+
 TEST_CASE("file content read: the dataless guard is engaged and restored, and a read refuses when it cannot be",
           "[fs_read][file_content_read]") {
     // The guard on this host.
@@ -381,6 +410,7 @@ TEST_CASE("file content read: a regular file is read at offsets; a junction and 
         return r.chunk.status;
     };
     CHECK(status_of(link / "secret.txt") == fr::ReadStatus::refused);
+    CHECK(status_of(link) == fr::ReadStatus::refused); // a junction as the leaf is a directory to the kernel
     CHECK(status_of(target) == fr::ReadStatus::refused);
     CHECK(status_of(t.root / "absent.txt") == fr::ReadStatus::not_found);
 }

@@ -938,6 +938,7 @@ TEST_CASE("fs_walk_win: open_for_content says why a file did not open, and open_
         CHECK(stamp->mtime_s > 1600000000); // a real, recent last-write time as Unix seconds
     }
     CHECK(reason(walk_of(link / "secret.txt")) == ReadStatus::refused); // a junction at an ancestor
+    CHECK(reason(walk_of(link)) == ReadStatus::refused);                // a junction as the leaf: a directory to the kernel
     CHECK(reason(walk_of(target)) == ReadStatus::refused);              // a directory leaf: refused by the kernel
     CHECK(reason(walk_of(t.root / "absent.txt")) == ReadStatus::not_found);
     CHECK(reason("relative\\path") == ReadStatus::refused);              // not a walk path

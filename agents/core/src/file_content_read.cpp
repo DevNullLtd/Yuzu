@@ -45,10 +45,11 @@ std::atomic<bool> g_dataless_guard_failure{false};
 }
 
 /// One chunk, read on the worker. `asked` is already bounded by the caller of this function.
+/// `dataless_guard_failed`: macOS only, the worker's dataless guard could not be engaged (the caller holds it).
 [[nodiscard]] fr::Chunk read_chunk_os([[maybe_unused]] const std::string& path,
                                       [[maybe_unused]] const std::vector<std::string>& refused_mounts,
                                       std::uint64_t offset, std::size_t asked,
-                                      [[maybe_unused]] bool dataless_guard_fails) {
+                                      [[maybe_unused]] bool dataless_guard_failed) {
 #if defined(_WIN32)
     auto opened = fsw::open_for_content(path, fsw::live_drive_class);
     if (!opened)
@@ -58,10 +59,7 @@ std::atomic<bool> g_dataless_guard_failure{false};
                              [&] { return fsw::read_range(offset, asked, fsw::read_file_once(h)); }, asked);
 #else
 #if defined(__APPLE__)
-    // Held from before the open until after the read, on this worker thread: a dataless file then fails its open
-    // (EDEADLK) instead of being downloaded inside a read the deadline cannot interrupt.
-    const yuzu::shared::DatalessMaterializationOff guard;
-    if (!guard.engaged() || dataless_guard_fails)
+    if (dataless_guard_failed) // nothing is opened: a dataless file could be downloaded inside a read the deadline cannot interrupt
         return refusal(fr::ReadStatus::refused);
 #endif
     auto opened = fsw::PosixFs{refused_mounts}.open_checked(path);
@@ -113,7 +111,16 @@ FileContentRead read_file_content_chunk(const std::string& path, const std::vect
                 return out;
             }
             const std::size_t asked = (std::min)(max_bytes, fr::kMaxChunkBytes);
-            out.chunk = fn ? fn(file, offset, asked) : read_chunk_os(file, mounts, offset, asked, guard_fails);
+#if defined(__APPLE__)
+            // Held on this worker thread from before the open until after the read, whatever runs inside it (the
+            // OS read, or a seam function): a dataless file then fails its open (EDEADLK) instead of downloading.
+            const yuzu::shared::DatalessMaterializationOff guard;
+            const bool guard_failed = !guard.engaged() || guard_fails;
+#else
+            static_cast<void>(guard_fails);
+            constexpr bool guard_failed = false;
+#endif
+            out.chunk = fn ? fn(file, offset, asked) : read_chunk_os(file, mounts, offset, asked, guard_failed);
             return out;
         });
 }
