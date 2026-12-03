@@ -54,9 +54,31 @@ agents/core/src/spark_registry.cpp:
      top-level initialisers (the 12 of the job plus `want_chain`, `create_chain_wait`,
      `chain_budget`, `chain_hook`): an omitted trailing member value-initialises to `false`
      SILENTLY, and there are exactly 3 sites (a fourth is a new construction site to review). The
-     literal `false` for `want_chain` at every site until a later commit is not pinned here: pin 9
-     counts initialisers, not values. Initialisers are split at top-level commas of ()[]{}; a
+     value of `want_chain` at each site (the one predicate `want_chain_locked`, false for every
+     production watch while the chain seed is FALSE) is not pinned here: pin 9 counts
+     initialisers, not values. Initialisers are split at top-level commas of ()[]{}; a
      template argument list with a comma would be miscounted (none occurs at the sites).
+
+  5. The chain install (#7877 R3 commit A-5; the design record's pin 10). The one function that
+     touches a watch's installed chain, `bool install_chain_locked(RegWatch& w, ProbeResult& res,
+     SweepWork& work)`, is DEFINED ONCE and inline (a forward declaration makes the body lookup
+     read the wrong body, so the header must occur exactly once and not be followed by `;`).
+     Closing a key signals the event it was registered on, and a closed event must never be the
+     target of a live wait, so the wait is repointed (or disarmed) BEFORE the superseded chain is
+     retired, in BOTH branches of the two-branch body. In that body: exactly TWO
+     `SetThreadpoolWait(` tokens (the repoint and the disarm), exactly ONE
+     `old_chains.push_back(std::move(w.chain_keys))` and exactly ONE
+     `old_events.push_back(std::move(w.chain_event))` (the WATCH-side retire), and the LAST
+     `SetThreadpoolWait(` precedes the FIRST of the two retire tokens. A first-occurrence compare
+     alone would stay green when one branch is reordered, because the other branch's earlier
+     `SetThreadpoolWait(` would still lead; the counts refuse a second retire statement planted
+     ahead of the disarm branch and last-before-first refuses a retire ahead of either branch.
+     The RESULT-side disposal (`old_chains.push_back(std::move(res.chain_keys))`, reached by the
+     keep branch and by a degraded entry before any `SetThreadpoolWait(`) is deliberately not
+     constrained. The two watch-side statements are spelled exactly so (whitespace collapses but
+     identifiers stay): a different spelling makes the token absent and the pin fails loudly.
+     Runtime proof of the same order is the recorded `repoint`/`disarm`/`retire` stages of the
+     chain test hook (W34); this pin is the second net.
 
 Robustness: `//` and `/* */` comments are blanked (the text of a string or character literal is
 blanked too, so a log or stage string that names an API cannot count as a call) and whitespace is
@@ -107,6 +129,11 @@ _CHAIN_RESULT_WRITES = (
     re.compile(r"\br\.key\s*=(?!=)"),
     re.compile(r"\br\.key\.reset\("),
 )
+# Pin 10 (A-5): the chain install's header and the two watch-side retire statements.
+INSTALL_HEADER = "bool install_chain_locked(RegWatch& w, ProbeResult& res, SweepWork& work)"
+SET_WAIT = "SetThreadpoolWait("
+RETIRE_KEYS = "old_chains.push_back(std::move(w.chain_keys))"
+RETIRE_EVENT = "old_events.push_back(std::move(w.chain_event))"
 _WOW64 = re.compile(r"KEY_WOW64_(?:32|64)KEY")
 _PROBE_JOB_SITE = re.compile(r"(?<![A-Za-z0-9_])(?<!struct )ProbeJob ?\{")
 PROBE_JOB_SITES = 3
@@ -300,6 +327,7 @@ def problems(src):
                    f" plus the factory's {forwards} forward into make_unique (pin 7)")
 
     out.extend(chain_problems(t))
+    out.extend(install_problems(t))
     return out
 
 
@@ -385,6 +413,42 @@ def chain_problems(t):
     return out
 
 
+def install_problems(t):
+    """Chain pin 10: the order of the repoint/disarm and the watch-side retire in the one chain
+    install, over normalised text `t`."""
+    out = []
+    headers = t.count(INSTALL_HEADER)
+    if headers != 1:
+        out.append(f"{SOURCE}: expected exactly 1 occurrence of `{INSTALL_HEADER}`, found {headers}:"
+                   f" define it once, inline (a forward declaration or a second definition makes"
+                   f" the body lookup read the wrong body) (chain pin 10)")
+    elif re.search(re.escape(INSTALL_HEADER) + r" ?;", t):
+        out.append(f"{SOURCE}: `{INSTALL_HEADER}` is only declared here, not defined (chain pin 10)")
+    body = body_of(t, INSTALL_HEADER)
+    if body is None:
+        out.append(f"{SOURCE}: cannot find the body of `{INSTALL_HEADER}` (chain pin 10)")
+        return out
+    sets = body.count(SET_WAIT)
+    if sets != 2:
+        out.append(f"{SOURCE}: the chain install must hold exactly 2 {SET_WAIT} tokens (the repoint"
+                   f" and the disarm), found {sets} (chain pin 10)")
+    keys, events = body.count(RETIRE_KEYS), body.count(RETIRE_EVENT)
+    if keys != 1:
+        out.append(f"{SOURCE}: the chain install must hold exactly 1 `{RETIRE_KEYS}` (the"
+                   f" watch-side retire), found {keys} (chain pin 10)")
+    if events != 1:
+        out.append(f"{SOURCE}: the chain install must hold exactly 1 `{RETIRE_EVENT}` (the"
+                   f" watch-side retire), found {events} (chain pin 10)")
+    retires = [i for i in (body.find(RETIRE_KEYS), body.find(RETIRE_EVENT)) if i >= 0]
+    if sets >= 1 and retires and body.rfind(SET_WAIT) > min(retires):
+        out.append(f"{SOURCE}: in the chain install the superseded chain is retired before the wait"
+                   f" is repointed or disarmed in at least one branch: the LAST {SET_WAIT} must"
+                   f" precede the first retire statement (closing a key signals the event it was"
+                   f" registered on, and a closed event must never be a live wait's target)"
+                   f" (chain pin 10)")
+    return out
+
+
 def _decl_pattern(decl):
     """A declaration token on normalised text, not preceded by an identifier character."""
     return r"(?<![A-Za-z0-9_])" + re.escape(decl)
@@ -404,6 +468,15 @@ def mutate(src, old, new, which="first"):
         return src.replace(old, new)
     i = src.index(old) if which == "first" else src.rindex(old)
     return src[:i] + new + src[i + len(old):]
+
+
+def move_before(src, stmt, before):
+    """`stmt` removed from where it first is and re-inserted just before the first `before` that
+    follows the removal (both must be present: a stale pattern fails loudly)."""
+    assert stmt in src and before in src, f"stale move pattern: {stmt!r} / {before!r}"
+    removed = src.replace(stmt, "", 1)
+    at = removed.index(before)
+    return removed[:at] + stmt + "\n        " + removed[at:]
 
 
 # A small stand-in with the shape the guards give the real file; the self-test shows it clean,
@@ -473,16 +546,16 @@ public:
         job.emplace(ProbeJob{root, std::move(subkey_w), rp->key, core_, w, /*create_wait=*/true,
                              probe_hook_, traversal_budget(), name_hook_, RegKeyHandle{},
                              /*confirm_commit=*/path_verify_interval().count() > 0,
-                             /*is_verification=*/false, /*want_chain=*/false,
-                             /*create_chain_wait=*/false, chain_traversal_budget(), chain_hook_});
+                             /*is_verification=*/false, /*want_chain=*/chain_wanted,
+                             /*create_chain_wait=*/chain_wanted, chain_traversal_budget(), chain_hook_});
     }
     void on_fire(RegWatch& w) {
         job.emplace(ProbeJob{w.root, w.subkey_w, w.subkey, core_, &w,
                              /*create_wait=*/w.wait == nullptr, probe_hook_, traversal_budget(),
                              name_hook_, RegKeyHandle{},
                              /*confirm_commit=*/path_verify_interval().count() > 0 && !w.verify_probe,
-                             /*is_verification=*/w.verify_probe, /*want_chain=*/false,
-                             /*create_chain_wait=*/false, chain_traversal_budget(), chain_hook_});
+                             /*is_verification=*/w.verify_probe, /*want_chain=*/chain_wanted,
+                             /*create_chain_wait=*/chain_wanted && w.chain_wait == nullptr, chain_traversal_budget(), chain_hook_});
     }
     void sweep(RegWatch& w) {
         work.probe_launches.push_back(
@@ -490,9 +563,42 @@ public:
              ProbeJob{w.root, w.subkey_w, w.subkey, core_, &w, /*create_wait=*/w.wait == nullptr,
                       probe_hook_, traversal_budget(), name_hook_, RegKeyHandle{},
                       /*confirm_commit=*/path_verify_interval().count() > 0 && !w.verify_probe,
-                      /*is_verification=*/w.verify_probe, /*want_chain=*/false,
-                      /*create_chain_wait=*/false, chain_traversal_budget(), chain_hook_},
+                      /*is_verification=*/w.verify_probe, /*want_chain=*/chain_wanted,
+                      /*create_chain_wait=*/chain_wanted && w.chain_wait == nullptr, chain_traversal_budget(), chain_hook_},
              DetachedLaunch::LaunchFailed, std::nullopt, /*verify=*/w.verify_probe});
+    }
+    // The chain install (chain pin 10): defined once, inline. The wait is repointed or disarmed
+    // BEFORE the superseded chain is retired, in both branches; the result-side disposal of the
+    // keep branch and of a degraded entry (rule 0) is not constrained.
+    bool install_chain_locked(RegWatch& w, ProbeResult& res, SweepWork& work) {
+        try {
+            chain_stage(RegistryChainStage::install);
+        } catch (...) {
+            work.old_chains.push_back(std::move(res.chain_keys));
+            if (res.chain_event)
+                work.old_events.push_back(std::move(res.chain_event));
+            return false;
+        }
+        if (res.chain_result == ChainResult::NotAttempted) {
+            work.old_chains.push_back(std::move(res.chain_keys));
+            return true;
+        }
+        if (!w.chain_wait && res.chain_wait)
+            w.chain_wait = res.chain_wait.release();
+        if (res.chain_nodes > 0 && w.chain_wait) {
+            ::SetThreadpoolWait(w.chain_wait, res.chain_event.get(), nullptr);
+            chain_record(RegistryChainStage::repoint);
+        } else if (w.chain_wait) {
+            ::SetThreadpoolWait(w.chain_wait, nullptr, nullptr);
+            chain_record(RegistryChainStage::disarm);
+        }
+        chain_record(RegistryChainStage::retire);
+        work.old_chains.push_back(std::move(w.chain_keys));
+        if (w.chain_event)
+            work.old_events.push_back(std::move(w.chain_event));
+        w.chain_keys = std::move(res.chain_keys);
+        w.chain_event = std::move(res.chain_event);
+        return true;
     }
 private:
     // The three lanes, in the order the real file declares them (pin 7).
@@ -701,8 +807,8 @@ class RegistryRootGuardPin(unittest.TestCase):
             "the last ProbeJob site with 15 initialisers (M42)":
                 mutate(GOOD, site3_tail, "chain_traversal_budget()},\n             DetachedLaunch"),
             "a ProbeJob site omitting want_chain and create_chain_wait":
-                mutate(GOOD, "/*is_verification=*/w.verify_probe, /*want_chain=*/false,\n"
-                             "                             /*create_chain_wait=*/false, ",
+                mutate(GOOD, "/*is_verification=*/w.verify_probe, /*want_chain=*/chain_wanted,\n"
+                             "                             /*create_chain_wait=*/chain_wanted && w.chain_wait == nullptr, ",
                        "/*is_verification=*/w.verify_probe, "),
             "a ProbeJob site with 17 initialisers":
                 mutate(GOOD, site1_tail, "chain_traversal_budget(), chain_hook_, 0});\n    }\n    void on_fire"),
@@ -804,6 +910,107 @@ class RegistryRootGuardPin(unittest.TestCase):
                 self.assertNotEqual(found, [], f"mutation not caught: {name}")
                 self.assertIn(expected[name], " ".join(found), f"caught by the wrong pin: {name}")
 
+    def test_install_mutations_are_caught(self):
+        # Chain pin 10 (A-5), M35: the order of the repoint/disarm and the watch-side retire in
+        # the chain install, each violation planted in the stand-in (first shown clean by
+        # test_stand_in_is_clean). The expected text names the part of the pin that must catch it.
+        retire_keys = "work.old_chains.push_back(std::move(w.chain_keys));"
+        retire_event = "if (w.chain_event)\n            work.old_events.push_back(std::move(w.chain_event));"
+        retire_block = ("chain_record(RegistryChainStage::retire);\n        " + retire_keys + "\n        "
+                        + retire_event + "\n")
+        first_branch = "if (res.chain_nodes > 0 && w.chain_wait) {"
+        disarm_call = "::SetThreadpoolWait(w.chain_wait, nullptr, nullptr);"
+        repoint_call = "::SetThreadpoolWait(w.chain_wait, res.chain_event.get(), nullptr);"
+        keep_branch = "if (!w.chain_wait && res.chain_wait)"
+
+        moved = move_before
+
+        cases = {
+            # M35: the retire ahead of the repoint/disarm (both statements, either branch)
+            "both retire statements moved ahead of both branches (M35)":
+                (moved(GOOD, retire_block, first_branch), "precede the first retire statement"),
+            "the keys retire moved ahead of both branches (M35)":
+                (moved(GOOD, retire_keys, first_branch), "precede the first retire statement"),
+            "the event retire moved ahead of both branches (M35)":
+                (moved(GOOD, retire_event, first_branch), "precede the first retire statement"),
+            "the keys retire moved into the disarm branch, ahead of its wait call (M35)":
+                (moved(GOOD, retire_keys, disarm_call), "precede the first retire statement"),
+            "the event retire moved ahead of the keep branch":
+                (moved(GOOD, retire_event, keep_branch), "precede the first retire statement"),
+            # M35: a second retire statement planted ahead of the disarm branch
+            "a second keys retire planted ahead of the disarm call (M35)":
+                (mutate(GOOD, disarm_call, retire_keys + "\n            " + disarm_call),
+                 "exactly 1 `old_chains.push_back(std::move(w.chain_keys))`"),
+            "a second keys retire planted ahead of the repoint call (M35)":
+                (mutate(GOOD, repoint_call, retire_keys + "\n            " + repoint_call),
+                 "exactly 1 `old_chains.push_back(std::move(w.chain_keys))`"),
+            "a second event retire planted ahead of the disarm call (M35)":
+                (mutate(GOOD, disarm_call, retire_event + "\n            " + disarm_call),
+                 "exactly 1 `old_events.push_back(std::move(w.chain_event))`"),
+            "the keys retire duplicated after the first":
+                (mutate(GOOD, retire_keys, retire_keys + "\n        " + retire_keys),
+                 "exactly 1 `old_chains.push_back(std::move(w.chain_keys))`"),
+            # the counts of the wait calls
+            "a third SetThreadpoolWait in the install":
+                (mutate(GOOD, disarm_call, disarm_call + "\n            " + disarm_call),
+                 "exactly 2 SetThreadpoolWait("),
+            "the disarm call removed":
+                (mutate(GOOD, disarm_call, "(void)0;"), "exactly 2 SetThreadpoolWait("),
+            "the repoint call removed":
+                (mutate(GOOD, repoint_call, "(void)0;"), "exactly 2 SetThreadpoolWait("),
+            "the repoint call only in a comment":
+                (mutate(GOOD, repoint_call, "// " + repoint_call + "\n            ;"),
+                 "exactly 2 SetThreadpoolWait("),
+            # the exact spelling of the two watch-side statements
+            "the keys retire spelled with emplace_back":
+                (mutate(GOOD, retire_keys, "work.old_chains.emplace_back(std::move(w.chain_keys));"),
+                 "exactly 1 `old_chains.push_back(std::move(w.chain_keys))`"),
+            "the event retire spelled with spaces inside the move":
+                (mutate(GOOD, "std::move(w.chain_event));", "std::move( w.chain_event ));"),
+                 "exactly 1 `old_events.push_back(std::move(w.chain_event))`"),
+            "the keys retire only in a comment":
+                (mutate(GOOD, retire_keys, "// " + retire_keys + "\n        ;"),
+                 "exactly 1 `old_chains.push_back(std::move(w.chain_keys))`"),
+            "the event retire through a helper":
+                (mutate(GOOD, retire_event, "retire_event(w, work);"),
+                 "exactly 1 `old_events.push_back(std::move(w.chain_event))`"),
+            # the body lookup itself
+            "the install renamed away":
+                (mutate(GOOD, INSTALL_HEADER, "bool install_it(RegWatch& w, ProbeResult& res, SweepWork& work)"),
+                 "chain pin 10"),
+            "the install forward-declared before its definition":
+                (mutate(GOOD, "struct ProbeJob {", INSTALL_HEADER + ";\nstruct ProbeJob {"),
+                 "expected exactly 1 occurrence"),
+            "the install defined twice":
+                (mutate(GOOD, "struct ProbeJob {", INSTALL_HEADER + " { return true; }\nstruct ProbeJob {"),
+                 "expected exactly 1 occurrence"),
+            "the install declared with another parameter list":
+                (mutate(GOOD, INSTALL_HEADER, "bool install_chain_locked(RegWatch& w, ProbeResult& res)"),
+                 "chain pin 10"),
+        }
+        for name, (mutated, text) in cases.items():
+            with self.subTest(mutation=name):
+                found = problems(mutated)
+                self.assertNotEqual(found, [], f"mutation not caught: {name}")
+                joined = " ".join(found)
+                self.assertIn("chain pin 10", joined, f"not caught by pin 10: {name}")
+                self.assertIn(text, joined, f"caught by the wrong part of pin 10: {name}")
+
+    def test_install_allowed_shapes_stay_clean(self):
+        # What pin 10 must NOT flag: the result-side disposal (rule 0) anywhere in the body, ahead
+        # of any wait call, and the names of the calls in literals and comments.
+        disposal = "work.old_chains.push_back(std::move(res.chain_keys));"
+        ahead = mutate(GOOD, "if (res.chain_nodes > 0 && w.chain_wait) {",
+                       disposal + "\n        if (res.chain_event)\n"
+                       "            work.old_events.push_back(std::move(res.chain_event));\n"
+                       "        if (res.chain_nodes > 0 && w.chain_wait) {")
+        self.assertEqual(problems(ahead), [])
+        noisy = mutate(GOOD, "chain_record(RegistryChainStage::retire);",
+                       '// ::SetThreadpoolWait(w.chain_wait, nullptr, nullptr); old_chains.push_back(std::move(w.chain_keys))\n'
+                       '        const char* s = "SetThreadpoolWait( old_events.push_back(std::move(w.chain_event))";\n'
+                       "        chain_record(RegistryChainStage::retire);")
+        self.assertEqual(problems(noisy), [])
+
     def test_chain_allowed_shapes_stay_clean(self):
         # Things the chain pins must NOT flag: a READ of r.key, `r.key == x`, a name that only
         # begins like a result field, chain_err/chain_* fields, literals and comments.
@@ -848,6 +1055,13 @@ class RegistryRootGuardPin(unittest.TestCase):
         self.assertEqual(problems(src), [], HINT)
         attempted = "r.chain_result = registry_chain::ChainResult::Attempted;"
         open_node = "RegOpenKeyExW(root, path.c_str(), 0, KEY_NOTIFY,"
+        # Pin 10: the real install's own statements (raw text, spelled as the source spells them).
+        retire_keys = "work.old_chains.push_back(std::move(w.chain_keys));"
+        retire_event = ("if (w.chain_event)\n            "
+                        "work.old_events.push_back(std::move(w.chain_event));")
+        first_branch = "if (res.chain_nodes > 0 && w.chain_wait) {"
+        disarm_call = "::SetThreadpoolWait(w.chain_wait, nullptr, nullptr);"
+        repoint_call = "::SetThreadpoolWait(w.chain_wait, res.chain_event.get(), nullptr);"
         cases = {
             "the predefined guard removed from arm_chain (M20)":
                 (mutate(src, "if (is_predefined_hkey(node.get())) {", "if (false) {"),
@@ -898,6 +1112,26 @@ class RegistryRootGuardPin(unittest.TestCase):
             "a fourth ProbeJob construction site":
                 (src + "\nvoid x() { ProbeJob{1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16}; }\n",
                  "chain pin 9"),
+            # Pin 10 (A-5), M35, planted in memory in the real install.
+            "the keys retire moved ahead of the repoint branch (M35)":
+                (move_before(src, retire_keys, first_branch), "chain pin 10"),
+            "the event retire moved ahead of the repoint branch (M35)":
+                (move_before(src, retire_event, first_branch), "chain pin 10"),
+            "both retire statements moved ahead of the repoint branch (M35)":
+                (move_before(move_before(src, retire_event, first_branch), retire_keys,
+                             first_branch), "chain pin 10"),
+            "the keys retire moved between the repoint and the disarm branch (M35)":
+                (move_before(src, retire_keys, "} else if (w.chain_wait) {"), "chain pin 10"),
+            "a second keys retire planted ahead of the disarm call (M35)":
+                (mutate(src, disarm_call, retire_keys + " " + disarm_call, "last"), "chain pin 10"),
+            "a second event retire planted ahead of the repoint call (M35)":
+                (mutate(src, repoint_call, retire_event + " " + repoint_call), "chain pin 10"),
+            "a third SetThreadpoolWait in the install":
+                (mutate(src, disarm_call, disarm_call + " " + disarm_call, "last"), "chain pin 10"),
+            "the install forward-declared before its definition":
+                (mutate(src, "class WindowsRegistryMechanism final : public ISparkMechanism {",
+                        INSTALL_HEADER + ";\nclass WindowsRegistryMechanism final : public ISparkMechanism {"),
+                 "chain pin 10"),
         }
         for name, (mutated, pin) in cases.items():
             with self.subTest(mutation=name):

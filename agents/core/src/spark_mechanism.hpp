@@ -968,8 +968,10 @@ file_debug_counters_for_test(const ISparkMechanism& mech);
 /// code): `reserve`, `event`, `wait`, `open` (with the level) and `notify` (with the level).
 /// Install side: `install` runs at the entry of the chain install under the mechanism's lock on
 /// the calling thread (it may throw or park); `repoint`, `disarm` and `retire` RECORD only (they
-/// never throw and never park). Nothing calls the hook yet: the chain is introduced by later
-/// commits, so every stage is declared and none is reached.
+/// never throw and never park). The worker stages run from the chain arm and the install stages
+/// from the chain install; while the chain seed is FALSE and no test control turns it on, no
+/// production watch carries a chain and none of them is reached (`install` alone is also called
+/// at the entry of the install's keep branch, for a test that installed a hook).
 enum class RegistryChainStage : std::uint8_t {
     reserve,
     event,
@@ -1084,9 +1086,10 @@ struct RegistryMechanismTestControls {
     std::uint64_t staged_fault_serial_skew{0};
     /// Overrides the SEED of the chain switch only (#7877 R3 PR-A): `false` pins the pre-chain
     /// behaviour, `true` lets the chain run where its structural conditions hold, unset leaves the
-    /// seed. The seed is added by a later commit (FALSE at first), so today the value is only
-    /// stored and read back. Assigned (not "leave unchanged") on every control call, so a later
-    /// call that leaves it unset restores the seed.
+    /// seed. The seed is FALSE until a later commit seeds it TRUE, and the structural terms (a
+    /// non-HKCR root, a non-empty subkey, a positive verification interval) hold under `true`
+    /// too. Assigned (not "leave unchanged") on every control call, so a later call that leaves
+    /// it unset restores the seed.
     std::optional<bool> chain{};
     /// The floor between two event verifications of one watch. Zero leaves the current value
     /// unchanged (kRegChainFloor in spark_registry_chain.hpp until a test sets one); a positive
@@ -1227,6 +1230,10 @@ struct RegistryMechanismDebugCounters {
     std::uint64_t chain_nodes_live{0};
     std::uint64_t chain_partial_now{0};
     std::uint64_t chain_debt_owed_now{0};
+    /// ChainPartial warn lines whose per-watch flag was claimed and whose log call returned (the
+    /// same meaning as the other `warns_claimed_*`: a line is counted when claimed and logged, and
+    /// the counter cannot see whether the sink wrote it).
+    std::uint64_t warns_claimed_chain_partial{0};
     /// Installs by outcome; every install is also counted under its cause in `chain_partial_total`.
     std::uint64_t chain_installed_total{0};
     std::uint64_t chain_installed_partial{0};
