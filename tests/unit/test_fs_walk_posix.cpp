@@ -1212,6 +1212,14 @@ TEST_CASE("fs_walk_posix: list_page pages a real directory in sorted, disjoint p
     CHECK(joined == names_of(whole));
 }
 
+TEST_CASE("fs_walk_posix: the search leg pages nothing: its ops carry no list_page, the generic ops do",
+          "[fs_walk][fs_posix]") {
+    // file_search stays off the paged mode (its limits leave paged_dirs false); a leg that never offers list_page
+    // is the second lock on that, and a search leg that gained one would be paged the day a limit enabled it.
+    CHECK_FALSE(search_leg().ops.list_page);
+    CHECK(make_fs_ops(std::vector<std::string>{}).list_page);
+}
+
 TEST_CASE("fs_walk_posix: list_page never stats or opens a refused mount point and types it from its path",
           "[fs_walk][fs_posix]") {
     Tree t;
