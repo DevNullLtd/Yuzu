@@ -70,7 +70,9 @@
  *   4. the checks of step 2 are made again on the data handle before it is returned, so a file swapped
  *      between the two opens is refused before any ReadFile.
  * What this gives BY CONSTRUCTION is only that no data right is requested for a file whose attribute-only
- * handle shows a recall or offline bit. It makes no measured claim about recall. Residuals: whether an
+ * handle shows a recall or offline bit. It makes no measured claim about recall. Residuals: the probe is closed and the path is opened again with data rights, so a file swapped for a
+ * cloud placeholder between the two gets a data-capable open before step 4 refuses it, and whether that open
+ * recalls is unmeasured; whether an
  * attribute-only open of a recall-on-open file recalls it is unmeasured (#8755); a file that becomes a
  * placeholder between the data-handle check and the ReadFile is read; and in the default view a hydrated
  * cloud file reads as a plain file.
