@@ -183,7 +183,9 @@ Measurement for `read_file_content_chunk` (2026-12-03, the macOS development hos
 
 Measurement for `read_file_content_chunk` on Windows (2026-12-03, one Windows 11 Pro host, OS build 10.0.26200, an NTFS volume, MSVC debug build, a 3 MiB file in the page cache on a Defender-excluded path, not idle: a Linux build ran on the same box; a throwaway program with the same loop, not committed): two runs of 400 sequential calls per size. A 262,144-byte chunk took p50 0.403 and 0.503 ms, p95 0.532 and 0.645 ms, worst 0.643 and 0.806 ms; a 1,048,576-byte chunk took p50 0.825 and 0.839 ms, p95 1.041 and 1.127 ms, worst 3.002 and 2.608 ms. The 5000 ms deadline is more than 1,600 times the worst of them.
 
-Linux was not measured. A cold file, and a network or spinning disk, are not covered by these figures; D6 needs the deadline at least four times the worst healthy read on a real host, so a host that measures a chunk over 1,250 ms raises the constant.
+Measurement for `read_file_content_chunk` on Linux (2026-12-03, the kingsley WSL lane host: kernel 6.18.58.1-microsoft-standard-WSL2, an ext4 volume, debug build, a 3 MiB file in the page cache, not guaranteed idle: a throwaway program with the same loop, not committed): 400 sequential calls per size, every call completed. A 262,144-byte chunk took p50 0.113 ms, p95 0.153 ms, worst 0.244 ms; a 1,048,576-byte chunk took p50 0.141 ms, p95 0.175 ms, worst 0.294 ms. The 5000 ms deadline is more than 17,000 times the worst of them. The macOS figures above come from the run made at the build commit and were not repeated at the final commit.
+
+A cold file, and a network or spinning disk, are not covered by these figures; D6 needs the deadline at least four times the worst healthy read on a real host, so a host that measures a chunk over 1,250 ms raises the constant.
 
 ### D7. Not covered; stays in #3925
 
