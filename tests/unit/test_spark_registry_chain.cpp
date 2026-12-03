@@ -3,7 +3,8 @@
 // header names no Windows type, so this runs on Linux and macOS as well as Windows, which keeps
 // the chain's constants, cause table and predicates compiled and exercised off the one platform
 // whose translation unit (spark_registry.cpp) will include it. Tagged like the verdict tests
-// ([spark][mechanism][7877]) so it runs in agent shard D on every OS.
+// ([spark][mechanism][7877]) plus [r3chain] (commit A-9), so it runs in the dedicated agent shard
+// F on every OS; that also keeps shard F non-empty on Linux and macOS.
 //
 // This file holds the cases L2, L3, L6, L7 and L8 of the design record (commit A-1) and L1, the
 // chain-debt table (commit A-2). L1 drives the header's five debt transitions and the fire-converted
@@ -65,7 +66,7 @@ std::string path_of(std::size_t n) {
 // ---------------------------------------------------------------------------------------------
 
 TEST_CASE("Registry chain L2: the floor is a positive constant, never derived from a flag",
-          "[spark][mechanism][7877]") {
+          "[spark][mechanism][7877][r3chain]") {
     // Mutation M10 (L2 leg): the floor read from path_verify_ms_ or 0 -> either the header's
     // static_assert fails to build or this value check goes red. A zero floor lets every signal
     // launch an event verification at once.
@@ -75,7 +76,8 @@ TEST_CASE("Registry chain L2: the floor is a positive constant, never derived fr
     CHECK(kRegChainFloor == std::chrono::milliseconds{5'000}); // File parity; P6 and P10 move it
 }
 
-TEST_CASE("Registry chain L2: the other constants hold their ruled values", "[spark][mechanism][7877]") {
+TEST_CASE("Registry chain L2: the other constants hold their ruled values",
+          "[spark][mechanism][7877][r3chain]") {
     static_assert(kRegChainTraversalBudget.count() > 0);
     CHECK(kRegChainTraversalBudget == std::chrono::milliseconds{100});
     CHECK(kRegChainMaxDepth == 64);
@@ -91,7 +93,8 @@ TEST_CASE("Registry chain L2: the other constants hold their ruled values", "[sp
     static_assert(kRegChainMaxDepth + 1 <= 255);
 }
 
-TEST_CASE("Registry chain L2: the cause table is closed and ordered", "[spark][mechanism][7877]") {
+TEST_CASE("Registry chain L2: the cause table is closed and ordered",
+          "[spark][mechanism][7877][r3chain]") {
     // The counters of a later commit are indexed by cause; a value added or moved silently
     // shifts every one of them.
     CHECK(kChainCauseCount == 14);
@@ -125,7 +128,7 @@ ChainObservability oracle_observable(std::uint64_t mask, unsigned n) {
 } // namespace
 
 TEST_CASE("Registry chain L3: chain_observable agrees with the rule on every mask up to 8 nodes",
-          "[spark][mechanism][7877]") {
+          "[spark][mechanism][7877][r3chain]") {
     for (unsigned n = 0; n <= 8; ++n) {
         for (std::uint64_t mask = 0; mask < (std::uint64_t{1} << n); ++mask) {
             const auto got = chain_observable(mask, static_cast<std::uint8_t>(n));
@@ -137,7 +140,7 @@ TEST_CASE("Registry chain L3: chain_observable agrees with the rule on every mas
     }
 }
 
-TEST_CASE("Registry chain L3: the named shapes", "[spark][mechanism][7877]") {
+TEST_CASE("Registry chain L3: the named shapes", "[spark][mechanism][7877][r3chain]") {
     SECTION("zero nodes is complete and observable") {
         const auto r = chain_observable(0, 0);
         CHECK(r.observable);
@@ -201,7 +204,8 @@ TEST_CASE("Registry chain L3: the named shapes", "[spark][mechanism][7877]") {
 // L6: too_deep at 65 components
 // ---------------------------------------------------------------------------------------------
 
-TEST_CASE("Registry chain L6: 65 components is too_deep, 64 is not", "[spark][mechanism][7877]") {
+TEST_CASE("Registry chain L6: 65 components is too_deep, 64 is not",
+          "[spark][mechanism][7877][r3chain]") {
     const std::string p64 = path_of(64);
     const std::string p65 = path_of(65);
     CHECK(held_components(std::string_view{p64}) == 64);
@@ -224,7 +228,7 @@ TEST_CASE("Registry chain L6: 65 components is too_deep, 64 is not", "[spark][me
 // ---------------------------------------------------------------------------------------------
 
 TEST_CASE("Registry chain L7: held_components counts components in both widths",
-          "[spark][mechanism][7877]") {
+          "[spark][mechanism][7877][r3chain]") {
     // Mutation M39: held_components off by one -> every row below moves.
     CHECK(held_components(std::string_view{"A\\B\\C"}) == 3);
     CHECK(held_components(std::string_view{"A"}) == 1);
@@ -236,7 +240,7 @@ TEST_CASE("Registry chain L7: held_components counts components in both widths",
 }
 
 TEST_CASE("Registry chain L7: the count saturates at 65 and never wraps a uint8_t",
-          "[spark][mechanism][7877]") {
+          "[spark][mechanism][7877][r3chain]") {
     const std::string p300 = path_of(300);
     CHECK(held_components(std::string_view{p300}) == 65);
     const std::wstring w300 = widen(p300);
@@ -249,7 +253,7 @@ TEST_CASE("Registry chain L7: the count saturates at 65 and never wraps a uint8_
 }
 
 TEST_CASE("Registry chain L7: the narrow and wide overloads agree on every input",
-          "[spark][mechanism][7877]") {
+          "[spark][mechanism][7877][r3chain]") {
     const std::vector<std::string> inputs = {
         "",           "A",       "A\\B",     "A\\B\\C",      "\\",
         "\\\\",       "A\\",     "A\\\\B",   "\\A",          "A\\B\\",
@@ -266,7 +270,7 @@ TEST_CASE("Registry chain L7: the narrow and wide overloads agree on every input
     }
 }
 
-TEST_CASE("Registry chain L7: prefix_end is the k-th cut", "[spark][mechanism][7877]") {
+TEST_CASE("Registry chain L7: prefix_end is the k-th cut", "[spark][mechanism][7877][r3chain]") {
     const std::string p = "A\\B\\C";
     SECTION("the k-th prefix is the text before the k-th separator") {
         CHECK(prefix_end(std::string_view{p}, 1) == 1);
@@ -318,7 +322,7 @@ TEST_CASE("Registry chain L7: prefix_end is the k-th cut", "[spark][mechanism][7
 // ---------------------------------------------------------------------------------------------
 
 TEST_CASE("Registry chain L8: is_partial is false for off, complete and root only",
-          "[spark][mechanism][7877]") {
+          "[spark][mechanism][7877][r3chain]") {
     for (const auto c : all_causes()) {
         const bool expect_clean =
             c == ChainCause::off || c == ChainCause::complete || c == ChainCause::root;
@@ -331,7 +335,8 @@ TEST_CASE("Registry chain L8: is_partial is false for off, complete and root onl
     CHECK(is_partial(ChainCause::no_wait));
 }
 
-TEST_CASE("Registry chain L8: expected_nodes never underflows the uint8_t", "[spark][mechanism][7877]") {
+TEST_CASE("Registry chain L8: expected_nodes never underflows the uint8_t",
+          "[spark][mechanism][7877][r3chain]") {
     // Mutation M49: expected_nodes without the zero guard (held - 1 on a uint8_t 0 is 255).
     CHECK(expected_nodes(0) == 0);
     CHECK(expected_nodes(1) == 0);
@@ -344,7 +349,7 @@ TEST_CASE("Registry chain L8: expected_nodes never underflows the uint8_t", "[sp
 }
 
 TEST_CASE("Registry chain L8: kept_chain_stale is the row-11 tripwire predicate",
-          "[spark][mechanism][7877]") {
+          "[spark][mechanism][7877][r3chain]") {
     SECTION("never for a chain that was never installed (cause off), at any depth") {
         // Mutation M47: the `off` exemption removed -> every KEEP over off counts.
         for (unsigned held : {0u, 1u, 2u, 3u, 6u, 65u})
@@ -384,7 +389,7 @@ TEST_CASE("Registry chain L8: kept_chain_stale is the row-11 tripwire predicate"
 }
 
 TEST_CASE("Registry chain L8: install_cause by precedence, never the count first",
-          "[spark][mechanism][7877]") {
+          "[spark][mechanism][7877][r3chain]") {
     // The recorded-degrade values: every is_partial cause arm_chain or the install can record.
     SECTION("a recorded degrade always wins, whatever the count and the wait say") {
         // Mutation M51: the cause chosen count-first -> complete over a recorded no_wait.
@@ -461,7 +466,7 @@ TEST_CASE("Registry chain L8: install_cause by precedence, never the count first
     }
 }
 
-TEST_CASE("Registry chain L8: periodic_wants_chain", "[spark][mechanism][7877]") {
+TEST_CASE("Registry chain L8: periodic_wants_chain", "[spark][mechanism][7877][r3chain]") {
     SECTION("an Ancestor-mode verification always wants a chain, whatever the cause") {
         // Mutation M44: answering false for Ancestor mode leaves a chain at the old shelter's
         // depth after a RecommitDeeper, with nothing marking it partial.
@@ -883,7 +888,8 @@ Watch after_one_cycle() {
 
 using namespace l1;
 
-TEST_CASE("Registry chain L1 scenario 1: a signal during Deferred admission", "[spark][mechanism][7877]") {
+TEST_CASE("Registry chain L1 scenario 1: a signal during Deferred admission",
+          "[spark][mechanism][7877][r3chain]") {
     // Mutation M6 (a refusal zeroes snap, so the harvest settles 0) and M4 (debt settled at the
     // staging) turn this red.
     Watch w;
@@ -923,7 +929,8 @@ TEST_CASE("Registry chain L1 scenario 1: a signal during Deferred admission", "[
     check_invariants(w);
 }
 
-TEST_CASE("Registry chain L1 scenario 2: settled never regresses", "[spark][mechanism][7877]") {
+TEST_CASE("Registry chain L1 scenario 2: settled never regresses",
+          "[spark][mechanism][7877][r3chain]") {
     // Mutation M7 (`settled = snap` instead of the max).
     SECTION("the planned sequence from settled 5") {
         Watch w;
@@ -954,7 +961,8 @@ TEST_CASE("Registry chain L1 scenario 2: settled never regresses", "[spark][mech
     }
 }
 
-TEST_CASE("Registry chain L1 scenario 3: a signal during outstanding work", "[spark][mechanism][7877]") {
+TEST_CASE("Registry chain L1 scenario 3: a signal during outstanding work",
+          "[spark][mechanism][7877][r3chain]") {
     // Mutations M4 and M50 (no restamp at the settle).
     Watch w;
     for (int i = 0; i < 3; ++i)
@@ -982,7 +990,8 @@ TEST_CASE("Registry chain L1 scenario 3: a signal during outstanding work", "[sp
     check_invariants(w);
 }
 
-TEST_CASE("Registry chain L1 scenario 4: a stale callback after replacement", "[spark][mechanism][7877]") {
+TEST_CASE("Registry chain L1 scenario 4: a stale callback after replacement",
+          "[spark][mechanism][7877][r3chain]") {
     Watch w = after_one_cycle();
     CHECK_FALSE(w.d.owed());
     // A callback from the replaced chain lands after the settle: a trailing recheck, row 1.
@@ -999,7 +1008,8 @@ TEST_CASE("Registry chain L1 scenario 4: a stale callback after replacement", "[
     check_invariants(w);
 }
 
-TEST_CASE("Registry chain L1 scenario 5: strike, ExcusedDeleted, then a decided harvest", "[spark][mechanism][7877]") {
+TEST_CASE("Registry chain L1 scenario 5: strike, ExcusedDeleted, then a decided harvest",
+          "[spark][mechanism][7877][r3chain]") {
     // Mutation M5 (debt settled on a strike) and M50.
     Watch w;
     row1_signal(w, t(0));
@@ -1030,7 +1040,8 @@ TEST_CASE("Registry chain L1 scenario 5: strike, ExcusedDeleted, then a decided 
     check_invariants(w);
 }
 
-TEST_CASE("Registry chain L1 scenario 6: a worker exception is a strike, not a refusal", "[spark][mechanism][7877]") {
+TEST_CASE("Registry chain L1 scenario 6: a worker exception is a strike, not a refusal",
+          "[spark][mechanism][7877][r3chain]") {
     // Mutation M8: a no-result routed as a refusal restamps from the admission seed (t0 + 60 ms),
     // not from the floor anchor.
     Watch w;
@@ -1048,7 +1059,8 @@ TEST_CASE("Registry chain L1 scenario 6: a worker exception is a strike, not a r
     check_invariants(w);
 }
 
-TEST_CASE("Registry chain L1 scenario 7: row 6's order under a throw at the Emit push", "[spark][mechanism][7877]") {
+TEST_CASE("Registry chain L1 scenario 7: row 6's order under a throw at the Emit push",
+          "[spark][mechanism][7877][r3chain]") {
     // The step sequence is data. After a throw at (v) the planned order leaves: probe Idle,
     // needs_resync set, settled advanced, snap zero. No order in which Idle or the settle follows
     // the push leaves that state. (The model pins the table's order; M9, the production statement
@@ -1100,7 +1112,8 @@ TEST_CASE("Registry chain L1 scenario 7: row 6's order under a throw at the Emit
     }
 }
 
-TEST_CASE("Registry chain L1 scenario 8: an Ancestor recommit", "[spark][mechanism][7877]") {
+TEST_CASE("Registry chain L1 scenario 8: an Ancestor recommit",
+          "[spark][mechanism][7877][r3chain]") {
     Watch w = after_one_cycle();
     const std::uint32_t resyncs_before = w.chain_same_resync; // the first cycle's own (Target mode)
     row1_signal(w, t(30));
@@ -1127,7 +1140,8 @@ TEST_CASE("Registry chain L1 scenario 8: an Ancestor recommit", "[spark][mechani
     check_invariants(w);
 }
 
-TEST_CASE("Registry chain L1 scenario 9: fire-converted, all five", "[spark][mechanism][7877]") {
+TEST_CASE("Registry chain L1 scenario 9: fire-converted, all five",
+          "[spark][mechanism][7877][r3chain]") {
     // Mutation M43 (fire_converted_void does nothing: snap survives), M50 (no restamp), M52 (the
     // guard on snap removed: a fire-converted PERIODIC job restamps due_at).
     Watch base;
@@ -1185,7 +1199,7 @@ TEST_CASE("Registry chain L1 scenario 9: fire-converted, all five", "[spark][mec
 }
 
 TEST_CASE("Registry chain L1 scenario 10: a successful Target re-arm while debt exists",
-          "[spark][mechanism][7877]") {
+          "[spark][mechanism][7877][r3chain]") {
     Watch w;
     row1_signal(w, t(0)); // debt
     on_fire(w, t(10));    // row 12, the Idle arm: the re-arm job
@@ -1210,7 +1224,8 @@ TEST_CASE("Registry chain L1 scenario 10: a successful Target re-arm while debt 
     check_invariants(w);
 }
 
-TEST_CASE("Registry chain L1 scenario 11: the staged-Pending conversion", "[spark][mechanism][7877]") {
+TEST_CASE("Registry chain L1 scenario 11: the staged-Pending conversion",
+          "[spark][mechanism][7877][r3chain]") {
     // Errata E2-1: the conversion resets verify_admission_attempts (A0's refuse_launch_locked), so
     // this asserts 0, not the baseline's "untouched".
     Watch w = after_one_cycle();
@@ -1241,7 +1256,8 @@ TEST_CASE("Registry chain L1 scenario 11: the staged-Pending conversion", "[spar
     check_invariants(w);
 }
 
-TEST_CASE("Registry chain L1 scenario 12: the Deferred conversion", "[spark][mechanism][7877]") {
+TEST_CASE("Registry chain L1 scenario 12: the Deferred conversion",
+          "[spark][mechanism][7877][r3chain]") {
     Watch w = after_one_cycle();
     row1_signal(w, t(30));
     const ChainTime due = w.d.due_at;
@@ -1270,7 +1286,7 @@ TEST_CASE("Registry chain L1 scenario 12: the Deferred conversion", "[spark][mec
 }
 
 TEST_CASE("Registry chain L1 scenario 13: 10e, then a second signal during the backend ladder",
-          "[spark][mechanism][7877]") {
+          "[spark][mechanism][7877][r3chain]") {
     Watch w;
     row1_signal(w, t(0));
     row2_stage(w, t(0));
@@ -1311,7 +1327,7 @@ TEST_CASE("Registry chain L1 scenario 13: 10e, then a second signal during the b
 }
 
 TEST_CASE("Registry chain L1 scenario 14: Ancestor RecommitDeeper from a periodic verification",
-          "[spark][mechanism][7877]") {
+          "[spark][mechanism][7877][r3chain]") {
     // The carried chain is Attempted for an Ancestor-mode periodic job (periodic_wants_chain), so
     // the install REPLACES. Under M44 (periodic_wants_chain false for Ancestor) the job is built
     // without a chain, the install KEEPs and the row-11 tripwire fires.
@@ -1336,7 +1352,8 @@ TEST_CASE("Registry chain L1 scenario 14: Ancestor RecommitDeeper from a periodi
     check_invariants(w);
 }
 
-TEST_CASE("Registry chain L1 scenario 15: the snapshot invariant after a 10e", "[spark][mechanism][7877]") {
+TEST_CASE("Registry chain L1 scenario 15: the snapshot invariant after a 10e",
+          "[spark][mechanism][7877][r3chain]") {
     // Mutation M43: with row 10's call gone a fire-converted 10e leaves snap != 0 and
     // verify_probe false, and row 2 is unreachable for that watch for good.
     Watch w;
@@ -1366,7 +1383,8 @@ TEST_CASE("Registry chain L1 scenario 15: the snapshot invariant after a 10e", "
     check_invariants(w);
 }
 
-TEST_CASE("Registry chain L1 scenario 16: a KEEP by design never trips", "[spark][mechanism][7877]") {
+TEST_CASE("Registry chain L1 scenario 16: a KEEP by design never trips",
+          "[spark][mechanism][7877][r3chain]") {
     // Mutation M47: the `off` exemption removed makes the first install count.
     Watch w;
     REQUIRE(w.chain_cause == ChainCause::off);
@@ -1380,7 +1398,8 @@ TEST_CASE("Registry chain L1 scenario 16: a KEEP by design never trips", "[spark
     }
 }
 
-TEST_CASE("Registry chain L1 scenario 17: a KEEP over an installed chain", "[spark][mechanism][7877]") {
+TEST_CASE("Registry chain L1 scenario 17: a KEEP over an installed chain",
+          "[spark][mechanism][7877][r3chain]") {
     // Mutation M48: a re-count on every KEEP over an already-stale chain. The depth-0 step is a
     // no-crash step only (it cannot discriminate M49; L8 does).
     Watch w;
@@ -1404,7 +1423,8 @@ TEST_CASE("Registry chain L1 scenario 17: a KEEP over an installed chain", "[spa
     CHECK(w.chain_cause == ChainCause::stale);
 }
 
-TEST_CASE("Registry chain L1 scenario 18: a decided harvest whose install failed", "[spark][mechanism][7877]") {
+TEST_CASE("Registry chain L1 scenario 18: a decided harvest whose install failed",
+          "[spark][mechanism][7877][r3chain]") {
     // Mutation M55: the settle made unconditional on the install.
     Watch w;
     for (int i = 0; i < 3; ++i)
@@ -1429,8 +1449,9 @@ TEST_CASE("Registry chain L1 scenario 18: a decided harvest whose install failed
     check_invariants(w);
 }
 
-TEST_CASE("Registry chain L1 scenario 19 (E3-2): a Deferred periodic verification with owed debt is converted",
-          "[spark][mechanism][7877]") {
+TEST_CASE("Registry chain L1 scenario 19 (E3-2): a Deferred periodic verification with owed debt "
+          "is converted",
+          "[spark][mechanism][7877][r3chain]") {
     // Every debt scalar untouched, at BOTH conversion sites (row 5c, the Deferred arm of on_fire,
     // and row 5b, the reconcile branch) and for a periodic job (snap == 0). Mutation M52 (the guard
     // on snap removed from fire_converted_void): the restamp moves due_at from t(10) + floor to the
@@ -1466,8 +1487,9 @@ TEST_CASE("Registry chain L1 scenario 19 (E3-2): a Deferred periodic verificatio
     }
 }
 
-TEST_CASE("Registry chain L1 scenario 20 (E5-1): a periodic Same with a restored resync pending pushes no Emit",
-          "[spark][mechanism][7877]") {
+TEST_CASE("Registry chain L1 scenario 20 (E5-1): a periodic Same with a restored resync pending "
+          "pushes no Emit",
+          "[spark][mechanism][7877][r3chain]") {
     // Row 6 (v) pushes only the resync THAT harvest's (iii) set (`event && decided && Target`), never
     // a restored `needs_resync` left by an earlier Emit whose submit threw (A0-1): that debt belongs
     // to the Idle block and its own backoff, and a periodic Same (snap == 0) does (i), (ii) and (iv)
@@ -1520,7 +1542,7 @@ TEST_CASE("Registry chain L1 scenario 20 (E5-1): a periodic Same with a restored
 }
 
 TEST_CASE("Registry chain L1: every row from every reachable state keeps the invariants",
-          "[spark][mechanism][7877]") {
+          "[spark][mechanism][7877][r3chain]") {
     // A deterministic random walk over the whole table (a fixed-seed LCG, so a failure reproduces),
     // with the invariants of 4.4 checked after every step, and a drain at the end of each walk that
     // must settle all owed debt: a watch that can no longer stage (the V3C defect, M43) fails it.

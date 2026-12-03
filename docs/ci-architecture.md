@@ -3879,14 +3879,14 @@ triggers. A `priority:` on `gateway eunit` is a separate, later axis (Push 2b be
   take the lines matching `[0-9]+/[0-9]+ .* - yuzu:` up to the first `Ok:` line
   (that is the first invocation, 105 entries when this was measured, before agent shard D
   (#8852) and the Registry guard lexical gate (#7877 R2, suite `agent`) added two, and agent
-  shard E and the File parent-watch floor lexical gate (#7877 F2, suite `agent`) two more; the second
+  shard E and the File parent-watch floor lexical gate (#7877 F2, suite `agent`) two more, and agent shard F (#7877 R3 A-9) one more; the second
   prints `N/8`).
   Do not filter by step name (some logs show `UNKNOWN STEP`). The time is the
   last column, except on SKIP lines, which end in `exit status 77`. The counts are
   the `Ok:`, `Fail:` and `Skipped:` lines: Ok 100, Fail 0, Skipped 5 for the first
   invocation and Ok 8 for the second.
 - Timeouts are not in the log: read `timeout:` in `tests/meson.build`. The ones
-  that matter: agent shard C 480 s (shards A, B, D and E 240 s), `blocked log sink
+  that matter: agent shard C 480 s (shards A, B, D, E and F 240 s), `blocked log sink
   SIGTERM harness` 300 s, echo 180 s (`echo unit tests`; `echo fold sizing` and `echo v10 migration` are 300 s), `gateway eunit` and `gateway ct` 600 s. (Shard
   C was 240 s until #7135, a deliberate, temporary raise: see the sizing comment in
   `tests/meson.build`, and #7177 for the split that brings C back down. Echo was 90 s
@@ -3895,7 +3895,7 @@ triggers. A `priority:` on `gateway eunit` is a separate, later axis (Push 2b be
   192 s and 72 s 80% thresholds for them in the decision rule are against those old
   values; the current marks are 384 s for shard C and 144 s for echo, so while the
   raise stands neither warns as early as it did. Shards A and B are unchanged at
-  240 s and a 192 s mark, and shards D (#8852) and E (#7877 F2) have the same 240 s and 192 s mark.)
+  240 s and a 192 s mark, and shards D (#8852), E (#7877 F2) and F (#7877 R3 A-9) have the same 240 s and 192 s mark.)
 - Not usable: the step summaries are not exposed by the jobs API, the meson-logs
   artifact uploads only on failure, and the runner telemetry database does not
   carry these entries (the junit import runs once at job end and reads the last
@@ -3912,9 +3912,9 @@ applied to this step (now the non-pg half, timed as above): (a) the `Test (non-p
 more (about 40 s); (b) no entry of 5 s or more at np=2 takes more than 1.5x the
 mean of its two np=2 times (shorter entries have no stable ratio); (c) no entry
 reaches 80% of its own meson timeout (480 s for `gateway eunit` and `gateway ct`,
-240 s for the harness, 192 s for agent shards A, B, D and E, 192 s for shard C before #7135
+240 s for the harness, 192 s for agent shards A, B, D, E and F, 192 s for shard C before #7135
 and 384 s now, 72 s for echo before #7135 and 144 s now); and the entry
-count (105 when this rule was written; agent shard D, #8852, and the Registry guard lexical gate, #7877 R2, add two to the first invocation, and agent shard E and the File parent-watch floor lexical gate, #7877 F2, two more, so
+count (105 when this rule was written; agent shard D, #8852, and the Registry guard lexical gate, #7877 R2, add two to the first invocation, and agent shard E and the File parent-watch floor lexical gate, #7877 F2, two more, and agent shard F, #7877 R3 A-9, one more, so
 compare with a contemporaneous baseline, not the literal) and skip count (5) are unchanged. Revert at once on any of: a spark or
 guardian case failing (a `spin_until` that never resolves, an
 `ArmOutcomeKind`/`ReceiptStatus` mismatch), even if a manual re-run is green
@@ -5235,9 +5235,9 @@ one file is one PG-instance event, not a test bug.
 ## Agent unit-test shards (#5073)
 
 The agent suite's single `agent unit tests` entry (one serial Catch2 process,
-240 s budget) is five entries over the same `yuzu_agent_tests` binary:
-`agent unit tests shard A`, `shard B`, `shard C`, `shard D`, `shard E`, each `suite: ['agent',
-'agent-shard']`, one positional tag spec, a per-shard `timeout:` (A, B, D and E 240 s;
+240 s budget) is six entries over the same `yuzu_agent_tests` binary:
+`agent unit tests shard A`, `shard B`, `shard C`, `shard D`, `shard E`, `shard F`, each `suite: ['agent',
+'agent-shard']`, one positional tag spec, a per-shard `timeout:` (A, B, D, E and F 240 s;
 C 480 s, raised from the old single entry's 240 s by #7135 as a deliberate,
 temporary exception to the 50% budget rule in `docs/testing/unit-test-conventions.md`,
 to come back down with the split tracked as #7177). #7135 measured shard C at
@@ -5252,7 +5252,7 @@ also take
 failing when `meson test --suite agent --test-args '[tag]'` appends a second
 positional spec. It does not make that a targeted run: Catch2 binds the extra
 spec to the LAST comma-separated OR term only, so it is exact only for the
-comma-free shards C, D and E, it widens shards A and B, and a mistyped tag is no longer loud. Run the binary
+comma-free shards C, D, E and F, it widens shards A and B, and a mistyped tag is no longer loud. Run the binary
 directly for a targeted run (`build-*/tests/yuzu_agent_tests '[tag]'`, see
 `docs/build-guide.md` "Direct binary invocation"). Repro (2026-10-01, Linux
 `build-linux/tests/yuzu_agent_tests`, `<shard spec> '[nonexistent_zzz]'
@@ -5283,6 +5283,18 @@ given a longer timeout. No contention figure was measured for any agent shard: t
 contention factor in this document, about 2.1x, is the server `~[pg]` suite's (above), so
 E under four overlapping test phases is an ESTIMATE, about 139 s (58% of 240 s), that assumes
 the agent shards degrade like the server suite, not a measurement.
+Shard F (#7877 R3 A-9) is the dedicated `[r3chain]` shard for the Registry ancestor-chain
+cases, carved after E and before D. Shard D measured 118 s standalone on the Windows rig with
+134 cases before the chain cases, then 117 s, 132 s, 138 s and 163 s (176 cases) as they joined
+it, against the 120 s trigger (the 50% budget rule applied to D's 240 s). F holds the 40 Windows
+chain cases of `test_spark_mechanism.cpp` and the 36 cross-platform pure model cases of
+`test_spark_registry_chain.cpp`, so it is non-empty on Linux and macOS (36 cases) and the
+checker's `matched ZERO cases` guard holds there. The chain cases keep `[7877]` and every
+other tag; shards A, B, C and D carry `~[r3chain]`, so a `[r3chain]` case runs in F only, and F
+carries `~[f2sentinel]`, so E stays first. Standalone wall times of D and F on the Windows rig
+after the split: not yet measured (the figures belong here, with the rig, date and commit, and
+are re-measured whenever a chain case is added); the budget for each is at most 120 s
+standalone, and past that the shard is split, never given a longer timeout.
 Every CI leg selects the shards by `--suite agent` (ci.yml Linux step and Windows step,
 nightly.yml windows-asan) or runs `meson test` unfiltered (macOS, nightly and
 sanitizer legs); none selects the old entry name. `agent tsan-heavy checkpoints`
@@ -5292,10 +5304,11 @@ walks the host's real Program Files three times (`scan`, `native` and `sweep`, 4
 
 Partition rule and measured balance live in the comment above the entries in
 `tests/meson.build`: a case runs in the lowest-numbered shard holding any of its
-tags (except the dedicated shards D and E, which are carved first, E before D: every
+tags (except the dedicated shards D, E and F, which are carved first, in the order E, F, D: every
 other shard carries `~[f2sentinel]`, so an `[f2sentinel]` case runs in E whatever other
-tags it has, and shards A, B and C carry `~[7877]`, so a `[7877]` case without
-`[f2sentinel]` runs in D whatever other tags it has), shard C is the AND-NOT
+tags it has, F comes next with `~[r3chain]` on A, B, C and D, so an `[r3chain]` case without
+`[f2sentinel]` runs in F whatever other tags it has, and shards A, B and C carry `~[7877]`, so a
+`[7877]` case without `[f2sentinel]` or `[r3chain]` runs in D whatever other tags it has), shard C is the AND-NOT
 complement so new tests land there, and every
 inclusion term ends `~[.]~[tsan-heavy]~[flaky-4086]` because an inclusion term
 does not drop hidden cases by itself. `'agent shard partition invariant'`

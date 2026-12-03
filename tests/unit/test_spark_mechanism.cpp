@@ -29283,7 +29283,7 @@ void check_establishment_stands(RegVerifyHarness& h) {
 // count drops to one.
 TEST_CASE("Registry chain (real mechanism): establishment arms a complete chain on every ancestor "
           "and leaves the confirming open in place (#7877 R3 A-5, W1)",
-          "[spark][mechanism][windows][5719][7877]") {
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
     ChainRig rig("chain_w1");
     REQUIRE(rig.ok);
     constexpr std::size_t kFreshReads = 2; // the capture, then the confirming read
@@ -29348,7 +29348,7 @@ TEST_CASE("Registry chain (real mechanism): establishment arms a complete chain 
 // Mutation pinned: M47, the row-11 tripwire without the `off` exemption -> chain_kept_stale 1.
 TEST_CASE("Registry chain (real mechanism): an HKCR watch holds no chain even with the chain on "
           "(#7877 R3 A-5, W7)",
-          "[spark][mechanism][windows][5719][7877]") {
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
     skip_hkcr_case_under_local_system(); // a premise mismatch, not a missing privilege
     if (!hklm_classes_writable())
         skip_or_fail_registry("HKLM\\SOFTWARE\\Classes is not writable with this token: the HKCR "
@@ -29405,7 +29405,7 @@ TEST_CASE("Registry chain (real mechanism): an HKCR watch holds no chain even wi
 // Positive control: the same shape without the component arms the same count one level shallower.
 TEST_CASE("Registry chain (real mechanism): a literal WOW6432Node component is a chain node like "
           "any other (#7877 R3 A-5, W8)",
-          "[spark][mechanism][windows][5719][7877]") {
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
     SaltedHkcuTree tree("chain_w8");
     REQUIRE(tree.make("WOW6432Node\\B\\T"));
     REQUIRE(tree.make("B\\T"));
@@ -29441,7 +29441,7 @@ TEST_CASE("Registry chain (real mechanism): a literal WOW6432Node component is a
 // Positive control (its own section): a Target watch driven the same way arms four nodes.
 TEST_CASE("Registry chain (real mechanism): an empty-subkey root-key watch holds no chain with the "
           "chain on (#7877 R3 A-5, W13)",
-          "[spark][mechanism][windows][5719][7877]") {
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
     ChainRig rig("chain_w13");
     REQUIRE(rig.ok);
     auto st = std::make_shared<ChainHookState>();
@@ -29495,7 +29495,7 @@ TEST_CASE("Registry chain (real mechanism): an empty-subkey root-key watch holds
 // leaks per cycle.
 TEST_CASE("Registry chain (real mechanism): a partial chain leaks nothing on unwatch or on stop "
           "(#7877 R3 A-5, W14)",
-          "[spark][mechanism][windows][5719][7877]") {
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
     ChainRig rig("chain_w14");
     REQUIRE(rig.ok);
     const auto cycle = [&](bool explicit_unwatch) {
@@ -29606,13 +29606,13 @@ void run_w10_stage(const W10Stage& s) {
 // and the coverage drops); M31, arm_chain writing `ok = false` (the same assertions).
 TEST_CASE("Registry chain (real mechanism): a refused reservation degrades the chain and never "
           "the establishment (#7877 R3 A-5, W10a)",
-          "[spark][mechanism][windows][5719][7877]") {
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
     run_w10_stage({"chain_w10a", RegistryChainStage::reserve, 0, ERROR_NOT_ENOUGH_MEMORY, false,
                    registry_chain::ChainCause::exhausted, 0, 1, 6});
 }
 TEST_CASE("Registry chain (real mechanism): a refused chain event degrades the chain and never "
           "the establishment (#7877 R3 A-5, W10b)",
-          "[spark][mechanism][windows][5719][7877]") {
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
     run_w10_stage({"chain_w10b", RegistryChainStage::event, 0, ERROR_NOT_ENOUGH_MEMORY, false,
                    registry_chain::ChainCause::exhausted, 0, 1, 6});
 }
@@ -29622,19 +29622,19 @@ TEST_CASE("Registry chain (real mechanism): a refused chain event degrades the c
 // no_wait.
 TEST_CASE("Registry chain (real mechanism): a refused chain wait leaves every node armed and "
           "names the cause no_wait, never complete (#7877 R3 A-5, W10c)",
-          "[spark][mechanism][windows][5719][7877]") {
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
     run_w10_stage({"chain_w10c", RegistryChainStage::wait, 0, ERROR_NOT_ENOUGH_MEMORY, false,
                    registry_chain::ChainCause::no_wait, ChainRig::kNodes, 1, 1});
 }
 TEST_CASE("Registry chain (real mechanism): a node whose open is refused is a partial chain, "
           "never a failed establishment (#7877 R3 A-5, W10d)",
-          "[spark][mechanism][windows][5719][7877]") {
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
     run_w10_stage({"chain_w10d", RegistryChainStage::open, 2, ERROR_ACCESS_DENIED, false,
                    registry_chain::ChainCause::denied, ChainRig::kNodes - 1, 1, 1});
 }
 TEST_CASE("Registry chain (real mechanism): a node whose registration is refused is closed again "
           "and the chain is partial (#7877 R3 A-5, W10e)",
-          "[spark][mechanism][windows][5719][7877]") {
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
     run_w10_stage({"chain_w10e", RegistryChainStage::notify, 2, ERROR_INVALID_FUNCTION, false,
                    registry_chain::ChainCause::notify_failed, ChainRig::kNodes - 1, 1, 1});
 }
@@ -29646,7 +29646,7 @@ TEST_CASE("Registry chain (real mechanism): a node whose registration is refused
 // Mutation pinned: M38, the install stage after the repoint -> the keep half loses its chain.
 TEST_CASE("Registry chain (real mechanism): an install that throws at its entry keeps the watch's "
           "chain and never fails the commit (#7877 R3 A-5, W10f)",
-          "[spark][mechanism][windows][5719][7877]") {
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
     SECTION("establishment: the result's chain is disposed, nothing is installed") {
         run_w10_stage({"chain_w10f", RegistryChainStage::install, 0, 0, true,
                        registry_chain::ChainCause::install_failed, 0, 0, 6});
@@ -29693,7 +29693,7 @@ TEST_CASE("Registry chain (real mechanism): an install that throws at its entry 
 // Mutation pinned: M16, the chain budget shared with the probe's -> section 1's chain is cut.
 TEST_CASE("Registry chain (real mechanism): the chain's traversal budget is independent of the "
           "shelter walk's (#7877 R3 A-5, W10g)",
-          "[spark][mechanism][windows][5719][7877]") {
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
     ChainRig rig("chain_w10g");
     REQUIRE(rig.ok);
     SECTION("a generous chain budget completes a chain slower than the walk's own budget") {
@@ -29734,7 +29734,7 @@ TEST_CASE("Registry chain (real mechanism): the chain's traversal budget is inde
 // stays 0. (The debt half of the distinction, owed versus settled, needs the consumer: A-6.)
 TEST_CASE("Registry chain (real mechanism): an exhausted chain is installed with zero nodes and a "
           "throwing install is not installed (#7877 R3 A-5, E4-2)",
-          "[spark][mechanism][windows][5719][7877]") {
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
     ChainRig rig("chain_e42");
     REQUIRE(rig.ok);
     SECTION("chain_hook(reserve) throws bad_alloc: installed, zero nodes") {
@@ -29774,7 +29774,7 @@ TEST_CASE("Registry chain (real mechanism): an exhausted chain is installed with
 // NOT asserted (P1 (d)). Positive control: before the park, no retry has happened.
 TEST_CASE("Registry chain (real mechanism): a rename landing in a re-arm's confirmation window is "
           "retried and the chain follows the re-created path (#7877 R3 A-5, W16)",
-          "[spark][mechanism][windows][5719][7877]") {
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
     RegShelterRig rig("chain_w16", 0);
     REQUIRE(rig.ok);
     REQUIRE(rig.create_target());
@@ -29843,7 +29843,7 @@ TEST_CASE("Registry chain (real mechanism): a rename landing in a re-arm's confi
 // order is wrong.
 TEST_CASE("Registry chain (real mechanism): a re-arm that arms no node disarms the chain wait and "
           "then retires the old chain (#7877 R3 A-5, W34 section 1)",
-          "[spark][mechanism][windows][5719][7877]") {
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
     ChainRig rig("chain_w34");
     REQUIRE(rig.ok);
     auto st = std::make_shared<ChainHookState>();
@@ -29911,7 +29911,7 @@ TEST_CASE("Registry chain (real mechanism): a re-arm that arms no node disarms t
 TEST_CASE("Registry chain (real mechanism): held components decide how many nodes arm, and a "
           "periodic verification arms only where the verdict can move the shelter "
           "(#7877 R3 A-5, W35)",
-          "[spark][mechanism][windows][5719][7877]") {
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
     SECTION("leg 1: a Target arms four nodes once and a periodic verification arms none") {
         ChainRig rig("chain_w35t");
         REQUIRE(rig.ok);
@@ -30031,7 +30031,7 @@ TEST_CASE("Registry chain (real mechanism): held components decide how many node
 // failure here refutes it.)
 TEST_CASE("Registry chain (real mechanism): every armed node under a registry link is installed "
           "(#7877 R3 A-5, E4-3)",
-          "[spark][mechanism][windows][5719][7877]") {
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
     RegLinkRig rig("chain_link");
     if (!rig.ok)
         skip_or_fail_registry("could not create a registry link under HKCU with this token "
@@ -30131,7 +30131,7 @@ failed_result_controls(std::chrono::milliseconds verify,
 // watch strands (no backend failure is ever counted, the pass fails, it never recovers).
 TEST_CASE("Registry chain (real mechanism): a throw while logging a failed re-arm result leaves the "
           "watch Deferred on the backend ladder, never stranded (#7877 R3 A-6a, E4-1)",
-          "[spark][mechanism][windows][5719][7877]") {
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
     const bool throws = GENERATE(false, true);
     INFO((throws ? "the seam throws bad_alloc" : "positive control: the seam counts and does not throw"));
     RegRenameRig rig(throws ? "chain_e41_throw" : "chain_e41_ctl");
@@ -30197,7 +30197,7 @@ TEST_CASE("Registry chain (real mechanism): a throw while logging a failed re-ar
 // that disposes its chain instead of installing it (the pre-A-6a behaviour).
 TEST_CASE("Registry chain (real mechanism): a decided periodic verification of an Ancestor-mode "
           "watch replaces its chain and stages no resync (#7877 R3 A-6a, harvest install)",
-          "[spark][mechanism][windows][5719][7877]") {
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
     const bool chain_on = GENERATE(true, false);
     INFO((chain_on ? "chain = true" : "positive control: chain = false"));
     RegShelterRig rig(chain_on ? "chain_a6_anc" : "chain_a6_anc_off", 0);
@@ -30252,7 +30252,7 @@ TEST_CASE("Registry chain (real mechanism): a decided periodic verification of a
 // Mutation pinned: M12 (a periodic Same stages a resync) -> synthetic fires grow per harvest.
 TEST_CASE("Registry chain (real mechanism): a decided periodic verification of a Target watch keeps "
           "its complete chain and stages no resync (#7877 R3 A-6a, harvest keep)",
-          "[spark][mechanism][windows][5719][7877]") {
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
     ChainRig rig("chain_a6_keep");
     REQUIRE(rig.ok);
     auto st = std::make_shared<ChainHookState>();
@@ -30291,7 +30291,7 @@ TEST_CASE("Registry chain (real mechanism): a decided periodic verification of a
 // installs short.
 TEST_CASE("Registry chain (real mechanism): a strike installs a chain it attempted and only that "
           "(#7877 R3 A-6a, strike harvest)",
-          "[spark][mechanism][windows][5719][7877]") {
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
     ScriptedNameHook names; // before the harness: the hook runs on detached workers
     auto st = std::make_shared<ChainHookState>();
     SECTION("an Ancestor-mode watch: strikes install") {
@@ -30366,7 +30366,7 @@ TEST_CASE("Registry chain (real mechanism): a strike installs a chain it attempt
 // Mutation pinned: the periodic harvest that disposes its chain -> the chain is never repaired.
 TEST_CASE("Registry chain (real mechanism): a periodic verification repairs a partial Target chain "
           "(#7877 R3 A-6a, repair)",
-          "[spark][mechanism][windows][5719][7877]") {
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
     ChainRig rig("chain_a6_repair");
     REQUIRE(rig.ok);
     auto st = std::make_shared<ChainHookState>();
@@ -30424,7 +30424,7 @@ TEST_CASE("Registry chain (real mechanism): a periodic verification repairs a pa
 // Mutation pinned (beyond the plan's list): row 10 that clears the whole debt.
 TEST_CASE("Registry chain (real mechanism): a fire-converted periodic verification leaves the chain "
           "debt owed (#7877 R3 A-6a, row 10)",
-          "[spark][mechanism][windows][5719][7877]") {
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
     ChainRig rig("chain_a6_row10");
     REQUIRE(rig.ok);
     NameHookGate gate; // before the harness: the hook outlives nothing the engine joins
@@ -30595,7 +30595,7 @@ struct EvRig : ChainRig {
 // emits or clears armed), M29 (the event verification counted as periodic).
 TEST_CASE("Registry chain (real mechanism): a rename away and back above the key is found by an "
           "event verification and resynced, twice (#7877 R3 A-6b, W2)",
-          "[spark][mechanism][windows][5719][7877]") {
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
     SECTION("positive control: interval 0 keeps the chain off") {
         EvRig rig("chain_w2_off");
         REQUIRE(rig.ok);
@@ -30659,7 +30659,7 @@ TEST_CASE("Registry chain (real mechanism): a rename away and back above the key
 // for the silent omission of the `event` field of a launch.
 TEST_CASE("Registry chain (real mechanism): a renamed ancestor with the path re-created is found by "
           "event, not by a periodic sample (#7877 R3 A-6b, W3)",
-          "[spark][mechanism][windows][5719][7877]") {
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
     SECTION("positive control: chain = false notices nothing") {
         EvRig rig("chain_w3_off");
         REQUIRE(rig.ok);
@@ -30719,7 +30719,7 @@ TEST_CASE("Registry chain (real mechanism): a renamed ancestor with the path re-
 // admission counter, with W5).
 TEST_CASE("Registry chain (real mechanism): sibling churn under a chain node resyncs by event and "
           "never consumes the target's notification (#7877 R3 A-6b, W4)",
-          "[spark][mechanism][windows][5719][7877]") {
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
     EvRig rig("chain_w4");
     REQUIRE(rig.ok);
     auto st = std::make_shared<ChainHookState>();
@@ -30788,7 +30788,7 @@ TEST_CASE("Registry chain (real mechanism): sibling churn under a chain node res
 // probe_launch_failed).
 TEST_CASE("Registry chain (real mechanism): a refused event verification keeps the debt and is "
           "never an ordinary admission failure (#7877 R3 A-6b, W5)",
-          "[spark][mechanism][windows][5719][7877]") {
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
     SECTION("a refusal, then the retry after the refusal is lifted") {
         EvRig rig("chain_w5r");
         REQUIRE(rig.ok);
@@ -30873,7 +30873,7 @@ TEST_CASE("Registry chain (real mechanism): a refused event verification keeps t
 // Mutation pinned: M4 (debt settled at the commit, the staging or a refusal).
 TEST_CASE("Registry chain (real mechanism): a fire-converted event verification leaves the debt "
           "owed until a decided harvest settles it (#7877 R3 A-6b, W17)",
-          "[spark][mechanism][windows][5719][7877]") {
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
     EvRig rig("chain_w17");
     REQUIRE(rig.ok);
     NameHookGate gate; // before the harness: the hook outlives nothing the engine joins
@@ -30923,7 +30923,7 @@ TEST_CASE("Registry chain (real mechanism): a fire-converted event verification 
 // Mutation pinned: M5 (debt settled on a strike), and a strike that installs nothing.
 TEST_CASE("Registry chain (real mechanism): a struck event verification installs its chain and "
           "leaves the debt owed, one attempt per floor (#7877 R3 A-6b, W18)",
-          "[spark][mechanism][windows][5719][7877]") {
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
     EvRig rig("chain_w18");
     REQUIRE(rig.ok);
     ScriptedNameHook names; // before the harness: the hook runs on detached workers
@@ -30968,7 +30968,7 @@ TEST_CASE("Registry chain (real mechanism): a struck event verification installs
 // Mutations pinned: M13 (an Ancestor Same stages a resync), M12/M43/M52 via the event harvests.
 TEST_CASE("Registry chain (real mechanism): an Ancestor watch's event verification settles with no "
           "resync, a Target's stages one (#7877 R3 A-6b, W19)",
-          "[spark][mechanism][windows][5719][7877]") {
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
     SECTION("an Ancestor-mode watch: Discard, settled, no resync") {
         RegShelterRig rig("chain_w19a", 0);
         REQUIRE(rig.ok);
@@ -31019,7 +31019,7 @@ TEST_CASE("Registry chain (real mechanism): an Ancestor watch's event verificati
 // ever be staged again and the debt never settles.
 TEST_CASE("Registry chain (real mechanism): an event verification whose worker throws after a fire "
           "keeps the debt and a later one settles it (#7877 R3 A-6b, W36)",
-          "[spark][mechanism][windows][5719][7877]") {
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
     EvRig rig("chain_w36");
     REQUIRE(rig.ok);
     VerGate gate;
@@ -31071,7 +31071,7 @@ TEST_CASE("Registry chain (real mechanism): an event verification whose worker t
 // partial that voids instead of settling, and M3 (the wait never re-pointed).
 TEST_CASE("Registry chain (real mechanism): an installed empty chain settles the debt, a failed "
           "install keeps it owed (#7877 R3 A-6b, E4-2 and W34 section 2)",
-          "[spark][mechanism][windows][5719][7877]") {
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
     SECTION("side 1: reserve throws at the event verification, then a periodic repair") {
         EvRig rig("chain_e42s1");
         REQUIRE(rig.ok);
@@ -31163,7 +31163,7 @@ TEST_CASE("Registry chain (real mechanism): an installed empty chain settles the
 // when a periodic harvest does not install.
 TEST_CASE("Registry chain (real mechanism): a periodic verification re-creates a refused chain wait "
           "and the cause returns to complete (#7877 R3 A-6b, W10c recovery)",
-          "[spark][mechanism][windows][5719][7877]") {
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
     EvRig rig("chain_w10c_rec");
     REQUIRE(rig.ok);
     auto st = std::make_shared<ChainHookState>();
@@ -31254,7 +31254,7 @@ struct InstallPark {
 // never reached inside its bound).
 TEST_CASE("Registry chain (real mechanism): a chain callback blocked behind a parked install records "
           "a trailing signal and nothing fails (#7877 R3 A-6b, W33)",
-          "[spark][mechanism][windows][5719][7877]") {
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
     EvRig rig("chain_w33");
     REQUIRE(rig.ok);
     auto park = std::make_shared<InstallPark>();
@@ -31314,7 +31314,7 @@ TEST_CASE("Registry chain (real mechanism): a chain callback blocked behind a pa
 // Mutation pinned: M30 (a chain partial writes degraded_: the mechanism would report inert).
 TEST_CASE("Registry chain (real mechanism): a chain that throws at every periodic verification never "
           "fails a pass or degrades the mechanism (#7877 R3 A-6b, W15)",
-          "[spark][mechanism][windows][5719][7877]") {
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
     SECTION("five consecutive reserve failures") {
         EvRig rig("chain_w15");
         REQUIRE(rig.ok);
@@ -31360,7 +31360,7 @@ TEST_CASE("Registry chain (real mechanism): a chain that throws at every periodi
 // narrows a window between two victims' drains that no case can hold open.
 TEST_CASE("Registry chain (real mechanism): stop and unwatch with an event verification outstanding "
           "orphan or discard it and install nothing (#7877 R3 A-6b, W21)",
-          "[spark][mechanism][windows][5719][7877]") {
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
     SECTION("positive control: a stop with nothing in flight quarantines nothing") {
         EvRig rig("chain_w21_ctl");
         REQUIRE(rig.ok);
@@ -31430,7 +31430,7 @@ TEST_CASE("Registry chain (real mechanism): stop and unwatch with an event verif
 // Mutation pinned: a periodic harvest that disposes its chain (the install count stays at one).
 TEST_CASE("Registry chain (real mechanism): a root-sheltered watch installs a zero-node chain at every "
           "periodic verification (#7877 R3 A-6b, W35 install counts)",
-          "[spark][mechanism][windows][5719][7877]") {
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
     RegRootShelterRig rig("chain_w35c", 1);
     auto st = std::make_shared<ChainHookState>();
     auto ctl = [&](std::chrono::milliseconds verify) {
@@ -31470,7 +31470,7 @@ TEST_CASE("Registry chain (real mechanism): a root-sheltered watch installs a ze
 // control (the same park with no change) leaves the count untouched.
 TEST_CASE("Registry chain (real mechanism): deleting and re-creating the tree above the watches "
           "converges, and a forced change trips the keep check once (#7877 R3 A-6b, W6)",
-          "[spark][mechanism][windows][5719][7877]") {
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
     SECTION("(a) the unforced delete, two dependents") {
         EvRig rig("chain_w6a");
         REQUIRE(rig.ok);
@@ -31566,7 +31566,7 @@ TEST_CASE("Registry chain (real mechanism): deleting and re-creating the tree ab
 // Mutations pinned: M33a (site 1 removed) red on A, M33b (site 2 removed) red on B, M45.
 TEST_CASE("Registry chain (real mechanism): a refused event verification is converted by a fire at "
           "both sites and the debt survives (#7877 R3 A-6b, W26 event variants)",
-          "[spark][mechanism][windows][5719][7877]") {
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
     EvRig rig("chain_w26ev");
     REQUIRE(rig.ok);
     auto st = std::make_shared<ChainHookState>();
@@ -31646,7 +31646,7 @@ TEST_CASE("Registry chain (real mechanism): a refused event verification is conv
 // holds. The Linux harness covers it.
 TEST_CASE("Registry chain (real mechanism): debt that finds no room on the verify lane is counted "
           "once per episode (#7877 R3 A-6b, starvation)",
-          "[spark][mechanism][windows][5719][7877]") {
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
     EvRig x("chain_starve_x");
     EvRig y("chain_starve_y");
     REQUIRE(x.ok);
