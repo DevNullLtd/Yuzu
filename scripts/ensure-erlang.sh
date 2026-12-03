@@ -30,18 +30,43 @@
 # The default pin is DEFAULT_OTP_VERSION in scripts/erlang_toolchain.py; see
 # "Changing the Erlang/OTP pin" in docs/erlang-gateway-build.md.
 #
-# Supported environments: Linux, macOS, WSL2, MSYS2 bash on Windows.
+# Supported environments: Linux, macOS, WSL2, MSYS2 bash on Windows; also
+# sourced from zsh (the macOS login shell) on Linux and macOS.
 # Native cmd.exe / PowerShell are NOT supported — use MSYS2 (CLAUDE.md).
 
+# zsh: the body below is bash/POSIX-sh code (BASH_SOURCE, word-split command
+# substitutions, globs that may match nothing). So when sourced from zsh, this
+# file re-sources itself under `emulate -R sh -c`, which runs it with sh
+# options and restores the caller's zsh options afterwards; PATH changes
+# persist. zsh's $0 is the script path when sourced, so the bash guard below
+# would mistake a zsh `source` for a subprocess run and `exit` the caller's
+# shell: zsh asks $zsh_eval_context instead ("file" = being sourced). The
+# zsh-only syntax is inside eval strings so bash never parses it.
+if [ -n "${ZSH_VERSION:-}" ] && [ -z "${_yz_zsh_self:-}" ]; then
+    case " ${zsh_eval_context[*]:-} " in
+        *" file "*) ;;
+        *)
+            echo "ensure-erlang.sh must be sourced: source scripts/ensure-erlang.sh" >&2
+            exit 1
+            ;;
+    esac
+    eval '_yz_zsh_self=${(%):-%x}'
+    eval 'emulate -R sh -c ". \"\$_yz_zsh_self\""'
+    unset _yz_zsh_self
+    return 0
+fi
+
 # Refuse to run as a subprocess: PATH mutations would be discarded.
-if [ "${BASH_SOURCE[0]:-$0}" = "${0}" ]; then
+# (Skipped on the zsh re-entry above, where $0 is not the script.)
+if [ -z "${_yz_zsh_self:-}" ] && [ "${BASH_SOURCE[0]:-$0}" = "${0}" ]; then
     echo "ensure-erlang.sh must be sourced: source scripts/ensure-erlang.sh" >&2
     exit 1
 fi
 
-# Bash-only: BASH_SOURCE, shopt, etc. dash/zsh are unsupported.
-if [ -z "${BASH_VERSION:-}" ]; then
-    echo "ensure-erlang.sh requires bash (got: ${SHELL:-unknown})" >&2
+# bash, or zsh through the re-entry above; dash and other shells are
+# unsupported (BASH_SOURCE, shopt).
+if [ -z "${BASH_VERSION:-}" ] && [ -z "${_yz_zsh_self:-}" ]; then
+    echo "ensure-erlang.sh requires bash or zsh (got: ${SHELL:-unknown})" >&2
     return 0 2>/dev/null || true
 fi
 
@@ -51,7 +76,7 @@ fi
 # Every command substitution below ends in `|| true` or `|| var=...`: this
 # file is sourced into callers running `set -euo pipefail`, and a failing
 # substitution in an assignment would kill the caller silently.
-_yz_script_dir=$(dirname "${BASH_SOURCE[0]}")
+_yz_script_dir=$(dirname "${_yz_zsh_self:-${BASH_SOURCE[0]}}")
 _yz_pin_default=$( { sed -n 's/^DEFAULT_OTP_VERSION = "\([^"]*\)".*/\1/p' \
     "$_yz_script_dir/erlang_toolchain.py" 2>/dev/null || true; } | head -n1)
 if [ -z "$_yz_pin_default" ]; then

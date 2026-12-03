@@ -6,7 +6,9 @@ release-preflight.sh, integration-test.sh and others source the helper under
 activate the pinned OTP when one exists, and leave PATH unchanged (and say so)
 when none does. Each case runs a fresh bash with HOME, PATH and the pin
 pointed at fake installs in a temp dir; the pin is a made-up major (97) so a
-real OTP on the host can never satisfy it. POSIX bash only.
+real OTP on the host can never satisfy it. POSIX bash only; when zsh is
+installed, every case also runs with the helper sourced from zsh (the macOS
+login shell), which the helper re-sources under `emulate -R sh`.
 """
 import os
 import shutil
@@ -19,6 +21,7 @@ import unittest
 REPO = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 HELPER = os.path.join(REPO, "scripts", "ensure-erlang.sh")
 BASH = shutil.which("bash")
+ZSH = shutil.which("zsh")
 
 
 def fake_erl(path, version=None, eval_fails=False):
@@ -36,6 +39,8 @@ def fake_erl(path, version=None, eval_fails=False):
 
 @unittest.skipIf(sys.platform == "win32" or not BASH, "POSIX bash only")
 class EnsureErlangTests(unittest.TestCase):
+    SHELL = BASH
+
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="yuzu_test_ensure_erlang_")
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
@@ -69,7 +74,7 @@ class EnsureErlangTests(unittest.TestCase):
         if home:
             env["HOME"] = self.home
         env.update(extra_env or {})
-        out = subprocess.run([BASH, "-c", script], capture_output=True, text=True,
+        out = subprocess.run([self.SHELL, "-c", script], capture_output=True, text=True,
                              env=env, timeout=120)
         erl = ""
         for line in out.stdout.splitlines():
@@ -123,7 +128,7 @@ class EnsureErlangTests(unittest.TestCase):
             """)
         env = {"PATH": os.pathsep.join([tools, self.path_dir, "/usr/bin", "/bin"]),
                "HOME": self.home}
-        out = subprocess.run([BASH, "-c", script], capture_output=True, text=True,
+        out = subprocess.run([self.SHELL, "-c", script], capture_output=True, text=True,
                              env=env, timeout=120)
         erl = next((l[len("SURVIVED:"):] for l in out.stdout.splitlines()
                     if l.startswith("SURVIVED:")), None)
@@ -159,6 +164,32 @@ class EnsureErlangTests(unittest.TestCase):
         rc, _, err = self.source(pin="28..4")
         self.assertEqual(rc, 0, err)
         self.assertIn("using the pinned default", err)
+
+
+@unittest.skipIf(sys.platform == "win32" or not BASH or not ZSH, "POSIX zsh only")
+class EnsureErlangFromZshTests(EnsureErlangTests):
+    """The same contract with the helper sourced from zsh (`set -euo pipefail`
+    is valid zsh too). Before the zsh re-entry, sourcing from zsh `exit`ed the
+    caller's shell."""
+    SHELL = ZSH
+
+    def test_running_it_unsourced_from_zsh_is_refused(self):
+        out = subprocess.run([ZSH, HELPER], capture_output=True, text=True, timeout=60)
+        self.assertEqual(out.returncode, 1)
+        self.assertIn("must be sourced", out.stderr)
+
+    def test_the_callers_zsh_options_survive(self):
+        script = textwrap.dedent(f"""\
+            setopt err_exit no_unset nomatch
+            before="$(setopt)"
+            source "{HELPER}" 96.1
+            [[ "$(setopt)" == "$before" ]] && echo OPTIONS_RESTORED
+            """)
+        env = {"PATH": os.pathsep.join([self.path_dir, "/usr/bin", "/bin"]), "HOME": self.home}
+        out = subprocess.run([ZSH, "-c", script], capture_output=True, text=True,
+                             env=env, timeout=120)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("OPTIONS_RESTORED", out.stdout, out.stderr)
 
 
 if __name__ == "__main__":
