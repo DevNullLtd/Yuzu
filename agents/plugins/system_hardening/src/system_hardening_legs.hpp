@@ -9,7 +9,8 @@
  * Declared unconditionally so every TU sees one signature on every OS; only
  * the DEFINITION is self-gated (each leg TU wraps its whole body in
  * `#if defined(_WIN32|__linux__|__APPLE__)`), and the plugin TU calls only
- * the host leg. collect_posture_win is defined by system_hardening_win.cpp.
+ * the host leg. collect_posture_win and collect_trace_sessions_win are defined by
+ * system_hardening_win.cpp.
  */
 #pragma once
 
@@ -24,6 +25,10 @@ namespace yuzu::system_hardening {
 int collect_posture_linux(yuzu::CommandContext& ctx);
 int collect_posture_macos(yuzu::CommandContext& ctx);
 int collect_posture_win(yuzu::CommandContext& ctx);
+
+/// The `trace_sessions` action's Windows leg (system_hardening_win.cpp). Linux and macOS have no
+/// ETW: the plugin TU answers them itself.
+int collect_trace_sessions_win(yuzu::CommandContext& ctx);
 
 /// Writes every row, then the CC-07 status via select_status: OK/FULL when acc
 /// holds no failure token; PERMISSION_DENIED/PARTIAL when a read was refused

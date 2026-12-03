@@ -218,6 +218,8 @@ GRYPE_STUB = textwrap.dedent(
             rows[0]["dateCaptured"] = "2999-01-01T00:00:00Z"
         if "provider-os-stale" in pmodes:
             rows[2]["dateCaptured"] = "2001-01-01T00:00:00Z"  # debian
+        if "provider-ubuntu-stale" in pmodes:
+            rows[3]["dateCaptured"] = "2001-01-01T00:00:00Z"  # ubuntu
         if "provider-os-missing" in pmodes:
             rows = [r for r in rows if r["name"] != "debian"]
         if "provider-missing" in pmodes:
@@ -716,6 +718,20 @@ class GateBehaviour(unittest.TestCase):
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
                 self.assertNotIn("NOT COVERED", r.stdout)
                 self.assertIn("coverage: covered", (rep / f"trivy-{name}.gate.txt").read_text(encoding="utf-8"))
+
+    def test_a_stale_ubuntu_provider_refuses_each_chisel_image_and_a_stale_debian_one_does_not(self):
+        # The chisel images are covered on Ubuntu, so grype's ubuntu provider freshness is judged for them.
+        for name in ("yuzu-server-chisel", "yuzu-gateway-chisel", "yuzu-agent-chisel", "yuzu-agent-bundle-chisel"):
+            with self.subTest(name=name):
+                rep = self.tmp / f"rep-ubuntu-{name}"
+                r = self.run_gate(f"{name}=img:1", os_pkgs="3", grype_mode="provider-ubuntu-stale",
+                                  env_extra={"STUB_OS": "ubuntu:26.04"}, extra=("--report-dir", str(rep)))
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn("gate: FAIL: grype DB provider ubuntu is stale",
+                              (rep / f"grype-{name}.gate.txt").read_text(encoding="utf-8"))
+                r = self.run_gate(f"{name}=img:1", os_pkgs="3", grype_mode="provider-os-stale",
+                                  env_extra={"STUB_OS": "ubuntu:26.04"})
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
     def test_package_count_is_printed(self):
         r = self.run_gate("img:1", os_pkgs="7")

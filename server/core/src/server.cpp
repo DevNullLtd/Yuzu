@@ -14864,6 +14864,10 @@ private:
             // POST /api/instructions/:id/execute path's own role-gated
             // bypass (workflow_routes.cpp).
             .principal_is_admin = auth::effective_role(sess) == auth::Role::admin,
+            // #9162: every session-derived caller carries whether its session is a service-scoped
+            // API token, so a surface that forgets to stamp it cannot lose the ceiling (it only
+            // narrows: the binders add the ITServiceOwner ceiling for a flagged caller).
+            .service_scoped = !sess.token_scope_service.empty(),
         };
     }
 
@@ -15460,9 +15464,30 @@ private:
     /// legacy-open it is refused, never admitted (#6204).
     [[nodiscard]] bool dispatch_has_permission(std::string_view principal,
                                                std::string_view securable,
-                                               yuzu::server::authz::Operation op) const {
-        return yuzu::server::visibility::dispatch_permission(rbac_store_.get(), principal,
-                                                             securable, op);
+                                               yuzu::server::authz::Operation op,
+                                               bool service_scoped) {
+        // #9162: a service-scoped caller (`DispatchCaller::service_scoped`, stamped by the bundle
+        // surfaces) also clears the ITServiceOwner ceiling; every other caller is unchanged.
+        const char* degraded = nullptr;
+        const bool admitted = yuzu::server::visibility::dispatch_permission_for_caller(
+            rbac_store_.get(), principal, securable, op, service_scoped, &degraded);
+        if (degraded != nullptr) {
+            // An unreadable ceiling refuses the step (fail CLOSED) but is an outage, not a policy
+            // answer: count it under the closed degrade label and say so in the log, which the
+            // chokepoint's own `forbidden` line does not.
+            try {
+                metrics_.counter("yuzu_server_rbac_read_degrade_total", {{"reason", degraded}})
+                    .increment();
+            } catch (...) { // NOLINT(bugprone-empty-catch)
+                // observability must never fail the dispatch
+            }
+            spdlog::warn("dispatch ceiling unreadable (reason={}): refusing {}:{} for a "
+                         "service-scoped caller {}",
+                         degraded, yuzu::server::detail::sanitize_detail_value(securable),
+                         yuzu::server::authz::to_string(op),
+                         yuzu::server::detail::sanitize_detail_value(principal));
+        }
+        return admitted;
     }
 
     std::expected<detail::ClassifiedCommand, detail::DispatchDenial> build_classified_command(
@@ -15474,9 +15499,9 @@ private:
         yuzu::server::DispatchRecordLatch* record_latch = nullptr) {
         auto decision = yuzu::server::detail::classify_and_authorize_dispatch(
             capability_registry_, caller, plugin, action,
-            [this](std::string_view principal, std::string_view securable,
-                   yuzu::server::authz::Operation op) {
-                return dispatch_has_permission(principal, securable, op);
+            [this, &caller](std::string_view principal, std::string_view securable,
+                            yuzu::server::authz::Operation op) {
+                return dispatch_has_permission(principal, securable, op, caller.service_scoped);
             },
             &parameters); // sg10: the send path always passes the parameters (param-escalated securable)
 
@@ -18686,6 +18711,23 @@ private:
                                      const std::string& agent_id) -> yuzu::server::ScopedGateOutcome {
             return auth_routes_->require_scoped_permission_outcome(req, res, type, op, agent_id);
         };
+        // The service-token ceiling over the pairs a per-device live read dispatches (REST
+        // POST /api/v1/dex/devices/{id}/live and the MCP get_device_live): the dispatch
+        // chokepoint decides those pairs on the minter's grant and never sees the token's scope,
+        // so the ceiling is read here, through the one AuthRoutes reader, for a service-scoped
+        // session only. The REST route, the MCP tool and the dashboard cards hold the SAME function
+        // (live_service_ceiling.hpp); the dashboard cards decide it once per request (the run route
+        // before dispatch, the result route before any stored row is read) and write no
+        // `requested` row.
+        auto service_ceiling_fn = [this](const httplib::Request& req, httplib::Response& res,
+                                         const yuzu::server::auth::Session& session,
+                                         const std::string& securable, const std::string& op,
+                                         yuzu::server::live::CeilingWrite write)
+            -> yuzu::server::ScopedGateOutcome {
+            return auth_routes_->service_ceiling_pair(
+                req, res, session, securable, op,
+                write == yuzu::server::live::CeilingWrite::kWriteResponse);
+        };
         // ADR-0017 admit-then-filter list-read gate (wraps require_list_read).
         // The fleet guaranteed-state status route's SOLE authorization gate, and the MCP
         // get_guardian_status / list_plugin_config tools' — never stacked with perm_fn (see
@@ -21398,8 +21440,14 @@ private:
                             // The poll counts what it publishes itself.
                             if (auto polled = execution_tracker_->poll_event_outbox_once();
                                 !polled) {
-                                spdlog::warn("event_outbox cross-replica poll failed: {}",
-                                             polled.error());
+                                // The poll runs every ~2 s, so a database that is down
+                                // for a while would log this every pass: one line per minute
+                                // (the counter below still counts every failure).
+                                static RefusalLogThrottle poll_failed_log;
+                                if (poll_failed_log.should_warn("event_outbox_poll_failed"))
+                                    spdlog::warn("event_outbox cross-replica poll failed: {} "
+                                                 "(at most one log per 60 s)",
+                                                 polled.error());
                                 metrics_.counter("yuzu_exec_outbox_store_degrade_total")
                                     .increment();
                             }
@@ -22158,6 +22206,9 @@ private:
             return dex_device_score(guaranteed_state_store_.get(), agent_id, dex_iso_since(7));
         };
         device_routes_ = std::make_unique<DeviceRoutes>();
+        // The "Get live info" cards dispatch as the system, so a service-scoped token is held to the
+        // ITServiceOwner ceiling on the same pairs here too (the SAME function REST and MCP hold).
+        device_routes_->set_service_ceiling_fn(service_ceiling_fn);
         device_routes_->register_routes(
             *web_server_, auth_fn, perm_fn, scoped_perm_fn, device_api, visible_set_fn,
             dex_score_fn,
@@ -22193,8 +22244,12 @@ private:
                 // #4990: this poll reads back a command the route dispatched itself from a
                 // fixed non-Forensics plugin, so the Forensics tier is excluded outright.
                 const auto tier = ResponseTierFilter::for_fixed_plugin_poll(forensics_plugins());
+                // #9164: each row carries the SERVER-recorded plugin (`StoredResponse::plugin`, the
+                // label `resolve_response_provenance` authored at ingest, never the echoed id), so
+                // the result route can require it to equal the kind's plugin instead of trusting the
+                // command-id prefix the caller supplied.
                 for (const auto& r : response_store_->query(command_id, tier, q).value_or(std::vector<StoredResponse>{}))
-                    out.push_back({r.agent_id, r.status, r.output, r.error_detail, /*plugin=*/{}});
+                    out.push_back({r.agent_id, r.status, r.output, r.error_detail, r.plugin});
                 return out;
             },
             audit_fn);
@@ -23814,9 +23869,9 @@ private:
                                  yuzu::server::detail::DispatchDenial> {
                 auto decision = yuzu::server::detail::classify_and_authorize_dispatch(
                     capability_registry_, caller, plugin, action,
-                    [this](std::string_view principal, std::string_view securable,
-                           yuzu::server::authz::Operation op) {
-                        return dispatch_has_permission(principal, securable, op);
+                    [this, &caller](std::string_view principal, std::string_view securable,
+                                    yuzu::server::authz::Operation op) {
+                        return dispatch_has_permission(principal, securable, op, caller.service_scoped);
                     });
                 if (!decision)
                     return decision;
@@ -24923,6 +24978,7 @@ private:
         // it leaves the purge on its fail-closed 500 for good); tests/test_echo_security_wiring_lexical.py
         // pins the order.
         rest_api_v1_->set_scoped_gate_fn(scoped_gate_fn);
+        rest_api_v1_->set_service_ceiling_fn(service_ceiling_fn); // BEFORE register_routes(), as above
         // #4983 — `POST /api/v1/result-sets`'s device_ids[] existence check.
         // registry_.all_ids() is presence-merged (HA WS-5), the SAME domain
         // scope_evaluate_fn's ScopePopulation::Fleet path above uses — NOT
@@ -26041,6 +26097,7 @@ private:
             // get_device_live's #7110 re-decision tells a withdrawn permission from an
             // unreadable gate: the SAME typed gate the REST purge and live routes hold.
             mcp_server_->set_scoped_gate_fn(scoped_gate_fn);
+            mcp_server_->set_service_ceiling_fn(service_ceiling_fn);
             // ADR-0031 WS-A4 (ninth family): the SAME Guardian-read API seam
             // instance the REST GET /api/v1/guaranteed-state/* handlers use
             // (constructed unconditionally above), so the 8 seamed MCP Guardian
