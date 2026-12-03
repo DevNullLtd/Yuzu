@@ -26,7 +26,7 @@
  *  - case 5 (restart loop): record_slice not counting restarts, or not making unstable sticky, fails the
  *    health sequence; max_restarts not consulted fails the unstable-at-the-third-restart step.
  *  - case 6 (stall): record_slice counting a stall only on some slices, or not making stalled sticky,
- *    fails the health sequence. (The walker's zero-budget rule is pinned in test_component_walk_ordered.cpp.)
+ *    fails the health sequence. (The walker's zero-budget rule is pinned in test_fs_walk_ordered.cpp.)
  *  - case 7 (coverage carried): CoverageEnvelope::complete() ignoring prior_gaps, or next_cursor dropping
  *    the slice's gap count (or its saturating sum), makes the final envelope read complete.
  *  - case 1b (completing slice): the driver validating a cursor on the slice that completes the walk fails
@@ -39,7 +39,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
-#include "component_fixture_tree.hpp"
+#include "fs_walk_fixture_tree.hpp"
 #include <fs_walk.hpp>
 
 #include <file_search_coverage.hpp>
@@ -60,7 +60,7 @@
 #include <vector>
 
 using namespace yuzu::shared::fs_walk;
-using namespace yuzu::component_inventory::fixture;
+using namespace yuzu::shared::fs_walk::fixture;
 using namespace std::chrono_literals;
 namespace fsr = yuzu::shared::file_search;
 using T = DirEntry::Type;

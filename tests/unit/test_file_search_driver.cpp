@@ -41,7 +41,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
-#include "component_fixture_tree.hpp"
+#include "fs_walk_fixture_tree.hpp"
 #include "file_search_driver.hpp"
 #include "file_search_test_support.hpp"
 
@@ -64,7 +64,7 @@
 #include <vector>
 
 using namespace yuzu::file_search;
-using namespace yuzu::component_inventory::fixture;
+using namespace yuzu::shared::fs_walk::fixture;
 using namespace yuzu::file_search_test;
 namespace fsr = yuzu::shared::file_search;
 using Type = yuzu::shared::fs_walk::DirEntry::Type;

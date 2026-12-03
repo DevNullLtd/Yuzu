@@ -26,14 +26,14 @@
 
 #include <catch2/catch_test_macros.hpp>
 
-#include "component_fixture_tree.hpp"
+#include "fs_walk_fixture_tree.hpp"
 
 #include <chrono>
 #include <string>
 #include <vector>
 
 namespace fsw = yuzu::shared::fs_walk;
-using yuzu::component_inventory::fixture::MemTree;
+using yuzu::shared::fs_walk::fixture::MemTree;
 namespace fsr = yuzu::shared::file_search;
 
 TEST_CASE("file_search walk: the walker and the driver compile with min and max defined as macros, and one walk completes",

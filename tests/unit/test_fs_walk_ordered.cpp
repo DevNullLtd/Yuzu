@@ -1,6 +1,6 @@
 /**
- * test_component_walk_ordered.cpp -- tests for walk_ordered(), the sorted depth-first resumable walk
- * of the on-demand file search (agents/plugins/component_inventory/src/component_walk.hpp). The walk is
+ * test_fs_walk_ordered.cpp -- tests for walk_ordered(), the sorted depth-first resumable walk
+ * of the on-demand file search (agents/shared/fs_walk.hpp). The walk is
  * driven over MemTree and its fake clock; identities (dev, file id) are stamped by a decorating
  * FsOps::list kept in this file. No test touches a disk, a process or the wall clock, and open_file is
  * never called (MemTree::total_opens stays 0).
@@ -56,9 +56,10 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
-#include "component_fixture_tree.hpp"
-#include "component_walk.hpp"
 #include "file_search_cursor.hpp"
+#include "fs_walk_fixture_tree.hpp"
+
+#include <fs_walk.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -71,8 +72,8 @@
 #include <utility>
 #include <vector>
 
-using namespace yuzu::component_inventory;
-using namespace yuzu::component_inventory::fixture;
+using namespace yuzu::shared::fs_walk;
+using namespace yuzu::shared::fs_walk::fixture;
 using namespace std::chrono_literals;
 namespace fsr = yuzu::shared::file_search;
 using T = DirEntry::Type;
