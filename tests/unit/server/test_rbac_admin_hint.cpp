@@ -275,8 +275,11 @@ void check_assign(RbacRoleHarness& h, RbacAdminHint expected, int admitted_statu
 /// The hint equals the real DELETE unassign answer. The target holds the grant first, so a
 /// request that clears both gates succeeds (2xx) instead of answering 404, which is not an
 /// authority answer and fails the classification loudly.
+///
+/// `query_form` drives the `?principal_id=` address form of the same route instead of the path
+/// segment: one handler body serves both, so each persona that matters is pinned on both.
 void check_unassign(RbacRoleHarness& h, RbacAdminHint expected, int admitted_status = 0,
-                    bool regime_refusal = false) {
+                    bool regime_refusal = false, bool query_form = false) {
     REQUIRE(h.rbac->assign_role({"user", "hint-target", "Viewer"}).has_value());
     AuditWatch watch{h};
     const auto audits_before = watch.rows();
@@ -285,7 +288,8 @@ void check_unassign(RbacRoleHarness& h, RbacAdminHint expected, int admitted_sta
     INFO("hint=" << name_of(hint) << " expected=" << name_of(expected));
     CHECK(hint == expected);
 
-    const auto res = h.unassign_rest("Viewer", "hint-target");
+    const auto res = query_form ? h.unassign_rest_by_query("Viewer", "hint-target")
+                                : h.unassign_rest("Viewer", "hint-target");
     REQUIRE(res);
     INFO("unassign status=" << res->status << " body=" << res->body);
     const auto classified = classify(res->status, res->body);
@@ -823,6 +827,77 @@ TEST_CASE("rbac_admin_hint == PUT enforcement: plain API-token session of an adm
     REQUIRE(h.rbac->assign_role({"user", h.session_user, "Administrator"}).has_value());
     h.session_auth_source = "api_token";
     check_enforcement(h, RbacAdminHint::kMay, /*target=*/true, /*admitted_status=*/200);
+}
+
+// The ?principal_id= address form is the same handler body as the path form, and the only form
+// that can address an SSO id. Each persona that matters is pinned on it too, plus the persona the
+// widening exists for: an SSO administrator WITH a provisioned row, now admitted end to end.
+TEST_CASE("rbac_admin_hint == POST assign and DELETE unassign (both forms): SSO principal with the "
+          "grant AND a provisioned active row, RBAC on (P7d)",
+          "[pg][rbac_admin_predicate][rbac_admin_hint]") {
+    const std::string sso = "oidc:https://idp.example#sub-1";
+    {
+        RbacRoleHarness h;
+        h.make_sso_caller_admin(sso);
+        check_assign(h, RbacAdminHint::kMay, /*admitted_status=*/201);
+    }
+    {
+        RbacRoleHarness h;
+        h.make_sso_caller_admin(sso);
+        check_unassign(h, RbacAdminHint::kMay, /*admitted_status=*/200);
+    }
+    {
+        RbacRoleHarness h;
+        h.make_sso_caller_admin(sso);
+        check_unassign(h, RbacAdminHint::kMay, /*admitted_status=*/200, /*regime_refusal=*/false,
+                       /*query_form=*/true);
+    }
+}
+
+TEST_CASE("rbac_admin_hint == DELETE unassign (query form): base user WITH the Administrator "
+          "grant, RBAC on (P4)",
+          "[pg][rbac_admin_predicate][rbac_admin_hint]") {
+    RbacRoleHarness h;
+    h.make_caller_admin(/*rbac_on=*/true);
+    check_unassign(h, RbacAdminHint::kMay, /*admitted_status=*/200, false, /*query_form=*/true);
+}
+
+TEST_CASE("rbac_admin_hint == DELETE unassign (query form): SSO principal with the grant but NO "
+          "auth.users row (P7)",
+          "[pg][rbac_admin_predicate][rbac_admin_hint]") {
+    RbacRoleHarness h;
+    make_saml_caller(h);
+    check_unassign(h, RbacAdminHint::kMayNot, /*admitted_status=*/0, /*regime_refusal=*/true,
+                   /*query_form=*/true);
+}
+
+TEST_CASE("rbac_admin_hint == DELETE unassign (query form): MCP-tier token, service-scoped token, "
+          "engine session and unreadable regime store",
+          "[pg][rbac_admin_predicate][rbac_admin_hint]") {
+    {
+        RbacRoleHarness h;
+        h.make_caller_admin(/*rbac_on=*/false);
+        h.rest_session_mcp_tier = "supervised"; // P9
+        check_unassign(h, RbacAdminHint::kMayNot, 0, false, /*query_form=*/true);
+    }
+    {
+        RbacRoleHarness h;
+        h.make_caller_admin(/*rbac_on=*/false);
+        h.session_token_scope_service = "payments"; // P10
+        check_unassign(h, RbacAdminHint::kMayNot, 0, false, /*query_form=*/true);
+    }
+    {
+        RbacRoleHarness h;
+        h.make_caller_admin(/*rbac_on=*/false);
+        h.session_principal_kind = "engine"; // P11
+        check_unassign(h, RbacAdminHint::kMayNot, 0, false, /*query_form=*/true);
+    }
+    {
+        RbacRoleHarness h;
+        h.make_caller_admin(/*rbac_on=*/true);
+        make_regime_store_unreadable(h); // P13
+        check_unassign(h, RbacAdminHint::kUnconfirmed, 0, false, /*query_form=*/true);
+    }
 }
 
 TEST_CASE("rbac_admin_hint == DELETE unassign: MCP-tier token on the REST surface (P9)",

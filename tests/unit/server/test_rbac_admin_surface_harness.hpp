@@ -3,7 +3,9 @@
 /// test_rbac_admin_surface_harness.hpp — shared REST+MCP harness for the
 /// "durable Administrator" gate surface (rbac_admin_predicate.hpp's
 /// is_rbac_administrator): A2's global human role assignment
-/// (POST/DELETE /api/v1/rbac/roles/{name}/assignments[/{principal_id}] +
+/// (POST/DELETE /api/v1/rbac/roles/{name}/assignments[/{principal_id}]; the DELETE has a path
+/// form for a plain username and a `?principal_id=` query form for any assignable id, incl. an
+/// SSO id (`unassign_rest` / `unassign_rest_by_query`), +
 /// assign_rbac_role/unassign_rbac_role) and A1's enforcement toggle
 /// (PUT /api/v1/rbac/enforcement + set_rbac_enforcement).
 ///
@@ -51,6 +53,7 @@
 #include <yuzu/metrics.hpp>
 #include <yuzu/server/auth.hpp>
 
+#include <cctype>
 #include <chrono>
 #include <functional>
 #include <memory>
@@ -437,6 +440,28 @@ struct RbacRoleHarness {
     auto unassign_rest(const std::string& role, const std::string& principal_id) {
         return sink.Delete("/api/v1/rbac/roles/" + role + "/assignments/" + principal_id);
     }
+    /// DELETE /api/v1/rbac/roles/{role}/assignments?principal_id=<id>: the query-parameter
+    /// address form, which is how an SSO id (`oidc:...#...`, not a path segment) is revoked.
+    /// `raw_principal_id` is percent-encoded here (every byte outside the RFC 3986 unreserved
+    /// set), so the handler sees exactly the bytes the caller meant, as it would behind httplib.
+    auto unassign_rest_by_query(const std::string& role, const std::string& raw_principal_id) {
+        return sink.Delete("/api/v1/rbac/roles/" + role + "/assignments?principal_id=" +
+                           percent_encode(raw_principal_id));
+    }
+    static std::string percent_encode(const std::string& raw) {
+        static constexpr char kHex[] = "0123456789ABCDEF";
+        std::string out;
+        for (const unsigned char c : raw) {
+            if (std::isalnum(c) || c == '-' || c == '.' || c == '_' || c == '~') {
+                out.push_back(static_cast<char>(c));
+            } else {
+                out.push_back('%');
+                out.push_back(kHex[c >> 4]);
+                out.push_back(kHex[c & 0x0F]);
+            }
+        }
+        return out;
+    }
     /// A1: generic PUT wrapper — used by the enforcement-toggle tests
     /// (currently the toggle is the sole PUT route this harness exercises).
     auto put_rest(const std::string& path, const std::string& body) {
@@ -505,6 +530,29 @@ struct RbacRoleHarness {
         nlohmann::json recall_args = args;
         recall_args["approval_id"] = approval_id;
         return mcp_call_tool(name, recall_args);
+    }
+
+    /// Provisions the durable `auth.users` row an OIDC sign-in writes for `principal`
+    /// (`oidc:<iss>#<sub>`; `saml:` ids never get one in production). The row is active, role
+    /// `user`, `identity_source` `oidc`. Returns false when the store refused it.
+    bool seed_sso_row(const std::string& principal, const std::string& source = "oidc") {
+        const auto hash = principal.find('#');
+        const std::string iss = principal.substr(0, hash);
+        const std::string sub = hash == std::string::npos ? "" : principal.substr(hash + 1);
+        return auth_db->upsert_sso_identity(principal, iss, sub, "SSO Test User", source)
+            .has_value();
+    }
+
+    /// Makes `principal` the session's caller and a durable RBAC administrator through an SSO
+    /// identity: RBAC enforcement ON, a provisioned active SSO row, and the fleet-wide
+    /// `Administrator` grant. The caller's authority comes from the grant alone, as for a real
+    /// OIDC administrator; the `auth.users` row is what lets it pass the regime check.
+    void make_sso_caller_admin(const std::string& principal) {
+        session_user = principal;
+        session_auth_source = "oidc";
+        REQUIRE(rbac->set_rbac_enabled(true).has_value());
+        REQUIRE(seed_sso_row(principal));
+        REQUIRE(rbac->assign_role({"user", principal, "Administrator"}).has_value());
     }
 
     /// Seeds `admin` as a durable RBAC administrator for the default

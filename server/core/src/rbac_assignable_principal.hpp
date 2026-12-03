@@ -1,0 +1,53 @@
+#pragma once
+
+#include <string>
+#include <string_view>
+
+#include <yuzu/server/auth_db.hpp>
+
+/// @file rbac_assignable_principal.hpp
+/// The ONE validator for the `principal_id` of the A2 global human role-assignment surface:
+/// `POST /api/v1/rbac/roles/{name}/assignments`, both `DELETE` forms of that route, and the MCP
+/// twins `assign_rbac_role` / `unassign_rbac_role`. Sibling of `rbac_assignable_roles.hpp`, which
+/// owns the matching closed ROLE list.
+///
+/// THE RULE: a principal id is assignable iff it is EITHER
+///   - a strict local username (`is_valid_username`: `[A-Za-z0-9._-]`, 1-64 bytes), OR
+///   - an exact LOWER-CASE `oidc:` or `saml:` prefixed id, with a non-empty remainder, that
+///     passes `is_valid_principal` (no control byte or DEL, no space, `;`, `=`, `\`, quote or
+///     backtick, at most 255 bytes).
+/// Everything else is refused: `engine:` (an engine identity is granted only under
+/// `principal_type="engine"`, never as a human `user` row), `ad:` (no sign-in path mints it), and
+/// every upper- or mixed-case prefix (`Engine:x`, `OIDC:x`). `is_valid_principal` alone is NOT
+/// enough: it accepts `engine:` and `ad:` and matches the prefix case-insensitively, while
+/// `RbacStore::validate_assignment`'s engine check is case-sensitive, so a case variant would
+/// slip past it as a shadow `user` row.
+///
+/// WHY: the principal a signed-in SSO operator carries (and mints API tokens as) is its
+/// `oidc:`/`saml:` id, so a fleet-wide grant to that person must address that exact string.
+/// A local username can never contain `:`, so the two families cannot collide.
+///
+/// The check is the shape of the id only. It proves nothing about whether the principal exists,
+/// is still in the identity provider's group, or is provisioned (`target_provisioned` in the
+/// audit detail reports that, three-state).
+///
+/// EXTEND this, never fork it: the REST routes and the MCP twins must agree on one definition,
+/// exactly as they agree on `rbac_assignable_roles.hpp`. An id that passes here may still carry
+/// bytes a log line or an audit row must not embed raw: every embed of a caller-supplied id
+/// goes through `audit_token` / `log_token` (web_utils.hpp), including on the refusal path.
+namespace yuzu::server {
+
+/// True iff `principal_id` may be the target of an A2 assign or unassign. See the file comment.
+[[nodiscard]] inline bool is_rbac_assignable_principal(const std::string& principal_id) {
+    constexpr std::string_view kOidc = "oidc:";
+    constexpr std::string_view kSaml = "saml:";
+    const std::string_view id = principal_id;
+    for (const auto prefix : {kOidc, kSaml}) {
+        if (id.starts_with(prefix)) {
+            return id.size() > prefix.size() && is_valid_principal(principal_id);
+        }
+    }
+    return is_valid_username(principal_id);
+}
+
+} // namespace yuzu::server

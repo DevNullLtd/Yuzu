@@ -1323,7 +1323,7 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
       (`mfa_proof_unavailable`) until `yuzu-server --mfa-reset <user>` has been
       run for them from a host shell, which needs the Postgres DSN and the keys
       directory, so an affected operator cannot recover alone. The refusal
-      applies to the step-up routes as follows: the 40 ordinary rows (approve
+      applies to the step-up routes as follows: the 41 ordinary rows (approve
       and reject among them) refuse only while `--mfa-step-up-window-secs` is
       above 0, whereas approve and reject, the 2 factor-credential routes and
       the 3 JIT-elevation routes refuse regardless of the window. An operator

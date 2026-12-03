@@ -255,8 +255,10 @@ public:
     /// object.
     /// A `username` that `is_valid_username` rejects (empty, over 64 bytes, an embedded NUL or any
     /// other character outside `[A-Za-z0-9._-]`) can never be a stored account: it answers
-    /// `kNotFound` before any statement runs, as do `set_local_role` and (as "not a member",
-    /// `ok` with `would_strand` false) `would_strand_last_administrator` below.
+    /// `kNotFound` before any statement runs, as does `set_local_role`. `deactivate_account` and
+    /// `set_local_role` stay USERNAME-ONLY: an `oidc:`/`saml:` sign-in row has no product path
+    /// that deactivates it or sets its role column. `would_strand_last_administrator` below is
+    /// wider (it accepts an SSO principal id).
     [[nodiscard]] AccountDeactivationResult
     deactivate_account(const std::string& username, SessionGenerationMode session_mode) const;
 
@@ -284,7 +286,12 @@ public:
     /// pass; the reads are separate autocommit statements on one lease (point-in-time per
     /// statement, not one snapshot). Reuses the same population readers the guard and
     /// `regime_authority` use, and the same regime split: the grant floor is evaluated under
-    /// RBAC ON only, the column floor in both.
+    /// RBAC ON only, the column floor in both. The argument may be an SSO principal id
+    /// (`is_valid_principal`: an `oidc:`/`saml:` id): a provisioned, active SSO row holding the
+    /// only `Administrator` grant is a counted member of the grant floor, so the answer is true
+    /// for it under RBAC ON. An id `is_valid_principal` rejects can never be a stored account and
+    /// answers `ok` with `would_strand` false. It reuses `kAuthenticatableAdminGrantsFrom`; no
+    /// second copy of that join exists.
     [[nodiscard]] WouldStrandResult would_strand_last_administrator(const std::string& username) const;
 
 private:

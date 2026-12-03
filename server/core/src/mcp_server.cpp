@@ -86,6 +86,7 @@
 #include "mgmt_group_owner_gate.hpp"        // the one management-group owner-arm predicate
 #include "rbac_admin_predicate.hpp"       // A2: is_rbac_administrator/is_self_target — global human role assignment gate
 #include "rbac_assignable_roles.hpp"      // A2: kRbacAssignableRoles/is_rbac_assignable_role — closed 7-role set
+#include "rbac_assignable_principal.hpp"  // A2: is_rbac_assignable_principal: username or exact oidc:/saml: id
 #include "dex_window.hpp"               // dex_window_to_days / dex_iso_since / dex_normalize_os_filter (pure, store-free/httplib-free window resolver — narrower than dex_routes.hpp, which this file no longer needs)
 #include "deployment_routes.hpp"        // deploy_preview_json (shared REST/MCP builder, #4036)
 #include "preflight_routes.hpp"         // preflight_run_row_json (shared REST/MCP builder, #4036)
@@ -3970,13 +3971,18 @@ static const ToolDef kTools[] = {
      "REJECTED for this fleet-wide surface — its confinement model requires a "
      "management-group scope this tool does not carry; use the management-group role route "
      "instead. A role that is not a built-in role but holds a built-in role's name is "
-     "refused with invalid params and nothing is assigned. Assigning to a username with "
+     "refused with invalid params and nothing is assigned. principal_id is a local username "
+     "or the exact lower-case oidc: or saml: id of a single sign-on user (engine:, ad: and "
+     "upper-case prefixes are refused). Assigning to a principal with "
      "no existing account is allowed "
-     "(pre-provisioning) and reported via target_provisioned. Requires Security:Write "
+     "(pre-provisioning) and reported via target_provisioned; for a single sign-on id, "
+     "target_provisioned true means the person was not deprovisioned, not that they are "
+     "still in the identity provider's administrator group. Requires Security:Write "
      "(supervised MCP tier; approval-gated).",
      R"j({"type":"object","properties":{)j"
      R"j("principal_type":{"type":"string","enum":["user"],"description":"Must be \"user\" — group-scoped assignment is not supported yet"},)j"
-     R"j("principal_id":{"type":"string","pattern":"^[A-Za-z0-9._-]{1,64}$","description":"Target username"},)j"
+     R"j("principal_id":{"type":"string",)j"
+     R"j("pattern":"^([A-Za-z0-9._-]{1,64}|(oidc|saml):[^\\x00-\\x20\\x7f;=\\\\'\"`]{1,250})$","maxLength":255,"description":"Target principal: a local username, or the exact lower-case oidc: or saml: id a single sign-on user carries (get_me or GET /api/v1/me shows it). Engine and directory prefixes and upper-case prefixes are refused"},)j"
      R"j("role":{"type":"string","enum":["Administrator","PlatformEngineer","Operator","ApiTokenManager","Viewer","Reviewer","ForensicsAnalyst"],"description":"One of the 7 fleet-wide-assignable built-in roles — see discover_permissions for the full role/securable catalog, including non-assignable roles like ITServiceOwner"})j"
      R"j(},"required":["principal_type","principal_id","role"]})j",
      R"j({"type":"object","properties":{"assigned":{"type":"boolean"},"principal_type":{"const":"user"},"principal_id":{"type":"string"},"role":{"type":"string"},)j"
@@ -3992,7 +3998,8 @@ static const ToolDef kTools[] = {
 
     {"unassign_rbac_role",
      "Revoke a FLEET-WIDE RBAC role grant from a human user, immediately removing the "
-     "standing authority it currently grants. Requires the CALLER to hold a durable "
+     "standing authority it currently grants. principal_id is a local username or the exact "
+     "lower-case oidc: or saml: id of a single sign-on user. Requires the CALLER to hold a durable "
      "Administrator role. A caller may NOT remove their own Administrator assignment through "
      "this tool (self-lockout guard); removing the fleet's LAST remaining authenticatable "
      "Administrator grant is refused even by another admin, by a check in the same "
@@ -4029,7 +4036,8 @@ static const ToolDef kTools[] = {
      "Destructive — verify the target doesn't need this role before calling. Requires "
      "Security:Write (supervised MCP tier; approval-gated).",
      R"j({"type":"object","properties":{)j"
-     R"j("principal_id":{"type":"string","pattern":"^[A-Za-z0-9._-]{1,64}$","description":"Target username"},)j"
+     R"j("principal_id":{"type":"string",)j"
+     R"j("pattern":"^([A-Za-z0-9._-]{1,64}|(oidc|saml):[^\\x00-\\x20\\x7f;=\\\\'\"`]{1,250})$","maxLength":255,"description":"Target principal: a local username, or the exact lower-case oidc: or saml: id a single sign-on user carries. Engine and directory prefixes and upper-case prefixes are refused"},)j"
      R"j("role":{"type":"string","minLength":1,"maxLength":64,"description":"The role name to revoke. Any role name is accepted, including one granted out of band (e.g. ITServiceOwner or a custom role assigned by direct SQL), not only the 7 assignable names; the one exception is a name containing a NUL, another control byte (0x01-0x1F) or DEL, which is refused as invalid params"})j"
      R"j(},"required":["principal_id","role"]})j",
      R"j({"type":"object","properties":{"unassigned":{"type":"boolean"},"principal_id":{"type":"string"},"role":{"type":"string"})j"
@@ -32777,13 +32785,14 @@ McpServer::HandlerFn McpServer::build_handler(
                 // established `audit_token`/`log_token` convention
                 // (web_utils.hpp).
                 const std::string audit_target_id = audit_token(principal_id);
-                // Strict username charset — validated BEFORE the
-                // principal_type check below and BEFORE any other audit
-                // call (governance BLOCKING #2's "ordering bug") — matches
-                // the REST route's own reasoning (nothing accepted here is
-                // unreachable via the DELETE twin's URL-path-captured
-                // principal_id).
-                if (!is_valid_username(principal_id)) {
+                // principal_id shape (rbac_assignable_principal.hpp: a strict
+                // local username, or an exact lower-case oidc:/saml: id) —
+                // validated BEFORE the principal_type check below and BEFORE
+                // any other audit call (governance BLOCKING #2's "ordering
+                // bug"). The schema `pattern` already refuses most bad input
+                // at the supervised tier; this is the authority, and the
+                // REST route uses the same helper.
+                if (!is_rbac_assignable_principal(principal_id)) {
                     (void)audit_fn(req, "rbac.role.assigned", "denied", "User", audit_target_id,
                                    "invalid principal_id format");
                     res.set_content(error_response(id, kInvalidParams, "invalid principal_id format"),
@@ -33041,7 +33050,10 @@ McpServer::HandlerFn McpServer::build_handler(
                         "application/json");
                     return;
                 }
-                if (!is_valid_username(principal_id)) {
+                if (!is_rbac_assignable_principal(principal_id)) {
+                    // audit_token: the refused value is caller text (CWE-117).
+                    (void)audit_fn(req, "rbac.role.unassigned", "denied", "User",
+                                   audit_token(principal_id), "invalid principal_id format");
                     res.set_content(error_response(id, kInvalidParams, "invalid principal_id format"),
                                     "application/json");
                     return;
@@ -33064,7 +33076,9 @@ McpServer::HandlerFn McpServer::build_handler(
                     return stored ? stored->name : role_name;
                 }();
                 // Governance BLOCKING #2 (audit-log-injection, CWE-117):
-                // principal_id is charset-safe past is_valid_username above.
+                // principal_id passed is_rbac_assignable_principal above, which admits no
+                // control byte but is still neutralised with `audit_token` before it
+                // reaches an audit row or a log line.
                 // role_name is free text within the clean-text rule (no NUL,
                 // no C0 control byte, no DEL: rbac_text_is_clean above; schema:
                 // maxLength:64, no enum/charset, unlike assign_rbac_role's
