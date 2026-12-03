@@ -68,13 +68,10 @@ using namespace yuzu::file_search;
 using namespace yuzu::shared::fs_walk::fixture;
 using namespace yuzu::file_search_test;
 namespace fsr = yuzu::shared::file_search;
+namespace bv = yuzu::shared::binary_version;
 using Type = yuzu::shared::fs_walk::DirEntry::Type;
 using yuzu::shared::fs_walk::DirEntry;
 using yuzu::shared::fs_walk::ListResult;
-namespace bv = yuzu::shared::binary_version;
-using Type = yuzu::component_inventory::DirEntry::Type;
-using yuzu::component_inventory::DirEntry;
-using yuzu::component_inventory::ListResult;
 
 namespace {
 
@@ -217,7 +214,7 @@ struct Rig {
             return f;
         };
         l.version = [this](const std::string& dir, const DirEntry& entry, fsr::FileIdentity id) {
-            const std::string p = yuzu::component_inventory::walk_detail::join(dir, entry.name);
+            const std::string p = yuzu::shared::fs_walk::walk_detail::join(dir, entry.name);
             version_calls.push_back(p);
             version_ids[p] = id;
             if (version_override)

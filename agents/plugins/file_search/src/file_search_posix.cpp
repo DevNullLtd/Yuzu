@@ -156,17 +156,16 @@ UnitLeg os_make_leg(const Unit& unit) {
     UnitLeg out;
     out.ops = std::move(leg.ops);
     out.root_state = std::move(leg.root_state);
-    out.facts = [facts = std::move(leg.facts), cell](const std::string& dir, const fsw::DirEntry& entry) {
     // The header read of a name match, when the search carries a filter: the absolute path and the identity the
     // listing gave the file, handed to the one bounded agent-core read, which re-opens the file itself.
-    out.version = [](const std::string& dir, const ci::DirEntry& entry, fsr::FileIdentity id) {
+    out.version = [](const std::string& dir, const fsw::DirEntry& entry, fsr::FileIdentity id) {
         yuzu::agent::BinaryVersionRequest request;
-        request.path = ci::walk_detail::join(dir, entry.name);
+        request.path = fsw::walk_detail::join(dir, entry.name);
         request.expected_dev = id.dev;
         request.expected_id = id.file_id;
         return version_facts_of(yuzu::agent::read_binary_version(request, yuzu::agent::kBinaryVersionDeadline));
     };
-    out.facts = [facts = std::move(leg.facts), cell](const std::string& dir, const ci::DirEntry& entry) {
+    out.facts = [facts = std::move(leg.facts), cell](const std::string& dir, const fsw::DirEntry& entry) {
         *cell = FileExtents{};
         cell->state = ExtentsState::failed; // stays so when the leg never reached the extent reader
         FileFacts f;

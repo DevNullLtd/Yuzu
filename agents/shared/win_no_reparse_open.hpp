@@ -200,23 +200,6 @@ inline NoReparseHandle open_volume_root(wchar_t drive_letter) {
     return owned;
 }
 
-} // namespace no_reparse_detail
-
-/// Open `path` (`X:\...` or `X:/...`) for reading with no reparse point followed below the drive
-/// root. See the file banner for the mechanism and the status mapping. `share_access` is the
-/// NtCreateFile ShareAccess mask (FILE_SHARE_*); the default lets other writers, renamers and
-/// deleters proceed while the handle is held, and a caller that holds the handle to pin the file
-/// passes FILE_SHARE_READ so a rename, delete or rewrite of it fails while the handle is open.
-/// `desired_access` is the NtCreateFile access mask: the default is the read the file open has always
-/// asked for; a caller that must look at a file's attributes before it asks for any data right passes
-/// FILE_READ_ATTRIBUTES (the handle can then neither read nor recall the file). SYNCHRONIZE is always added to
-/// the mask: the open asks for synchronous I/O (FILE_SYNCHRONOUS_IO_NONALERT), which the kernel refuses without
-/// it (STATUS_INVALID_PARAMETER, `unsupported`).
-[[nodiscard]] inline NoReparseOpenResult
-open_file_no_reparse(const std::wstring& path,
-                     ULONG share_access = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                     ACCESS_MASK desired_access = FILE_GENERIC_READ) {
-    using namespace no_reparse_detail;
 /// The one NtCreateFile open behind the three below: `path` (`X:\...` or `X:/...`) is resolved
 /// relative to the verified volume-root handle with OBJ_DONT_REPARSE. `access`, `share_access` and
 /// `create_options` are NtCreateFile's DesiredAccess, ShareAccess and CreateOptions; the
@@ -262,11 +245,6 @@ open_file_no_reparse(const std::wstring& path,
 
     HANDLE raw = INVALID_HANDLE_VALUE;
     IO_STATUS_BLOCK iosb{};
-    const NTSTATUS status = nt_create_file(
-        &raw, desired_access | SYNCHRONIZE, &attrs, &iosb, /*AllocationSize=*/nullptr, /*FileAttributes=*/0,
-        share_access, kFileOpen,
-        kFileNonDirectoryFile | kFileSynchronousIoNonalert | kFileOpenReparsePoint,
-        /*EaBuffer=*/nullptr, /*EaLength=*/0);
     const NTSTATUS status = nt_create_file(&raw, access, &attrs, &iosb, /*AllocationSize=*/nullptr,
                                            /*FileAttributes=*/0, share_access, kFileOpen,
                                            create_options, /*EaBuffer=*/nullptr, /*EaLength=*/0);
@@ -289,11 +267,17 @@ open_file_no_reparse(const std::wstring& path,
 /// NtCreateFile ShareAccess mask (FILE_SHARE_*); the default lets other writers, renamers and
 /// deleters proceed while the handle is held, and a caller that holds the handle to pin the file
 /// passes FILE_SHARE_READ so a rename, delete or rewrite of it fails while the handle is open.
+/// `desired_access` is the NtCreateFile access mask: the default is the read the file open has always
+/// asked for; a caller that must look at a file's attributes before it asks for any data right passes
+/// FILE_READ_ATTRIBUTES (the handle can then neither read nor recall the file). SYNCHRONIZE is always added to
+/// the mask: the open asks for synchronous I/O (FILE_SYNCHRONOUS_IO_NONALERT), which the kernel refuses without
+/// it (STATUS_INVALID_PARAMETER, `unsupported`).
 [[nodiscard]] inline NoReparseOpenResult
 open_file_no_reparse(const std::wstring& path,
-                     ULONG share_access = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE) {
+                     ULONG share_access = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                     ACCESS_MASK desired_access = FILE_GENERIC_READ) {
     using namespace no_reparse_detail;
-    return open_below_root(path, FILE_GENERIC_READ, share_access,
+    return open_below_root(path, desired_access | SYNCHRONIZE, share_access,
                            kFileNonDirectoryFile | kFileSynchronousIoNonalert |
                                kFileOpenReparsePoint);
 }

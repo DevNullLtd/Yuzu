@@ -70,11 +70,8 @@ struct VersionFacts {
 struct UnitLeg {
     fsw::FsOps ops;
     std::function<FileFacts(const std::string& dir, const fsw::DirEntry& entry)> facts;
+    std::function<VersionFacts(const std::string& dir, const fsw::DirEntry& entry, fsr::FileIdentity id)> version;
     std::function<fsw::RootState(const std::string& path)> root_state;
-    ci::FsOps ops;
-    std::function<FileFacts(const std::string& dir, const ci::DirEntry& entry)> facts;
-    std::function<VersionFacts(const std::string& dir, const ci::DirEntry& entry, fsr::FileIdentity id)> version;
-    std::function<ci::RootState(const std::string& path)> root_state;
 };
 
 /// The mount table at or under `root` plus the mounts that contain it (a later entry for a mount point

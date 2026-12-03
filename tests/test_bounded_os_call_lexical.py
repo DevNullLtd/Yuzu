@@ -165,8 +165,8 @@ def seams():
     headers = core / "include" / "yuzu" / "agent"
     return {name
             for p in (*headers.glob("win_*.hpp"), headers / "proc_snapshot_read.hpp",
-                      headers / "file_content_read.hpp", core / "src" / "device_load_read.hpp")
-                      headers / "binary_version_read.hpp", core / "src" / "device_load_read.hpp")
+                      headers / "binary_version_read.hpp", headers / "file_content_read.hpp",
+                      core / "src" / "device_load_read.hpp")
             for name in re.findall(r"\b(\w+_for_test)\s*\(", blank(p.read_text(encoding="utf-8")))}
 
 

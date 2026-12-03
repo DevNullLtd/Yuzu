@@ -463,7 +463,7 @@ public:
     /// reader gets the unit's volume root exactly as this leg holds it, the label components of the directory
     /// and the entry's name, and re-opens the file itself through confined_fs: this plugin builds no native
     /// path and hands no label to the OS. The identity is passed only where ids are stable (NTFS).
-    [[nodiscard]] VersionFacts version(const std::string& dir, const ci::DirEntry& entry, fsr::FileIdentity id) const {
+    [[nodiscard]] VersionFacts version(const std::string& dir, const fsw::DirEntry& entry, fsr::FileIdentity id) const {
         const auto attributes = static_cast<std::uint32_t>(entry.leg_hint >> 32);
         const auto tag = static_cast<std::uint32_t>(entry.leg_hint & 0xFFFFFFFFu);
         VersionFacts out;
@@ -630,8 +630,7 @@ UnitLeg os_make_leg(const Unit& unit) {
     leg.ops.open_file = [](const std::string&) -> std::optional<fsw::FileView> { return std::nullopt; }; // never read
     leg.ops.now = [] { return std::chrono::steady_clock::now(); };
     leg.facts = [fs](const std::string& dir, const fsw::DirEntry& entry) { return fs->facts(dir, entry); };
-    leg.facts = [fs](const std::string& dir, const ci::DirEntry& entry) { return fs->facts(dir, entry); };
-    leg.version = [fs](const std::string& dir, const ci::DirEntry& entry, fsr::FileIdentity id) {
+    leg.version = [fs](const std::string& dir, const fsw::DirEntry& entry, fsr::FileIdentity id) {
         return fs->version(dir, entry, id);
     };
     leg.root_state = [fs](const std::string&) { return fs->root_state(); };
