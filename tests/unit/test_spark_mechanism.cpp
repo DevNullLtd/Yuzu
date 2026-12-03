@@ -3492,6 +3492,25 @@ std::size_t linux_thread_count() {
     }
     return 0;
 }
+
+/// The thread count once it has stopped moving: unchanged over five consecutive reads spaced
+/// 10 ms apart (at least 50 ms), bounded by a kSpinScale-scaled timeout (the last value read is
+/// returned then). A thread that an earlier section joined can still be counted for a moment
+/// after join() returns, so a baseline taken straight away can be one too high and a later
+/// equality check then fails once in a while (#8985).
+std::size_t settled_linux_thread_count() {
+    const auto until =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(2000) * yuzu::test::kSpinScale;
+    std::size_t last = linux_thread_count();
+    int stable = 0;
+    while (stable < 5 && std::chrono::steady_clock::now() < until) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        const std::size_t now = linux_thread_count();
+        stable = (now == last) ? stable + 1 : 0;
+        last = now;
+    }
+    return last;
+}
 } // namespace
 
 TEST_CASE("Service spark (real mechanism): an absent unit gets an initial Stopped emit",
@@ -4674,6 +4693,19 @@ private:
     rlimit saved_{};
     bool lowered_{false};
 };
+
+/// Run once in the child BEFORE the limit is lowered. The "nothing opens a descriptor inside the
+/// window" assumption does not hold under -fsanitize=vptr: the first vtable check of a dynamic
+/// type (here the spdlog logger and its sinks, first reached by the worker's poll-failure
+/// spdlog::error) takes the UBSan type-cache miss path, whose IsAccessibleMemoryRange calls
+/// pipe(), and with a soft limit of 1 that CHECK-fails and aborts the child (#8985). One real
+/// call through the same default logger, at the level the worker uses, takes that miss here,
+/// where descriptors are still available; the cache is process-global and keyed by type, so the
+/// worker's later call hits it. A no-op without the sanitizer. The text must not contain the
+/// needle the parent greps for.
+void warm_logger_vptr_cache_8985() {
+    spdlog::error("8985 test: warming the logger type cache before the descriptor limit drops");
+}
 } // namespace
 
 TEST_CASE(YUZU_SPARK_8985_POLLFAIL_CHILD_CASE_NAME, "[.][8985-pollfail-child]") {
@@ -4714,6 +4746,7 @@ TEST_CASE(YUZU_SPARK_8985_POLLFAIL_CHILD_CASE_NAME, "[.][8985-pollfail-child]") 
     bool refused = false;
     std::string refusal;
     bool never_stalled = true;
+    warm_logger_vptr_cache_8985();
     {
         NofileSoftLimit8985 limit{1};
         limit_lowered = limit.lowered();
@@ -5232,7 +5265,7 @@ TEST_CASE(YUZU_SPARK_8985_RESTART_CHILD_CASE_NAME, "[.][8985-restart-child]") {
             FAIL("service mechanism reported inert on the private bus");
         }
         const auto fds = linux_fd_count();
-        const auto threads = linux_thread_count();
+        const auto threads = settled_linux_thread_count();
         mech->start(second.fn(), no_fault);
         CHECK(linux_fd_count() == fds);
         CHECK(linux_thread_count() == threads);
@@ -5264,6 +5297,7 @@ TEST_CASE(YUZU_SPARK_8985_RESTART_CHILD_CASE_NAME, "[.][8985-restart-child]") {
         REQUIRE(eventually_8985([&] { return reads_healthy_8985(*mech); }));
         deaf_child_report(report_fd, "R\n");
 
+        warm_logger_vptr_cache_8985();
         bool limit_lowered = false;
         bool dead = false;
         {
@@ -5316,7 +5350,7 @@ TEST_CASE(YUZU_SPARK_8985_RESTART_CHILD_CASE_NAME, "[.][8985-restart-child]") {
         mech->start([](const std::string&, SparkData) {}, no_fault);
         REQUIRE(mech->stats().boot_inert);
         const auto fds = linux_fd_count();
-        const auto threads = linux_thread_count();
+        const auto threads = settled_linux_thread_count();
         mech->start([](const std::string&, SparkData) {}, no_fault);
         CHECK(linux_fd_count() == fds);
         CHECK(linux_thread_count() == threads);
