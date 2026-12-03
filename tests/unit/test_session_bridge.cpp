@@ -1,8 +1,10 @@
 // test_session_bridge.cpp -- the daemon side of the user-session bridge over a scripted backend and
 // pipe: fan-out, the helper checks, the one deadline, channel reuse, the stop grace and shutdown,
-// and agent.cpp's routing of a dispatch to it. No process, pipe, file or network: the "helper" is a
+// and agent.cpp's routing of a dispatch to it. No process, pipe or network: the "helper" is a
 // function, the clock is real time plus an offset the test moves, and every wait is on a condition
-// variable (the long limit on those waits only turns a hang into a failure).
+// variable (the long limit on those waits only turns a hang into a failure). Two cases use a real
+// store: the claim-recovery case opens a command-dedup store (a file shape) in a yuzu_test_ temp
+// directory, and the capacity case opens a real in-memory KV store.
 
 #include "command_frames.hpp"
 #include "fake_journal_store.hpp"
