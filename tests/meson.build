@@ -3707,7 +3707,8 @@ test('gateway OTP pin resolution',
 #
 # scripts/ensure-erlang.sh sourced under `set -euo pipefail`, as
 # release-preflight.sh and integration-test.sh do, from bash and (where zsh is
-# installed) from zsh. Skips itself on Windows.
+# installed) from zsh. Skips itself on Windows. The Linux CI pool has no zsh,
+# so the zsh cases skip there; YUZU_REQUIRE_ZSH_TESTS=1 makes that a failure.
 test('ensure-erlang strict-mode callers',
   _python3_test,
   args: [files('test_ensure_erlang.py')],

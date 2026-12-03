@@ -211,6 +211,41 @@ class EnsureErlangFromZshTests(EnsureErlangTests):
         self.assertEqual(out.returncode, 1)
         self.assertIn("must be sourced", out.stderr)
 
+    def _zsh(self, script, cwd=None):
+        env = {"PATH": os.pathsep.join([self.path_dir, "/usr/bin", "/bin"]), "HOME": self.home}
+        return subprocess.run([ZSH, "-c", script], capture_output=True, text=True,
+                              env=env, timeout=120, cwd=cwd)
+
+    def test_a_symlink_then_dotdot_path_sources_the_real_file(self):
+        # `link/../scripts` must reach the file the kernel opened, never the
+        # textual `..`-stripped path (here a decoy that must not run).
+        repo = os.path.join(self.tmp, "repo")
+        shutil.copytree(os.path.dirname(HELPER), os.path.join(repo, "scripts"))
+        os.makedirs(os.path.join(repo, "deep"))
+        other = os.path.join(self.tmp, "other")
+        os.makedirs(os.path.join(other, "scripts"))
+        with open(os.path.join(other, "scripts", "ensure-erlang.sh"), "w") as f:
+            f.write("echo DECOY_SOURCED\n")
+        os.symlink(os.path.join(repo, "deep"), os.path.join(other, "link"))
+        via = os.path.join(other, "link", "..", "scripts", "ensure-erlang.sh")
+        out = self._zsh(f'source "{via}" 96.1; echo SURVIVED')
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertNotIn("DECOY_SOURCED", out.stdout)
+        self.assertIn("SURVIVED", out.stdout, out.stderr)
+        self.assertIn("[ensure-erlang] no Erlang/OTP 96.1 or later 96.x found.", out.stderr)
+
+    def test_the_callers_exit_trap_survives(self):
+        out = self._zsh(f'trap "echo EXIT_TRAP_RAN" EXIT; source "{HELPER}" 96.1; echo AFTER')
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("AFTER", out.stdout, out.stderr)
+        self.assertIn("EXIT_TRAP_RAN", out.stdout, out.stderr)
+
+    def test_a_non_regular_source_is_refused_not_half_run(self):
+        out = self._zsh(f'source <(cat "{HELPER}") 96.1; echo "SURVIVED:$?"')
+        self.assertIn("SURVIVED:0", out.stdout, out.stderr)
+        self.assertIn("cannot re-read", out.stderr)
+        self.assertNotIn("parse error", out.stderr)
+
     def test_the_callers_zsh_options_survive(self):
         script = textwrap.dedent(f"""\
             setopt err_exit no_unset nomatch ksh_arrays sh_word_split extended_glob

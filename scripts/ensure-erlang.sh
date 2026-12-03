@@ -47,9 +47,10 @@
 # environment can never pick the directory whose erlang_toolchain.py runs;
 # under any other shell the variable is discarded before it is read.
 if [ -n "${ZSH_VERSION:-}" ] && [ -z "${BASH_VERSION:-}" ]; then
-    # :a makes it absolute: the inner `.` searches only $path, so a bare name
-    # (`cd scripts && source ensure-erlang.sh`) would not be found again.
-    eval '_yz_zsh_here=${${(%):-%x}:a}'
+    # :P is the real path (symlinks resolved, never `..` stripped as text, which
+    # `:a`/`:A` do first): the inner `.` searches only $path, so a bare name
+    # would not be found again, and `link/../scripts` would name another file.
+    eval '_yz_zsh_here=${${(%):-%x}:P}'
     if [ "${_yz_zsh_self:-}" != "$_yz_zsh_here" ] || [ "$(emulate)" != sh ]; then
         case " ${zsh_eval_context[*]:-} " in
             *" file "*) ;;
@@ -58,10 +59,23 @@ if [ -n "${ZSH_VERSION:-}" ] && [ -z "${BASH_VERSION:-}" ]; then
                 exit 1
                 ;;
         esac
+        # The re-entry re-reads the file, so it must be a readable regular file
+        # (not `source <(...)`): otherwise say so and leave PATH alone.
+        if [ ! -f "$_yz_zsh_here" ] || [ ! -r "$_yz_zsh_here" ]; then
+            echo "[ensure-erlang] cannot re-read ${_yz_zsh_here:-the sourced file} from zsh; source scripts/ensure-erlang.sh from a readable file. PATH is unchanged." >&2
+            unset _yz_zsh_here
+            return 0
+        fi
         unset _yz_zsh_self
         _yz_zsh_self=$_yz_zsh_here
         unset _yz_zsh_here
-        eval 'emulate -R sh -c ". \"\$_yz_zsh_self\""'
+        # `command .` so a failed re-read (the file vanished mid-source) cannot
+        # exit the caller under sh's fatal special builtins; +o posix_traps so
+        # the caller's top-level EXIT trap survives; `builtin` skips aliases.
+        # Known residual: the file is opened twice, so if a checkout swaps in an
+        # older copy of this script between the two opens, that copy's own
+        # guards run (a pre-zsh-support copy exits the caller).
+        eval 'builtin emulate -R sh +o posix_traps -c "command . \"\$_yz_zsh_self\""'
         unset _yz_zsh_self
         return 0
     fi
