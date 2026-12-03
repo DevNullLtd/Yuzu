@@ -67,9 +67,9 @@ using namespace yuzu::file_search;
 using namespace yuzu::component_inventory::fixture;
 using namespace yuzu::file_search_test;
 namespace fsr = yuzu::shared::file_search;
-using Type = yuzu::component_inventory::DirEntry::Type;
-using yuzu::component_inventory::DirEntry;
-using yuzu::component_inventory::ListResult;
+using Type = yuzu::shared::fs_walk::DirEntry::Type;
+using yuzu::shared::fs_walk::DirEntry;
+using yuzu::shared::fs_walk::ListResult;
 
 namespace {
 
@@ -175,18 +175,18 @@ struct Rig {
             r.dev = dev;
             r.file_id = bump_root_identity && d == "/r" ? ++bump : id_of(d);
             std::erase_if(r.entries, [&](const DirEntry& e) {
-                const std::string p = yuzu::component_inventory::walk_detail::join(d, e.name);
+                const std::string p = yuzu::shared::fs_walk::walk_detail::join(d, e.name);
                 if (!prune.contains(p))
                     return false;
                 pruned_erased.insert(p);
                 return true;
             });
             for (auto& e : r.entries)
-                e.file_id = id_of(yuzu::component_inventory::walk_detail::join(d, e.name));
+                e.file_id = id_of(yuzu::shared::fs_walk::walk_detail::join(d, e.name));
             return r;
         };
         l.facts = [this](const std::string& dir, const DirEntry& entry) {
-            const std::string p = yuzu::component_inventory::walk_detail::join(dir, entry.name);
+            const std::string p = yuzu::shared::fs_walk::walk_detail::join(dir, entry.name);
             facts_calls.push_back(p);
             hints_seen[p] = entry.leg_hint;
             if (facts_hook)
@@ -208,12 +208,12 @@ struct Rig {
         };
         l.root_state = [this](const std::string& path) {
             if (link_paths.contains(path))
-                return yuzu::component_inventory::RootState::is_link;
+                return yuzu::shared::fs_walk::RootState::is_link;
             if (fs.dirs.contains(path))
-                return yuzu::component_inventory::RootState::ok;
+                return yuzu::shared::fs_walk::RootState::ok;
             if (fs.files.contains(path))
-                return yuzu::component_inventory::RootState::not_a_directory;
-            return yuzu::component_inventory::RootState::not_found;
+                return yuzu::shared::fs_walk::RootState::not_a_directory;
+            return yuzu::shared::fs_walk::RootState::not_found;
         };
         return l;
     }
@@ -1218,7 +1218,7 @@ TEST_CASE("file_search driver: a position no cursor can spell is never progress 
     rig.mode = Rig::Mode::replace;
     rig.replacement = [] {
         WorkResult w;
-        w.walk.stop = yuzu::component_inventory::Stop::budget_time;
+        w.walk.stop = yuzu::shared::fs_walk::Stop::budget_time;
         w.walk.advanced = true;
         w.walk.position.after = std::string(fsr::kMaxNameBytes + 1, 'a'); // longer than a name can be: not a valid position
         return w;

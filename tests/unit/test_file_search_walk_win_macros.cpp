@@ -3,7 +3,7 @@
  * search driver compile and run in a translation unit where <windows.h>-style `min` and `max` are defined as
  * FUNCTION-LIKE MACROS (what <windows.h> does without NOMINMAX). An unparenthesised `std::min(a, b)` or
  * `std::max(a, b)` in either header expands the macro inside the qualified name and fails the build, and that
- * is the failure this TU exists to catch: component_walk.hpp:670 was one.
+ * is the failure this TU exists to catch: fs_walk.hpp (the ordered walk) was one.
  *
  * The macros are defined only on Windows, before the product headers, and removed before the test framework
  * and the in-memory tree fixture are included (they are not under test). Elsewhere the TU is the same walk
@@ -16,7 +16,7 @@
 #define max(a, b) (((a) > (b)) ? (a) : (b))
 #endif
 
-#include "component_walk.hpp"
+#include <fs_walk.hpp>
 #include "file_search_driver.hpp"
 
 #if defined(_WIN32)
@@ -32,8 +32,8 @@
 #include <string>
 #include <vector>
 
-namespace ci = yuzu::component_inventory;
-using ci::fixture::MemTree;
+namespace fsw = yuzu::shared::fs_walk;
+using yuzu::component_inventory::fixture::MemTree;
 namespace fsr = yuzu::shared::file_search;
 
 TEST_CASE("file_search walk: the walker and the driver compile with min and max defined as macros, and one walk completes",
@@ -41,14 +41,14 @@ TEST_CASE("file_search walk: the walker and the driver compile with min and max 
     MemTree tree;
     tree.add_file("/r/a.txt", "");
     tree.add_file("/r/sub/b.txt", "");
-    const ci::FsOps ops = tree.ops();
+    const fsw::FsOps ops = tree.ops();
     std::vector<std::string> visited;
-    const auto result = ci::walk_ordered(
-        "/r", fsr::Position{}, ci::WalkLimits{}, ops, tree.clock + std::chrono::hours{1},
-        [&](const std::string& dir, const ci::DirEntry& e, std::uint64_t) {
-            visited.push_back(ci::walk_detail::join(dir, e.name));
+    const auto result = fsw::walk_ordered(
+        "/r", fsr::Position{}, fsw::WalkLimits{}, ops, tree.clock + std::chrono::hours{1},
+        [&](const std::string& dir, const fsw::DirEntry& e, std::uint64_t) {
+            visited.push_back(fsw::walk_detail::join(dir, e.name));
             return true;
         });
-    CHECK(result.stop == ci::Stop::complete);
+    CHECK(result.stop == fsw::Stop::complete);
     CHECK(visited == std::vector<std::string>{"/r/a.txt", "/r/sub", "/r/sub/b.txt"});
 }

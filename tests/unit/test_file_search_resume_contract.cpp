@@ -1,6 +1,6 @@
 /**
  * test_file_search_resume_contract.cpp -- the resume contract of the on-demand file search, proven with
- * its pieces TOGETHER: walk_ordered (component_walk.hpp), the cursor and its transition validator
+ * its pieces TOGETHER: walk_ordered (fs_walk.hpp), the cursor and its transition validator
  * (file_search_cursor.hpp), the slice governor (file_search_governor.hpp) and the coverage envelope
  * (file_search_coverage.hpp). Each of them passes its own unit tests alone; this file exists because a
  * legitimate restart (a directory replaced between slices) was once refused by the validator while every
@@ -40,7 +40,7 @@
 #include <catch2/generators/catch_generators.hpp>
 
 #include "component_fixture_tree.hpp"
-#include "component_walk.hpp"
+#include <fs_walk.hpp>
 
 #include <file_search_coverage.hpp>
 #include <file_search_cursor.hpp>
@@ -59,7 +59,7 @@
 #include <utility>
 #include <vector>
 
-using namespace yuzu::component_inventory;
+using namespace yuzu::shared::fs_walk;
 using namespace yuzu::component_inventory::fixture;
 using namespace std::chrono_literals;
 namespace fsr = yuzu::shared::file_search;

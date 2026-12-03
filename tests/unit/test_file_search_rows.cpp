@@ -344,5 +344,5 @@ TEST_CASE("file_search constants: the raised bounds and the relations that tie t
     static_assert(3 * (kMaxRootBytes + (fsr::kMaxPositionDepth + 1) * (fsr::kMaxNameBytes + 1)) + 512 <= kMaxMatchRowBytes);
     CHECK(fsr::kMaxNameBytes == 765);
     CHECK(fsr::kMaxCursorTokenBytes == 65'408);
-    CHECK(yuzu::component_inventory::kMaxOrderedRetainedBytes == 48u * 1024 * 1024);
+    CHECK(yuzu::shared::fs_walk::kMaxOrderedRetainedBytes == 48u * 1024 * 1024);
 }

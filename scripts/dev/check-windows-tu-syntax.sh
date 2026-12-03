@@ -149,11 +149,9 @@ for tu in "${tus[@]}"; do
         fi
         extra_inc+=(-I "$nlohmann_include")
     fi
-    # file_search compiles the walker of component_inventory into itself (one recorded lateral
-    # include, see agents/plugins/file_search/meson.build), so its portable headers include
-    # component_walk.hpp from that directory; its shell includes agent core's device_load_read.hpp.
+    # file_search's shell includes agent core's device_load_read.hpp (its walker is agents/shared/fs_walk*.hpp).
     case "$tu" in
-        agents/plugins/file_search/*) extra_inc+=(-I agents/plugins/component_inventory/src -I agents/core/src) ;;
+        agents/plugins/file_search/*) extra_inc+=(-I agents/core/src) ;;
     esac
     if grep -lq "libxml/parser.h" "$src_dir"/*.hpp "$src_dir"/*.cpp 2>/dev/null; then
         if [ -z "$libxml2_include" ]; then
