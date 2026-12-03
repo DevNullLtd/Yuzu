@@ -14,6 +14,9 @@
  * FILE_FLAG_OPEN_REPARSE_POINT, so a planted link is examined as the link, never its target, and
  * with READ_CONTROL | FILE_READ_ATTRIBUTES only, so no share mode held on the file can refuse it.
  *
+ * win_owner_only_db_dacl.hpp builds on this probe, and through it the same test guards the agent's
+ * kv_store.db (KvStore::open) as well as echo.db.
+ *
  * Windows-only and header-only (empty elsewhere); pure Win32, no dependency on the echo plugin.
  */
 
@@ -73,11 +76,23 @@ public:
     [[nodiscard]] PSID user_sid() const noexcept { return user_sid_; }
 
     // Why `file` (an open handle with READ_CONTROL) is owned by a foreign account, else nullopt.
-    // `read_error`, when given, receives the owner read's result (ERROR_SUCCESS on success) so the
-    // caller can log a failed read: that case returns nullopt, because a filesystem without ACLs
-    // (FAT/exFAT) has no owner to compare.
+    // On a volume whose file-system flags lack FILE_PERSISTENT_ACLS the owner is not read and no
+    // owner test applies: such a volume can still answer an owner read with success and an
+    // account that is not an accepted one (measured on Windows, FAT32 and exFAT: S-1-1-0). When
+    // the flags cannot be queried, the owner is read.
+    // `read_error`, when given, receives the owner read's result (ERROR_SUCCESS on success), or
+    // ERROR_NOT_SUPPORTED on such a volume, so the caller can log that no owner was read: both a
+    // failed read and such a volume return nullopt.
     [[nodiscard]] std::optional<std::string> foreign_owner(HANDLE file,
                                                            DWORD* read_error = nullptr) const {
+        DWORD volume_flags = 0;
+        if (::GetVolumeInformationByHandleW(file, nullptr, 0, nullptr, nullptr, &volume_flags,
+                                            nullptr, 0) &&
+            (volume_flags & FILE_PERSISTENT_ACLS) == 0) {
+            if (read_error != nullptr)
+                *read_error = ERROR_NOT_SUPPORTED;
+            return std::nullopt;
+        }
         PSID owner = nullptr;
         PSECURITY_DESCRIPTOR sd = nullptr;
         const DWORD rc = ::GetSecurityInfo(file, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION,
@@ -89,6 +104,21 @@ public:
             return std::nullopt;
         return std::format("is owned by {}, not SYSTEM, Administrators or the agent account",
                            sid_text(owner));
+    }
+
+    // The positive owner test: true only when the owner of `file` could be read AND is an
+    // accepted one. A failed read, or a descriptor with no owner, is false here and nullopt from
+    // foreign_owner, so a caller that needs the file to be ours never infers it from that one.
+    // This test has no volume check, on purpose: on a volume without FILE_PERSISTENT_ACLS it reads
+    // the owner the volume answers (measured on FAT32 and exFAT: S-1-1-0) and is false, so no
+    // existing file there is established as the agent's own and KvStore moves nothing there.
+    [[nodiscard]] bool owner_accepted(HANDLE file) const {
+        PSID owner = nullptr;
+        PSECURITY_DESCRIPTOR sd = nullptr;
+        const DWORD rc = ::GetSecurityInfo(file, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION,
+                                           &owner, nullptr, nullptr, nullptr, &sd);
+        const LocalPtr sd_guard{sd, ::LocalFree}; // `owner` points into it
+        return rc == ERROR_SUCCESS && owner_allowed(owner);
     }
 
     // Why `file` (an open handle with FILE_READ_ATTRIBUTES) has other names, else nullopt. A

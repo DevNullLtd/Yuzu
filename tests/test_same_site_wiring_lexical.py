@@ -493,8 +493,8 @@ PINNED_RENDERER_SIGNATURE = ("inline void respond_unauthenticated(Unauthenticate
                              "const httplib::Request& req, httplib::Response& res)")
 PINNED_RENDERER_BODY = (
     '{ switch (answer) { case UnauthenticatedAnswer::Json401: res.status = 401; '
-    'res.set_content(R"({"error":{"code":401,"message":"unauthorized"},'
-    '"meta":{"api_version":"v1"}})", "application/json"); return; '
+    'res.set_header("WWW-Authenticate", "Bearer"); '
+    'res.set_content(detail::a4_denial(res, 401, "unauthorized"), "application/json"); return; '
     'case UnauthenticatedAnswer::HtmxRedirect401: res.status = 401; '
     'res.set_header("HX-Redirect", "/home"); res.set_content("", "text/plain"); return; '
     'case UnauthenticatedAnswer::SignInRedirect: '

@@ -800,6 +800,8 @@ unenforced or unreadable.
 | `refused`, `rolled_back`, `update_failed` | Nothing was changed, the first apply was undone, or an update failed | Read the reason token |
 | `busy` | Another containment change held the serialization gate for 2 seconds | Retry |
 
+A quarantined Windows host whose agent store was moved aside stays contained with no record: `quarantine_status` reads `degraded|state_missing_rules_present` and a re-apply is `refused`; see the `kv_store.db` entry in [Upgrading](upgrading.md) before you release it.
+
 Linux on the **packaged systemd unit** (`NoNewPrivileges`, no sudoers grant) refuses every mutating
 action `refused|privilege_unavailable`: `sudo` cannot elevate there, so a record on such a host stays
 unconfirmed and cannot be released from the server except by a forced end (below). A `quarantine`
