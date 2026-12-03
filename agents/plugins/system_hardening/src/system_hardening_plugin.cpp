@@ -2,7 +2,7 @@
  * system_hardening_plugin.cpp -- exploit-mitigation / kernel-hardening
  * posture for Yuzu (read-only).
  *
- * Action:
+ * Actions:
  *   "posture" -- one row per allowlisted key:
  *                  posture|<os>|<key>|<raw>|<state>
  *                state is enabled | disabled | partial (Linux, macOS) or
@@ -10,12 +10,16 @@
  *                unreadable on every OS (see system_hardening_parsers.hpp). Every key
  *                reads as a value, `absent` or `unreadable` -- one token never
  *                stands for two causes.
+ *   "trace_sessions" -- Windows only (Linux and macOS answer one `unsupported` row): the
+ *                ETW trace sessions, nine-field rows `session` (one per allowlisted session
+ *                name) and one `summary` (counts); see system_hardening_trace_parsers.hpp.
  *
  * Mechanisms (all rung 1, no spawn):
  *   Linux   -- allowlisted /proc/sys reads (open/read, errno-classified)
  *   macOS   -- allowlisted sysctlbyname reads
  *   Windows -- Session Manager\kernel mitigation registry + GetProcessMitigationPolicy
- *              (system_hardening_win.cpp)
+ *              (system_hardening_win.cpp); trace_sessions: QueryAllTracesW through agent-core's
+ *              bounded read_etw_sessions
  *
  * WHY (state plainly, do not inflate): there is no documented business
  * driver for this plugin. No capability-map requirement, enterprise-parity,
@@ -26,14 +30,15 @@
  * elsewhere and is itself only Proposed. This is capability-gap reasoning,
  * not evidenced demand.
  *
- * This TU is portable except for its single dispatch #if; all three
- * descriptor legs are declared unconditionally so the capability-matrix
- * generator (#2204) sees a stable shape on every host.
+ * This TU is portable except for its two dispatch #if blocks (the trace_sessions branch and
+ * the posture legs); all three descriptor legs are declared unconditionally so the
+ * capability-matrix generator (#2204) sees a stable shape on every host.
  */
 
 #include <yuzu/plugin.hpp>
 
 #include "system_hardening_legs.hpp"
+#include "system_hardening_trace_parsers.hpp"
 
 #include <yuzu/string_utils.hpp>
 
@@ -65,6 +70,27 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "two-bit nibbles (dep, sehop, aslr_bottom_up, aslr_high_entropy and cfg confirmed on "
          "hardware); GetProcessMitigationPolicy succeeds for DEP/ASLR/CFG on x64."},
     },
+    {
+        /* .action      = */ "trace_sessions",
+        /* .linux_leg   = */
+        {YUZU_SUPPORT_UNSUPPORTED, 0, nullptr, "Windows-only: ETW sessions are a Windows feature"},
+        /* .macos_leg   = */
+        {YUZU_SUPPORT_UNSUPPORTED, 0, nullptr, "Windows-only: ETW sessions are a Windows feature"},
+        /* .windows_leg = */
+        // 4th field (`fallback`) = the limits of the read, with the probe record behind them
+        // (agent-core's read_etw_sessions, win_etw_sessions.hpp).
+        {YUZU_SUPPORT_CONSTRAINED, 1,
+         "QueryAllTracesW over an array sized from the kernel's logger limit (bounded read in "
+         "agent-core); a session is named only when it is on a closed allowlist, every other "
+         "session is a count",
+         "Names outside the allowlist are a count only; private in-process sessions and sessions "
+         "the account may not query are not returned or counted; the listing is complete only as "
+         "LocalSystem or an elevated administrator and any other account is reported "
+         "restricted_view. Probed 2026-11-28 on one Windows 11 host: LocalSystem and an elevated "
+         "administrator read 32 sessions, a virtual service account in Performance Log Users, "
+         "Event Log Readers and Performance Monitor Users read 25, a virtual account with no group "
+         "read 0 (return code 0)."},
+    },
 };
 
 } // namespace
@@ -80,13 +106,13 @@ constexpr std::string_view kHostOs = "linux";
 class SystemHardeningPlugin final : public yuzu::Plugin {
 public:
     std::string_view name() const noexcept override { return "system_hardening"; }
-    std::string_view version() const noexcept override { return "1.0.0"; }
+    std::string_view version() const noexcept override { return "1.1.0"; }
     std::string_view description() const noexcept override {
-        return "Exploit-mitigation and kernel-hardening posture (read-only)";
+        return "Exploit-mitigation and kernel-hardening posture, and Windows ETW trace sessions (read-only)";
     }
 
     const char* const* actions() const noexcept override {
-        static const char* acts[] = {"posture", nullptr};
+        static const char* acts[] = {"posture", "trace_sessions", nullptr};
         return acts;
     }
 
@@ -109,6 +135,18 @@ public:
         // row, the status reason), so its own body sits in a nested try: an allocation failure
         // there drops the internal-error row and still returns 1, and nothing escapes.
         try {
+            if (action == "trace_sessions") {
+#if defined(_WIN32)
+                return yuzu::system_hardening::collect_trace_sessions_win(ctx);
+#else
+                // Linux and macOS have no ETW: one `unsupported` row, never a failure.
+                ctx.write_output(std::string{yuzu::system_hardening::trace::kUnsupportedRow});
+                ctx.set_result_status(YUZU_RESULT_STATUS_UNAVAILABLE,
+                                      YUZU_RESULT_COMPLETENESS_UNKNOWN,
+                                      "trace_sessions:windows_only");
+                return 0;
+#endif
+            }
             if (action != "posture") {
                 // `action` is request-supplied and lands in a pipe-delimited stream.
                 ctx.write_output(std::string{"unknown action: "} +
@@ -128,7 +166,9 @@ public:
             try {
                 ctx.set_result_status(YUZU_RESULT_STATUS_CONSTRAINED,
                                       YUZU_RESULT_COMPLETENESS_PARTIAL, "internal_error");
-                ctx.write_output(yuzu::system_hardening::format_internal_error_row(kHostOs));
+                ctx.write_output(action == "trace_sessions"
+                                     ? std::string{yuzu::system_hardening::trace::kInternalErrorRow}
+                                     : yuzu::system_hardening::format_internal_error_row(kHostOs));
             } catch (...) {
             }
             return 1;
