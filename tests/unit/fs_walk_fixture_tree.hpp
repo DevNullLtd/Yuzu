@@ -44,6 +44,11 @@ struct MemTree {
 
     // What the scan did.
     std::vector<std::string> listed; // every directory list() was called with, in order
+    struct PageCall {
+        std::string dir;
+        ListFloor floor;
+    };
+    std::vector<PageCall> page_calls; // every list_page() call, in order
     std::map<std::string, int> opens;
     int total_opens{0};
     std::vector<Read> reads;
@@ -94,6 +99,22 @@ struct MemTree {
                 r.truncated = true;
             }
             return r;
+        };
+        // The paged listing: the page PageSelector selects from the directory's entries, with no identity (a
+        // test that needs one decorates the call, as it does list()).
+        o.list_page = [this](const std::string& d, const ListFloor& floor, std::size_t cap) {
+            page_calls.push_back({d, floor});
+            clock += list_step;
+            ListResult r;
+            const auto it = dirs.find(d);
+            if (it == dirs.end()) {
+                r.error = true;
+                return r;
+            }
+            PageSelector page(floor, cap);
+            for (const DirEntry& e : it->second)
+                page.add(e);
+            return page.finish();
         };
         o.open_file = [this](const std::string& path) -> std::optional<FileView> {
             ++opens[path];

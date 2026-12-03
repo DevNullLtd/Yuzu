@@ -45,11 +45,13 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <functional>
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -531,6 +533,43 @@ TEST_CASE("fs_walk_win: content_read_refusal decides in a fixed precedence (P3)"
     CHECK(content_read_refusal(0x420) == S::link); // a reparse point that is none of those
 }
 
+TEST_CASE("fs_walk_win: list_page_from_batches selects a sorted page above a floor from records across batches",
+          "[fs_walk][fs_win]") {
+    const auto source = [] {
+        return serve({batch({Rec{u"b"}, Rec{u"d"}, dot(u".")}), batch({Rec{u"a"}, Rec{u"c"}, Rec{u"e"}, dot(u"..")})});
+    };
+    const auto names = [](const ListResult& r) { return names_of(r); };
+
+    const ListResult capped = list_page_from_batches(source(), {}, 3);
+    CHECK_FALSE(capped.error);
+    CHECK(names(capped) == std::vector<std::string>{"a", "b", "c"});
+    CHECK(capped.truncated);
+    CHECK(capped.dev == 0); // the identity is the shell's to fill
+    CHECK(capped.file_id == 0);
+
+    const ListResult all = list_page_from_batches(source(), {}, 5);
+    CHECK(names(all) == std::vector<std::string>{"a", "b", "c", "d", "e"});
+    CHECK_FALSE(all.truncated); // exactly full is not a cut
+
+    CHECK(names(list_page_from_batches(source(), {"b", false}, 9)) == std::vector<std::string>{"c", "d", "e"});
+    CHECK(names(list_page_from_batches(source(), {"b", true}, 9)) == std::vector<std::string>{"b", "c", "d", "e"});
+    const ListResult cut = list_page_from_batches(source(), {"b", true}, 2);
+    CHECK(names(cut) == std::vector<std::string>{"b", "c"});
+    CHECK(cut.truncated);
+    // Unpaired-surrogate names are listed as WTF-8, as list() lists them.
+    CHECK(names(list_page_from_batches(serve({batch({Rec{std::u16string{u'x', char16_t{0xD800}}}})}), {}, 4)) ==
+          std::vector<std::string>{wtf8_from_utf16(std::u16string{u'x', char16_t{0xD800}})});
+}
+
+TEST_CASE("fs_walk_win: a malformed batch or a failed source is a page error with no entries", "[fs_walk][fs_win]") {
+    ListResult bad = list_page_from_batches(serve({batch({Rec{u"a"}}), std::string(10, 'x')}), {}, 8);
+    CHECK(bad.error);
+    CHECK(bad.entries.empty());
+    bad = list_page_from_batches(serve({batch({Rec{u"a"}}), batch({Rec{u"b"}})}, 1), {}, 8);
+    CHECK(bad.error);
+    CHECK(bad.entries.empty());
+}
+
 // ---- Windows only: the real leg over a real tree ----
 
 #if defined(_WIN32)
@@ -911,6 +950,126 @@ TEST_CASE("fs_walk_win: open_for_content says why a file did not open, and open_
     CHECK_FALSE(open_regular_file(walk_of(link / "secret.txt"), fixed).has_value());
     CHECK_FALSE(open_regular_file(walk_of(target), fixed).has_value());
     CHECK_FALSE(open_regular_file(walk_of(t.root / "absent.txt"), fixed).has_value());
+}
+
+TEST_CASE("fs_walk_win: list_page reports the identity of the opened directory, which list() still does not (P2)",
+          "[fs_walk][fs_win]") {
+    WinTree t;
+    REQUIRE(fs::create_directory(t.root / "d"));
+    for (int i = 0; i < 30; ++i) {
+        char name[16];
+        std::snprintf(name, sizeof name, "n%06d", i);
+        write_file(t.root / "d" / name, "");
+    }
+    const FsOps ops = real_ops();
+    const std::string dir = walk_of(t.root / "d");
+    const ListResult whole = ops.list(dir, 1000);
+    REQUIRE_FALSE(whole.error);
+    CHECK(whole.dev == 0);
+    CHECK(whole.file_id == 0);
+
+    // The identity the volume itself gives the directory.
+    const HANDLE h = ::CreateFileW((t.root / "d").c_str(), FILE_READ_ATTRIBUTES,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                                   FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    REQUIRE(h != INVALID_HANDLE_VALUE);
+    BY_HANDLE_FILE_INFORMATION info{};
+    REQUIRE(::GetFileInformationByHandle(h, &info));
+    ::CloseHandle(h);
+    const std::uint64_t serial = info.dwVolumeSerialNumber;
+    const std::uint64_t index = (static_cast<std::uint64_t>(info.nFileIndexHigh) << 32) | info.nFileIndexLow;
+
+    std::vector<std::string> joined;
+    ListFloor floor;
+    for (std::size_t pages = 0;; ++pages) {
+        REQUIRE(pages < 10);
+        const ListResult page = ops.list_page(dir, floor, 8);
+        REQUIRE_FALSE(page.error);
+        CHECK(page.dev != 0);
+        CHECK(page.file_id != 0);
+        CHECK(page.dev == serial);
+        CHECK(page.file_id == index);
+        for (const auto& e : page.entries)
+            joined.push_back(e.name);
+        if (!page.truncated)
+            break;
+        REQUIRE_FALSE(page.entries.empty());
+        floor = {page.entries.back().name, false};
+    }
+    CHECK(joined == names_of(whole)); // the pages together equal list()
+}
+
+TEST_CASE("fs_walk_win: a directory replaced between two slices of a paged walk is walked again from its start (P2)",
+          "[fs_walk][fs_win]") {
+    WinTree t;
+    const auto make = [&](const char* prefix) {
+        REQUIRE(fs::create_directory(t.root / "d"));
+        for (int i = 0; i < 30; ++i) {
+            char name[16];
+            std::snprintf(name, sizeof name, "%s%06d", prefix, i);
+            write_file(t.root / "d" / name, "");
+        }
+    };
+    make("n");
+    const FsOps ops = real_ops();
+    const std::string root = walk_of(t.root / "d");
+    std::vector<std::string> visits;
+    const OrderedVisit visit = [&](const std::string& dir, const DirEntry& e, std::uint64_t) {
+        visits.push_back(walk_detail::join(dir, e.name));
+        return true;
+    };
+    WalkLimits lim;
+    lim.paged_dirs = true;
+    lim.max_dir_entries = 8;
+    lim.max_rows = 8;
+    const auto first = walk_ordered(root, {}, lim, ops, std::chrono::steady_clock::now() + std::chrono::hours{1}, visit);
+    REQUIRE(first.stop == Stop::section_rows);
+    REQUIRE(visits.size() == 8);
+    REQUIRE(first.position.root_file_id != 0); // the real shell reports the identity, not an injected one
+
+    fs::rename(t.root / "d", t.root / "d_old");
+    make("a"); // every name sorts below the stale floor
+    visits.clear();
+    lim.max_rows = 1000;
+    const auto second = walk_ordered(root, first.position, lim, ops, std::chrono::steady_clock::now() + std::chrono::hours{1}, visit);
+    CHECK(second.stop == Stop::complete);
+    CHECK(second.restarted);
+    CHECK(visits.size() == 30);
+}
+
+TEST_CASE("fs_walk_win: a 50,001-entry directory is walked completely across slices (real host)",
+          "[.fs_walk_bigdir]") {
+    WinTree t;
+    REQUIRE(fs::create_directory(t.root / "big"));
+    for (int i = 0; i < 50001; ++i) {
+        char name[16];
+        std::snprintf(name, sizeof name, "n%06d", i);
+        write_file(t.root / "big" / name, "");
+    }
+    const FsOps ops = real_ops();
+    const std::string root = walk_of(t.root / "big");
+    std::vector<std::string> visits;
+    const OrderedVisit visit = [&](const std::string& dir, const DirEntry& e, std::uint64_t) {
+        visits.push_back(walk_detail::join(dir, e.name));
+        return true;
+    };
+    WalkLimits lim;
+    lim.paged_dirs = true;
+    lim.max_rows = 100000;
+    lim.max_entries = 20000;
+    yuzu::shared::file_search::Position pos;
+    std::size_t slices = 0;
+    for (;; ++slices) {
+        REQUIRE(slices < 10);
+        const auto res = walk_ordered(root, pos, lim, ops, std::chrono::steady_clock::now() + std::chrono::minutes{10}, visit);
+        if (res.stop == Stop::complete)
+            break;
+        REQUIRE(res.advanced);
+        CHECK_FALSE(res.restarted);
+        pos = res.position;
+    }
+    CHECK(visits.size() == 50001);
+    CHECK(std::set<std::string>(visits.begin(), visits.end()).size() == 50001); // every name once
 }
 
 #endif // _WIN32

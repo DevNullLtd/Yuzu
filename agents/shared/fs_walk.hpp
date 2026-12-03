@@ -94,6 +94,13 @@ struct MatchFacts {
     std::optional<std::int64_t> mtime; // seconds; nullopt: the filesystem keeps no valid time (the row prints `-`)
 };
 
+/// Where a paged listing starts: the entries whose names sort above `name` (at it, when `inclusive`). An empty
+/// name means from the start of the directory.
+struct ListFloor {
+    std::string name;
+    bool inclusive{false};
+};
+
 struct FsOps {
     /// Lists `dir`, at most `cap` entries. NAMES: every entry is returned with its name exactly as the
     /// filesystem reports it; a leg never drops or rewrites a name it cannot place. The walker owns the
@@ -106,6 +113,17 @@ struct FsOps {
     /// never merged with an entry of the same name (a lossy name can equal a real sibling's), sorts
     /// before a searchable entry of that name, and so is reported in the pass that completes its twin.
     std::function<ListResult(const std::string& dir, std::size_t cap)> list;
+    /// OPTIONAL: one page of `dir`, for the opt-in paged mode (WalkLimits::paged_dirs). The page is the `cap`
+    /// entries that sort first (by name bytes; an entry with DirEntry::gap before a searchable one of the same
+    /// name) among those above `floor` (at it, when inclusive), sorted, with the directory's OWN dev and file_id
+    /// as the listing of the OPENED directory read them. A leg that pages MUST report a non-zero file_id: the
+    /// walker tells a replaced directory from its identity, and refuses to page a directory it cannot tell
+    /// (see PAGED DIRECTORIES on walk_ordered). `truncated` means at least one further entry exists. A page never
+    /// ends inside a run of entries with equal names (the run is left whole for the next page), and a run
+    /// longer than `cap` is an EMPTY truncated page. Every page is a fresh listing: nothing is held between
+    /// pages, so memory is bounded by `cap` whatever the directory holds (PageSelector). The names rules of
+    /// `list` apply unchanged.
+    std::function<ListResult(const std::string& dir, const ListFloor& floor, std::size_t cap)> list_page;
     // nullopt = not opened: a link, not a regular file, refused or gone.
     std::function<std::optional<FileView>(const std::string& path)> open_file;
     std::function<std::chrono::steady_clock::time_point()> now;
@@ -141,6 +159,10 @@ struct WalkLimits {
     std::size_t max_rows{20000};
     std::size_t max_depth{32};
     std::size_t max_dir_entries{50000};
+    // Opt-in: a directory over max_dir_entries is walked in sorted pages of that many names through
+    // FsOps::list_page instead of being one dir_truncated gap. Off for every consumer that does not ask; with it
+    // off, or with no list_page, the walk is exactly what it was.
+    bool paged_dirs{false};
 };
 
 struct WalkStats {
@@ -195,7 +217,64 @@ inline void append(std::string& dir, const std::string& name) {
     return dir;
 }
 
+/// The order of a listing: by name bytes, an entry the leg cannot search (DirEntry::gap) before a searchable one
+/// of the same name. The ordered walk sorts every listing by it and a paging leg selects its pages by it.
+[[nodiscard]] inline bool sorts_before(const DirEntry& a, const DirEntry& b) {
+    return a.name != b.name ? a.name < b.name : (a.gap.has_value() && !b.gap.has_value());
+}
+
 } // namespace walk_detail
+
+/// The pure page of a paged listing (FsOps::list_page): a bounded max-heap of cap + 1 entries, fed one entry at a
+/// time by a leg that streams its directory, so memory is bounded by `cap` whatever the directory holds. It
+/// ignores an empty name, "." and "..", and every entry at or below `floor`; finish() is the page: the `cap`
+/// smallest entries in listing order, `truncated` when an entry remained, and a run of equal names that the cut
+/// would have split is left whole for the next page (a run longer than `cap` gives an empty truncated page).
+/// dev, file_id and error are the leg's to fill.
+class PageSelector {
+public:
+    PageSelector(ListFloor floor, std::size_t cap) : floor_(std::move(floor)), cap_(cap) {}
+
+    /// Whether an entry with this name could still enter the page, so a leg can skip typing (and statting) the
+    /// names that cannot.
+    [[nodiscard]] bool wants(std::string_view name) const {
+        if (name.empty() || name == "." || name == "..")
+            return false;
+        if (!floor_.name.empty() && (name < floor_.name || (name == floor_.name && !floor_.inclusive)))
+            return false;
+        return heap_.size() <= cap_ || name <= heap_.front().name;
+    }
+
+    void add(DirEntry entry) {
+        if (!wants(entry.name))
+            return;
+        heap_.push_back(std::move(entry));
+        std::push_heap(heap_.begin(), heap_.end(), walk_detail::sorts_before);
+        if (heap_.size() > cap_ + 1) { // one past the page is kept, to know whether the page is the last
+            std::pop_heap(heap_.begin(), heap_.end(), walk_detail::sorts_before);
+            heap_.pop_back();
+        }
+    }
+
+    [[nodiscard]] ListResult finish() {
+        ListResult out;
+        std::sort_heap(heap_.begin(), heap_.end(), walk_detail::sorts_before);
+        if (heap_.size() > cap_) {
+            out.truncated = true;
+            const std::string next = heap_[cap_].name;
+            heap_.resize(cap_);
+            while (!heap_.empty() && heap_.back().name == next)
+                heap_.pop_back(); // never end inside a run of equal names
+        }
+        out.entries = std::move(heap_);
+        return out;
+    }
+
+private:
+    ListFloor floor_;
+    std::size_t cap_;
+    std::vector<DirEntry> heap_; // a max-heap in listing order; the root is the largest kept entry
+};
 
 // ---- ordered walk (the on-demand file search) ----
 
@@ -331,6 +410,8 @@ private:
             return stop(Stop::budget_time);
         if (rows_capped()) // before every listing, so the caller's stop hook also ends a resume descent
             return stop(Stop::section_rows);
+        if (limits_.paged_dirs && fs_.list_page)
+            return walk_dir_paged(path, depth, recorded);
         ListResult lr = fs_.list(path, limits_.max_dir_entries);
         if (lr.error)
             return skip_dir(path, lr.cause == ListError::permission_denied ? Cause::permission_denied
@@ -349,6 +430,20 @@ private:
         if (charge > max_retained_ - retained_)
             return skip_dir(path, Cause::memory_cap);
 
+        bool replaced = false;
+        const bool on_path = settle_identity(depth, recorded, lr, replaced);
+
+        retained_ += charge;
+        out_.retained_bytes_peak = (std::max)(out_.retained_bytes_peak, retained_);
+        const bool done = walk_entries(path, depth, lr, on_path);
+        retained_ -= charge;
+        return done;
+    }
+
+    /// The identity of a listing against what the resume position (the root) or the frame (an entered
+    /// directory) recorded. Returns whether the directory is still on the resume path; `replaced` is set when its
+    /// identity changed, which has restarted that subtree (or the root).
+    bool settle_identity(std::size_t depth, const fsr::Frame* recorded, const ListResult& lr, bool& replaced) {
         bool on_path = true;
         if (depth == 0) {
             // The RAW reading is compared: a half the record knows that now reads as unknown is a
@@ -356,6 +451,7 @@ private:
             if (identity_changed(resume_.root_dev, resume_.root_file_id, lr.dev, lr.file_id)) {
                 restart();
                 resume_ = fsr::Position{}; // the whole root starts again
+                replaced = true;
             }
             pos_root_dev_ = known(lr.dev, resume_.root_dev);
             pos_root_id_ = known(lr.file_id, resume_.root_file_id);
@@ -366,18 +462,116 @@ private:
                 f.dev = lr.dev;
                 f.file_id = lr.file_id;
                 on_path = false; // the replaced subtree starts from its first entry
+                replaced = true;
             } else {
                 f.dev = known(lr.dev, f.dev);
                 f.file_id = known(lr.file_id, f.file_id);
                 on_path = recorded != nullptr;
             }
         }
+        return on_path;
+    }
 
-        retained_ += charge;
-        out_.retained_bytes_peak = (std::max)(out_.retained_bytes_peak, retained_);
-        const bool done = walk_entries(path, depth, lr, on_path);
-        retained_ -= charge;
-        return done;
+    /// Where the first page of a directory starts when it is resumed: at the frame name (inclusive: the entry is
+    /// entered, not skipped) above the innermost level, above `after` at it, from the start for a directory
+    /// reached fresh.
+    [[nodiscard]] ListFloor resume_floor(std::size_t depth, const fsr::Frame* recorded) const {
+        if (depth != 0 && recorded == nullptr)
+            return {};
+        if (depth < resume_.dirs.size())
+            return {resume_.dirs[depth].name, true};
+        if (depth == resume_.dirs.size() && !resume_.after.empty())
+            return {resume_.after, false};
+        return {};
+    }
+
+    /// walk_dir over FsOps::list_page (WalkLimits::paged_dirs): the same checks, over sorted pages of at most
+    /// max_dir_entries names above a floor, one page held at a time. Every page is a fresh listing; the Position
+    /// is unchanged (its `after` and frame names are the floor), so there is no cursor or wire change. A page
+    /// ends the slice only between two pages, at the position of the last completed entry.
+    bool walk_dir_paged(const std::string& path, std::size_t depth, const fsr::Frame* recorded) {
+        ListFloor floor = resume_floor(depth, recorded);
+        bool first = true;           // the page to fetch is the first of this directory (or of its restart)
+        bool on_path = false;        // only the first page can still be on the resume path
+        std::uint64_t dev0 = 0;      // the identity the first page reported
+        std::uint64_t id0 = 0;
+        for (;;) {
+            ListResult lr = fs_.list_page(path, floor, limits_.max_dir_entries);
+            if (lr.error)
+                return skip_dir(path, lr.cause == ListError::permission_denied ? Cause::permission_denied
+                                      : lr.cause == ListError::dataless        ? Cause::dataless
+                                                                               : Cause::dir_unreadable);
+            // A directory that is not seen whole can only be told from its replacement by its file id: a page
+            // that says more follows, from a leg that reports none, is today's dir_truncated gap, none of its
+            // entries visited and no further page fetched (identity_changed treats a zero half as unknown). An
+            // empty truncated page is a run of equal names longer than a page; an over-long page is a leg that
+            // broke the contract. Neither can be walked soundly.
+            if ((lr.truncated && (lr.file_id == 0 || lr.entries.empty())) ||
+                lr.entries.size() > limits_.max_dir_entries)
+                return skip_dir(path, Cause::dir_truncated);
+
+            if (!first && identity_changed(dev0, id0, lr.dev, lr.file_id)) {
+                // Replaced between two pages: this page is another directory's. Start the directory again
+                // (duplicates are possible, an omission is not).
+                restart();
+                if (depth == 0) {
+                    resume_ = fsr::Position{};
+                    pos_root_dev_ = lr.dev;
+                    pos_root_id_ = lr.file_id;
+                } else {
+                    stack_.back().dev = lr.dev;
+                    stack_.back().file_id = lr.file_id;
+                }
+                after_.clear();
+                floor = {};
+                recorded = nullptr;
+                first = true;
+                continue;
+            }
+            if (depth == 0 && first)
+                root_dev_ = lr.dev;
+            else if (root_dev_ != 0 && lr.dev != 0 && lr.dev != root_dev_)
+                return skip_dir(path, Cause::other_device);
+
+            std::size_t charge = lr.entries.size() * sizeof(DirEntry);
+            for (const auto& e : lr.entries)
+                charge += e.name.size();
+            if (charge > max_retained_ - retained_)
+                return skip_dir(path, Cause::memory_cap);
+
+            if (first) {
+                bool replaced = false;
+                on_path = settle_identity(depth, recorded, lr, replaced);
+                if (replaced && !floor.name.empty()) {
+                    // The page was cut from the stale resume position of a directory that was replaced: list
+                    // it from its start instead.
+                    floor = {};
+                    recorded = nullptr;
+                    continue;
+                }
+                dev0 = lr.dev;
+                id0 = lr.file_id;
+                first = false;
+            }
+
+            retained_ += charge;
+            out_.retained_bytes_peak = (std::max)(out_.retained_bytes_peak, retained_);
+            const bool done = walk_entries(path, depth, lr, on_path); // sorts lr.entries in place
+            const std::string last = lr.entries.empty() ? std::string{} : lr.entries.back().name;
+            retained_ -= charge;
+            if (!done)
+                return false;
+            if (!lr.truncated)
+                return true; // the last page: the directory is complete
+
+            // More follows. The slice may end here: the position already names the last completed entry.
+            if (time_up())
+                return stop(Stop::budget_time);
+            if (rows_capped())
+                return stop(Stop::section_rows);
+            floor = {last, false};
+            on_path = false;
+        }
     }
 
     bool walk_entries(const std::string& path, std::size_t depth, ListResult& lr, bool on_path) {
@@ -386,9 +580,7 @@ private:
         // in the pass that completes that entry and a later `after` floor can never hide it, and it is
         // never merged with another entry: a lossy name can equal a real one, and losing either is a
         // silent miss or a lost gap.
-        std::stable_sort(lr.entries.begin(), lr.entries.end(), [](const DirEntry& a, const DirEntry& b) {
-            return a.name != b.name ? a.name < b.name : (a.gap.has_value() && !b.gap.has_value());
-        });
+        std::stable_sort(lr.entries.begin(), lr.entries.end(), walk_detail::sorts_before);
         lr.entries.erase(std::unique(lr.entries.begin(), lr.entries.end(),
                                      [](const DirEntry& a, const DirEntry& b) {
                                          return a.name == b.name && !a.gap && !b.gap;
@@ -515,8 +707,9 @@ private:
  * before it is descended into) and returns true when it produced a row. It never sleeps: the caller
  * paces from `visit` and from a wrapper around FsOps::list.
  *
- * LISTINGS. Every listing comes from fs.list(dir, limits.max_dir_entries) and is sorted by name bytes
- * here (never trusted to arrive sorted; a repeated name keeps its first entry). Entries that are empty,
+ * LISTINGS. Every listing comes from fs.list(dir, limits.max_dir_entries) (or, in the opt-in paged mode below,
+ * fs.list_page) and is sorted by name bytes here (never trusted to arrive sorted; a repeated name keeps its
+ * first entry). Entries that are empty,
  * "." or ".." are ignored; every other entry counts one in stats.entries, except a name_too_long entry
  * or an entry carrying DirEntry::gap (each a gap, not counted). A gap-bearing entry follows three rules:
  * it is never merged with, and never replaces, another entry of the same name (a lossy name can equal a
@@ -527,7 +720,7 @@ private:
  * listing with error is a dir_unreadable gap, or a permission_denied or dataless gap when its cause says
  * the directory was refused rather than unreadable. A listing that is truncated or longer than
  * max_dir_entries is a dir_truncated gap and NONE of its entries is visited (a partial listing cannot
- * be resumed soundly and must not read as searched). A listing whose dev is non-zero and differs from
+ * be resumed soundly and must not read as searched), unless the paged mode below is on. A listing whose dev is non-zero and differs from
  * the root listing's non-zero dev is an other_device gap and none of its entries is visited. A
  * directory deeper than limits.max_depth (capped at file_search::kMaxPositionDepth, the deepest a
  * Position can name) is a depth gap; its entry is still visited. Gaps are capped at kMaxOrderedGaps,
@@ -555,7 +748,8 @@ private:
  * empty, and identity 0/0 when it has not been listed yet (unknown, so a resume can never report a false
  * restart). A slice that ends before any step completed returns `resume` itself.
  *
- * RESUME. Frames are matched by name against the sorted real listings: entries below the frame name are
+ * RESUME. (In the paged mode the first page of a resumed directory starts at the frame name, or above `after`,
+ * rather than at the start; the rest is unchanged.) Frames are matched by name against the sorted real listings: entries below the frame name are
  * skipped, an entry equal to it that is Type::dir is entered WITHOUT visiting its entry again, and in
  * the innermost directory entries with name <= after are skipped. When a name is missing or no longer a
  * directory the remaining frames are dropped and the walk continues with the first entry >= the name,
@@ -586,9 +780,29 @@ private:
  * that the replacement does not report IS a change, and is detected.) A walk of more than one slice is
  * not a snapshot.
  *
+ * PAGED DIRECTORIES (opt-in: WalkLimits::paged_dirs AND FsOps::list_page; off for every consumer that does not
+ * ask, and then a directory over max_dir_entries is the dir_truncated gap above, exactly as before). A directory
+ * is listed in sorted pages of max_dir_entries names: each page is a FRESH listing of the names above a floor (the
+ * resume position's frame name or `after` for the first page of a resumed directory, then the last name of the
+ * page before), so nothing is held between pages and no entry is skipped. The Position is unchanged: its `after`
+ * and frame names are the floor, so there is no cursor or wire change. A slice may end between two pages, at
+ * the position of the last completed entry; the next slice resumes above it. A page that does not fit
+ * max_retained_bytes is a memory_cap gap, a page fault is one gap with the leg's cause (the directory counts as
+ * completed), and a run of entries with equal names longer than a page is a dir_truncated gap, never a silent cut.
+ * IDENTITY: a replaced directory is told by the (device, file id) its pages report. A directory whose page says
+ * more follows but reports NO file id is never paged: it is the dir_truncated gap above, none of its entries
+ * visited and no further page fetched (a replacement could not be told, and the resume would silently skip or
+ * repeat). When a later page reports another identity than the first, `restarted` is set and the directory
+ * starts again from its first entry (duplicates are possible, an omission is not); the same holds when the
+ * first page was cut from a stale resume position of a directory that turns out to be replaced, which is
+ * discarded and listed from the start. Paging costs one full enumeration of the directory per page (a
+ * million-entry directory is twenty passes): bounded, never silent. A run of more than max_dir_entries consecutive
+ * entries whose names a Position cannot hold (valid_component false), met with a deadline shorter than one pass,
+ * makes no progress and is reported by the caller's stall governor; no paging leg produces such names.
+ *
  * MEMORY. The sorted listings of the directories currently entered are held and the entry budget does
  * NOT bound them (descending through first children counts one entry per level while every level holds
- * a full listing: 32 levels of 50,000 names with the defaults). Each held listing is charged the sum of
+ * a full listing: 32 levels of 50,000 names with the defaults; in the paged mode one page per level). Each held listing is charged the sum of
  * its name bytes plus entries * sizeof(DirEntry), and the charge is returned when the walk leaves the
  * directory. A directory (the root included, and one re-entered on the resume path) whose listing would
  * take the total over `max_retained_bytes` is not entered: a memory_cap gap, none of its entries is

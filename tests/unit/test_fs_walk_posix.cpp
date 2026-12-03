@@ -44,12 +44,14 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <type_traits>
@@ -65,6 +67,7 @@
 namespace fs = std::filesystem;
 using namespace yuzu::shared::fs_walk;
 namespace fs_read = yuzu::shared::fs_read;
+namespace fsr = yuzu::shared::file_search;
 using namespace std::chrono_literals;
 using Type = DirEntry::Type;
 
@@ -1073,6 +1076,149 @@ TEST_CASE("fs_walk_posix: content_stamp under stamped_chunk shows a file that mo
             CHECK(c.bytes.empty());
         }
     }
+}
+
+// ---- the paged listing ----
+
+namespace {
+
+/// `n` empty files named n00, n01, ... (the width grows past 99) under `dir`.
+void make_files(const fs::path& dir, std::size_t n, const char* prefix = "n") {
+    REQUIRE(fs::create_directories(dir));
+    for (std::size_t i = 0; i < n; ++i) {
+        char name[16];
+        std::snprintf(name, sizeof name, "%s%06zu", prefix, i);
+        write_file(dir / name, "");
+    }
+}
+
+[[nodiscard]] std::vector<std::string> names_of(const ListResult& r) {
+    std::vector<std::string> out;
+    for (const auto& e : r.entries)
+        out.push_back(e.name);
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("fs_walk_posix: list_page pages a real directory in sorted, disjoint pages that together equal list()",
+          "[fs_walk][fs_posix]") {
+    Tree t;
+    make_files(t.root / "d", 30);
+    const auto ops = make_fs_ops(std::vector<std::string>{});
+    const std::string dir = (t.root / "d").string();
+    const ListResult whole = ops.list(dir, 1000);
+    REQUIRE_FALSE(whole.error);
+    REQUIRE(whole.entries.size() == 30);
+    REQUIRE(whole.file_id != 0);
+
+    std::vector<std::string> joined;
+    ListFloor floor;
+    for (std::size_t pages = 0;; ++pages) {
+        REQUIRE(pages < 10);
+        const ListResult page = ops.list_page(dir, floor, 8);
+        REQUIRE_FALSE(page.error);
+        CHECK(page.dev == whole.dev);         // the identity of the opened directory, as list() reports it
+        CHECK(page.file_id == whole.file_id);
+        CHECK(page.entries.size() <= 8);
+        const auto names = names_of(page);
+        CHECK(std::ranges::is_sorted(names));
+        for (const auto& n : names)
+            CHECK((floor.name.empty() || n > floor.name)); // disjoint: everything is above the floor
+        joined.insert(joined.end(), names.begin(), names.end());
+        if (!page.truncated)
+            break;
+        REQUIRE_FALSE(names.empty());
+        floor = {names.back(), false};
+    }
+    CHECK(joined == names_of(whole));
+}
+
+TEST_CASE("fs_walk_posix: list_page never stats or opens a refused mount point and types it from its path",
+          "[fs_walk][fs_posix]") {
+    Tree t;
+    make_files(t.root / "d", 6);
+    REQUIRE(fs::create_directories(t.root / "d" / "n000003x"));
+    const std::string mount = (t.root / "d" / "n000003x").string();
+    std::vector<std::string> log;
+    const auto ops = make_fs_ops(std::vector<std::string>{mount}, [&log](const std::string& p) { log.push_back(p); });
+    const ListResult page = ops.list_page((t.root / "d").string(), {}, 100);
+    REQUIRE_FALSE(page.error);
+    const auto type_of = [&](const std::string& name) {
+        const auto it = std::ranges::find(page.entries, name, &DirEntry::name);
+        REQUIRE(it != page.entries.end());
+        return it->type;
+    };
+    CHECK(type_of("n000003x") == Type::network_mount);
+    CHECK(type_of("n000001") == Type::file);
+    CHECK(std::ranges::none_of(log, [&](const std::string& p) { return p == mount || p.starts_with(mount + "/"); }));
+}
+
+TEST_CASE("fs_walk_posix: a directory replaced between two slices of a paged walk is walked again from its start (P2)",
+          "[fs_walk][fs_posix]") {
+    Tree t;
+    make_files(t.root / "d", 30);
+    const auto ops = make_fs_ops(std::vector<std::string>{});
+    const std::string root = (t.root / "d").string();
+    std::vector<std::string> visits;
+    const OrderedVisit visit = [&](const std::string& dir, const DirEntry& e, std::uint64_t) {
+        visits.push_back(walk_detail::join(dir, e.name));
+        return true;
+    };
+    WalkLimits lim;
+    lim.paged_dirs = true;
+    lim.max_dir_entries = 8;
+    lim.max_rows = 8; // the first slice ends after the first page
+
+    const auto first = walk_ordered(root, {}, lim, ops, std::chrono::steady_clock::now() + 1h, visit);
+    REQUIRE(first.stop == Stop::section_rows);
+    REQUIRE(visits.size() == 8);
+    REQUIRE(first.position.after == "n000007");
+    REQUIRE(first.position.root_file_id != 0);
+
+    // Between the slices the directory is renamed away and a new one, whose names all sort below the floor, takes its place.
+    fs::rename(t.root / "d", t.root / "d_old");
+    make_files(t.root / "d", 30, "a");
+
+    visits.clear();
+    lim.max_rows = 1000;
+    const auto second = walk_ordered(root, first.position, lim, ops, std::chrono::steady_clock::now() + 1h, visit);
+    CHECK(second.stop == Stop::complete);
+    CHECK(second.restarted);
+    REQUIRE(visits.size() == 30); // every name of the new directory, though all are below the stale floor
+    CHECK(visits.front() == root + "/a000000");
+    CHECK(visits.back() == root + "/a000029");
+}
+
+TEST_CASE("fs_walk_posix: a 50,001-entry directory is walked completely across slices (real host)",
+          "[.fs_walk_bigdir]") {
+    Tree t;
+    make_files(t.root / "big", 50001);
+    const auto ops = make_fs_ops(std::vector<std::string>{});
+    const std::string root = (t.root / "big").string();
+    std::vector<std::string> visits;
+    const OrderedVisit visit = [&](const std::string& dir, const DirEntry& e, std::uint64_t) {
+        visits.push_back(walk_detail::join(dir, e.name));
+        return true;
+    };
+    WalkLimits lim;
+    lim.paged_dirs = true;
+    lim.max_rows = 100000;
+    lim.max_entries = 20000;
+    fsr::Position pos;
+    std::size_t slices = 0;
+    for (;; ++slices) {
+        REQUIRE(slices < 10);
+        const auto res = walk_ordered(root, pos, lim, ops, std::chrono::steady_clock::now() + 10min, visit);
+        if (res.stop == Stop::complete)
+            break;
+        REQUIRE(res.advanced);
+        CHECK_FALSE(res.restarted);
+        pos = res.position;
+    }
+    CHECK(visits.size() == 50001);
+    CHECK(std::set<std::string>(visits.begin(), visits.end()).size() == 50001); // every name once
+    CHECK(std::ranges::is_sorted(visits));
 }
 
 #endif // !_WIN32

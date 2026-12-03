@@ -54,8 +54,10 @@
  *    absent.
  *  - last-write time is compared at 100 ns resolution on the same handle, but a writer that rewrites
  *    a file and restores its size and time cannot be told from no change (the POSIX leg's residual).
- *  - The directory listing reports no directory identity (ListResult::dev and file_id stay 0): the
- *    component walk does not read it.
+ *  - The directory listing (list) reports no directory identity (ListResult::dev and file_id stay 0): the
+ *    component walk does not read it. The PAGED listing (list_page, below) does report it, from the opened
+ *    handle (volume serial and file index); a volume that keeps no file index reports 0, and the walker then
+ *    never pages that directory (PAGED DIRECTORIES on walk_ordered, fs_walk.hpp).
  *
  * THE CONTENT OPEN (open_for_content), for the bounded content reader (fs_read.hpp). The reader never
  * hands a file a data right until the file has shown it is a plain local file:
@@ -352,12 +354,13 @@ enum class BatchResult {
     malformed, ///< a record is not a record (runs past the batch, odd or empty name): refuse the listing
 };
 
-/// Appends the records of one batch to `out`: a record's name as WTF-8, its type from the attributes,
-/// its file reference number. `.` and `..` are skipped. Records are chained by NextEntryOffset and the
-/// chain ends at a record whose offset is 0, so bytes after the last record are never read; every
-/// field is checked against `batch` first (the OS is trusted for the shape, never for the bound).
-/// `cap` is the per-directory cap: the first real record past it sets out.truncated and stops.
-[[nodiscard]] inline BatchResult append_dir_batch(std::span<const std::byte> batch, std::size_t cap, ListResult& out) {
+/// Decodes the records of one batch and hands each to `sink` (a DirEntry: a record's name as WTF-8, its type from
+/// the attributes, its file reference number); `.` and `..` are skipped. Records are chained by NextEntryOffset
+/// and the chain ends at a record whose offset is 0, so bytes after the last record are never read; every field is
+/// checked against `batch` first (the OS is trusted for the shape, never for the bound). `sink` answers false to
+/// stop: the result is then `truncated`.
+template <class Sink>
+[[nodiscard]] BatchResult decode_dir_batch(std::span<const std::byte> batch, Sink&& sink) {
     const auto load32 = [&batch](std::size_t at) {
         std::uint32_t v = 0;
         std::memcpy(&v, batch.data() + at, sizeof(v));
@@ -382,15 +385,12 @@ enum class BatchResult {
         std::u16string units(name_bytes / 2, u'\0');
         std::memcpy(units.data(), batch.data() + at + kDirInfoFileName, name_bytes);
         if (units != u"." && units != u"..") {
-            if (out.entries.size() >= cap) {
-                out.truncated = true;
-                return BatchResult::truncated;
-            }
             DirEntry e;
             e.name = wtf8_from_utf16(units);
             e.type = entry_type_from_attributes(attributes);
             e.file_id = load64(at + kDirInfoFileId); // unique per volume only: dev stays 0 on this leg
-            out.entries.push_back(std::move(e));
+            if (!sink(std::move(e)))
+                return BatchResult::truncated;
         }
         if (next == 0)
             return BatchResult::more;
@@ -398,6 +398,19 @@ enum class BatchResult {
             return BatchResult::malformed; // a record cannot start inside the previous one or past the batch
         at += next;
     }
+}
+
+/// Appends the records of one batch to `out`. `cap` is the per-directory cap: the first real record past it
+/// sets out.truncated and stops.
+[[nodiscard]] inline BatchResult append_dir_batch(std::span<const std::byte> batch, std::size_t cap, ListResult& out) {
+    return decode_dir_batch(batch, [&](DirEntry&& e) {
+        if (out.entries.size() >= cap) {
+            out.truncated = true;
+            return false;
+        }
+        out.entries.push_back(std::move(e));
+        return true;
+    });
 }
 
 /// The next batch of records: its bytes (valid until the next call), an empty span at the end of the
@@ -432,6 +445,38 @@ using DirBatchSource = std::function<std::optional<std::span<const std::byte>>()
     } else {
         std::ranges::sort(out.entries, {}, &DirEntry::name);
     }
+    return out;
+}
+
+/// One page of a directory from a batch source (FsOps::list_page): the same record decoder, every record fed to a
+/// PageSelector (bounded by `cap` whatever the directory holds), so the page is the `cap` entries that sort first
+/// above `floor`, sorted, `truncated` when an entry remained. `error` with no entries when the source failed or a
+/// batch was malformed: a half-read directory is never a page. dev and file_id are the caller's to fill.
+[[nodiscard]] inline ListResult list_page_from_batches(const DirBatchSource& next_batch, const ListFloor& floor,
+                                                       std::size_t cap) {
+    PageSelector page(floor, cap);
+    ListResult out;
+    for (;;) {
+        const auto batch = next_batch();
+        if (!batch) {
+            out.error = true;
+            break;
+        }
+        if (batch->empty())
+            break;
+        if (decode_dir_batch(*batch, [&page](DirEntry&& e) {
+                page.add(std::move(e));
+                return true;
+            }) == BatchResult::malformed) {
+            out.error = true;
+            break;
+        }
+    }
+    if (out.error)
+        return out;
+    ListResult selected = page.finish();
+    out.entries = std::move(selected.entries);
+    out.truncated = selected.truncated;
     return out;
 }
 
@@ -540,6 +585,21 @@ struct Stamp {
     return s;
 }
 
+/// The batches of directory records of an open directory handle: the first call restarts the scan, the next
+/// ones continue it, an empty span is the end of the directory and nullopt is an OS failure. `buffer` and
+/// `restart` are the caller's (8-byte aligned storage, and the first-call flag), which must outlive the source.
+[[nodiscard]] inline DirBatchSource batch_source(HANDLE h, std::vector<std::uint64_t>& buffer, bool& restart) {
+    return [h, &buffer, &restart]() -> std::optional<std::span<const std::byte>> {
+        const auto cls = restart ? FileIdBothDirectoryRestartInfo : FileIdBothDirectoryInfo;
+        restart = false;
+        if (GetFileInformationByHandleEx(h, cls, buffer.data(), static_cast<DWORD>(kBatchBytes)))
+            return std::span<const std::byte>{reinterpret_cast<const std::byte*>(buffer.data()), kBatchBytes};
+        if (GetLastError() == ERROR_NO_MORE_FILES)
+            return std::span<const std::byte>{}; // the end of the directory
+        return std::nullopt;
+    };
+}
+
 } // namespace win_detail
 
 [[nodiscard]] inline DriveClass live_drive_class(char drive) {
@@ -553,21 +613,9 @@ struct Stamp {
     if (wide && volume_is_fixed(dir, drive_class)) {
         const auto opened = yuzu::win::open_dir_no_reparse(win_detail::to_wstring(*wide));
         if (opened.status == yuzu::win::NoReparseOpen::ok) {
-            const HANDLE h = opened.file.get();
             std::vector<std::uint64_t> buffer(win_detail::kBatchBytes / sizeof(std::uint64_t)); // 8-byte aligned records
             bool restart = true;
-            return list_from_batches(
-                [&]() -> std::optional<std::span<const std::byte>> {
-                    const auto cls = restart ? FileIdBothDirectoryRestartInfo : FileIdBothDirectoryInfo;
-                    restart = false;
-                    if (GetFileInformationByHandleEx(h, cls, buffer.data(), static_cast<DWORD>(win_detail::kBatchBytes)))
-                        return std::span<const std::byte>{reinterpret_cast<const std::byte*>(buffer.data()),
-                                                          win_detail::kBatchBytes};
-                    if (GetLastError() == ERROR_NO_MORE_FILES)
-                        return std::span<const std::byte>{}; // the end of the directory
-                    return std::nullopt;
-                },
-                cap);
+            return list_from_batches(win_detail::batch_source(opened.file.get(), buffer, restart), cap);
         }
     }
     ListResult out;
@@ -575,6 +623,34 @@ struct Stamp {
     // cannot spell.
     out.error = true;
     return out;
+}
+
+/// One page of `dir` (FsOps::list_page): the listing of list_directory, selected through a PageSelector, with the
+/// identity of the directory read from the OPENED handle (volume serial and file index), which list() does not
+/// report: a directory replaced between two pages shows as another identity. A failed identity query is an error
+/// with no entries. A volume that keeps no file index reports file_id 0, and the walker then refuses to page
+/// that directory (see PAGED DIRECTORIES on walk_ordered), so it behaves exactly as it does without paging.
+[[nodiscard]] inline ListResult list_directory_page(const std::string& dir, const ListFloor& floor, std::size_t cap,
+                                                    const DriveClassTest& drive_class) {
+    ListResult failed;
+    failed.error = true;
+    const auto wide = native_path_from_walk(dir);
+    if (!wide || !volume_is_fixed(dir, drive_class))
+        return failed;
+    const auto opened = yuzu::win::open_dir_no_reparse(win_detail::to_wstring(*wide));
+    if (opened.status != yuzu::win::NoReparseOpen::ok)
+        return failed;
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!GetFileInformationByHandle(opened.file.get(), &info))
+        return failed;
+    std::vector<std::uint64_t> buffer(win_detail::kBatchBytes / sizeof(std::uint64_t));
+    bool restart = true;
+    ListResult page = list_page_from_batches(win_detail::batch_source(opened.file.get(), buffer, restart), floor, cap);
+    if (page.error)
+        return page;
+    page.dev = info.dwVolumeSerialNumber;
+    page.file_id = (static_cast<std::uint64_t>(info.nFileIndexHigh) << 32) | info.nFileIndexLow;
+    return page;
 }
 
 /// One positioned ReadFile on `h` as read_range's ReadOnce: the count read (0 at end of file), nullopt when the
@@ -685,6 +761,9 @@ open_for_content(const std::string& walk_path, const DriveClassTest& drive_class
 [[nodiscard]] inline FsOps make_fs_ops(const DriveClassTest& drive_class) {
     FsOps ops;
     ops.list = [drive_class](const std::string& dir, std::size_t cap) { return list_directory(dir, cap, drive_class); };
+    ops.list_page = [drive_class](const std::string& dir, const ListFloor& floor, std::size_t cap) {
+        return list_directory_page(dir, floor, cap, drive_class);
+    };
     ops.open_file = [drive_class](const std::string& path) { return open_regular_file(path, drive_class); };
     ops.now = [] { return std::chrono::steady_clock::now(); };
     return ops;

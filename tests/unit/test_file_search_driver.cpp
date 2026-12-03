@@ -601,6 +601,7 @@ TEST_CASE("file_search driver: the governor limits map to the walk limits in one
     const auto w = walk_limits_for(defaults);
     CHECK(w.max_depth == fsr::kMaxPositionDepth);
     CHECK(w.max_dir_entries == 50000); // the per-directory listing cap the plan fixes: the mapping leaves it alone
+    CHECK_FALSE(w.paged_dirs);         // the paged directory mode is opt-in: file_search keeps the dir_truncated gap
     fsr::GovernorLimits small;
     small.max_entries = 7;
     small.max_rows = 3;

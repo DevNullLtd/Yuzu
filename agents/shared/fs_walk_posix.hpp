@@ -355,48 +355,31 @@ public:
 
     [[nodiscard]] ListResult list(const std::string& dir, std::size_t cap) const {
         ListResult out;
-        const Acquired a = acquire(dir);
-        if (!a.opened()) {
-            out.error = true;
-            out.cause = posix_detail::list_cause_of(a.err);
-            return out;
-        }
-        if (a.held != nullptr)
-            ::rewinddir(a.held); // a cached stream was read before; this listing starts from the top
-        struct stat st {};
-        const std::uint64_t dev = ::fstat(a.fd(), &st) == 0 ? posix_detail::device_of(st) : 0;
-        if (dev == 0) { // identity is part of the answer: a listing without a device is not one
-            out.error = true;
-            return out;
-        }
-        out.dev = dev;
-        out.file_id = static_cast<std::uint64_t>(st.st_ino);
-
-        const int fd = a.fd();
-        bool untyped = false;
-        shared::DirWalkResult walked;
-        guarded([&] {
-            walked = shared::walk_dir_capped(a.get(), cap, [&](const struct dirent* e) {
-                if (const auto type = classify_dirent(fd, dir, *e, mounts_, log_)) {
-                    DirEntry de{e->d_name, *type};
-                    de.file_id = static_cast<std::uint64_t>(e->d_ino);
-                    out.entries.push_back(std::move(de));
-                } else {
-                    untyped = true;
-                }
-                return true;
-            }, opts_.read_dir);
-        });
-        out.truncated = walked.truncated;
-        if (walked.enumeration_error || untyped) {
-            out.error = true;
-            out.entries.clear();
-        }
+        enumerate(dir, cap, out, [](std::string_view) { return true; },
+                  [&out](DirEntry&& de) { out.entries.push_back(std::move(de)); });
         // Sorting makes the order the walk consumes a listing independent of readdir order, so the
         // scan-wide caps (entry budget, row quotas) cut the same rows on the same tree. It runs after the
         // per-directory cut, so a listing truncated at max_dir_entries still holds whichever entries
         // readdir returned first.
         std::ranges::sort(out.entries, {}, &DirEntry::name);
+        return out;
+    }
+
+    /// One page of `dir` (FsOps::list_page): the `cap` entries that sort first above `floor`, by streaming the
+    /// whole directory through a PageSelector, so memory is bounded by `cap` and only the names that can still
+    /// enter the page are typed (a name that cannot is never stat'ed). Acquisition, the directory's identity
+    /// (device and inode of the OPENED directory, which is never 0) and the error rules are list()'s.
+    [[nodiscard]] ListResult list_page(const std::string& dir, const ListFloor& floor, std::size_t cap) const {
+        PageSelector page(floor, cap);
+        ListResult out;
+        enumerate(dir, (std::numeric_limits<std::size_t>::max)(), out,
+                  [&page](std::string_view name) { return page.wants(name); },
+                  [&page](DirEntry&& de) { page.add(std::move(de)); });
+        if (out.error)
+            return out;
+        ListResult selected = page.finish();
+        out.entries = std::move(selected.entries);
+        out.truncated = selected.truncated;
         return out;
     }
 
@@ -493,6 +476,52 @@ public:
     }
 
 private:
+    // The listing both list() and list_page() are: acquire `dir` hop by hop, read the identity of the opened
+    // directory (a listing without a device is not one), then type every entry `wanted` names and hand it to
+    // `take`. A failure leaves `out.error` set (and `out.cause` for an open that failed) and no entries.
+    template <class Wanted, class Take>
+    void enumerate(const std::string& dir, std::size_t cap, ListResult& out, Wanted&& wanted, Take&& take) const {
+        const Acquired a = acquire(dir);
+        if (!a.opened()) {
+            out.error = true;
+            out.cause = posix_detail::list_cause_of(a.err);
+            return;
+        }
+        if (a.held != nullptr)
+            ::rewinddir(a.held); // a cached stream was read before; this listing starts from the top
+        struct stat st {};
+        const std::uint64_t dev = ::fstat(a.fd(), &st) == 0 ? posix_detail::device_of(st) : 0;
+        if (dev == 0) { // identity is part of the answer: a listing without a device is not one
+            out.error = true;
+            return;
+        }
+        out.dev = dev;
+        out.file_id = static_cast<std::uint64_t>(st.st_ino);
+
+        const int fd = a.fd();
+        bool untyped = false;
+        shared::DirWalkResult walked;
+        guarded([&] {
+            walked = shared::walk_dir_capped(a.get(), cap, [&](const struct dirent* e) {
+                if (!wanted(std::string_view{e->d_name}))
+                    return true;
+                if (const auto type = classify_dirent(fd, dir, *e, mounts_, log_)) {
+                    DirEntry de{e->d_name, *type};
+                    de.file_id = static_cast<std::uint64_t>(e->d_ino);
+                    take(std::move(de));
+                } else {
+                    untyped = true;
+                }
+                return true;
+            }, opts_.read_dir);
+        });
+        out.truncated = walked.truncated;
+        if (walked.enumeration_error || untyped) {
+            out.error = true;
+            out.entries.clear();
+        }
+    }
+
     [[nodiscard]] static Acquired fail(int err) {
         Acquired a;
         a.err = err;
@@ -686,6 +715,9 @@ read_mount_entries_stream(const ReadChunk& read_chunk, const MountKeep& keep,
     const auto fs = std::make_shared<const PosixFs>(network_mounts, std::move(on_access));
     FsOps ops;
     ops.list = [fs](const std::string& dir, std::size_t cap) { return fs->list(dir, cap); };
+    ops.list_page = [fs](const std::string& dir, const ListFloor& floor, std::size_t cap) {
+        return fs->list_page(dir, floor, cap);
+    };
     ops.open_file = [fs](const std::string& path) { return fs->open_file(path); };
     ops.now = [] { return std::chrono::steady_clock::now(); };
     return ops;
