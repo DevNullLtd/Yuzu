@@ -1659,7 +1659,7 @@ RouteReply SessionBridge::Impl::defer(const RouteRequest& request) {
                            YUZU_RESULT_COMPLETENESS_PARTIAL, "bridge:error");
     }
     const std::int64_t now_w = env.wall();
-    auto rec = stream::make_record(stream::stream_id_from(random), command_id, request.descriptor->name,
+    auto rec = stream::make_record(wire::hex_lower(random), command_id, request.descriptor->name,
                                    request.action, collector->name, std::move(params),
                                    std::move(*members), now_w, *minutes);
     const std::string json = stream::record_to_json(rec);

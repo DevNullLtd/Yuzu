@@ -138,11 +138,6 @@ struct Record {
     return wire::is_lower_hex(s, 32);
 }
 
-/// 16 random bytes as 32 lower-hex characters.
-[[nodiscard]] inline std::string stream_id_from(std::span<const std::uint8_t, 16> bytes) {
-    return wire::hex_lower(bytes);
-}
-
 /// A command id the server may have sent: at most 256 printable ASCII bytes.
 [[nodiscard]] inline bool is_command_id(std::string_view s) noexcept {
     return !s.empty() && s.size() <= 256 &&
