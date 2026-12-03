@@ -3351,6 +3351,9 @@ TEST_CASE("ExecutionTracker: #3844 the late send publishes with no pool connecti
           "[pg][execution_tracker][outbox]") {
     yuzu::test::ExecutionTrackerPg tracker_bundle;
     ExecutionTracker& tracker = *tracker_bundle;
+    // Declared before the bus: the listener below holds a reference to it, so it must outlive
+    // the bus.
+    std::vector<std::size_t> in_use;
     ExecutionEventBus bus;
     tracker.set_event_bus(&bus);
 
@@ -3360,7 +3363,6 @@ TEST_CASE("ExecutionTracker: #3844 the late send publishes with no pool connecti
     CHECK(tracker.mark_cancelled_checked(*id, "admin") ==
           ExecutionTracker::MarkCancelledOutcome::kFailed);
 
-    std::vector<std::size_t> in_use;
     bus.subscribe(*id,
                   [&](const ExecutionEvent&) { in_use.push_back(tracker_bundle.pool().in_use()); });
     wait_until_settled(tracker_bundle.pool(), *id);
@@ -4333,6 +4335,11 @@ TEST_CASE("ExecutionTracker: WS-2a mark_cancelled durably appends a terminal "
     CHECK(rows[0].event_type == "execution-completed");
     CHECK(rows[0].is_terminal);
     CHECK(rows[0].data.find("cancelled") != std::string::npos);
+    // The MCP description and manual say this final carries neither count (#3844).
+    const auto final_data = nlohmann::json::parse(rows[0].data);
+    CHECK(final_data.at("status") == "cancelled");
+    CHECK_FALSE(final_data.contains("agents_success"));
+    CHECK_FALSE(final_data.contains("agents_failure"));
 }
 
 // #3845: `mark_cancelled_checked` is the three-way form of `mark_cancelled`. The cancel route
@@ -4874,6 +4881,11 @@ TEST_CASE("ExecutionTracker: reap_stuck_running_executions cancels an old "
     CHECK(rows[0].event_type == "execution-completed");
     CHECK(rows[0].is_terminal);
     CHECK(rows[0].data.find("cancelled") != std::string::npos);
+    // The MCP description and manual say this final carries neither count (#3844).
+    const auto final_data = nlohmann::json::parse(rows[0].data);
+    CHECK(final_data.at("status") == "cancelled");
+    CHECK_FALSE(final_data.contains("agents_success"));
+    CHECK_FALSE(final_data.contains("agents_failure"));
 }
 
 TEST_CASE("ExecutionTracker: #3844 a stuck-execution reap whose commit was reported "
@@ -5967,7 +5979,8 @@ TEST_CASE("ExecutionTracker: a closed store counts store_not_open against the ri
     }
 }
 
-TEST_CASE("ExecutionTracker: pool exhaustion counts pool_acquire_timeout for every _checked reader",
+TEST_CASE("ExecutionTracker: pool exhaustion counts pool_acquire_timeout for every _checked "
+          "reader and the overlay read",
           "[pg][execution_tracker]") {
     yuzu::test::ExecutionTrackerPg bundle;
 
@@ -5994,7 +6007,8 @@ TEST_CASE("ExecutionTracker: pool exhaustion counts pool_acquire_timeout for eve
     }
 }
 
-TEST_CASE("ExecutionTracker: a failing statement counts query_error for every _checked reader",
+TEST_CASE("ExecutionTracker: a failing statement counts query_error for every _checked reader "
+          "and the overlay read",
           "[pg][execution_tracker]") {
     yuzu::test::ExecutionTrackerPg bundle;
     ExecutionTracker& tracker = *bundle;
