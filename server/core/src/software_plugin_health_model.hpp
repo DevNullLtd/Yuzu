@@ -39,9 +39,9 @@ plugin_health_json(const std::vector<FacetHealth>& facets,
                    const std::unordered_map<std::string, std::string>& hostnames,
                    std::int64_t as_of, std::string_view omitted_reason);
 
-/// Sets `yuzu_software_facet_devices{facet,status}` for all seven statuses (0 when none) and
-/// `yuzu_software_facet_duration_ms{facet,quantile=0.5|0.95}` per facet. The caller describes
-/// the families.
+/// Sets `yuzu_software_facet_devices{facet,status}` for all seven statuses (0 when none),
+/// `yuzu_software_facet_duration_ms{facet,quantile=0.5|0.95}` and
+/// `yuzu_software_facet_devices_at_limit{facet}` per facet. The caller describes the families.
 void publish_facet_health_gauges(yuzu::MetricsRegistry& metrics,
                                  const std::vector<FacetHealth>& facets);
 
