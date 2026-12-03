@@ -359,7 +359,7 @@ The helper is a process of the signed-in user. Everything it sends is untrusted.
   refused (`yuzu_stream_emit` returns non-zero) and recorded as a `row_limit` gap, which makes the
   result partial. A frame that reduces to no line at all (empty, or control bytes only) still takes
   one of the 64 rows, so a helper cannot send them without limit; past the budget each is refused
-  and counts toward the 256 rejected frames that close the channel.
+  and counts toward the 256 rejected frames the channel allows; one more closes it.
 - **A row the sanitiser drops from a stream run** is stored as a `row_dropped` gap and makes the
   result `CONSTRAINED` + `PARTIAL`; it is never silently absent.
 - **What the helper is given.** Parameters (at most 64), the values of the plugin's declared storage
