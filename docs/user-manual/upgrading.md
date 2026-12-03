@@ -5668,8 +5668,10 @@ codegen step that fetched the spec before logging in now gets `401` instead
 of the document:
 
 ```json
-{"error":{"code":401,"message":"unauthorized"},"meta":{"api_version":"v1"}}
+{"error":{"code":401,"message":"unauthorized","correlation_id":"req-<id>","retry_after_ms":null},"meta":{"api_version":"v1"}}
 ```
+
+with `WWW-Authenticate: Bearer` and an `X-Correlation-Id` header carrying the same id.
 
 **What to do.** Fetch the spec with a session cookie or an API token, same as
 any other `/api/v1/*` route:
