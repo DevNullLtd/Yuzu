@@ -21,6 +21,7 @@
 /// and the shape of this function.
 
 #include "home_ui.hpp"
+#include "rest_a4_envelope_http.hpp"
 #include "web_utils.hpp"
 
 #include <httplib.h>
@@ -31,10 +32,11 @@ inline void respond_unauthenticated(UnauthenticatedAnswer answer, const httplib:
                                     httplib::Response& res) {
     switch (answer) {
     case UnauthenticatedAnswer::Json401:
+        // A machine caller: the A4 envelope (with the `X-Correlation-Id` header the helper mints)
+        // and the bearer challenge RFC 9110 requires on a 401.
         res.status = 401;
-        res.set_content(
-            R"({"error":{"code":401,"message":"unauthorized"},"meta":{"api_version":"v1"}})",
-            "application/json");
+        res.set_header("WWW-Authenticate", "Bearer");
+        res.set_content(detail::a4_denial(res, 401, "unauthorized"), "application/json");
         return;
     case UnauthenticatedAnswer::HtmxRedirect401:
         // An htmx panel request: a 302 would be followed silently and the whole sign-in page
