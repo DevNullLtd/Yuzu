@@ -113,6 +113,8 @@ std::string own_user_sid() {
     std::vector<BYTE> buffer(bytes);
     if (!::GetTokenInformation(token.get(), TokenUser, buffer.data(), bytes, &bytes))
         return {};
+    // The vector's storage comes from operator new, which is aligned for any object, and the size
+    // GetTokenInformation asked for holds a whole TOKEN_USER: viewing it as one is sound.
     return sid_to_string(reinterpret_cast<const TOKEN_USER*>(buffer.data())->User.Sid);
 }
 
@@ -149,6 +151,8 @@ public:
         while (sent < data.size()) {
             const DWORD want = static_cast<DWORD>((std::min)(data.size() - sent, std::size_t{1} << 20));
             DWORD done = 0;
+            // io() takes one void* for both directions; WriteFile only reads through it, so the
+            // const that is cast away is never written to.
             const Io result =
                 io(send_event_.get(), true,
                    const_cast<std::byte*>(data.data() + sent), want, until, done);
