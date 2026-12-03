@@ -1080,11 +1080,12 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
         {"file_search.search",
          "On-demand, resumable search of the local disks of one device under an absolute root, by "
          "leaf-name pattern: names, types, sizes, times and the extents of every matched file; "
-         "matched files are opened and never read and no file content is read or hashed. One call is one slice: "
+         "matched files are opened, and a bounded header read happens only when a version or product "
+         "filter is present; no file content is returned or hashed. One call is one slice: "
          "repeat with the cursor row until a slice answers without one, and read the coverage row "
          "(an empty result is never confusable with a partial or failed one); a busy answer has "
          "neither and does not end the search. Linux, macOS and "
-         "Windows (fixed volumes only; folders are walked, except that a whole-volume search by an elevated agent of an "
+         "Windows (fixed volumes only; the product filter is Windows only; folders are walked, except that a whole-volume search by an elevated agent of an "
          "NTFS volume, on a device with no seek penalty on a reported bus other than USB, FireWire, SD or MMC, reads "
          "the volume's NTFS file records: matches then come in record order, not path order, names are listed "
          "whatever the folders' access lists say, and what cannot be named is only counted, in gaps_dropped); "
@@ -1094,7 +1095,7 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
          "timed_out, rejected, no_progress retryable "
          "on the same cursor; source_changed (Windows: the same mounts, but the search now uses the other of the "
          "walk and the file records) is retryable too: repeat the previous cursor after a pause; bad_cursor, "
-         "max_slices, mount_table_changed, ntfs_read_failed terminal; each slice "
+         "max_slices, mount_table_changed, ntfs_read_failed, bad_version, bad_product, filter_kinds, product_unsupported terminal; each slice "
          "is its own dispatch, and a non-admin on the supervised MCP tier needs ONE approval "
          "for the whole search (the first slice spends it, later slices that carry the cursor "
          "ride it for 24 hours, or until the approval's 7-day lifetime ends, whichever comes "
@@ -1331,7 +1332,7 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
          "on Windows) shipped inside applications under the machine-wide application roots, "
          "with name, version, version source, path, size and anchor application, at most "
          "5,000 rows (Linux, macOS and Windows; read-only, no subprocess; package-owned trees "
-         "are not read; switched off until an operator enables it)"},
+         "are not read; on by default; the kill switch with action=native switches it off)"},
         {"component_inventory.python",
          "List installed Python distributions (the METADATA, PKG-INFO or .egg-info file of each) "
          "under the machine-wide Python roots, with name, version, version source, path, size "

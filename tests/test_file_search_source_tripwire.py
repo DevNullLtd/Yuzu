@@ -1,16 +1,21 @@
 #!/usr/bin/env python3
 """Tripwire: the file_search plugin's sources spell no call that reads a matched file's bytes, writes,
-syncs or creates a file; and the one-approval cover of a multi-slice read keeps its single production
-caller.
+syncs or creates a file, except the ONE bounded header read behind the version and product filters, which
+is a single agent-core function called once in each OS shell; confined_fs's one data-right open keeps its
+single caller; and the one-approval cover of a multi-slice read keeps its single production caller.
 
-PART 1, the plugin sources. "A matched file is opened and never read, and a search never writes a file"
-is the plugin's first catastrophic clause (the plugin does write its output rows, through
-`write_output(`, which is not a file write). A unit test sees the pure request value (`fiemap_request()`),
-not the statement that copies it into the ioctl, and an open flag set is checked for set bits only
-(`O_RDONLY` is 0, so a bit test cannot see a write flag added beside it). Pinned lexically over
-`agents/plugins/file_search/src/**` and `agents/shared/file_search_*` (comments stripped), as EXACT
-spellings, never a `write*` or `read_file*` prefix, so the plugin's own `write_output(` and
-`read_file_extents(` do not count:
+PART 1, the plugin sources. "A matched file is read only when a `version` or `product` filter is present,
+and then only through `read_binary_version(`; a search never writes a file" is the plugin's first
+catastrophic clause (the plugin does write its output rows, through `write_output(`, which is not a file
+write). The read is ONE exported agent-core function (ADR-3008: the worker owns every descriptor and handle,
+re-opens the file itself and returns copied values), so the plugin sources still spell no open-for-read, no
+read and no hash. A unit test sees the pure request value (`fiemap_request()`), not the statement that
+copies it into the ioctl, and an open flag set is checked for set bits only (`O_RDONLY` is 0, so a bit test
+cannot see a write flag added beside it). Pinned lexically over `agents/plugins/file_search/src/**`,
+`agents/shared/file_search_*` and `agents/shared/win_placeholder_view.hpp` (the thread-scoped cloud-files view
+the search worker and the reader share: it holds the placeholder-mode call, so it is scanned too) (comments
+stripped), as EXACT spellings, never a `write*` or `read_file*`
+prefix, so the plugin's own `write_output(` and `read_file_extents(` do not count:
 
   - forbidden: `FIEMAP_FLAG_SYNC` (it writes dirty pages back); the open flags `O_RDWR`, `O_WRONLY`,
     `O_CREAT`, `O_TRUNC`, `O_APPEND`; the calls `write`, `pwrite`, `pwrite64`, `writev`, `pwritev`,
@@ -23,7 +28,8 @@ spellings, never a `write*` or `read_file*` prefix, so the plugin's own `write_o
     and set-information calls (`ReadFile`, `WriteFile`, `NtReadFile`, `SetFileInformationByHandle`,
     `DeleteFile`, `MoveFile*`, `MapViewOfFile*`, ...), every path-resolving open (`CreateFile*(`, `NtCreateFile`,
     `NtOpenFile`, `FindFirstFile*`: the plugin opens only through confined_fs), the destructive and bounded-read
-    members of confined_fs (`unlink_at`, `delete_matching`, `read_file_bounded`, `open_no_reparse`), every data
+    members of confined_fs (`unlink_at`, `delete_matching`, `read_file_bounded`, `open_no_reparse`) and its one
+    data-right open (`open_file_read_at`, agent core's alone), every data
     access right (`GENERIC_*`, `FILE_READ_DATA`, `FILE_LIST_DIRECTORY`, the write rights, `MAXIMUM_ALLOWED`, the bare
     `DELETE`, ...), the backup and restore privileges and `FILE_FLAG_BACKUP_SEMANTICS`, the process-wide
     `SetErrorMode(` and the process-wide placeholder compatibility switch `RtlSetProcessPlaceholderCompatibilityMode`
@@ -40,8 +46,23 @@ spellings, never a `write*` or `read_file*` prefix, so the plugin's own `write_o
   - the attribute-only file open of confined_fs (agents/core/src/confined_fs_win.cpp, loaded for this one
     check and never for the forbidden list: the primitive itself opens by path and lists directories)
     requests exactly `FILE_READ_ATTRIBUTES | SYNCHRONIZE`, so a handle the leg holds on a matched file has no
-    data right and can neither read nor hydrate it;
+    data right and can neither read nor hydrate it, and `FILE_READ_DATA` occurs exactly once in that file,
+    in `open_file_read_at`, the one data-right open (its one caller is the agent-core reader below);
   - exactly one `read(` call, the `::read(` of the mount table reader in file_search_posix.cpp;
+  - exactly one `read_binary_version(` call in file_search_posix.cpp, one in file_search_win.cpp and none in
+    any other file in scope (not the driver, not a shared file_search_ header): the one bounded header read
+    is made where a leg reaches a matched file, once per OS shell;
+  - the reader's thread environment (agents/core/src/binary_version_read.cpp, loaded for this check and never
+    for the forbidden list: it opens and reads by design) still holds the capability raise, the populated-cloud
+    directory policy, the exposed cloud-files view and the dataless guard: the worker is a new thread with
+    none of the search worker's per-thread state, and a reader that lost one would read a placeholder or
+    miss a protected file. Its two fail-closed refusals are pinned with their `unreadable` returns (Linux: the
+    capability is verifiably dropped before a byte is read; macOS: the dataless policy took). The raise is
+    pinned to open_posix: `ScopedCapRaise` occurs exactly once in the file, as the first statement of
+    open_posix, so the capability is dropped before a byte is read or parsed. The
+    torn-read check is pinned too: the file names `extract_if_unchanged(` exactly twice (the POSIX and the
+    Windows body) and `extract_binary_version(` never, so a body that parses without the second read and the
+    stamp question cannot be added;
   - the extents request is built as `m->fm_flags = want.flags;` and that is the ONLY assignment to
     `fm_flags` in scope (the value is the pure builder's, which is flags 0).
 
@@ -54,6 +75,13 @@ the bare name occurs 1, 2 (the definition, and a log line that names it) and 1 t
 a member pointer or a macro naming it is counted too; the name appears in no other file;
 `approval_covers_continuation` is named only in mcp_server.cpp, declared `false` once and assigned `true`
 once. A second caller is a security decision: see the #1398 row of .claude/routed-concerns-access-control.md.
+
+PART 3, the data-right open. `confined_fs::open_file_read_at` is the ONE data-right open of the primitive: a
+caller judges the file through the attribute-only open first and re-checks the data handle before its first
+read, and its one caller is agent core's reader (binary_version_read.cpp). Pinned lexically over every source
+under `agents/` (comments stripped): the name occurs only in confined_fs.hpp (the declaration),
+confined_fs_win.cpp (the definition) and binary_version_read.cpp. A second caller is an architectural decision
+recorded in the confined_fs row of .claude/routed-concerns.md.
 
 GREP LIMIT: lexical, and the forbidden list is exact spellings, not the whole class: a write, sync or read
 call spelled any other way is not seen. The match open is `PosixFs::match_facts` in component_fs_posix.cpp,
@@ -88,14 +116,18 @@ SERVER_INCLUDE = os.path.join("server", "core", "include")
 EXTENTS_LINUX = os.path.join(PLUGIN_SRC, "file_search_extents_linux.cpp")
 POSIX_CPP = os.path.join(PLUGIN_SRC, "file_search_posix.cpp")
 CONFINED_WIN = os.path.join("agents", "core", "src", "confined_fs_win.cpp")
-# Loaded for the required-statement check only, never scanned for the forbidden spellings.
-PIN_ONLY = frozenset({CONFINED_WIN})
+READER_CPP = os.path.join("agents", "core", "src", "binary_version_read.cpp")
+PLACEHOLDER_VIEW = os.path.join(SHARED, "win_placeholder_view.hpp")
+# Loaded for the required-statement checks only, never scanned for the forbidden spellings.
+PIN_ONLY = frozenset({CONFINED_WIN, READER_CPP})
 APPROVAL_HPP = os.path.join(SERVER_SRC, "approval_manager.hpp")
 APPROVAL_CPP = os.path.join(SERVER_SRC, "approval_manager.cpp")
 MCP_CPP = os.path.join(SERVER_SRC, "mcp_server.cpp")
 SRC_HINT = (" (this gate pins that the file_search plugin spells no call that reads a matched file's bytes, "
-            "writes, syncs or creates a file, the forbidden spellings listed in its docstring; if a rule was "
-            "legitimately changed, a content or hash read is a NEW action with its own catalogue row: update "
+            "writes, syncs or creates a file, the forbidden spellings listed in its docstring, and that its one "
+            "bounded header read (read_binary_version(, behind the version and product filters) is called once in "
+            "each OS shell and nowhere else; if a rule was legitimately changed, a read beyond that header read, "
+            "and any hash, is a NEW action with its own catalogue row: update "
             "agents/plugins/file_search/README.md and the routed-concerns file_search row first, then "
             "tests/test_file_search_source_tripwire.py)")
 COVER_HINT = (" (this gate pins the one production caller of ApprovalManager::covers_continuation, the MCP "
@@ -129,16 +161,16 @@ SRC_FORBIDDEN: list[tuple[str, str, str]] = [
     ("sync-call", _ID + r"(?:fsync|fdatasync|syncfs|msync|sync_file_range|sync)\(",
      "a search never forces data to disk"),
     ("positional-read", _ID + r"pread\w*",
-     "a matched file is opened and never read"),
+     "the plugin spells no read of a matched file (read_binary_version( is its one bounded read)"),
     ("mapped-read", _ID + r"mmap\w*",
-     "a matched file is opened and never mapped"),
+     "a matched file is never mapped"),
     ("stream-read", _ID + r"(?:fopen|fdopen|fread|fgets)\(|" + _ID + r"[io]?fstream\b",
-     "a matched file is opened and never read through stdio or a stream"),
+     "a matched file is never read through stdio or a stream"),
     ("vector-read", _ID + r"(?:readv|recv|recvfrom|recvmsg)\(",
-     "a matched file is opened and never read"),
+     "the plugin spells no read of a matched file (read_binary_version( is its one bounded read)"),
     ("bounded-reader", _ID + r"(?:read_open_fd|read_file|read_file_at|read_file_no_follow|read_file_no_follow_at|"
      r"read_file_bounded|open_no_reparse)\b",
-     "the shared bounded readers read a file's bytes: a matched file is opened and never read"),
+     "the shared bounded readers read a file's bytes: the plugin spells no read of a matched file (read_binary_version( is its one bounded read)"),
     ("win-io-call", _ID + r"(?:ReadFile|ReadFileEx|ReadFileScatter|WriteFile|WriteFileEx|WriteFileGather|NtReadFile|"
      r"NtWriteFile|SetFileInformationByHandle|NtSetInformationFile|SetEndOfFile|FlushFileBuffers|DeleteFile[AW]?|"
      r"RemoveDirectory[AW]?|MoveFile\w*|MapViewOfFile\w*|CreateFileMapping\w*)\b",
@@ -147,6 +179,9 @@ SRC_FORBIDDEN: list[tuple[str, str, str]] = [
      "the plugin opens nothing by path: every open goes through confined_fs, parent-handle-relative"),
     ("confined-destructive", _ID + r"(?:unlink_at|delete_matching)\b",
      "the destructive members of confined_fs are never reachable from a search"),
+    ("confined-data-open", _ID + r"open_file_read_at\b",
+     "confined_fs's one data-right open is agent core's alone: the plugin opens a matched file only through the "
+     "attribute-only open and reads it only through read_binary_version("),
     ("data-access-right", _ID + r"(?:GENERIC_READ|GENERIC_WRITE|GENERIC_ALL|GENERIC_EXECUTE|FILE_GENERIC_READ|"
      r"FILE_GENERIC_WRITE|FILE_READ_DATA|FILE_WRITE_DATA|FILE_APPEND_DATA|FILE_LIST_DIRECTORY|FILE_ADD_FILE|"
      r"FILE_WRITE_ATTRIBUTES|FILE_WRITE_EA|FILE_ALL_ACCESS|MAXIMUM_ALLOWED|WRITE_DAC|WRITE_OWNER|DELETE)"
@@ -167,6 +202,12 @@ WIN_CPP = os.path.join(PLUGIN_SRC, "file_search_win.cpp")
 IOCTL_CALL = re.compile(_ID + r"DeviceIoControl\(")
 IOCTL_NAMES = ("FSCTL_GET_EXTERNAL_BACKING", "FSCTL_GET_RETRIEVAL_POINTERS")
 FM_FLAGS_WRITE = re.compile(_ID + r"fm_flags(?:<<|>>|[|&^+\-])?=(?!=)")
+VERSION_READ_CALL = re.compile(_ID + r"read_binary_version\(")
+VERSION_READ_SITES = {POSIX_CPP: 1, WIN_CPP: 1}
+DATA_RIGHT = re.compile(_ID + r"FILE_READ_DATA\b")
+CAP_RAISE = re.compile(_ID + r"ScopedCapRaise\b")
+TORN_CHECKED = re.compile(_ID + r"extract_if_unchanged\(")
+PARSE_UNCHECKED = re.compile(_ID + r"extract_binary_version\(")
 
 # (id, file, a C++ snippet, why). The snippet is canonicalised like the text it is looked for in.
 SRC_REQUIRED: list[tuple[str, str, str, str]] = [
@@ -174,6 +215,35 @@ SRC_REQUIRED: list[tuple[str, str, str, str]] = [
      "the FIEMAP request carries the flags of the pure request builder (flags 0, no sync)"),
     ("attr-only-open", CONFINED_WIN, "nt_open_relative(parent, wide, FILE_READ_ATTRIBUTES | SYNCHRONIZE,",
      "the attribute-only file open asks for FILE_READ_ATTRIBUTES | SYNCHRONIZE and no data right"),
+    ("shell-header-limit", os.path.join(PLUGIN_SRC, "file_search_shell.cpp"),
+     "b.header_read_limit = yuzu::agent::kBinaryVersionDeadline;",
+     "a filtered slice's bound must add the limit both shells give the header read, or a slow healthy filtered "
+     "slice answers timed_out and counts toward stalled"),
+    # The reader's thread environment: each name is the one use that sets it up.
+    ("reader-cap-raise", READER_CPP,
+     "Opened open_posix(const std::vector<std::string>& parts) {\n#if defined(__linux__)\n"
+     "const yuzu::shared::thread_caps::ScopedCapRaise raise;",
+     "the reader raises the directory-search capability as the FIRST statement of open_posix, around its opens "
+     "only (the search worker drops it, the reader's thread inherits the dropped set, and a raise held over the "
+     "reads or the parse would read attacker-chosen bytes with it)"),
+    ("reader-cloud-policy", READER_CPP, "ReparseDirs::allow_populated_cloud",
+     "the reader opens each directory under the populated-cloud policy, as the search leg does"),
+    ("reader-placeholder-view", READER_CPP, "win::ScopedExposedPlaceholderView",
+     "the reader's thread shows cloud files as they are, or its handles hide the recall and offline bits it refuses on"),
+    ("reader-dataless-guard", READER_CPP, "shared::DatalessMaterializationOff",
+     "the reader's thread keeps dataless materialisation off, or a read could download a file"),
+    # Each fail-closed check is pinned with its refusal and the statement after it: the name alone still passes
+    # when the check is moved behind the reads or its return is deleted.
+    ("reader-cap-check", READER_CPP,
+     "#if defined(__linux__)\nif (!yuzu::shared::thread_caps::effective_lacks(yuzu::shared::thread_caps::kCapDacReadSearch))\n"
+     "return outcome_only(bv::Outcome::unreadable);\n#endif\nconst int fd = opened.file.fd();",
+     "on Linux the reader checks that the capability is really gone, and refuses with `unreadable`, before the "
+     "first byte is read (the drop after the opens is unchecked)"),
+    ("reader-dataless-ok", READER_CPP,
+     "const ReaderEnvironment environment;\nif (!environment.ok())\nreturn outcome_only(bv::Outcome::unreadable);\n"
+     "return read_os(req, until);",
+     "on macOS a worker whose dataless policy did not take refuses with `unreadable` before it reads, or a read "
+     "could download a file"),
 ]
 
 
@@ -185,8 +255,9 @@ def _scope_files(root: str) -> list[str]:
                 out.append(os.path.relpath(os.path.join(dirpath, name), root))
     shared = os.path.join(root, SHARED)
     for name in sorted(os.listdir(shared)):
-        if name.startswith("file_search_") and name.endswith(_SRC_EXTS):
-            out.append(os.path.join(SHARED, name))
+        rel = os.path.join(SHARED, name)
+        if (name.startswith("file_search_") or rel == PLACEHOLDER_VIEW) and name.endswith(_SRC_EXTS):
+            out.append(rel)
     return out
 
 
@@ -217,8 +288,8 @@ def source_problems(texts: dict[str, str]) -> list[tuple[str, str]]:
              for path, text in sorted(texts.items()) for m in READ_CALL.finditer(text)]
     if sites != [(POSIX_CPP, "::")]:
         found.append(("read-call", f"expected exactly one read( call, the `::read(` of the mount table "
-                      f"reader in {POSIX_CPP}; found {sites or 'none'}: a matched file is opened and "
-                      f"never read{SRC_HINT}"))
+                      f"reader in {POSIX_CPP}; found {sites or 'none'}: the plugin spells no read of a "
+                      f"matched file (read_binary_version( is its one bounded read){SRC_HINT}"))
     calls = {path: n for path, text in sorted(texts.items()) if (n := len(IOCTL_CALL.findall(text)))}
     if calls and calls != {WIN_CPP: 2}:
         found.append(("ioctl-count", f"expected DeviceIoControl( nowhere, or exactly twice and only in {WIN_CPP}; "
@@ -240,6 +311,26 @@ def source_problems(texts: dict[str, str]) -> list[tuple[str, str]]:
     if writes != [(EXTENTS_LINUX, 1)]:
         found.append(("fm-flags-write", f"expected exactly one assignment to fm_flags, in {EXTENTS_LINUX}; "
                       f"found {writes or 'none'}: the extent request carries no flags{SRC_HINT}"))
+    sites = {path: n for path, text in sorted(texts.items()) if (n := len(VERSION_READ_CALL.findall(text)))}
+    if sites != VERSION_READ_SITES:
+        found.append(("version-read-count", f"expected read_binary_version( exactly once in {POSIX_CPP} and once in "
+                      f"{WIN_CPP} and nowhere else in scope; found {sites or 'none'}: the one bounded header read "
+                      f"is made once per OS shell{SRC_HINT}"))
+    data_rights = len(DATA_RIGHT.findall(pins.get(CONFINED_WIN, "")))
+    if data_rights != 1:
+        found.append(("data-right-count", f"{CONFINED_WIN} names FILE_READ_DATA {data_rights} time(s); it must name it "
+                      f"exactly once, in open_file_read_at, the one data-right open{SRC_HINT}"))
+    raises = len(CAP_RAISE.findall(pins.get(READER_CPP, "")))
+    if raises != 1:
+        found.append(("reader-cap-raise-count", f"{READER_CPP} names ScopedCapRaise {raises} time(s); it must name it "
+                      f"exactly once, at the head of open_posix{SRC_HINT}"))
+    reader = pins.get(READER_CPP, "")
+    checked, unchecked = len(TORN_CHECKED.findall(reader)), len(PARSE_UNCHECKED.findall(reader))
+    if checked != 2 or unchecked:
+        found.append(("reader-torn-check", f"{READER_CPP} names extract_if_unchanged( {checked} time(s) and "
+                      f"extract_binary_version( {unchecked}; it must name the first exactly twice (the POSIX and "
+                      f"the Windows body) and the second never: a body that parses without the second read and "
+                      f"the stamp question accepts a torn read{SRC_HINT}"))
     for rid, path, snippet, why in SRC_REQUIRED:
         text = pins.get(path)
         if text is None:
@@ -258,6 +349,19 @@ FLAG_ASSIGN = re.compile(_ID + r"approval_covers_continuation=(?!=)(\w+)")
 CALL_SITES = {APPROVAL_HPP: 1, APPROVAL_CPP: 1, MCP_CPP: 1}
 # The bare name, string literals included (canonical() strips comments only): the cpp also names it in a log line.
 NAME_SITES = {APPROVAL_HPP: 1, APPROVAL_CPP: 2, MCP_CPP: 1}
+
+
+# ---- part 3 ----
+
+OPENER = re.compile(_ID + r"open_file_read_at\b")
+CONFINED_HPP = os.path.join("agents", "core", "include", "yuzu", "agent", "confined_fs.hpp")
+OPENER_SITES = frozenset({CONFINED_HPP, CONFINED_WIN, READER_CPP})
+AGENTS = "agents"
+OPENER_HINT = (" (this gate pins that confined_fs's one data-right open, open_file_read_at, is named only in "
+               "confined_fs.hpp, confined_fs_win.cpp and agents/core/src/binary_version_read.cpp, its one caller: a "
+               "caller judges the file through open_file_attributes_at first and re-checks the data handle before its "
+               "first read; a second caller is an architectural decision recorded in the confined_fs row of "
+               ".claude/routed-concerns.md: update that row first, then tests/test_file_search_source_tripwire.py)")
 
 
 def load_server(root: str = REPO_ROOT) -> dict[str, str]:
@@ -307,8 +411,30 @@ def cover_problems(texts: dict[str, str]) -> list[tuple[str, str]]:
     return found
 
 
-def problems(src: dict[str, str], srv: dict[str, str]) -> list[tuple[str, str]]:
-    return source_problems(src) + cover_problems(srv)
+def load_agents(root: str = REPO_ROOT) -> dict[str, str]:
+    """{path relative to the repo: canonical text} for every source under agents/ that mentions open_file_read_at."""
+    out: dict[str, str] = {}
+    for dirpath, _dirs, files in os.walk(os.path.join(root, AGENTS)):
+        for name in files:
+            if not name.endswith(_SRC_EXTS):
+                continue
+            full = os.path.join(dirpath, name)
+            with open(full, encoding="utf-8", errors="replace") as fh:
+                raw = fh.read()
+            if "open_file_read_at" in raw:
+                out[os.path.relpath(full, root)] = canonical(raw)
+    return out
+
+
+def opener_problems(texts: dict[str, str]) -> list[tuple[str, str]]:
+    """Every violated part-3 rule as (id, message); empty when the gate holds."""
+    return [("opener-outside", f"{path} names open_file_read_at; only confined_fs.hpp, confined_fs_win.cpp and "
+             f"binary_version_read.cpp may{OPENER_HINT}")
+            for path, text in sorted(texts.items()) if path not in OPENER_SITES and OPENER.search(text)]
+
+
+def problems(src: dict[str, str], srv: dict[str, str], agents: dict[str, str]) -> list[tuple[str, str]]:
+    return source_problems(src) + cover_problems(srv) + opener_problems(agents)
 
 
 def selftest() -> int:
@@ -320,8 +446,8 @@ def selftest() -> int:
             failures.append(what)
             print(f"FAIL: {what}", file=sys.stderr)
 
-    src, srv = load_sources(), load_server()
-    base = problems(src, srv)
+    src, srv, agents = load_sources(), load_server(), load_agents()
+    base = problems(src, srv, agents)
     expect(base == [], "the real tree must pass the gate: " + "; ".join(m for _, m in base))
     expect(len(SRC_FORBIDDEN) >= 16 and len(SRC_REQUIRED) >= 1, "the rule lists must not shrink silently")
 
@@ -333,15 +459,20 @@ def selftest() -> int:
     driver = os.path.join(PLUGIN_SRC, "file_search_driver.hpp")
     shared = os.path.join(SHARED, "file_search_governor.hpp")
     expect(driver in src and shared in src, "scope: the driver and the shared governor header must be scanned")
+    expect(PLACEHOLDER_VIEW in src and PLACEHOLDER_VIEW not in PIN_ONLY,
+           "scope: the shared placeholder view must be scanned, not just pinned")
+    expect("win-process-state" in src_ids(PLACEHOLDER_VIEW, "RtlSetProcessPlaceholderCompatibilityMode(2);"),
+           "win-process-state: the process-wide placeholder call planted in the shared placeholder view was NOT detected")
     with tempfile.TemporaryDirectory(prefix="yuzu_test_fs_tripwire_") as tmp:  # the scan walks subdirectories and reads every source extension
         for rel in (os.path.join(PLUGIN_SRC, "sub", "deep.mm"), os.path.join(PLUGIN_SRC, "x.inl"),
-                    os.path.join(SHARED, "file_search_y.c"), os.path.join(SHARED, "other.hpp")):
+                    os.path.join(SHARED, "file_search_y.c"), os.path.join(SHARED, "other.hpp"), PLACEHOLDER_VIEW):
             os.makedirs(os.path.dirname(os.path.join(tmp, rel)), exist_ok=True)
             open(os.path.join(tmp, rel), "w").close()
         scanned = set(_scope_files(tmp))
         expect(scanned == {os.path.join(PLUGIN_SRC, "sub", "deep.mm"), os.path.join(PLUGIN_SRC, "x.inl"),
-                           os.path.join(SHARED, "file_search_y.c")},
-               f"scope: a subdirectory, .mm, .inl and .c source must be scanned, others not; scanned {sorted(scanned)}")
+                           os.path.join(SHARED, "file_search_y.c"), PLACEHOLDER_VIEW},
+               f"scope: a subdirectory, .mm, .inl and .c source and the placeholder view must be scanned, others not; "
+               f"scanned {sorted(scanned)}")
     for rid, spelling in (("fiemap-sync", "auto f = FIEMAP_FLAG_SYNC;"),
                           ("open-write-flag", "int a = O_RDWR;"),
                           ("open-write-flag", "int a = O_WRONLY | O_CLOEXEC;"),
@@ -414,6 +545,8 @@ def selftest() -> int:
                           ("win-path-open", "HANDLE h = FindFirstFileExW(p, 1, &d, 0, 0, 0);"),
                           ("confined-destructive", "auto r = confined_fs::unlink_at(h, n);"),
                           ("confined-destructive", "auto r = confined_fs::delete_matching(h, rules);"),
+                          ("confined-data-open", "auto r = cfs::open_file_read_at(h, n, id);"),
+                          ("confined-data-open", "auto r = yuzu::agent::confined_fs::open_file_read_at(parent, name, root);"),
                           ("data-access-right", "DWORD a = GENERIC_READ;"),
                           ("data-access-right", "DWORD a = GENERIC_WRITE;"),
                           ("data-access-right", "DWORD a = GENERIC_ALL;"),
@@ -548,6 +681,49 @@ def selftest() -> int:
         expect(not ntfs_found({driver: src[driver] + canonical(f"// {name}(volume, deadline);")}),
                f"ntfs-read: a comment spelling {name}( must not count")
 
+    # The one bounded header read: exactly once in each OS shell and nowhere else in scope.
+    def version_ids(replace: dict[str, str]) -> set[str]:
+        return {r for r, _ in source_problems(dict(src, **replace)) if r == "version-read-count"}
+
+    call = canonical("auto v = yuzu::agent::read_binary_version(request, deadline);")
+    expect(version_ids({}) == set(), "version-read-count: the real tree must hold one call in each OS shell")
+    for shell in (POSIX_CPP, WIN_CPP):
+        expect("version-read-count" in version_ids({shell: src[shell] + call}),
+               f"version-read-count: a second read_binary_version( in {shell} was NOT detected")
+        expect("version-read-count" in version_ids({shell: src[shell].replace("read_binary_version(", "read_binary_versions(", 1)}),
+               f"version-read-count: deleting the call in {shell} was NOT detected")
+    expect("version-read-count" in version_ids({driver: src[driver] + call}),
+           "version-read-count: a call in the driver was NOT detected")
+    expect("version-read-count" in version_ids({os.path.join(SHARED, "file_search_query.hpp"): src[os.path.join(SHARED, "file_search_query.hpp")] + call}),
+           "version-read-count: a call in a shared file_search_ header was NOT detected")
+    expect("version-read-count" not in version_ids({driver: src[driver] + canonical("// " + "auto v = read_binary_version(r, d);")}),
+           "version-read-count: a comment spelling the call must not count")
+    expect("version-read-count" not in version_ids({driver: src[driver] + canonical("auto v = read_binary_version_for_test(r, d, f); auto w = my_read_binary_version(r);")}),
+           "version-read-count: the _for_test seam and a longer name must not count as the one read")
+
+    # The one data-right open of confined_fs: FILE_READ_DATA occurs exactly once in confined_fs_win.cpp.
+    confined_text = src.get(CONFINED_WIN, "")
+    expect(len(DATA_RIGHT.findall(confined_text)) == 1, "data-right-count: the real file must name FILE_READ_DATA once (stale gate)")
+    expect("data-right-count" in {r for r, _ in source_problems(dict(src, **{CONFINED_WIN: confined_text + canonical("DWORD a = FILE_READ_DATA;")}))},
+           "data-right-count: a second data right in confined_fs_win.cpp was NOT detected")
+    expect("data-right-count" in {r for r, _ in source_problems(dict(src, **{CONFINED_WIN: confined_text.replace("FILE_READ_DATA", "FILE_READ_ATTRIBUTES", 1)}))},
+           "data-right-count: deleting the one data-right open was NOT detected")
+    expect("data-right-count" not in {r for r, _ in source_problems(dict(src, **{CONFINED_WIN: confined_text + canonical("// FILE_READ_DATA")}))},
+           "data-right-count: a comment must not count")
+    # a widened attribute-only open is still named while the data-right open exists beside it
+    widened = confined_text.replace(canonical("nt_open_relative(parent, wide, FILE_READ_ATTRIBUTES | SYNCHRONIZE,"),
+                                    canonical("nt_open_relative(parent, wide, FILE_READ_ATTRIBUTES | FILE_READ_DATA | SYNCHRONIZE,"), 1)
+    widened_ids = {r for r, _ in source_problems(dict(src, **{CONFINED_WIN: widened}))}
+    expect({"attr-only-open", "data-right-count"} <= widened_ids,
+           f"attr-only-open: widening the attribute-only open beside open_file_read_at was NOT named by both rules: {sorted(widened_ids)}")
+
+    # The reader's thread environment (loaded for the pins only).
+    expect(READER_CPP in src and READER_CPP not in _scope_files(REPO_ROOT),
+           "scope: binary_version_read.cpp must be loaded for its pins and stay outside the scanned scope")
+    expect(source_problems(dict(src, **{READER_CPP: src.get(READER_CPP, "") + canonical(
+        "ssize_t n = ::pread(fd, b, 4, 0); HANDLE h = h2; ReadFile(h, b, 4, &g, &o); DWORD r = FILE_READ_DATA;")})) == [],
+           "scope: reads in binary_version_read.cpp must not count (it is pinned, not scanned)")
+
     # The required statement: deleted, or only mentioned in a comment, is named.
     for rid, path, snippet, _why in SRC_REQUIRED:
         text = src.get(path, "")
@@ -561,6 +737,33 @@ def selftest() -> int:
             expect("fm-flags-write" in ids, "fm-flags-write: deleting the only fm_flags write was NOT detected")
         ids = {r for r, _ in source_problems(dict(src, **{path: canonical("// " + snippet + "\n")}))}
         expect(rid in ids, f"{rid}: a comment mentioning its statement satisfied it")
+
+    # The capability raise stays at the head of open_posix, once: moved over the reads, or doubled, is named.
+    reader_text = src.get(READER_CPP, "")
+    raise_stmt = canonical("const yuzu::shared::thread_caps::ScopedCapRaise raise;").strip()
+    read_os_head = canonical("bv::BinaryVersionFacts read_os(const BinaryVersionRequest& req, Clock::time_point until) {").strip()
+    expect(len(CAP_RAISE.findall(reader_text)) == 1 and raise_stmt in reader_text and read_os_head in reader_text,
+           "reader-cap-raise: the real reader no longer matches the mutation anchors (stale gate)")
+    moved = reader_text.replace(raise_stmt, "", 1).replace(read_os_head, read_os_head + raise_stmt, 1)
+    moved_ids = {r for r, _ in source_problems(dict(src, **{READER_CPP: moved}))}
+    expect("reader-cap-raise" in moved_ids,
+           "reader-cap-raise: moving the raise from open_posix into read_os was NOT detected")
+    doubled_ids = {r for r, _ in source_problems(dict(src, **{READER_CPP: reader_text.replace(read_os_head, read_os_head + raise_stmt, 1)}))}
+    expect("reader-cap-raise-count" in doubled_ids and "reader-cap-raise" not in doubled_ids,
+           f"reader-cap-raise-count: a second raise beside the one in open_posix was NOT named by the count rule: {sorted(doubled_ids)}")
+    expect("reader-cap-raise-count" not in {r for r, _ in source_problems(dict(src, **{READER_CPP: reader_text + canonical("// ScopedCapRaise")}))},
+           "reader-cap-raise-count: a comment must not count")
+
+    # The torn-read check stays at both bodies: one swapped for the unchecked parse, or one more checked call, is named.
+    checked_call, plain_call = canonical("bv::extract_if_unchanged(src,").strip(), canonical("bv::extract_binary_version(src,").strip()
+    expect(len(TORN_CHECKED.findall(reader_text)) == 2 and not PARSE_UNCHECKED.search(reader_text) and checked_call in reader_text,
+           "reader-torn-check: the real reader no longer matches the mutation anchors (stale gate)")
+    expect("reader-torn-check" in {r for r, _ in source_problems(dict(src, **{READER_CPP: reader_text.replace(checked_call, plain_call, 1)}))},
+           "reader-torn-check: a body that parses with extract_binary_version( instead of extract_if_unchanged( was NOT detected")
+    expect("reader-torn-check" in {r for r, _ in source_problems(dict(src, **{READER_CPP: reader_text + canonical("auto f = extract_if_unchanged(s, p);")}))},
+           "reader-torn-check: a third checked call was NOT counted")
+    expect("reader-torn-check" not in {r for r, _ in source_problems(dict(src, **{READER_CPP: reader_text + canonical("// extract_binary_version(src, b)")}))},
+           "reader-torn-check: a comment must not count")
 
     # The attribute-only open of confined_fs: widening its access mask (or dropping SYNCHRONIZE) is named,
     # and the file stays outside the forbidden-list scope (the primitive opens by path and lists directories).
@@ -625,6 +828,15 @@ def selftest() -> int:
     expect("#1398" in COVER_HINT and "routed-concerns-access-control.md" in COVER_HINT,
            "the cover hint must point at the #1398 routed row")
 
+    # Part 3: the one data-right open is named only where it is declared, defined and called.
+    expect(all(OPENER.search(agents.get(path, "")) for path in OPENER_SITES),
+           "opener: confined_fs.hpp, confined_fs_win.cpp and binary_version_read.cpp must each still name open_file_read_at (stale gate)")
+    second = os.path.join(AGENTS, "plugins", "other", "src", "other.cpp")
+    expect("opener-outside" in {r for r, _ in opener_problems(dict(agents, **{second: canonical("auto r = cfs::open_file_read_at(parent, n, id);")}))},
+           "opener-outside: a second caller of open_file_read_at under agents/ was NOT detected")
+    expect("opener-outside" not in {r for r, _ in opener_problems(dict(agents, **{second: canonical("// open_file_read_at(parent, n, id)")}))},
+           "opener-outside: a comment mention must not count")
+
     print(f"selftest: {len(failures)} failure(s)")
     return 1 if failures else 0
 
@@ -632,7 +844,7 @@ def selftest() -> int:
 def main() -> int:
     if "--selftest" in sys.argv[1:]:
         return selftest()
-    found = problems(load_sources(), load_server())
+    found = problems(load_sources(), load_server(), load_agents())
     for rid, msg in found:
         print(f"FAIL [{rid}]: {msg}", file=sys.stderr)
     if found:

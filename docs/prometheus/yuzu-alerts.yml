@@ -5930,7 +5930,7 @@ groups:
             result="undelivered" and yuzu_server_inventory_settings_push_degrade_total
             are the separate signals for a frame that was not accepted and a store
             read that failed.
-          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/inventory.md#how-saved-settings-reach-machines"
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/daily-sync.md#how-saved-settings-reach-machines"
 
       # yuzu_server_guardian_agent_generation_ahead_total flags an agent that reports a
       # policy generation ABOVE the server's, usually because the Guardian state store
@@ -9336,6 +9336,44 @@ groups:
             More than 20% of the devices collecting the facet label reported constrained,
             timeout or oversize, with at least 20 collecting devices, for 24h. Read
             GET /api/v1/inventory/software/plugin-health for the per-status split.
+      # The daily component collection (one walk for all kinds, 45 s and 400,000 directory entries
+      # per cycle). yuzu_software_facet_devices_at_limit{facet} counts the devices whose full or
+      # delta section carries lim=1 (a cycle that ended at a limit); it has no status label, so it
+      # and the denominator carry the same labels and match one to one. A ratio over on (facet) with
+      # a sum by (facet) denominator would be a many-to-one matching error as soon as two replicas
+      # report. Every replica exports its own snapshot, so the share and the 20-device floor are
+      # judged per replica and only the verdicts are collapsed, as above. No device that sent
+      # component rows leaves the denominator at 0: the floor then holds and the alert is quiet.
+      - alert: YuzuInventoryComponentCycleAtLimit
+        expr: |
+          max by (job, facet) (
+            (
+              yuzu_software_facet_devices_at_limit{facet="component_inventory"}
+              / sum without (status) (yuzu_software_facet_devices{facet="component_inventory",status=~"full|delta"})
+              > 0.05
+            )
+            and
+            (
+              sum without (status) (yuzu_software_facet_devices{facet="component_inventory",status=~"full|delta"}) >= 20
+            )
+          )
+        for: 24h
+        labels:
+          severity: warning
+        annotations:
+          summary: "More than 5% of the devices that sent component rows ended their last cycle at a limit"
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/daily-sync.md#the-component-cycle-at-the-limit"
+          description: >-
+            More than 5% of the devices that sent component rows ended their last collection at
+            the 45 second or 400,000 directory entry limit of one cycle, with at least 20 such
+            devices, for 24h. This is the kill criterion for the daily component collection. The
+            limits are fixed in the agent and change only with an agent release. If the share
+            stays above 5%, switch kinds off fleet-wide, native first, with the action-level
+            kill switch (PUT /api/v1/plugin-config/component_inventory/kill-switch?action=native
+            with enabled false in the body). Kinds share one walk, so read each kind's own
+            on-demand action on a few at-limit devices to see which walk is largest. List the
+            devices with GET /api/v1/inventory/software/hosts?component_coverage=incomplete and
+            read each device's token: lim=1 beside a kind marked part is a walk the budget ended.
 
   - name: yuzu-delivery
     # Webhook and offload-target delivery backlog. Each store hands deliveries to its own

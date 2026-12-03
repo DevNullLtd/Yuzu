@@ -18,6 +18,8 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 using namespace yuzu::server;
@@ -393,6 +395,31 @@ TEST_CASE("derive_status truth table", "[server][software_list_model]") {
     CHECK(derive_status("disabled", true) == "disabled");
     CHECK(derive_status("full", false) == "disabled");  // a switched-off facet wins over a stale full
     CHECK(derive_status("", true) == "unconfirmed");    // no state row
+}
+
+TEST_CASE("derive_component_status equals derive_status except a partial token on `current`",
+          "[server][software_list_model]") {
+    const std::vector<std::string_view> statuses{"full",      "delta",    "constrained", "timeout",
+                                                 "oversize",  "not_collected", "disabled", ""};
+    // `=part` and `cut=` mark a partial walk; `=off`, `=na`, `lim=1` and the first-cycle hold's
+    // `awaiting_settings` do not.
+    const std::vector<std::pair<std::string_view, bool>> tokens{
+        {"", false},          {"native=part", true},        {"java=part,lim=1", true},
+        {"cut=rows", true},   {"native=off,cut=bytes", true}, {"native=off", false},
+        {"python=na,node=na", false}, {"lim=1", false},     {"awaiting_settings", false}};
+    for (const auto st : statuses)
+        for (const bool enabled : {true, false})
+            for (const auto& [token, partial] : tokens) {
+                CAPTURE(st, enabled, token);
+                const auto base = derive_status(st, enabled);
+                const auto got = derive_component_status(st, enabled, token);
+                if (base == "current" && partial)
+                    CHECK(got == "unconfirmed");
+                else
+                    CHECK(got == base);
+            }
+    // The first-cycle hold: not_collected + awaiting_settings reads unconfirmed.
+    CHECK(derive_component_status("not_collected", true, "awaiting_settings") == "unconfirmed");
 }
 
 TEST_CASE("list_row_json carries the lookup keys and leaves device_row_json untouched",
@@ -835,6 +862,15 @@ TEST_CASE("CSV: 24-column list header; quoting; the components header", "[server
 
     const auto ccsv = components_csv({comp_row("libfoo", "a1", "01")}, facts);
     CHECK(ccsv.starts_with(std::string(kComponentsCsvHeader) + "\n"));
+
+    // A partial walk reads `unconfirmed` in the CSV too; the same row with an empty token is current.
+    auto cr = comp_row("libfoo", "a1", "01");
+    cr.facet_status = "full";
+    CHECK(components_csv({cr}, facts).find(",current,") != std::string::npos);
+    cr.facet_token = "native=part";
+    const auto partial_csv = components_csv({cr}, facts);
+    CHECK(partial_csv.find(",unconfirmed,") != std::string::npos);
+    CHECK(partial_csv.find(",current,") == std::string::npos);
 }
 
 TEST_CASE("list_row_cells: the one column projection, equal to the CSV row after unescaping",
