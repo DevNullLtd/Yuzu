@@ -278,7 +278,7 @@ private:
         if (S_ISLNK(st.st_mode))
             return {.kind = ProbeKind::link};
         if (!S_ISREG(st.st_mode))
-            return {.kind = ProbeKind::unreadable}; // a FIFO, socket or device is never opened
+            return {.kind = ProbeKind::unreadable}; // a FIFO, socket or device found by the typing is never opened; one swapped in after it is opened non-blocking and refused with no read
         // The shared no-follow, non-blocking open refuses whatever was swapped in since the look.
         leaf = sh::open_file_no_follow_at(parent, components.back().c_str());
         if (leaf.opened())
