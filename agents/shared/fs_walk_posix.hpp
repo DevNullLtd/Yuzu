@@ -80,7 +80,7 @@
  * filesystem is refused whatever spelling reached it. RESIDUAL, stated plainly: a spelling the judgement does not
  * fold (a non-ASCII case or normalisation variant, a reverse firmlink spelling) or a mount nobody listed is
  * opened (its directory hops, and the leaf) before that descriptor check refuses the read: a hang guard only, and
- * a hang there holds the content read's single-flight slot until the OS returns (tracked as a hardening issue).
+ * a hang there holds the content read's single-flight slot until the OS returns (the ADR-3008 D7 residual, #3925).
  * The walk's own hop and entry tests (acquire_*, list, match_facts, classify_dirent) are exact and unchanged.
  *
  * No Windows code: the Windows leg of this seam is fs_walk_win.hpp, and the file search has had a Windows
