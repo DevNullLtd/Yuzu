@@ -434,8 +434,10 @@ key; nothing scans values. At start-up it lists keys and sizes, then reads each 
 only its index entry (one record in memory at a time, the worst case 32 MiB read once per start, on
 the bridge thread). Each KV call holds the store's one mutex for one record; the largest single write
 is about 2.2 MiB at `synchronous=FULL`. The file can grow by up to 32 MiB plus the write-ahead log
-and **does not shrink** after a purge: freed pages are reused and the agent never runs `VACUUM`. The
-same file already carries the Guardian journal at a 32 MiB / 1,000-row ceiling.
+and **does not shrink** after a purge: freed pages are reused and the agent never runs `VACUUM`. A
+purged record is removed from the store, but its bytes can remain in the file's free pages and the
+write-ahead log until SQLite reuses them; the agent does not overwrite them (it sets no
+`secure_delete`). The same file already carries the Guardian journal at a 32 MiB / 1,000-row ceiling.
 
 **Retention: 30 days after the window ends.** A survey becomes eligible for deletion when
 `expires_at + 30 days` has passed, whether it was answered, cancelled or left to expire.

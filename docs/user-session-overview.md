@@ -225,7 +225,8 @@ exists, copy it into this table and change its row.
   (with a logged warning) when the clock looks wrong. It cannot tell a permanently wrong clock from
   a right one: a device clock set far ahead can still bring deletion forward, so read
   `survey_result` before the answers matter. The agent's store file does not shrink after a purge;
-  freed space is reused.
+  freed space is reused. A purged record is removed from the store, but its bytes can remain in the
+  file's free pages and write-ahead log until SQLite reuses them; the agent does not overwrite them.
 - Cancelling keeps the answers already collected until the 30 days are up.
 
 **Who can read the copy on the device.** The right to read results on the server (`Forensics:Read`,
