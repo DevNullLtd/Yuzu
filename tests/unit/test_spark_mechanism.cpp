@@ -3452,12 +3452,16 @@ TEST_CASE("Establishment: the live watch gate rejects a key superseded while que
 #include <fcntl.h>  // open flags, pipe2
 #include <poll.h>   // poll
 #include <signal.h> // kill
+#include <dlfcn.h>      // the sd-bus entry points the fake systemd1 owner needs (#8985)
+#include <sys/prctl.h> // PR_SET_PDEATHSIG (the fake systemd1 owner child, #8985)
 #include <sys/resource.h> // setrlimit (the #8985 poll-failure child)
 #include <spawn.h>  // posix_spawn (the private-bus child, #5719 item 5)
 #include <sys/wait.h> // waitpid
 #include <unistd.h> // getpid
 
 #include <yuzu/agent/scoped_fd.hpp> // ScopedFd
+
+#include <systemd/sd-bus.h> // the private-bus harness: a fake systemd1 owner and its parent-side probe (#8985)
 
 #include <spdlog/sinks/base_sink.h> // SvcLogCapture (#8985)
 #include <spdlog/spdlog.h>
@@ -4021,23 +4025,138 @@ std::string self_exe() {
     return std::string(exe, static_cast<std::size_t>(n));
 }
 
+#define YUZU_SPARK_8985_FAKE_SYSTEMD1_CHILD_CASE_NAME \
+    "Service 8985 child: a fake org.freedesktop.systemd1 owner on the private bus"
+
+pid_t spawn_hidden_case(const std::string& exe, const char* case_name,
+                        const std::vector<std::string>& env_overrides, int report_w,
+                        const std::string& log_path);
+
+/// The sd-bus entry points the private-bus harness uses, resolved from libsystemd at run time.
+/// The agent test executable does not link libsystemd itself (only libyuzu_agent_core does), and
+/// the harness must not change the build files, so the symbols are looked up with dlsym. The
+/// library is already mapped into this process by libyuzu_agent_core; dlopen returns that handle.
+/// Types come from the header, so a signature change is still a compile error.
+struct SdBusApi {
+#define YUZU_SD_FN(fn) decltype(&::fn) fn = nullptr
+    YUZU_SD_FN(sd_bus_new);
+    YUZU_SD_FN(sd_bus_set_address);
+    YUZU_SD_FN(sd_bus_set_bus_client);
+    YUZU_SD_FN(sd_bus_set_method_call_timeout);
+    YUZU_SD_FN(sd_bus_start);
+    YUZU_SD_FN(sd_bus_open_system);
+    YUZU_SD_FN(sd_bus_add_filter);
+    YUZU_SD_FN(sd_bus_request_name);
+    YUZU_SD_FN(sd_bus_process);
+    YUZU_SD_FN(sd_bus_wait);
+    YUZU_SD_FN(sd_bus_call_method);
+    YUZU_SD_FN(sd_bus_message_read);
+    YUZU_SD_FN(sd_bus_message_unref);
+    YUZU_SD_FN(sd_bus_message_is_method_call);
+    YUZU_SD_FN(sd_bus_reply_method_errorf);
+    YUZU_SD_FN(sd_bus_error_free);
+    YUZU_SD_FN(sd_bus_flush_close_unref);
+#undef YUZU_SD_FN
+    bool ok{false};
+};
+
+/// Resolved once; `ok` is false when libsystemd or any symbol could not be found.
+const SdBusApi& sd_bus_api() {
+    static const SdBusApi api = [] {
+        SdBusApi a;
+        void* h = ::dlopen("libsystemd.so.0", RTLD_NOW | RTLD_NOLOAD);
+        if (h == nullptr)
+            h = ::dlopen("libsystemd.so.0", RTLD_NOW);
+        if (h == nullptr)
+            return a;
+        bool all = true;
+#define YUZU_SD_LOAD(fn)                                                                           \
+    do {                                                                                           \
+        a.fn = reinterpret_cast<decltype(a.fn)>(::dlsym(h, #fn));                                  \
+        all = all && a.fn != nullptr;                                                              \
+    } while (false)
+        YUZU_SD_LOAD(sd_bus_new);
+        YUZU_SD_LOAD(sd_bus_set_address);
+        YUZU_SD_LOAD(sd_bus_set_bus_client);
+        YUZU_SD_LOAD(sd_bus_set_method_call_timeout);
+        YUZU_SD_LOAD(sd_bus_start);
+        YUZU_SD_LOAD(sd_bus_open_system);
+        YUZU_SD_LOAD(sd_bus_add_filter);
+        YUZU_SD_LOAD(sd_bus_request_name);
+        YUZU_SD_LOAD(sd_bus_process);
+        YUZU_SD_LOAD(sd_bus_wait);
+        YUZU_SD_LOAD(sd_bus_call_method);
+        YUZU_SD_LOAD(sd_bus_message_read);
+        YUZU_SD_LOAD(sd_bus_message_unref);
+        YUZU_SD_LOAD(sd_bus_message_is_method_call);
+        YUZU_SD_LOAD(sd_bus_reply_method_errorf);
+        YUZU_SD_LOAD(sd_bus_error_free);
+        YUZU_SD_LOAD(sd_bus_flush_close_unref);
+#undef YUZU_SD_LOAD
+        a.ok = all; // the handle is deliberately never dlclose()d: the process owns the mapping
+        return a;
+    }();
+    return api;
+}
+
+/// Parent-side check on the private bus at `address`: does `name` have an owner? One bounded
+/// `org.freedesktop.DBus.NameHasOwner` call on a connection opened to that address explicitly
+/// (DBUS_SYSTEM_BUS_ADDRESS is process-global and is never touched in the parent). False on any
+/// failure, which for a readiness wait is the same as "not yet".
+bool private_bus_name_has_owner(const std::string& address, const char* name) {
+    const SdBusApi& sd = sd_bus_api();
+    if (!sd.ok)
+        return false;
+    sd_bus* raw = nullptr;
+    if (sd.sd_bus_new(&raw) < 0 || raw == nullptr)
+        return false;
+    std::unique_ptr<sd_bus, decltype(&sd_bus_flush_close_unref)> bus{raw,
+                                                                      sd.sd_bus_flush_close_unref};
+    if (sd.sd_bus_set_address(bus.get(), address.c_str()) < 0 ||
+        sd.sd_bus_set_bus_client(bus.get(), 1) < 0 ||
+        sd.sd_bus_set_method_call_timeout(bus.get(), 2'000'000) < 0 ||
+        sd.sd_bus_start(bus.get()) < 0)
+        return false;
+    sd_bus_error err = SD_BUS_ERROR_NULL;
+    sd_bus_message* raw_reply = nullptr;
+    const int r = sd.sd_bus_call_method(bus.get(), "org.freedesktop.DBus", "/org/freedesktop/DBus",
+                                        "org.freedesktop.DBus", "NameHasOwner", &err, &raw_reply,
+                                        "s", name);
+    std::unique_ptr<sd_bus_message, decltype(&sd_bus_message_unref)> reply{
+        raw_reply, sd.sd_bus_message_unref};
+    sd.sd_bus_error_free(&err);
+    int has_owner = 0;
+    return r >= 0 && sd.sd_bus_message_read(reply.get(), "b", &has_owner) >= 0 && has_owner != 0;
+}
+
 /// A private `dbus-daemon` on a socket under a caller-owned (salted) directory. The config has no
 /// <servicedir>, so nothing can auto-activate org.freedesktop.systemd1 (the stock session config
 /// does, and a failed activation reads as a bus fault before the test has done anything). The
 /// daemon is killed and reaped on every exit path. `restart()` brings it back on the SAME socket
 /// path (the stale socket a SIGKILLed daemon leaves is unlinked first), which is what a client
 /// reopening through DBUS_SYSTEM_BUS_ADDRESS needs.
+///
+/// With `with_systemd1` (the default) a second child, the fake org.freedesktop.systemd1 owner,
+/// holds that bus name for as long as the daemon is up: the Service mechanism treats a bus with
+/// no systemd1 owner as not capable (#8985), so a bus meant to look like a systemd host needs an
+/// owner. The fake answers every Manager method call with the error NoSuchUnit, which the
+/// mechanism classifies as unit ABSENCE, exactly as it classified the old ServiceUnknown of an
+/// unowned name. `start_systemd1()`/`stop_systemd1()` start and stop just that child.
 class PrivateBus {
 public:
-    PrivateBus(const std::filesystem::path& dir, std::string daemon)
+    PrivateBus(const std::filesystem::path& dir, std::string daemon, bool with_systemd1 = true)
         : daemon_(std::move(daemon)), sock_((dir / "bus").string()),
-          conf_((dir / "bus.conf").string()) {}
+          conf_((dir / "bus.conf").string()), with_systemd1_(with_systemd1) {}
     [[nodiscard]] bool path_fits() const { return sock_.size() < 100; }
     [[nodiscard]] const std::string& sock() const { return sock_; }
     [[nodiscard]] std::string address() const { return "unix:path=" + sock_; }
 
-    /// Spawns the daemon; true once it printed its listening address (the readiness signal).
-    bool start() {
+    /// Spawns the daemon, and the fake systemd1 owner when `with_systemd1`; true once the daemon
+    /// printed its listening address (the readiness signal) and the owner holds its name.
+    bool start() { return start_daemon() && (!with_systemd1_ || start_systemd1()); }
+
+    /// Spawns only the daemon; true once it printed its listening address.
+    bool start_daemon() {
         {
             std::ofstream conf(conf_, std::ios::binary | std::ios::trunc);
             conf << "<busconfig>\n"
@@ -4078,19 +4197,72 @@ public:
                        [](const std::string& b) { return b.find('\n') != std::string::npos; });
         return printed.find("unix:path=") != std::string::npos;
     }
-    void kill() { proc_.kill_and_reap(); }
+
+    /// Spawns the fake org.freedesktop.systemd1 owner (replacing a running one); true once the
+    /// daemon reports the name owned, checked from this process over the bus address, never
+    /// through DBUS_SYSTEM_BUS_ADDRESS.
+    bool start_systemd1() {
+        stop_systemd1();
+        int rpipe[2];
+        REQUIRE(::pipe2(rpipe, O_CLOEXEC) == 0);
+        owner_report_r_.reset(rpipe[0]);
+        yuzu::agent::ScopedFd report_w{rpipe[1]};
+        const std::string log = (std::filesystem::path{sock_}.parent_path() / "systemd1.log").string();
+        owner_.adopt(spawn_hidden_case(
+            self_exe(), YUZU_SPARK_8985_FAKE_SYSTEMD1_CHILD_CASE_NAME,
+            {"DBUS_SYSTEM_BUS_ADDRESS=" + address(),
+             "YUZU_FAKE_SYSTEMD1_PARENT_PID=" + std::to_string(::getpid())},
+            report_w.get(), log));
+        report_w.reset();
+        return yuzu::test::spin_until(
+            [&] { return private_bus_name_has_owner(address(), "org.freedesktop.systemd1"); },
+            10000ms);
+    }
+
+    /// Kills and reaps the fake owner. When the daemon is up, also waits until it has noticed the
+    /// loss (the name has no owner), so a caller never sees the old owner linger.
+    void stop_systemd1() {
+        const bool had = owner_.pid() > 0;
+        owner_.kill_and_reap();
+        owner_report_r_.reset();
+        if (had && proc_.pid() > 0) {
+            const bool gone = yuzu::test::spin_until(
+                [&] { return !private_bus_name_has_owner(address(), "org.freedesktop.systemd1"); },
+                5000ms);
+            CHECK(gone);
+        }
+    }
+
+    /// Kills and reaps the daemon and the fake owner.
+    void kill() {
+        owner_.kill_and_reap();
+        owner_report_r_.reset();
+        proc_.kill_and_reap();
+    }
+    /// Kills everything and brings it back on the same socket (the fake owner too, when asked for).
     bool restart() {
         kill();
         std::error_code ec;
         std::filesystem::remove(sock_, ec); // the stale socket of a killed daemon
         return start();
     }
+    /// Kills everything and brings back ONLY the daemon, on the same socket: a bus with no
+    /// systemd1 owner, until `start_systemd1()`.
+    bool restart_daemon_only() {
+        kill();
+        std::error_code ec;
+        std::filesystem::remove(sock_, ec);
+        return start_daemon();
+    }
 
 private:
     std::string daemon_;
     std::string sock_;
     std::string conf_;
+    bool with_systemd1_{true};
     SpawnedChild proc_;
+    SpawnedChild owner_;
+    yuzu::agent::ScopedFd owner_report_r_; // held so the fake's one report write never raises SIGPIPE
 };
 
 /// Re-executes this binary on the hidden case `case_name` (selected by exact name, no shell).
@@ -4131,6 +4303,54 @@ pid_t spawn_hidden_case(const std::string& exe, const char* case_name,
     return cpid;
 }
 } // namespace
+
+namespace {
+/// The fake owner's filter: every method call on org.freedesktop.systemd1.Manager is answered
+/// with the error NoSuchUnit. LoadUnit therefore reads as unit absence (as an unowned name's
+/// ServiceUnknown did), and Subscribe fails the same way it fails on a bus with no systemd1.
+int fake_systemd1_filter(sd_bus_message* m, void* /*userdata*/, sd_bus_error* /*ret_error*/) {
+    const SdBusApi& sd = sd_bus_api();
+    if (sd.sd_bus_message_is_method_call(m, "org.freedesktop.systemd1.Manager", nullptr) <= 0)
+        return 0;
+    (void)sd.sd_bus_reply_method_errorf(m, "org.freedesktop.systemd1.NoSuchUnit",
+                                        "no such unit (test double)");
+    return 1; // handled: no second, generic reply
+}
+} // namespace
+
+// The fake org.freedesktop.systemd1 owner (hidden; started by PrivateBus). It does nothing unless
+// the parent set YUZU_FAKE_SYSTEMD1_PARENT_PID, so a stray run of this binary on its own is a
+// no-op. It runs until its bus connection is lost or its parent is gone (PR_SET_PDEATHSIG plus a
+// parent-pid check on every bounded wait), and the parent kills it on every exit path.
+TEST_CASE(YUZU_SPARK_8985_FAKE_SYSTEMD1_CHILD_CASE_NAME, "[.][8985-fake-systemd1-child]") {
+    const char* parent_env = std::getenv("YUZU_FAKE_SYSTEMD1_PARENT_PID");
+    if (parent_env == nullptr || parent_env[0] == '\0')
+        return;
+    const pid_t parent = static_cast<pid_t>(std::atol(parent_env));
+    ::prctl(PR_SET_PDEATHSIG, SIGKILL);
+    if (parent <= 0 || ::getppid() != parent)
+        return; // the parent is already gone
+    const int report_fd = private_bus_child_report_fd();
+
+    const SdBusApi& sd = sd_bus_api();
+    REQUIRE(sd.ok);
+    sd_bus* raw = nullptr;
+    REQUIRE(sd.sd_bus_open_system(&raw) >= 0);
+    std::unique_ptr<sd_bus, decltype(&sd_bus_flush_close_unref)> bus{raw,
+                                                                      sd.sd_bus_flush_close_unref};
+    REQUIRE(sd.sd_bus_add_filter(bus.get(), nullptr, fake_systemd1_filter, nullptr) >= 0);
+    REQUIRE(sd.sd_bus_request_name(bus.get(), "org.freedesktop.systemd1", 0) >= 0);
+    deaf_child_report(report_fd, "O\n");
+    while (::getppid() == parent) {
+        const int pr = sd.sd_bus_process(bus.get(), nullptr);
+        if (pr < 0)
+            break; // the connection to the daemon is gone
+        if (pr > 0)
+            continue;
+        if (sd.sd_bus_wait(bus.get(), 200'000) < 0)
+            break;
+    }
+}
 
 TEST_CASE("Service spark (real mechanism, private bus): losing the bus faults an armed unit "
           "inside the bound (#5719 item 5, precondition (e))",
@@ -5396,6 +5616,45 @@ TEST_CASE("Service mechanism (Linux, private bus): a second start() after a poll
     // A std::terminate() in the child would be SIGABRT here, not a normal exit.
     CHECK(WIFEXITED(status));
     CHECK(WEXITSTATUS(status) == 0);
+}
+
+// The harness itself (#8985): the fake org.freedesktop.systemd1 owner is there when asked for,
+// absent when not, and can be stopped and started on its own, with the daemon staying up.
+TEST_CASE("Service mechanism (Linux, private bus): the harness's fake systemd1 owner is present, "
+          "absent or restartable on request (#8985)",
+          "[spark][mechanism][linux][8985][harness]") {
+    const std::string daemon = find_on_path("dbus-daemon");
+    if (daemon.empty())
+        skip_or_fail_dbus("dbus-daemon is not installed: the private-bus harness case needs it");
+    yuzu::test::TempDir scratch("yuzu_test_8985_");
+    std::error_code ec;
+    std::filesystem::create_directories(scratch.path, ec);
+    REQUIRE(!ec);
+    constexpr const char* kName = "org.freedesktop.systemd1";
+    {
+        PrivateBus bus(scratch.path, daemon, /*with_systemd1=*/false);
+        if (!bus.path_fits())
+            skip_or_fail_dbus("the scratch socket path is too long for sockaddr_un: " + bus.sock());
+        REQUIRE(bus.start());
+        CHECK_FALSE(private_bus_name_has_owner(bus.address(), kName));
+        REQUIRE(bus.start_systemd1());
+        CHECK(private_bus_name_has_owner(bus.address(), kName));
+        bus.stop_systemd1();
+        CHECK_FALSE(private_bus_name_has_owner(bus.address(), kName));
+        REQUIRE(bus.start_systemd1());
+        CHECK(private_bus_name_has_owner(bus.address(), kName));
+        REQUIRE(bus.restart_daemon_only());
+        CHECK_FALSE(private_bus_name_has_owner(bus.address(), kName));
+    }
+    {
+        PrivateBus bus(scratch.path, daemon); // with_systemd1 defaults to true
+        REQUIRE(bus.start());
+        CHECK(private_bus_name_has_owner(bus.address(), kName));
+        REQUIRE(bus.restart()); // the daemon and the owner both come back
+        CHECK(private_bus_name_has_owner(bus.address(), kName));
+        bus.kill();
+        CHECK_FALSE(private_bus_name_has_owner(bus.address(), kName)); // no daemon, no owner
+    }
 }
 
 #endif // __linux__ && YUZU_HAVE_LIBSYSTEMD
