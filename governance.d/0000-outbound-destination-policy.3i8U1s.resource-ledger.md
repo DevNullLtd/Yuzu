@@ -43,3 +43,10 @@ by-reference argument that does not outlive the call.
   1796320261-2781977, 21 gates PASS, perf SKIP by design) BEFORE the final comment-and-test-only cleanup; after that
   cleanup the guard tag (23 cases, 779 assertions), `egress_parity` (3 cases, 774281 assertions) and
   `destination_guard` (1 case, 4100 assertions) were re-run green.
+- Follow-up edit after the external review: a banner clause naming the still-open #4816 and a rename of one
+  `TEST_CASE` string, so the name states only what its six type-trait checks pin. The header is byte-identical to the
+  previous commit once comments are stripped, and the test file differs only in that name string. After it, the guard
+  tag was re-run green (23 cases, 779 assertions); `egress_parity` (3 cases, 774281 assertions) and
+  `destination_guard` (1 case, 4100 assertions) were re-run after the banner edit and before the rename, which does
+  not touch their files. Scoped governance on this edit (security-guardian, docs-writer, cpp-expert, cpp-safety,
+  quality-engineer, consistency-auditor) returned no findings. The default `/test` was not re-run for it.

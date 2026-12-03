@@ -17,14 +17,15 @@
 /// the opt-in policy for them is the separate `security.offload_url_policy` setting (#4816), which
 /// stays open. Do not widen those two callers to loopback or private ranges without that setting.
 ///
-/// DESTINATION POLICY. Every delivery-time judgement takes a `DestinationPolicy`, a REQUIRED argument with no
-/// default: a caller states which address tier it accepts, so a new outbound caller cannot inherit
-/// another caller's behaviour by omission. There is one tier today, `legacy_delivery()`, the
-/// behaviour described under SCOPE: it refuses only the never-allowed tier and accepts loopback,
-/// RFC 1918, carrier-grade NAT, unique-local and the other non-global classes. An opt-in stricter
-/// policy is a separate setting (`security.offload_url_policy`), not part of this tier. A further tier
-/// must be an additional factory on `DestinationPolicy`, added and reviewed together with its first
-/// caller. A delivery-time judgement applies ONE rule to a literal host and to every resolved answer
+/// DESTINATION POLICY. Every delivery-time judgement takes a `DestinationPolicy`, a REQUIRED
+/// argument with no default: a caller states which address tier it accepts, so a new outbound
+/// caller cannot inherit another caller's behaviour by omission. There is one tier today,
+/// `legacy_delivery()`, the behaviour described under SCOPE: it refuses only the never-allowed tier
+/// and accepts loopback, RFC 1918, carrier-grade NAT, unique-local and the other non-global
+/// classes. An opt-in stricter policy is a separate setting (`security.offload_url_policy`, #4816,
+/// still open), not part of this tier. A further tier must be an additional factory on
+/// `DestinationPolicy`, added and reviewed together with its first caller. A delivery-time
+/// judgement applies ONE rule to a literal host and to every resolved answer
 /// (`detail::judge_address`). What it judges is the address AS THE SERVER SEES IT: see the KNOWN
 /// LIMIT in oidc_egress_policy.hpp for a translator or proxy (DNS64, a NAT64 prefix, Teredo) the
 /// classifier cannot know about.

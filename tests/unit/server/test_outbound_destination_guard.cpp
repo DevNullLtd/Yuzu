@@ -372,7 +372,7 @@ TEST_CASE("destination policy: the never-allowed tier is refused",
         check_both(kLegacy, r.addr, kRefused, r.label);
 }
 
-TEST_CASE("destination policy: a policy is a required argument with no default",
+TEST_CASE("destination policy: not default-constructible, not convertible from a duration, bool or tier",
           "[outbound_destination_guard][security]") {
     using Tier = DestinationPolicy::AddressTier;
     CHECK_FALSE(std::is_default_constructible_v<DestinationPolicy>);
