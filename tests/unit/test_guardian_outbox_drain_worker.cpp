@@ -21,6 +21,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -4700,8 +4701,8 @@ TEST_CASE("jitter: concurrent notify() against a live jittered loop is race-free
 // the reader and evaluating it (a compliance verdict) and detaching it (lifecycle `disarmed`)
 // while the orphan probe, the releaser and stop() race. What it asserts is LIVENESS and
 // sanitizer-cleanliness: stop() returns, no send worker leaks, no TSan/ASan report. It does not
-// detect any specific defect and no mutant is claimed for it: a mutation of the probe or of
-// stop()'s join is already killed by `#3972 stress` and the #3980 cases.
+// detect any specific defect. No mutant is claimed for this case; `#3972 stress` (hidden, run by
+// name only) and the #3980 cases cover the probe and the join, unmeasured.
 //
 // Why it is `[tsan-heavy]`: it runs only in a sanitizer build, in the `agent tsan-heavy
 // checkpoints` entry (tests/meson.build). In a plain build there is no instrumentation to find
@@ -4859,6 +4860,8 @@ TEST_CASE("#5766 S1: stop() raced against the orphan probe with traffic on both 
     constexpr int kIterations = 10;
     const auto seed = std::random_device{}();
     INFO("seed " << seed);
+    // INFO is lost when must_return_within ends the process on a hang, so print it once up front.
+    std::fprintf(stderr, "#5766 S1 seed=%u\n", static_cast<unsigned>(seed));
     std::mt19937 rng{seed};
     int reclaimed = 0, probe_only = 0, not_reclaimed = 0, alive = 0;
     long ops_during_stop = 0;

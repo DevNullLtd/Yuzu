@@ -1015,8 +1015,9 @@ agent_test_exe = executable(
 # TWO agent tests are [tsan-heavy]: the #3848 concurrency soak against a BLOCKING Spark
 # backend/send callback ("...TSan checkpoint, #3848)"; the only one as of #4153, down from
 # three), and the #5766 S1 race of stop() against the drain worker's orphan probe with traffic
-# on both lanes (test_guardian_outbox_drain_worker.cpp; a race test with no mutant, so a plain
-# build gains nothing from it for the same reason). The rest of this paragraph is about #3848.
+# on both lanes (test_guardian_outbox_drain_worker.cpp; a race test with no mutant, and a plain
+# build has no instrumentation to find a race with, so it gains nothing from it there). The rest
+# of this paragraph is about #3848.
 # It is SQLite-free (FakeBackend + BlockingGate, no KvStore anywhere in it) but genuinely
 # contention-dominated in the same way its two former siblings were - a real 60ms backend
 # deadline, 30s watchdogs, a releaser pulsing sleep_for(1ms) - ~4-15s under TSan, and the
@@ -1188,15 +1189,15 @@ endif
 # reference spec carry the same `~[.]` explicitly. An exclusion-only spec drops
 # hidden `[.]` cases by Catch2's own rule (Linux-verified), but an inclusion term does NOT, so
 # without the suffix a carved tag pulls in cases the old single entry never ran.
-# Linux, 2026-10-01: a `[tsan-heavy]` case (test_guardian_spark_runtime.cpp
-# ~2721, tagged [runtime][liveness], both carved here; the #5766 S1 case, tagged
-# [drain], is the second and takes the same path) would run twice, here and in
-# 'agent tsan-heavy checkpoints'. On Windows the
+# Linux, 2026-10-01: the one `[tsan-heavy]` case (the #3848 soak in
+# test_guardian_spark_runtime.cpp, tagged [runtime][liveness], both carved here) would run
+# twice, here and in 'agent tsan-heavy checkpoints'. On Windows the
 # `[.][flaky-4086][guardian][guard]...` case (test_guard_file.cpp ~1110, under
 # #ifdef _WIN32) carries [guard], which shard A carves, so there the suffix is what
 # keeps it out; that Windows leak was reasoned from the tags, NOT observed. The
 # `~[.]` on the complement is explicit because the exclusion-only hidden-case rule
 # was not reliably observed on real Windows hardware (comment below).
+# The #5766 S1 case, tagged [drain], is the second [tsan-heavy] case and takes the same path.
 #
 # EXACTNESS IS PROVEN, BALANCE IS NOT: 'agent shard partition invariant' (below)
 # lists every shard with `--list-tests` against the real binary and fails on a
@@ -1412,7 +1413,9 @@ if get_option('b_sanitize') != 'none'
   # #2373's split (below) still applies to the [tsan-heavy] cases: #3848 (a BLOCKING-backend
   # soak, SQLite-free but genuinely contention-dominated: a real 60ms backend deadline, 30s
   # watchdogs, a releaser pulsing sleep_for(1ms), ~4-15s under TSan uncontended) and the later
-  # #5766 S1 (stop() against the orphan probe with traffic on both lanes; ~2s, no SQLite).
+  # #5766 S1 (stop() against the orphan probe with traffic on both lanes; 10 iterations of about
+  # 0.21 s; its fixture opens an on-disk KvStore but every wait is bounded and a watchdog covers
+  # each iteration).
   # CORRECTION (#4153 round 3, governance-caught): #2345's ~8-minute Big Tam stall and #4018's
   # Wee Tam/Windows ASan recurrence were NEVER #3848 - #3848 wasn't added until 2026-09-04, six
   # weeks after #2345 merged, so it cannot have caused an incident that predates it. Both
@@ -1432,8 +1435,9 @@ if get_option('b_sanitize') != 'none'
   # THE WHOLE PROCESS on a hang, so a hang in either case loses the other's result for that run
   # (one blast radius, not two). S1's whole-iteration bound is 60s x kSpinScale (360s under a
   # sanitizer), below this 600s, so a hang is reported by name rather than by this timeout.
-  # Measured under TSan, uncontended: both cases together 4.9s wall (#3848 2.7s, S1 2.1s), far
-  # inside half this budget. #3848's own 30s watchdogs still bound its own worst case.
+  # Measured under TSan, uncontended: both cases together 4.9s wall; only S1's 2.1s plain-debug
+  # figure is recorded on its own, so no per-case TSan split is stated. 4.9s is far below half
+  # of this 600s budget (300s). #3848's own 30s watchdogs still bound its own worst case.
   # Not the fast shards' budget above; nightly's own --timeout-multiplier 2
   # (Linux legs) / the windows-asan job's now-added multiplier scale 600s to 1200s under
   # sanitizer instrumentation plus contention. Do NOT replace this with a wall-clock cap inside
