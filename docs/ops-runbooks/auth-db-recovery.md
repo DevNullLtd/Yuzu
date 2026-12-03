@@ -2069,7 +2069,7 @@ keeps the [direct SQL fallback](#fallback-direct-sql) for a corrupt blob header.
 
 `--mfa-step-up-window-secs 0` (or less) makes the check pass without reading the
 enrollment, so one of the 41 ordinary gated routes runs again for a local session. It is a deliberate
-security reduction for those 40 routes and every account (see
+security reduction for those 41 routes and every account (see
 [Locked out by MFA enforcement misconfiguration](#locked-out-by-mfa-enforcement-misconfiguration)
 for the other recovery lever), so use it only when you cannot restore the
 authentication store or reset the affected account. Know its limits:
@@ -2351,6 +2351,54 @@ ALTER TABLE session_store.sessions ENABLE ALWAYS TRIGGER sessions_mfa_rebind_gua
 COMMIT;
 SQL
 ```
+
+## The last-Administrator guard counts a departed SSO administrator
+
+**Symptom.** An `Administrator` grant held by a signed-in-through-OIDC principal (`oidc:...`) is counted by the
+last-Administrator guard, and removing the last other administrator's grant is allowed, or
+`POST /api/v1/rbac/enforcement` reports a `post_transition_administrators` that includes a person who has left
+the identity provider. Either way the guard is counting an account nobody can sign in to as an administrator.
+
+**Cause.** The guard counts every `Administrator` grant whose `principal_id` names an active `auth.users` row. An
+OpenID Connect sign-in provisions that row, and no product path deactivates it: SCIM deprovisioning revokes the
+person's API tokens and sessions and denies the login, but leaves the row active. A SAML principal has no row and is
+never counted. Nothing removes the grant either: a grant is deleted only by an explicit unassign.
+
+**Find the principal.** List the active SSO rows that hold the grant, and compare them with the identity provider:
+
+```bash
+psql "$YUZU_POSTGRES_DSN" -c \
+  "SELECT u.username, u.is_active, u.last_login_at
+     FROM rbac_store.principal_roles pr
+     JOIN auth.users u ON u.username = pr.principal_id
+    WHERE pr.role_name = 'Administrator' AND pr.principal_type = 'user'
+    ORDER BY u.username;"
+```
+
+**Remedies, in the order to prefer them.**
+
+1. **In-band, while a counted administrator you trust remains.** Unassign the departed person's grant with the query
+   form (`DELETE /api/v1/rbac/roles/Administrator/assignments?principal_id=<percent-encoded id>`, or the
+   `unassign_rbac_role` MCP tool) and check that `removed` is `true`, then revoke the person's API tokens. This
+   removes the grant; it does not deactivate the row, but a row with no grant counts for nothing.
+2. **No trusted administrator is left (or enforcement is on and only SSO administrators remain).** Arm the
+   break-glass account (see [Break-glass arm](#break-glass-arm-idp-outage-under---auth-modesso-only)), sign in as
+   it, and grant `Administrator` to a local user, or have a local `role=admin` account do it. Then do remedy 1.
+3. **Direct SQL, when neither is possible.** Deactivate the departed principal's row so the guard stops counting it:
+
+   ```bash
+   psql "$YUZU_POSTGRES_DSN" -c \
+     "UPDATE auth.users SET is_active = FALSE, updated_at = now()
+       WHERE username = '<the oidc: principal id>';"
+   ```
+
+   Like the other direct SQL here this writes no audit row: record who ran it, when, why and who approved it. It does
+   not end live sessions or API tokens (see [Sessions of deactivated accounts](#sessions-of-deactivated-accounts));
+   revoke the tokens too. It does not remove the grant, so unassign it as well: a grant on a deactivated row counts for
+   nothing but stays on record, and goes live again if the row is ever reactivated.
+
+A grant is also never cleaned up when an identity provider reuses a subject, or a SAML NameID is reused: the new
+holder inherits the old grant. Unassign it when the person leaves.
 
 ## What you cannot recover from
 

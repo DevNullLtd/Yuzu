@@ -72,8 +72,12 @@ TEST_CASE("access glue: assignments, derived cells and Your account call the exi
          {"ACTS.assign", "ACTS.unassign", "ACTS['pw-change']", "ACTS['signout-all']",
           "'/api/v1/rbac/roles/' + seg(v.role) + '/assignments'",
           "'/api/v1/rbac/roles/' + seg(role) + '/assignments/' + seg(id)", "principal_type: 'user'",
-          // Both path segments are re-checked against the route's own charset before use.
-          "var NAME = /^[A-Za-z0-9._-]+$/;", "!NAME.test(role) || !NAME.test(id)",
+          // The role is re-checked against the route's own charset before use; the id is a plain
+          // path segment or, for an oidc:/saml: id, the ?principal_id= query form.
+          "var NAME = /^[A-Za-z0-9._-]+$/;", "var SSO = /^(oidc|saml):./;",
+          "!NAME.test(role) || !seg(role) || !(NAME.test(id) || SSO.test(id))",
+          "'/assignments?principal_id=' + encodeURIComponent(id)",
+          "Username or SSO id", "A SAML id has no account record to check.",
           "roles.indexOf(v.role) >= 0",
           "'/api/v1/users/me/password'", "current_password", "new_password",
           "'/api/v1/sessions/me'", "api_tokens_db_persisted === false",

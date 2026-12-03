@@ -1069,7 +1069,8 @@ RbacAdminAuthorityOwner::would_strand_last_administrator(const std::string& user
     // `oidc:`/`saml:` id, and the grant population below (`kAuthenticatableAdminGrantsFrom`) joins
     // on exactly that string, so a sole SSO Administrator is a counted member. The column floor
     // (`list_active_local_admin_accounts`) lists local accounts only, so an SSO id is never a
-    // member of it.
+    // member of it. An SSO row stays active, and so counted, until it is deactivated by other
+    // means: no product path deactivates one, and deprovisioning revokes credentials only.
     if (!is_valid_principal(username)) {
         // Not a possible account, so not a member of any protected population: a definite "no".
         out.ok = true;

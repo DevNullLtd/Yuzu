@@ -57,6 +57,7 @@
 #include <chrono>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -213,6 +214,9 @@ struct RbacRoleHarness {
     std::function<bool(const std::string&, const std::string&)> perm_override;
 
     std::vector<AuditRecord> audit_log;
+    /// Serialises appends to `audit_log` so a test may drive several REST requests from
+    /// concurrent threads (the chaos suite). A test reads `audit_log` only after joining them.
+    std::mutex audit_mu;
     // MFA step-up seam. Unset = permissive, the default for every test. A test sets it
     // to stand in for a failed or stale step-up: the route contract under test is that
     // a gate returning false has already written its own response and the route stops
@@ -284,14 +288,24 @@ struct RbacRoleHarness {
         // share one convention again (#520/Doomgoose PR #4985 round-2).
         auto session_of = [this](const std::string& tier) { return session_with_tier(tier); };
 
-        auto rest_auth_fn = [this, session_of](const httplib::Request&,
+        auto rest_auth_fn = [this, session_of](const httplib::Request& req,
                                                httplib::Response&) -> std::optional<yuzu::server::auth::Session> {
             if (!auth_enabled)
                 return std::nullopt;
             // is_rbac_administrator(..., RbacAdminSurface::kRest) structurally
             // denies ANY non-empty mcp_tier — a real browser/cookie REST
             // session never carries one, so this defaults empty.
-            return session_of(rest_session_mcp_tier);
+            auto s = session_of(rest_session_mcp_tier);
+            // A concurrent test names a DIFFERENT caller per request with this header (the
+            // single `session_user` cannot express two callers racing). Absent, every existing
+            // user of this harness sees exactly the session it always did.
+            if (const auto who = req.get_header_value("X-Yuzu-Test-Caller"); !who.empty()) {
+                s.username = who;
+                s.auth_source = who.rfind("oidc:", 0) == 0   ? "oidc"
+                                : who.rfind("saml:", 0) == 0 ? "saml"
+                                                             : "local";
+            }
+            return s;
         };
         // Permissive by default — assign_rbac_role/unassign_rbac_role/
         // set_rbac_enforcement never call perm_fn at all (gated on
@@ -311,7 +325,10 @@ struct RbacRoleHarness {
         auto audit_fn = [this](const httplib::Request&, const std::string& action,
                                const std::string& result, const std::string& target_type,
                                const std::string& target_id, const std::string& detail) -> bool {
-            audit_log.push_back({action, result, target_id, detail, target_type});
+            {
+                const std::lock_guard<std::mutex> lk(audit_mu);
+                audit_log.push_back({action, result, target_id, detail, target_type});
+            }
             return audit_persists(result);
         };
 
@@ -385,7 +402,10 @@ struct RbacRoleHarness {
         auto mcp_audit_fn = [this](const httplib::Request&, const std::string& action,
                                    const std::string& result, const std::string& target_type,
                                    const std::string& target_id, const std::string& detail) -> bool {
-            audit_log.push_back({action, result, target_id, detail, target_type});
+            {
+                const std::lock_guard<std::mutex> lk(audit_mu);
+                audit_log.push_back({action, result, target_id, detail, target_type});
+            }
             return audit_persists(result);
         };
         auto agents_fn = []() -> nlohmann::json { return nlohmann::json::array(); };

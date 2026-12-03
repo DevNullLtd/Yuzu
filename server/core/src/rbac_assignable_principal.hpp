@@ -5,6 +5,8 @@
 
 #include <yuzu/server/auth_db.hpp>
 
+#include "utf8_sanitize.hpp" // the ONE strict-UTF-8 definition (sanitize_utf8_strict), pure header
+
 /// @file rbac_assignable_principal.hpp
 /// The ONE validator for the `principal_id` of the A2 global human role-assignment surface:
 /// `POST /api/v1/rbac/roles/{name}/assignments`, both `DELETE` forms of that route, and the MCP
@@ -15,13 +17,19 @@
 ///   - a strict local username (`is_valid_username`: `[A-Za-z0-9._-]`, 1-64 bytes), OR
 ///   - an exact LOWER-CASE `oidc:` or `saml:` prefixed id, with a non-empty remainder, that
 ///     passes `is_valid_principal` (no control byte or DEL, no space, `;`, `=`, `\`, quote or
-///     backtick, at most 255 bytes).
+///     backtick, at most 255 bytes) AND is well-formed UTF-8 (the strict definition PostgreSQL
+///     accepts: no overlong form, surrogate, truncated sequence or lone continuation byte).
 /// Everything else is refused: `engine:` (an engine identity is granted only under
 /// `principal_type="engine"`, never as a human `user` row), `ad:` (no sign-in path mints it), and
 /// every upper- or mixed-case prefix (`Engine:x`, `OIDC:x`). `is_valid_principal` alone is NOT
 /// enough: it accepts `engine:` and `ad:` and matches the prefix case-insensitively, while
 /// `RbacStore::validate_assignment`'s engine check is case-sensitive, so a case variant would
 /// slip past it as a shadow `user` row.
+///
+/// The UTF-8 rule is here, not left to the database: a TEXT bind of an invalid byte sequence
+/// fails in PostgreSQL (SQLSTATE 22021), which the routes report as a retryable 503 store fault.
+/// A malformed id is a caller mistake and must answer 400. The byte limit is unchanged (bytes,
+/// not characters), so a 255-byte multi-byte id is still accepted.
 ///
 /// WHY: the principal a signed-in SSO operator carries (and mints API tokens as) is its
 /// `oidc:`/`saml:` id, so a fleet-wide grant to that person must address that exact string.
@@ -44,7 +52,8 @@ namespace yuzu::server {
     const std::string_view id = principal_id;
     for (const auto prefix : {kOidc, kSaml}) {
         if (id.starts_with(prefix)) {
-            return id.size() > prefix.size() && is_valid_principal(principal_id);
+            return id.size() > prefix.size() && is_valid_principal(principal_id) &&
+                   sanitize_utf8_strict(id) == id;
         }
     }
     return is_valid_username(principal_id);

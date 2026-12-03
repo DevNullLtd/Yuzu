@@ -831,7 +831,7 @@ TEST_CASE("rbac_admin_hint == PUT enforcement: plain API-token session of an adm
 
 // The ?principal_id= address form is the same handler body as the path form, and the only form
 // that can address an SSO id. Each persona that matters is pinned on it too, plus the persona the
-// widening exists for: an SSO administrator WITH a provisioned row, now admitted end to end.
+// widening exists for: an SSO administrator WITH a provisioned row, admitted end to end.
 TEST_CASE("rbac_admin_hint == POST assign and DELETE unassign (both forms): SSO principal with the "
           "grant AND a provisioned active row, RBAC on (P7d)",
           "[pg][rbac_admin_predicate][rbac_admin_hint]") {

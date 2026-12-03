@@ -3976,8 +3976,12 @@ static const ToolDef kTools[] = {
      "upper-case prefixes are refused). Assigning to a principal with "
      "no existing account is allowed "
      "(pre-provisioning) and reported via target_provisioned; for a single sign-on id, "
-     "target_provisioned true means the person was not deprovisioned, not that they are "
-     "still in the identity provider's administrator group. Requires Security:Write "
+     "target_provisioned true does not show that the person is still in the identity "
+     "provider's administrator group, and SCIM deprovisioning revokes credentials without "
+     "deactivating the row. While RBAC enforcement is off a "
+     "grant is recorded but has no effect on token or route authority. A SAML administrator "
+     "grant is accepted but is never counted by the last-Administrator guard (a SAML principal "
+     "has no sign-in row) and cannot use these routes. Requires Security:Write "
      "(supervised MCP tier; approval-gated).",
      R"j({"type":"object","properties":{)j"
      R"j("principal_type":{"type":"string","enum":["user"],"description":"Must be \"user\" — group-scoped assignment is not supported yet"},)j"
@@ -4009,7 +4013,9 @@ static const ToolDef kTools[] = {
      "deactivated, soft-deleted, or group-held "
      "principal is never counted as a surviving Administrator, so a refusal can happen even "
      "when other Administrator grants nominally exist. "
-     "Idempotent: unassigning a role the principal did not hold still returns success. "
+     "Idempotent: unassigning a role the principal did not hold still returns success, with "
+     "removed=false; check removed, because a mistyped or truncated principal_id removes "
+     "nothing and leaves the real grant live. "
      "Removing a user's Administrator grant also ends that user's JIT elevation window "
      "in the same transaction: the removal and the clear commit together, and if the clear "
      "fails the removal is rolled back (an internal error with a retry hint; after a lost "
@@ -4040,11 +4046,11 @@ static const ToolDef kTools[] = {
      R"j("pattern":"^([A-Za-z0-9._-]{1,64}|(oidc|saml):[^\\x00-\\x20\\x7f;=\\\\'\"`]{1,250})$","maxLength":255,"description":"Target principal: a local username, or the exact lower-case oidc: or saml: id a single sign-on user carries. Engine and directory prefixes and upper-case prefixes are refused"},)j"
      R"j("role":{"type":"string","minLength":1,"maxLength":64,"description":"The role name to revoke. Any role name is accepted, including one granted out of band (e.g. ITServiceOwner or a custom role assigned by direct SQL), not only the 7 assignable names; the one exception is a name containing a NUL, another control byte (0x01-0x1F) or DEL, which is refused as invalid params"})j"
      R"j(},"required":["principal_id","role"]})j",
-     R"j({"type":"object","properties":{"unassigned":{"type":"boolean"},"principal_id":{"type":"string"},"role":{"type":"string"})j"
+     R"j({"type":"object","properties":{"unassigned":{"type":"boolean","description":"Always true on success; unassigning a role that is not held is not an error"},"removed":{"type":"boolean","description":"True when a grant row was removed, false when none matched (the call changed nothing)"},"principal_id":{"type":"string"},"role":{"type":"string"})j"
      // audit_persisted deliberately NOT documented here — see
      // assign_rbac_role's identical schema comment above for why (fail
      // closed, never a success payload with audit_persisted:false).
-     R"j(},"required":["unassigned","principal_id","role"]})j"},
+     R"j(},"required":["unassigned","removed","principal_id","role"]})j"},
 
     // ── A1: RBAC enforcement enable/disable toggle — MCP twin of
     // PUT /api/v1/rbac/enforcement.
@@ -4062,7 +4068,7 @@ static const ToolDef kTools[] = {
      "check. Requires Security:Write (supervised MCP tier; approval-gated).",
      R"j({"type":"object","properties":{"enabled":{"type":"boolean","description":"true to enable RBAC enforcement, false to disable it"}},"required":["enabled"]})j",
      R"j({"type":"object","properties":{"enabled":{"type":"boolean"},"previous_enabled":{"type":"boolean"},"changed":{"type":"boolean"},)j"
-     R"j("post_transition_administrators":{"type":"integer","minimum":0,"description":"after enabling: fleet-wide Administrator grants held by currently-active local accounts; after disabling: active local accounts holding the admin role"},)j"
+     R"j("post_transition_administrators":{"type":"integer","minimum":0,"description":"after enabling: fleet-wide Administrator grants held by principals with an active auth.users row (local accounts, and provisioned OpenID Connect principals; a SAML principal has no row and is never counted; an SSO row stays active until deactivated by other means, and SCIM deprovisioning revokes sessions, tokens and login without deactivating it); after disabling: active local accounts holding the admin role"},)j"
      R"j("audit_persisted":{"type":"boolean","description":"Present (false) only when the audit write for this action itself failed"})j"
      R"j(},"required":["enabled","previous_enabled","changed","post_transition_administrators"]})j"},
 
@@ -32786,7 +32792,7 @@ McpServer::HandlerFn McpServer::build_handler(
                 // (web_utils.hpp).
                 const std::string audit_target_id = audit_token(principal_id);
                 // principal_id shape (rbac_assignable_principal.hpp: a strict
-                // local username, or an exact lower-case oidc:/saml: id) —
+                // local username, or an exact lower-case oidc:/saml: id) is
                 // validated BEFORE the principal_type check below and BEFORE
                 // any other audit call (governance BLOCKING #2's "ordering
                 // bug"). The schema `pattern` already refuses most bad input
@@ -33034,8 +33040,8 @@ McpServer::HandlerFn McpServer::build_handler(
                     res.set_content(
                         a4_error(kPermissionDenied,
                                  "unassign_rbac_role requires an MCP-tier bearer token; use "
-                                 "DELETE /api/v1/rbac/roles/{name}/assignments/{principal_id} "
-                                 "instead",
+                                 "DELETE /api/v1/rbac/roles/{name}/assignments?principal_id=<id> "
+                                 "instead (it also addresses an SSO id)",
                                  "use the equivalent REST v1 route from an authenticated browser "
                                  "session, or mint an MCP bearer token with an appropriate tier"),
                         "application/json");
@@ -33181,8 +33187,12 @@ McpServer::HandlerFn McpServer::build_handler(
                         "application/json");
                     return;
                 }
-                nlohmann::json payload = {
-                    {"unassigned", true}, {"principal_id", principal_id}, {"role", role_id}};
+                // `unassigned` stays true (idempotent, additive contract); `removed` is the store's
+                // own flag, the one already written to the audit row above.
+                nlohmann::json payload = {{"unassigned", true},
+                                          {"removed", result->removed},
+                                          {"principal_id", principal_id},
+                                          {"role", role_id}};
                 mcp_audit("success");
                 res.set_content(success_response(id, tool_result(payload.dump(), kObjectOutputSchema)),
                                 "application/json");

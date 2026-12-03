@@ -3851,7 +3851,7 @@ supervised-tier + approval-ticket gate ([#520](https://github.com/Tr3kkR/Yuzu/is
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `principal_type` | string | Yes | Must be `"user"` — group-scoped fleet-wide assignment is not supported yet. |
-| `principal_id` | string | Yes | The target: a local username (alphanumeric + `._-`, 1–64 chars, the same set the path form of the `DELETE` twin is limited to) or an exact lower-case `oidc:` or `saml:` principal id (at most 255 bytes; no control byte, space, `;`, `=`, backslash, quote or backtick). `engine:` and `ad:` ids and upper- or mixed-case prefixes are `400`. An id with no existing `auth.users` row is accepted (pre-provisioning); `target_provisioned` says whether one exists. |
+| `principal_id` | string | Yes | The target: a local username (alphanumeric + `._-`, 1–64 chars, the same set the path form of the `DELETE` twin is limited to) or an exact lower-case `oidc:` or `saml:` principal id (valid UTF-8, at most 255 bytes; no control byte, space, `;`, `=`, backslash, quote or backtick). `engine:` and `ad:` ids and upper- or mixed-case prefixes are `400`. An id with no existing `auth.users` row is accepted (pre-provisioning); `target_provisioned` says whether one exists. Find an SSO administrator's id in `GET /api/v1/me` (`username`) after they sign in. |
 
 **Response (201):**
 
@@ -3877,6 +3877,13 @@ currently-deactivated account; the two are not distinguished by this field
 — and `"unknown"` means the `AuthDB` read itself degraded and could not
 confirm either way — the third state exists specifically so a degraded read
 is never misreported as "no active account."
+
+**A `201` records the grant; it does not say the grant has any effect.**
+
+- While RBAC enforcement is off (the default) a grant is recorded but has no effect on token or route authority, and only a local or break-glass administrator (an active account whose `role` is `admin`) can make it, because the route's caller check reads the account's `role` column in that regime. Enabling enforcement later makes every grant staged this way live at once, including a grant for an id that has no account row yet. A grant for an id with no row is not listed in the `post_transition_administrators` count of the enable call.
+- A grant is never removed by SCIM deprovisioning, by an account being soft-deleted, or by a later sign-in. Only an explicit unassign removes it (the `DELETE` below, or `unassign_rbac_role`). So a grant made before the person first signs in becomes live at that first sign-in, and an identity provider that reuses a subject, or a SAML NameID that is reused, inherits the grant the earlier holder left.
+- A SAML administrator grant is accepted, but a SAML principal has no `auth.users` row: the last-Administrator guard never counts it and the caller check refuses a SAML session on these routes.
+- An API token minted for an SSO administrator while the grant stood authenticates as that principal, and keeps working on every route its grant admits (these assignment routes included, with no step-up for an API token) until it expires or is revoked, even after the person has left the identity provider. SCIM-linked deprovisioning revokes the person's tokens; nothing else does. To offboard an SSO administrator, unassign the grant first (the query form below, or `unassign_rbac_role`), then revoke the person's tokens.
 
 **Errors:** `400` — invalid JSON, a non-object top-level body (e.g. a JSON
 array or scalar), missing `principal_id`, a `principal_type`/`principal_id`
@@ -3943,6 +3950,18 @@ be present exactly once (otherwise `400`). The query form takes any id the `POST
 route accepts. Permission, MFA step-up, audit rows and the guards below are the same
 for both forms; each form is a separate MFA step-up row.
 
+Percent-encode the whole id, `#` as `%23` (and `:` as `%3A`, `/` as `%2F`, which a client may leave
+literal). A raw `#` in a hand-built URL is a fragment: the client drops it and everything after it, the
+server sees a truncated id, and the call is a no-op. Check `removed` in the response (below) rather than
+relying on the status code alone.
+
+```bash
+# Remove the grant held by the OpenID Connect principal oidc:https://idp.example.com#sub-123
+curl -X DELETE \
+  -H "Authorization: Bearer $YUZU_TOKEN" \
+  "https://yuzu.example.com/api/v1/rbac/roles/Administrator/assignments?principal_id=oidc%3Ahttps%3A%2F%2Fidp.example.com%23sub-123"
+```
+
 **Removing a user's `Administrator` grant also ends that user's JIT elevation
 window**, in the same database transaction as the removal: the removal and the
 clear commit together or not at all, so if the clear cannot be done the removal
@@ -3989,10 +4008,17 @@ above (including the MCP-tier-token structural denial), plus MFA step-up.
 **Response:**
 
 ```json
-{ "data": { "unassigned": true }, "meta": { "api_version": "v1" } }
+{ "data": { "unassigned": true, "removed": true }, "meta": { "api_version": "v1" } }
 ```
 
-**Errors:** `401` — not authenticated, or MFA step-up not satisfied; `403` —
+`unassigned` is always `true` on a `200`: the call is idempotent. `removed` says whether a grant row was
+actually deleted. `removed: false` means the call changed nothing: the principal did not hold the role, or
+the id you sent is not the id that holds it (a truncated id, a typo, a `#` lost to a client, a different
+letter case). The grant, if it exists under the intended id, is still live. The same flag is written to the
+audit detail as `removed=`. The body is the same shape for the path form and the query form.
+
+**Errors:** `400`, the query form's `principal_id` is missing, empty or repeated, or the id is not a
+valid principal id (the same rules as the `POST`, including valid UTF-8); `401` — not authenticated, or MFA step-up not satisfied; `403` —
 the caller does not hold a durable Administrator role, does not hold
 authority under the regime that is durably true right now (A1: same fresh
 re-check as the `POST` route above, including its SAML #5182 structural
@@ -4027,7 +4053,7 @@ expired window not yet reaped is counted), its `detail` ends with
 (`detail=reason=administrator_unassign cleared=N role=Administrator`, target the
 user) is written too, either failing to persist giving the same audit-gap `503`.
 A no-op unassign, and a retry after a lost commit acknowledgement, write
-neither addition. The response body is the same in every case. See
+neither addition. The response body has the same shape in every case (only `removed` varies). See
 `docs/user-manual/audit-log.md`.
 
 MCP twins: `assign_rbac_role` / `unassign_rbac_role` — see
@@ -4098,7 +4124,11 @@ act as an administrator in some other way. An OpenID Connect principal reads `ma
 enforcement on once it holds a durable `Administrator` grant (assignable through the assignment
 routes, which accept the `oidc:` id) and has an active `auth.users` row; a first sign-in whose
 account provisioning failed leaves no account row and reads `may_not`. A SAML principal has no
-account row and reads `may_not` (see [#5182](https://github.com/Tr3kkR/Yuzu/issues/5182)). A
+account row and reads `may_not` (see [#5182](https://github.com/Tr3kkR/Yuzu/issues/5182)). `may` for
+an OpenID Connect administrator is still not a go signal for turning enforcement off: disabling is refused
+`409` at the destination check unless the caller is an active local account whose `role` is `admin`, so a
+fleet whose administrators are all SSO principals recovers only through a local break-glass administrator
+or direct SQL (see the auth store recovery runbook). A
 just-revoked Administrator reads `may_not` on a fresh read; what can lag on another replica is the
 cached `enabled` value, which only selects which of the two sources applies. On REST an engine
 session reads `may_not` (engines are not Administrators), and so does an MCP-tier token, because
@@ -4220,7 +4250,12 @@ the strings `"true"` and `"false"`, and any other value are `400` and change not
 ```
 
 `post_transition_administrators` reports, after enabling, the number of
-fleet-wide `Administrator` grants held by currently-active local accounts;
+fleet-wide `Administrator` grants held by principals with an active `auth.users` row (local accounts and
+provisioned OpenID Connect principals; a SAML principal has no row and is never counted, and a grant for
+an id with no row is not counted either). An SSO row stays active until something deactivates it, and
+SCIM deprovisioning does not: it revokes the person's tokens, sessions and login but leaves the row, so
+a departed SSO administrator is still counted until the row is deactivated by other means (see
+`docs/ops-runbooks/auth-db-recovery.md`);
 after disabling, the number of active local accounts holding the `admin`
 role. Requesting the current state is idempotent: `changed` is `false` and
 neither the guard nor a write runs.
@@ -5279,7 +5314,13 @@ completeness" above) always carries `last_activity_kind="n/a"` and
 **disabled** user who still holds a live grant is a normal, roster-matched
 row — `source="user"`, `lifecycle_state="disabled"` — never confused with
 an orphan row; it is exactly the kind of finding a periodic access review
-exists to surface.
+exists to surface. For an OpenID Connect
+principal the `lifecycle_state` is the state of its `auth.users` row, which nothing deactivates: SCIM
+deprovisioning revokes the person's tokens and sessions and denies the login but leaves the row, so a departed
+SSO administrator reads `"active"` here until the row is deactivated by other means. Do not read `"active"` on an
+SSO row as proof the person is still in the identity provider; compare the export with the identity provider's
+roster, and offboard by unassigning the grant (see "Fleet-Wide Role Assignment" in `docs/user-manual/rbac.md`).
+A SAML principal has no `auth.users` row, so its grant has no account row to take a lifecycle state from.
 
 #### `GET /api/v1/access-reviews`
 

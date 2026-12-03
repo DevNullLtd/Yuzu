@@ -530,24 +530,28 @@ TEST_CASE("access role permissions: unknown, empty, unreadable and unselected ar
 
 // ── Role assignments ─────────────────────────────────────────────────────────
 
-TEST_CASE("access assignments: Remove is drawn only for a plain user grant the server would accept",
+TEST_CASE("access assignments: Remove is drawn only for a user grant the server would accept",
           "[access][render]") {
     const std::vector<PrincipalRole> rows = {
-        grant("user", "bob", "Viewer"),                      // 0 removable
-        grant("user", "oidc:https://x/y#sub", "Viewer"),     // 1 not a plain segment
+        grant("user", "bob", "Viewer"),                      // 0 removable (path form)
+        grant("user", "oidc:https://x/y#sub", "Viewer"),     // 1 removable (query form)
         grant("group", "it-ops", "Operator"),                // 2 group
         grant("engine", "engine:ci", "Operator"),            // 3 engine
         grant("user", "alice", "Administrator"),             // 4 own Administrator
         grant("user", "alice", "Viewer"),                    // 5 own non-admin grant
-        grant("user", "..", "Viewer"),                       // 6 dot segment
+        grant("user", "saml:https://x/e#a@b", "Viewer"),     // 6 removable (query form)
         grant("user", "./x?", "Viewer"),                     // 7 hostile
         grant("user", "../y", "Viewer"),                     // 8 hostile
         grant("user", "bob", "Op/erator"),                   // 9 role not a segment
+        grant("user", "OIDC:x#y", "Viewer"),                 // 10 upper-case prefix
+        grant("user", "engine:x", "Viewer"),                 // 11 engine id under a user row
     };
     const auto html = assign_html(view_of(rows, "alice"));
     CHECK_THAT(nth_row(html, 0), ContainsSubstring("data-act=\"unassign\""));
+    CHECK_THAT(nth_row(html, 1), ContainsSubstring("data-act=\"unassign\""));
     CHECK_THAT(nth_row(html, 5), ContainsSubstring("data-act=\"unassign\""));
-    for (const std::size_t i : {1u, 2u, 3u, 6u, 7u, 8u, 9u}) {
+    CHECK_THAT(nth_row(html, 6), ContainsSubstring("data-act=\"unassign\""));
+    for (const std::size_t i : {2u, 3u, 7u, 8u, 9u, 10u, 11u}) {
         INFO("row " << i);
         CHECK_THAT(nth_row(html, i), !ContainsSubstring("data-act="));
         CHECK_THAT(nth_row(html, i), ContainsSubstring("Not removable here"));
@@ -557,7 +561,31 @@ TEST_CASE("access assignments: Remove is drawn only for a plain user grant the s
     const auto own = nth_row(html, 4);
     CHECK_THAT(own, ContainsSubstring("disabled title=\"You cannot remove your own Administrator assignment"));
     CHECK_THAT(own, !ContainsSubstring("data-act="));
-    CHECK(count_of(html, "data-act=\"unassign\"") == 2);
+    CHECK(count_of(html, "data-act=\"unassign\"") == 4);
+}
+
+TEST_CASE("access assignments: an SSO row is removable, its id is html-escaped, and the old "
+          "local-usernames-only tooltip is gone",
+          "[access][render]") {
+    // `<`, `>` and `&` are legal in an SSO id (the helper refuses only quotes, `;`, `=`, `\`,
+    // backtick, space and control bytes), so this row is removable AND must be escaped. The row
+    // with quotes is not removable (the helper refuses them) but is escaped all the same.
+    const std::string legal = "oidc:https://i/x#<b>&z";
+    const std::string quoted = "oidc:https://i/x#\"'";
+    const auto html = assign_html(view_of({grant("user", legal, "Viewer"), grant("user", quoted, "Viewer"),
+                                           grant("group", "oidc:g", "Viewer")},
+                                          "alice"));
+    const auto row = nth_row(html, 0);
+    CHECK_THAT(row, ContainsSubstring("data-act=\"unassign\""));
+    CHECK_THAT(row, ContainsSubstring("data-principal-id=\"oidc:https://i/x#&lt;b&gt;&amp;z\""));
+    CHECK_THAT(row, ContainsSubstring("<td class=\"long\">oidc:https://i/x#&lt;b&gt;&amp;z</td>"));
+    CHECK_THAT(row, !ContainsSubstring("<b>"));
+    const auto q = nth_row(html, 1);
+    CHECK_THAT(q, !ContainsSubstring("data-act="));
+    CHECK_THAT(q, ContainsSubstring("data-principal-id=\"oidc:https://i/x#&quot;&#39;\""));
+    CHECK_THAT(q, ContainsSubstring("Not removable here"));
+    CHECK_THAT(html, !ContainsSubstring("accepts local usernames only"));
+    CHECK_THAT(nth_row(html, 2), ContainsSubstring("Group grants are not removable"));
 }
 
 TEST_CASE("access assignments: a viewer who cannot administer sees the table and no controls",

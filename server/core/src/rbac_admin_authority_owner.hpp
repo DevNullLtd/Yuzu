@@ -292,6 +292,12 @@ public:
     /// for it under RBAC ON. An id `is_valid_principal` rejects can never be a stored account and
     /// answers `ok` with `would_strand` false. It reuses `kAuthenticatableAdminGrantsFrom`; no
     /// second copy of that join exists.
+    ///
+    /// The SSO arm is an ADVISORY TWIN of the unassign guard and has no production SSO-id caller
+    /// today: SCIM deprovisioning passes slugs, and the settings route validates a username before
+    /// it asks. It is kept in lockstep with the guard's population so a future caller inherits the
+    /// same answer. An SSO row stays active, and so counted, until something deactivates it:
+    /// no product path does, and deprovisioning revokes credentials only.
     [[nodiscard]] WouldStrandResult would_strand_last_administrator(const std::string& username) const;
 
 private:
