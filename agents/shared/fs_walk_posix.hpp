@@ -62,9 +62,11 @@
  *   permission_denied  EACCES or EPERM
  *   placeholder        EDEADLK (macOS: a dataless file or directory with materialisation off)
  *   not_regular        the leaf is not a regular file: a directory, FIFO, device node or socket. It is typed by
- *                      the fstatat above and NEVER opened (a device node can act on open: /dev/watchdog); the
- *                      same answer if the open finds it changed since
- *   invalid            a path that is not absolute, has no leaf, has "." or ".." as its leaf or holds a NUL; also
+ *                      the fstatat above and not opened then (a device node can act on open: /dev/watchdog). A
+ *                      leaf swapped in between the typing and the open IS opened (O_NONBLOCK|O_NOFOLLOW), then
+ *                      closed and refused on its descriptor with no read: it needs write access to the parent
+ *                      and a race
+ *   invalid            a path that is not absolute, has no leaf, has "." or ".." as its leaf, has a ".." in any other component, or holds a NUL; also
  *                      any EINVAL the kernel answers
  *   io                 anything else
  * content_stamp(fd) is the stamp of an open descriptor (fs_read::stamped_chunk): device, inode, size, mtime and
@@ -74,7 +76,8 @@
  * REFUSED MOUNTS (open_checked). The mounts the leg was given are judged BEFORE anything is opened, on the path
  * rebuilt from its components (a doubled slash and "." collapse, as the hops are opened), by component boundary,
  * with a "/" entry matching every path, and ASCII-case-insensitively on macOS; the entries are collapsed the
- * same way (a trailing slash goes). That is the one judgement for the leaf and every hop, however the caller
+ * same way (a trailing slash goes); a ".." in any component is refused as invalid before that, so no spelling of the
+ * path reaches a refused mount through a parent step. That is the one judgement for the leaf and every hop, however the caller
  * spelled the path. It is a test of SPELLING. The filesystem of the OPENED file is not judged here: the bounded
  * content read does that on the descriptor (local_path::posix_fd_refusal), so a network, FUSE or pseudo
  * filesystem is refused whatever spelling reached it. RESIDUAL, stated plainly: a spelling the judgement does not
@@ -450,7 +453,8 @@ public:
     // `.` collapse, as the hops are opened), by component boundary, with a "/" entry matching every path, and
     // ASCII-case-insensitively on macOS: one judgement for the leaf and every hop, however the caller spelled it.
     // The leaf is then typed with fstatat(AT_SYMLINK_NOFOLLOW) and a link or a non-regular leaf (a device node,
-    // FIFO or socket) is refused without being opened; the open that follows still refuses what changed since.
+    // FIFO or socket) is refused without being opened; a leaf swapped in between the typing and the open is opened non-blocking and refused
+    // on its descriptor, with no read.
     [[nodiscard]] std::expected<shared::FileOpen, fs_read::ReadStatus> open_checked(const std::string& path) const {
         using fs_read::ReadStatus;
         const std::size_t slash = path.rfind('/');

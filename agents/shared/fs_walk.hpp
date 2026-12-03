@@ -788,8 +788,10 @@ private:
  * ask, and then a directory over max_dir_entries is the dir_truncated gap above, exactly as before). A directory
  * is listed in sorted pages of max_dir_entries names: each page is a FRESH listing of the names above a floor (the
  * resume position's frame name or `after` for the first page of a resumed directory, then the last name of the
- * page before), so nothing is held between pages and, in a directory that keeps its identity, no entry is
- * skipped. The Position is unchanged: its `after`
+ * page before), so nothing is held between pages. In a directory that keeps its identity an entry that exists throughout is visited
+ * once, but an entry CREATED below the floor between two pages is never visited and nothing reports a gap (the
+ * restart test compares only (device, file id); the NOT DETECTED paragraph above says the same of resumed slices).
+ * The Position is unchanged: its `after`
  * and frame names are the floor, so there is no cursor or wire change. A slice may end between two pages, at
  * the position of the last completed entry; the next slice resumes above it. A page that does not fit
  * max_retained_bytes is a memory_cap gap, a page fault is one gap with the leg's cause (the directory counts as
@@ -801,7 +803,7 @@ private:
  * more follows but reports NO file id is never paged: it is the dir_truncated gap above, none of its entries
  * visited and no further page fetched (a replacement could not be told, and the resume would silently skip or
  * repeat). When a later page reports another identity than the first, `restarted` is set and the directory
- * starts again from its first entry (duplicates are possible, an omission is not); the same holds when the
+ * starts again from its first entry (duplicates are possible; an omission by replacement is not, but one by creation is, above); the same holds when the
  * first page was cut from a stale resume position of a directory that turns out to be replaced, which is
  * discarded and listed from the start. Paging costs one full enumeration of the directory per page (a
  * million-entry directory is twenty passes): bounded, never silent. A run of more than max_dir_entries consecutive

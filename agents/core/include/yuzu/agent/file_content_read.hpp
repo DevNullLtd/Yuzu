@@ -15,7 +15,8 @@
  * chunks is a different file the stamp then shows (`changed`), never a stale handle.
  *
  * WHAT A CHUNK READS. Regular files only, no link or reparse point followed at any hop, no special file (a FIFO,
- * device node or socket is typed before the open and never opened), and on Windows only a file on a fixed local
+ * device node or socket is typed before the open and refused; a leaf swapped in for a regular file between the typing
+ * and the open is opened non-blocking, closed and refused, with no read), and on Windows only a file on a fixed local
  * volume. On POSIX the path is judged against `refused_mounts` on one spelling before anything is opened, and
  * the filesystem of the OPENED file is judged too, before any stamp or read: a network, FUSE or pseudo
  * filesystem (/proc, /sys) is `mount_refused` whatever the list says or however the path was spelled. A request
