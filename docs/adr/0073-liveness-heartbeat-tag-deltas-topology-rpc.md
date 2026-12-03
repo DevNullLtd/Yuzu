@@ -3808,3 +3808,104 @@ make a new choice.
 24. **Topology on its own unary rather than `ReportInventory`** (*Considered options* 3).
     Recommended: keep `ReportTopology`; the alternative adds a per-key refusal map to
     `InventoryAck` and one source whose claimed hash is authoritative. The owner confirms.
+
+## Update (2026-12-03): a reattach still meets the enrolled-id proof; the owner row keeps the witnessed certificate
+
+Decided by the owner (Nathan Dornbrook) on 2026-12-03. Recorded as a dated section; the text above
+is not rewritten. Where this section and the text above disagree, this section governs, and the
+sentences it supersedes are named below.
+
+**Why this update.** D14 and slice 7b were written before PR #8356 ("refuse agent re-registration
+without proof of identity", WP01) merged. Since #8356, re-admitting an already-enrolled agent id
+is ONE decision, `server/core/src/agent_reregistration_gate.hpp` (applied by
+`agent_reregistration_apply.hpp`), shared by direct `Register` and gateway `ProxyRegister`
+(`docs/pki-architecture.md`, "Re-registration proof (WP01)", and the PKI routed-concern row). On the
+gateway path its evidence is the client certificate the gateway witnessed on the agent's connection,
+which `yuzu_gw_agent_service:register_checked/2` sets on the request unconditionally
+(`gateway_attested_peer_cert_pem => peer_cert_pem(Ctx)`,
+`gateway_attests_peer_cert => yuzu_grpc:witnessing(Ctx)`; `peer_cert_pem/1` in the same module
+PEM-encodes the DER certificate from `yuzu_grpc:peer_cert/1`, or answers `<<>>` when none was
+presented). Slice 7b as written deletes the stored RegisterRequest and sends ids only, so a
+reattach would carry no evidence at all. The gap was found in the governance run of PR #9384 (the
+G2a register-once stopgap, ADR-0074 wave 0) as finding `g8p5-arch-1`.
+
+**The decision.**
+- The slimmed owner row KEEPS two fields of the RegisterRequest: `gateway_attested_peer_cert_pem`
+  (the witnessed certificate, PEM, empty when none was presented) and `gateway_attests_peer_cert`
+  (whether the listener could witness). They are the values `register_checked/2` set, not anything
+  the agent sent. The pending row carries them from Register to the owner row, so D14's list of
+  what the pending row keeps grows by these two fields.
+- A reattach re-presents them: `ReattachRequest` gains the two fields (an addition, never a
+  subtraction, per D15), filled from the owner row.
+- `ProxyReattach` runs the same enrolled-id proof decision before it changes anything. It EXTENDS
+  `agent_reregistration_gate.hpp` and its apply helper; it never adds a reattach-local skip, a
+  second decision or a second certificate verifier. The check runs after step 3 (the enrollment
+  status read) and before step 4, under the step-2 lock, so a refusal leaves the route directory and
+  the registry untouched, as the gate does before `registry_.register_agent` today. A reattach
+  carries no enrollment token, so its evidence is the witnessed certificate alone.
+- **Session-id authority alone was considered and rejected.** It would make reattach a path around
+  the gate: a session admitted in `audit` mode without proof would be readmitted after a server
+  restart under `enforce`, and an identity an operator revoked in the meantime would be reattached,
+  where a fresh Register on the same connection would be refused. The two paths must give the same
+  answer, which is what "ONE decision" means.
+
+**Outcome mapping.** Reattach answers values, never gRPC statuses (D14). The gate's outcomes map as
+`ProxyRegister` answers them today:
+
+| Gate outcome under `--agent-reregistration-proof` | ProxyRegister answers (today) | ProxyReattach | Gateway action | Breaker |
+|---|---|---|---|---|
+| admitted (`no_leaf_on_record`, `proven_by_leaf`; any outcome in `audit` mode; `off`) | continues | continues to step 4 | as D14 | as D14 |
+| refused in `enforce` (`no_proof`, `unattested_gateway`, `revoked_identity`) | `UNAUTHENTICATED` | new refusal `UNPROVEN` | disconnect the agent's stream | success |
+| `ca_store` read failed in `enforce` (`lookup_failed`) | `UNAVAILABLE` | `DEGRADED` | keep the stream; requeue after `retry_after_ms` | neutral |
+
+`UNPROVEN` disconnects, as `NOT_ENROLLED` does, because the fallback is the same: the agent
+reconnects with its jittered backoff and sends a fresh Register over a new TLS handshake, presenting
+whatever leaf it now holds. That covers the one case where the kept certificate cannot help: a
+session whose Register proved identity with a single-use token over a connection that presented no
+certificate. The token is not kept, so its reattach has no proof, is refused, and the agent's next
+connection presents the leaf that Register issued. The refusal is counted on the existing
+`yuzu_register_reregistration_total` family with a third `path` value, `gateway_reattach`, seeded to
+0 like the other two, and its audit row is the one the shared apply helper writes; reattach adds no
+second audit verb.
+
+**What this supersedes in the text above.**
+- D14, "What the gateway keeps per agent": the sentence "It keeps **no** ... certificate or
+  attestation" no longer covers the witnessed certificate and its marker. It still holds for
+  everything else, including the agent-supplied `machine_certificate`, `attestation_signature` and
+  `attestation_provider`, the enrollment token and the CSR.
+- D14, step 3: "revocation ... does not gate reattach, just as it does not gate the ProxyRegister
+  fast path today" is no longer true of either path. Since #8356 a revoked, unexpired agent identity
+  is refused by the gate (`revoked_identity`), on Register, ProxyRegister and now reattach.
+- D14, "Authority is unchanged": replay and reattach authority rests on three things, not two: the
+  gateway's peer authorization, the agent's durable enrolled status, and the WP01 proof of identity.
+- Slice 7b: "all three Register copies ... removed" keeps these two fields on the owner row and the
+  pending row; the server half adds the gate call and the `UNPROVEN` mapping.
+- *Gateway memory*: "live state falls by the retained Register" is reduced by the kept certificate.
+
+**This is a connection fact, not registration state.** The certificate is the one the agent
+presented in the TLS handshake of the connection the gateway still holds, and the TLS
+CertificateVerify already proved the agent holds its key. Keeping it is consistent with the owner's
+"no per-agent state beyond the connection" ruling. It is public material, not a secret: it grants
+nothing by itself, and the server remains the only verifier (`attested_leaf_proves_identity`: it
+chains to this install's CA, is inside its validity window, names the claimed id, and is not
+revoked). Because it belongs to the connection, it can only age: a certificate that expired or was
+revoked since Register fails the gate exactly as a fresh Register on that connection would. The trust
+placed in the gateway is unchanged from #8356: a compromised, pin-authorized gateway can assert any
+certificate (`docs/pki-architecture.md`, residual R-6), so this closes the unauthenticated-caller
+hole for reattach, not a malicious gateway.
+
+**Accepted memory cost.** About 1–2 KB per agent while a client certificate is presented (PR #9384
+measured about 0.9 KiB of PEM for a P-256 agent leaf), and close to nothing for a session that
+presented none (an empty binary and a boolean). It is part of the per-agent live state counted
+against ADR-0074 D14's budget. The owner accepted the cost on 2026-12-03.
+
+**Tests and docs that slice 7b adds because of this update.**
+- Tests: a reattach with the kept certificate under `enforce` is adopted; one with no certificate
+  against a live leaf answers `UNPROVEN` and the gateway disconnects the stream; a revoked identity
+  answers `UNPROVEN`; a `ca_store` read failure answers `DEGRADED` and keeps the stream; an
+  owner-restart test shows the two fields survive in the owner row; and
+  `tests/test_reregistration_gate_wiring_lexical.py` is extended so that `ProxyReattach` must call
+  the shared gate.
+- Docs: `docs/pki-architecture.md` "Re-registration proof (WP01)" and the PKI routed-concern row
+  name `ProxyReattach` as the third caller of the ONE decision, in the change that ships it, not
+  before.
