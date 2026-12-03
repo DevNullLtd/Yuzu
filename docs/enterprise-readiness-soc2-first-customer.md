@@ -1302,10 +1302,10 @@ outside this acceptance: a rename that moves service-group authority
 (`rename-moves-service-group-authority`) and the gaps listed above. One condition is met: the remedy
 guidance in `docs/user-manual/management-groups.md` now says to read the failure row and check the
 group before any retry, names descendant reach and explicit grant unassignment, and states that the
-`Service: *` review is by name and is not automatic detection of stale membership. Still missing at
-push time: a retrievable record of the owner's acceptance (for example a comment on the pull
-request), the follow-up issue number, an accountable owner and a review date. No pull request number
-is set.
+`Service: *` review is by name and is not automatic detection of stale membership. The accountable owner is the project owner, Dave Rae (named 2026-12-03, who is also the author), and the
+review-by date is 2027-01-15, when the owner re-checks whether any leftover `Service: *` group still
+exists on a real install. Still missing at push time: a retrievable record of the owner's acceptance
+(for example a comment on the pull request) and the follow-up issue number. No pull request number is set.
 
 ---
 
