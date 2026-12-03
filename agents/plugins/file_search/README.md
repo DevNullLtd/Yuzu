@@ -165,14 +165,13 @@ What a search stores is a different matter from who may launch it. The stored ro
 <!-- BEGIN GENERATED: plugin-doc-gen capability -->
 | Action | Windows | macOS | Linux |
 |---|---|---|---|
-| `search` | 🟡 constrained · rung 1 · resumable search of one fixed volume, one slice per call: a whole-volume search of an NTFS volume by an elevated agent, on a device that reports no seek penalty and a bus that is reported and is not USB, FireWire, SD or MMC, enumerates the volume's NTFS file records through agent core and resolves every name of each match by file id; every other search is a sorted depth-first walk through parent-handle-relative no-reparse opens; the volume type and the drive type decide whether it is searched; the extents of every matched file from FSCTL_GET_RETRIEVAL_POINTERS on an attribute-only handle, after FSCTL_GET_EXTERNAL_BACKING rules out an externally backed file; matched files are opened for their attributes and never read | 🟡 constrained · rung 1 · resumable sorted depth-first search of the requested root, one slice per call, through no-follow directory opens; the mount table from getmntinfo_r_np decides which mounts are searched; the extents of every matched regular file from F_LOG2PHYS_EXT; dataless files are never materialised; matched files are opened and never read | 🟡 constrained · rung 1 · resumable sorted depth-first search of the requested root, one slice per call, through no-follow directory opens; the mount table from /proc/<pid>/mountinfo decides which mounts are searched; the extents of every matched regular file from FIEMAP; matched files are opened and never read |
+| `search` | 🟡 constrained · rung 1 · resumable search of one fixed volume, one slice per call: a whole-volume search of an NTFS volume by an elevated agent, on a device that reports no seek penalty and a bus that is reported and is not USB, FireWire, SD or MMC, enumerates the volume's NTFS file records through agent core and resolves every name of each match by file id; every other search is a sorted depth-first walk through parent-handle-relative no-reparse opens; the volume type and the drive type decide whether it is searched; the extents of every matched file from FSCTL_GET_RETRIEVAL_POINTERS on an attribute-only handle, after FSCTL_GET_EXTERNAL_BACKING rules out an externally backed file; matched files are opened for their attributes and read only when a version or product filter asks, by one bounded agent-core read that re-opens the file itself | 🟡 constrained · rung 1 · resumable sorted depth-first search of the requested root, one slice per call, through no-follow directory opens; the mount table from getmntinfo_r_np decides which mounts are searched; the extents of every matched regular file from F_LOG2PHYS_EXT; dataless files are never materialised; matched files are opened and read only when a version filter asks, by one bounded agent-core read of the executable header | 🟡 constrained · rung 1 · resumable sorted depth-first search of the requested root, one slice per call, through no-follow directory opens; the mount table from /proc/<pid>/mountinfo decides which mounts are searched; the extents of every matched regular file from FIEMAP; matched files are opened and read only when a version filter asks, by one bounded agent-core read of the executable header |
 
 **Declared limits per leg** (descriptor fallback text, verbatim):
 
 - **`search` / Windows** — constrained: fixed NTFS, ReFS, FAT, FAT32 and exFAT volumes only; names compare upper-cased; the walk skips and counts links, junctions and mount points, and the NTFS enumeration matches a link as itself; a populated cloud-synced folder is searched; placeholder and offline files and folders are never opened (the NTFS enumeration counts such a file instead of naming it), except that each folder of the operator-named root's own path is opened (never listed) before any listing decision and that the NTFS enumeration opens the parent folder of a matched local file by id, for its attributes only (tracked in #8755); file ids are reported on NTFS only; a folder the agent's token is refused is a gap in the walk, while the NTFS enumeration lists names whatever a folder's access list says; with a filter, a link or other reparse-point file and a placeholder or offline file are never opened for data and are a version_unreadable gap; the product filter matches the PE ProductName; the search enables no extra privilege; the verdict reads partial when any volume, directory or name was not searched
 - **`search` / macOS** — constrained: names compare by Unicode normalisation and case folding whatever the volume's own rule, so a case-sensitive volume can over-match; folders protected by the system's privacy controls are permission-denied gaps; a search rooted at / reaches the data volume through its firmlinks and reads partial; a version filter matches the version a file declares (a Mach-O's dylib current version, else its source version, or a PE's file version), and a product filter is refused (product_unsupported); the verdict reads partial when any mount, directory or name was not searched
 - **`search` / Linux** — constrained: only local filesystem types on the allow-list are searched and every other mount is reported by its own row; names compare byte for byte; a directory the agent cannot search is a gap, and the capability that lets the agent search directories of other accounts is held on the walking thread only around directory opens, directory listings and the leaf open (hygiene, not a boundary), and the same capability is raised for the open of a matched file's header when a version filter asks; an ELF matches a version filter only through a versioned SONAME (a numeric tail), and a PE's file version is read on every OS; a product filter is refused (product_unsupported); the verdict reads partial when any mount, directory or name was not searched
-
 <!-- END GENERATED -->
 
 ## Privileges and prerequisites
@@ -223,7 +222,6 @@ Every row is one line of `|`-separated columns, and `row_kind` (field 0) names i
 | `field_4` | string | - | Windows, Linux, macOS | `48213` | match: the size in bytes, or "-" for a directory, a file that could not be opened or a placeholder that is never opened. extents: the extents, each logical:physical:length:flags joined by commas, or "-" for none; flags are resident, delalloc, shared, compressed, encrypted, unwritten, unallocated and btrfs_logical joined by +, or "-". version: the product version the file declares (PE only), or "-". volume: the reason the volume was not fully searched (none, budget_entries, budget_time, budget_rows, cancelled, fstype_not_allowed, network_mount, private_namespace, stalled, unstable, duplicate_mount, behind_network_mount, max_slices, firmlinks_only, device_busy, ntfs_read_failed; permission_denied, other_device and unsupported are reserved and never written by this version, and mount_table_unreadable, mount_table_changed and source_changed appear only as the reason of the search row). coverage: consistency=single_pass or not_a_snapshot. search: seq=<n>, the slice number. |
 | `field_5` | string | - | Windows, Linux, macOS | `1763251200` | match: the modification time in seconds since the epoch, or "-" when unknown. version: the product name the file declares (the PE ProductName, escaped like a path; Windows only to filter on), or "-". volume: extents=collected on the row of a unit of the plan (the slice asks for the extents of each matched file there; the answer for each file is its extents row), not_collected on a mount that is refused or not reached; unsupported is reserved and never written by this version. coverage: load_busy=<set>, the device load signals that read busy in this slice (none, all, or names from cpu, disk, memory and battery joined by +). search: q=<8 hex>, a short name for this query that reveals neither the pattern nor the root. |
 | `field_6` | string | - | Windows, Linux, macOS | `system` | match: system, or user for a path under a user profile directory (a rule on the path, so on Linux and macOS a home relocated elsewhere is not tagged). version: signature=not_checked, always: every value is declared by the file and none is verified. volume: entries=<n>, the entries visited on the volume (file records, where the volume was searched through them); the volume row of such a search ends entries=<n>,source=ntfs_enum, and a volume row without source= was walked. coverage: load_unchecked=<set>, the load signals that could not be read in this slice, spelled as load_busy is; all when no load check was made. search: links_skipped=<n>, links seen and never followed. |
-
 <!-- END GENERATED -->
 
 ### Result status
@@ -286,7 +284,7 @@ The gap causes `network_mount` and `private_namespace` are reserved: this versio
 ## Sample output
 
 <!-- BEGIN GENERATED: plugin-doc-gen samples -->
-**Windows** — captured: windows Windows 10.0.26200 x86_64 · bare-metal · 2026-12-03 · interactive user (elevated) · leg-hash 55c14474cdf3
+**Windows** — captured: windows Windows 10.0.26200 x86_64 · bare-metal · 2026-12-03 · interactive user (elevated) · leg-hash 27e3396a3ca7
 
 ```
 == action=search root=C:\yuzu-dev\yuzu_test_file_search_sample pattern=yuzu-fs-control-* kinds=both
@@ -301,7 +299,7 @@ search|ok|none|windows_upcase_v1|seq=0|q=4efbf165|links_skipped=0
 [result_status] OK / FULL
 ```
 
-**macOS** — captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-12-03 · euid 501 · leg-hash 55c14474cdf3
+**macOS** — captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-12-03 · euid 501 · leg-hash 27e3396a3ca7
 
 ```
 == action=search root=/private/tmp/yuzu_test_file_search_sample pattern=yuzu-fs-control-* kinds=both
@@ -316,7 +314,7 @@ search|ok|none|macos_nfc_casefold_v1|seq=0|q=f25c9ba4|links_skipped=0
 [result_status] OK / FULL
 ```
 
-**Linux** — captured: linux Ubuntu 26.04.1 LTS x86_64 · vm · 2026-12-03 · euid 0 · leg-hash 55c14474cdf3
+**Linux** — captured: linux Ubuntu 26.04.1 LTS x86_64 · vm · 2026-12-03 · euid 0 · leg-hash 27e3396a3ca7
 
 ```
 == action=search root=/tmp/yuzu_test_file_search_sample pattern=yuzu-fs-control-* kinds=both
