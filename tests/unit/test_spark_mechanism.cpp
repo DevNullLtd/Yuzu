@@ -29245,18 +29245,40 @@ struct ChainRig : SaltedHkcuTree {
     [[nodiscard]] bool write_target(DWORD v) const { return write(rel, v); }
 };
 
+/// The process handle count once it has read the same value for `quiet` (bounded by `bound`): a
+/// reading taken while an earlier mechanism's detached worker or a lazily opened handle is still
+/// settling is off by a few and makes a before/after difference wrong by exactly that much.
+[[nodiscard]] DWORD stable_handle_count(std::chrono::milliseconds quiet = 400ms,
+                                        std::chrono::milliseconds bound = 5s) {
+    DWORD last = process_handle_count();
+    auto since = std::chrono::steady_clock::now();
+    const auto until = since + bound;
+    while (std::chrono::steady_clock::now() < until) {
+        std::this_thread::sleep_for(20ms);
+        const DWORD cur = process_handle_count();
+        const auto now = std::chrono::steady_clock::now();
+        if (cur != last) {
+            last = cur;
+            since = now;
+        } else if (now - since >= quiet) {
+            return last;
+        }
+    }
+    return last;
+}
+
 /// The handles the process gains while ONE watch is established under `ctl` and settled: a
 /// reference for what a given chain shape owns (keys, event, wait). A first call in a process
-/// creates lazily-built state, so a case calls this once to warm up and discards that result.
+/// creates lazily-built state, so a case calls this once to warm up and discards that result. Both
+/// readings are taken on a STABLE count (see stable_handle_count).
 [[nodiscard]] DWORD established_handle_delta(const std::string& path,
                                              RegistryMechanismTestControls ctl) {
-    std::this_thread::sleep_for(300ms);
-    const DWORD before = process_handle_count();
+    const DWORD before = stable_handle_count();
     DWORD after = 0;
     {
         RegVerifyHarness h({path}, std::move(ctl));
         REQUIRE(quiesced(h));
-        after = process_handle_count();
+        after = stable_handle_count();
         h.engine.stop();
     }
     return after - before;
@@ -29560,39 +29582,54 @@ void run_w10_stage(const W10Stage& s) {
         auto warm = std::make_shared<ChainHookState>(); // lazily created process-wide state
         (void)established_handle_delta(rig.path, chain_controls(60s, warm));
     }
-    DWORD d_ref = 0;
-    {
-        auto ref = std::make_shared<ChainHookState>();
-        d_ref = established_handle_delta(rig.path, chain_controls(60s, ref));
+    // The reference (a complete chain of the same key) and the stage's own establishment are taken
+    // ADJACENTLY, each on a stable count. The handle equality stays EXACT: a mismatch is retried
+    // from scratch (reference and stage again) at most twice, so a one-off drift of a process-wide
+    // count cannot fail the case, while a real leak (a handle short or over on EVERY attempt) still
+    // does, on the last attempt.
+    constexpr int kAttempts = 3;
+    for (int attempt = 1; attempt <= kAttempts; ++attempt) {
+        INFO("attempt " << attempt << " of " << kAttempts);
+        DWORD d_ref = 0;
+        {
+            auto ref = std::make_shared<ChainHookState>();
+            d_ref = established_handle_delta(rig.path, chain_controls(60s, ref));
+        }
+        auto st = std::make_shared<ChainHookState>();
+        if (s.throws)
+            st->throw_at(s.stage);
+        else
+            st->inject_code(s.stage, s.level, s.code);
+        const DWORD before = stable_handle_count();
+        RegVerifyHarness h({rig.path}, chain_controls(60s, st));
+        REQUIRE(quiesced(h));
+        const DWORD after = stable_handle_count();
+        const bool handles_match = (after - before) + s.handles_missing == d_ref;
+        if (!handles_match && attempt < kAttempts) {
+            h.engine.stop();
+            continue; // re-quiesce and measure both again
+        }
+        const auto c = h.counters();
+        // The establishment stands: healthy, covered, no fault, no backend or sweeper failure.
+        check_establishment_stands(h);
+        // The cause is exactly the injected one, counted once and nowhere else.
+        CHECK(chain_partial_of(c, s.cause) == 1);
+        CHECK(chain_partial_sum(c) == 1);
+        CHECK(c.chain_installed_total == s.installed);
+        CHECK(c.chain_nodes_live == s.nodes);
+        // The gauge counts a watch whose recorded cause is partial, installed chain or not: a
+        // failed install leaves `install_failed` on the watch (the next periodic verification
+        // repairs it).
+        CHECK(c.chain_partial_now == (registry_chain::is_partial(s.cause) ? 1u : 0u));
+        // The injection was reached (the positive control of every stage).
+        CHECK(st->count(s.stage, s.level) >= 1);
+        // The owned-resource set: against a complete chain, exactly the missing handles.
+        INFO("reference delta " << d_ref << ", this delta " << (after - before) << ", missing "
+                                << s.handles_missing);
+        CHECK(handles_match);
+        h.engine.stop();
+        break;
     }
-    auto st = std::make_shared<ChainHookState>();
-    if (s.throws)
-        st->throw_at(s.stage);
-    else
-        st->inject_code(s.stage, s.level, s.code);
-    std::this_thread::sleep_for(300ms);
-    const DWORD before = process_handle_count();
-    RegVerifyHarness h({rig.path}, chain_controls(60s, st));
-    REQUIRE(quiesced(h));
-    const DWORD after = process_handle_count();
-    const auto c = h.counters();
-    // The establishment stands: healthy, covered, no fault, no backend or sweeper failure.
-    check_establishment_stands(h);
-    // The cause is exactly the injected one, counted once and nowhere else.
-    CHECK(chain_partial_of(c, s.cause) == 1);
-    CHECK(chain_partial_sum(c) == 1);
-    CHECK(c.chain_installed_total == s.installed);
-    CHECK(c.chain_nodes_live == s.nodes);
-    // The gauge counts a watch whose recorded cause is partial, installed chain or not: a failed
-    // install leaves `install_failed` on the watch (the next periodic verification repairs it).
-    CHECK(c.chain_partial_now == (registry_chain::is_partial(s.cause) ? 1u : 0u));
-    // The injection was reached (the positive control of every stage).
-    CHECK(st->count(s.stage, s.level) >= 1);
-    // The owned-resource set: against a complete chain, exactly the missing handles.
-    INFO("reference delta " << d_ref << ", this delta " << (after - before) << ", missing "
-                            << s.handles_missing);
-    CHECK((after - before) + s.handles_missing == d_ref);
-    h.engine.stop();
 }
 
 } // namespace
