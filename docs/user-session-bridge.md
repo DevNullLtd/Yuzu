@@ -725,6 +725,17 @@ any other action.
    unavailable`); it is never left out, so a safety flag such as do-not-disturb is never skipped on a
    read error. The reads are not atomic across keys: **values that must agree belong in one key**.
    Writes land in a memory store and vanish with the helper. `get_config` answers null.
+   **Writing a key** is done in the daemon, by an action that is not a session action on this OS (for
+   `interaction`, `set_dnd`): `yuzu_ctx_storage_set(ctx, key, value)` (C++ `PluginContext::storage_set`)
+   on the context `init()` received. The bridge reads each declared key from that plugin's own
+   namespace in the agent's store, so a key is per plugin and shared by all its actions and
+   collectors; a key that was never set, or was deleted, is simply absent in the helper
+   (`yuzu_ctx_storage_get` returns NULL; C++ `storage_get` returns an empty string). A value is an
+   opaque string to the bridge, up to 4,096 bytes; its format is the plugin's own. `interaction`
+   keeps `dnd_enabled` as `true` or `false` and `dnd_expires_at` as decimal epoch seconds, where 0 or
+   an unreadable value means no end. Storage-key names are identifiers too (rule 2: `[A-Za-z0-9_]`,
+   at most 64 bytes). Only a namespace is reserved (`__bridge__`, section 9), never a key name inside
+   the plugin's own namespace.
 10. **Personal data.** If the rows name a person or what they typed, say so: decide the stored-row
     read tier in the capability catalogue row (`StoredRowTier::ForensicsRead`, per plugin), and add the
     plugin to every Forensics-tier list in the docs.
