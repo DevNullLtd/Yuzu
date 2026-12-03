@@ -20806,7 +20806,11 @@ private:
         // schedule_arming makes). One copy for the two bindings below.
         const auto creator_is_admin =
             [this](const std::string& username) -> yuzu::server::ArmingResult {
-            if (!auth_db_ || username.empty())
+            // An unwired authority is indeterminate (the job is held), the same answer
+            // the stored-visibility resolver gives; a definite `false` would end the job.
+            if (!auth_db_)
+                return std::unexpected(std::string("auth store not wired"));
+            if (username.empty())
                 return false;
             auto creator = auth_db_->get_user(username);
             if (creator)
