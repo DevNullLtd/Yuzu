@@ -4428,7 +4428,7 @@ TEST_CASE("Service mechanism (Linux, direct): a poll thread stuck in its first p
     INFO("captured nothing: the default-logger swap may not reach libyuzu_agent_core (#3355)");
     CHECK(logged);
     if (logged) {
-        CHECK(line.find("now reads healthy") != std::string::npos);
+        CHECK(line.find("until the pass ended") != std::string::npos);
         CHECK(line.find("(stall deadline 50 ms)") != std::string::npos); // the deadline is stated
     }
 }
@@ -14112,7 +14112,7 @@ TEST_CASE("Service mechanism (Windows, direct): an SCM thread stuck inside a pas
     CHECK(logged);
     if (logged) {
         CHECK(line.find("service mechanism") != std::string::npos);
-        CHECK(line.find("now reads healthy") != std::string::npos);
+        CHECK(line.find("until the pass ended") != std::string::npos);
         CHECK(line.find("(stall deadline 50 ms)") != std::string::npos); // the deadline is stated
     }
 }

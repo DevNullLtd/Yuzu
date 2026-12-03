@@ -958,7 +958,7 @@ private:
                         spdlog::warn(
                             "spark_service: poll thread ran one pass for {} ms (stall deadline "
                             "{} ms): the service mechanism read inert from the deadline until "
-                            "the pass ended, and now reads healthy",
+                            "the pass ended",
                             std::chrono::duration_cast<std::chrono::milliseconds>(ran).count(),
                             std::chrono::duration_cast<std::chrono::milliseconds>(deadline)
                                 .count());
@@ -2290,7 +2290,7 @@ private:
                         spdlog::warn(
                             "spark_service: SCM thread ran one pass for {} ms (stall deadline "
                             "{} ms): the service mechanism read inert from the deadline until "
-                            "the pass ended, and now reads healthy",
+                            "the pass ended",
                             std::chrono::duration_cast<std::chrono::milliseconds>(ran).count(),
                             std::chrono::duration_cast<std::chrono::milliseconds>(deadline)
                                 .count());
