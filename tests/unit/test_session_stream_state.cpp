@@ -261,7 +261,7 @@ TEST_CASE("survey state: the audience is fixed when the survey is sent",
 }
 
 TEST_CASE("survey state: a user whose SID could not be found is asked as soon as it is",
-          "[session_bridge][stream_state][v2_p1]") {
+          "[session_bridge][stream_state]") {
     // Two sessions of one account, SID unknown: ONE member, by account.
     const std::vector<SessionTarget> active{{2, "CORP\\jsmith", ""}, {3, "CORP\\JSmith", ""},
                                             {5, "CORP\\adoe", kSidB}};
@@ -510,7 +510,7 @@ TEST_CASE("survey state: a run ends in an answer, a refusal or a retry",
 }
 
 TEST_CASE("survey state: rows past a budget are dropped and the run says so",
-          "[session_bridge][stream_state][budget][v2_p9]") {
+          "[session_bridge][stream_state][budget]") {
     SECTION("the row past kStreamRowsPerRun") {
         stream::StagedRun run;
         for (std::size_t i = 0; i < wire::kStreamRowsPerRun; ++i)
@@ -848,7 +848,7 @@ TEST_CASE("survey state: a survey that does not fit is refused, naming the limit
 }
 
 TEST_CASE("survey state: a clock that jumps and returns cannot put more than 16 surveys in play",
-          "[session_bridge][stream_state][admission][v2_p2]") {
+          "[session_bridge][stream_state][admission]") {
     stream::Index index;
     const auto ids = [](const char* prefix) {
         std::vector<std::string> v;
@@ -908,7 +908,7 @@ TEST_CASE("survey state: a clock that jumps and returns cannot put more than 16 
 }
 
 TEST_CASE("survey state: the same holds against the byte limit",
-          "[session_bridge][stream_state][admission][v2_p2]") {
+          "[session_bridge][stream_state][admission]") {
     stream::Index index;
     for (int i = 0; i < 16; ++i) { // 32 pending members each: about 2.2 MB of worst growth
         const std::string id = "w" + std::string(i < 10 ? "0" : "") + std::to_string(i);

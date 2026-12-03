@@ -349,7 +349,7 @@ TEST_CASE("session helper: the plugin reads the daemon's values, as one live mir
 }
 
 TEST_CASE("session helper: a run in progress sees the newest snapshot and never an older one",
-          "[session_helper][storage][v2_p6]") {
+          "[session_helper][storage]") {
     Run run;
     run.hello({listed("session_fixture_plugin")});
 

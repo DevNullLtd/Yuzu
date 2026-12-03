@@ -1302,7 +1302,7 @@ TEST_CASE("session bridge: result and cancel pick a survey by one selector", "[s
 }
 
 TEST_CASE("session bridge: a survey outlives its bridge and its command is answered again",
-          "[session_bridge][stream][v2_p3]") {
+          "[session_bridge][stream]") {
     Harness h;
     const auto reply = h.defer();
     const std::string id = stream_id_in(reply);
@@ -1327,7 +1327,7 @@ TEST_CASE("session bridge: a survey outlives its bridge and its command is answe
 }
 
 TEST_CASE("session bridge: a claim a crash left in flight is resolved at start",
-          "[session_bridge][stream][v2_p3]") {
+          "[session_bridge][stream]") {
     yuzu::test::TempDir dir{"yuzu_test_bridge_claims_"};
     std::filesystem::create_directories(dir.path);
     auto dedup = CommandDedupStore::open(dir.path / "command_dedup.db");
@@ -1365,7 +1365,7 @@ TEST_CASE("session bridge: a claim a crash left in flight is resolved at start",
 }
 
 TEST_CASE("session bridge: a claim that cannot be resolved is tried again, and never dropped",
-          "[session_bridge][stream][v2_p3]") {
+          "[session_bridge][stream]") {
     struct Script {
         std::mutex mu;
         std::condition_variable changed;
@@ -1427,7 +1427,7 @@ TEST_CASE("session bridge: a claim that cannot be resolved is tried again, and n
 }
 
 TEST_CASE("session bridge: a collector, one greeting per helper, and the reads it needs",
-          "[session_bridge][stream][v2_p4][v2_p5]") {
+          "[session_bridge][stream]") {
     Harness h;
     h.store.set("survey_plugin", "pref", "one");
     const std::string a = stream_id_in(h.defer({}, "cmd-a"));
@@ -1462,7 +1462,7 @@ TEST_CASE("session bridge: a collector, one greeting per helper, and the reads i
 }
 
 TEST_CASE("session bridge: a collector whose storage read fails starts nothing until it can read",
-          "[session_bridge][stream][v2_p5]") {
+          "[session_bridge][stream]") {
     std::atomic<bool> failing{true};
     std::atomic<int> failed_reads{0};
     Harness h{one_user(), {}, [&](yuzu::test::FakeJournalStore& store) {
@@ -1499,7 +1499,7 @@ TEST_CASE("session bridge: a collector whose storage read fails starts nothing u
 }
 
 TEST_CASE("session bridge: a store that cannot be written keeps nothing and shows nothing",
-          "[session_bridge][stream][v2_p8]") {
+          "[session_bridge][stream]") {
     std::atomic<bool> fail_streams{false};
     std::atomic<int> fail_on_write{0}; // the nth write to a survey fails
     std::atomic<int> writes{0};
@@ -1589,7 +1589,7 @@ TEST_CASE("session bridge: a store that cannot be written keeps nothing and show
 }
 
 TEST_CASE("session bridge: a user whose SID is not known is never taken for answered",
-          "[session_bridge][stream][v2_p1]") {
+          "[session_bridge][stream]") {
     Harness h{SessionListing{ListingState::usable,
                              {{1, "CORP\\jsmith", kSidA}, {2, "CORP\\adoe", ""}}}};
     helper_answers(h, {"answer|yes"}, YUZU_COLLECT_DONE);
@@ -1609,7 +1609,7 @@ TEST_CASE("session bridge: a user whose SID is not known is never taken for answ
 }
 
 TEST_CASE("session bridge: a survey ends with its window, and a collector that will not stop is closed",
-          "[session_bridge][stream][v2_p8]") {
+          "[session_bridge][stream]") {
     Harness h;
     const auto pipe_for = [&h](std::size_t i) { return h.backend->pipe(i); };
     std::vector<std::string> ids;
@@ -1706,7 +1706,7 @@ void put_survey(yuzu::test::FakeJournalStore& store, const std::string& id, std:
 } // namespace
 
 TEST_CASE("session bridge: a collector the helper never loaded is a failed start, not a form",
-          "[session_bridge][stream][v2_p5]") {
+          "[session_bridge][stream]") {
     Harness h;
     acks_only(h, {"fake_plugin"}); // survey_plugin is listed in the Hello, and absent from this
     const std::string id = stream_id_in(h.defer());
@@ -1879,7 +1879,7 @@ TEST_CASE("session bridge: rows past a collector's budget count toward closing i
 }
 
 TEST_CASE("session bridge: an answer the store has not taken is not lost to a cancel",
-          "[session_bridge][stream][v2_p8]") {
+          "[session_bridge][stream]") {
     std::atomic<bool> fail_streams{false};
     Harness h{two_users(), {}, [&](yuzu::test::FakeJournalStore& store) {
                   store.on_set = [&](std::string_view plugin, std::string_view key) -> std::optional<bool> {
@@ -1912,7 +1912,7 @@ TEST_CASE("session bridge: an answer the store has not taken is not lost to a ca
 }
 
 TEST_CASE("session bridge: a cancel after the last answer was held only stores that answer",
-          "[session_bridge][stream][v2_p8]") {
+          "[session_bridge][stream]") {
     std::atomic<bool> fail_streams{false};
     Harness h{one_user(), {}, [&](yuzu::test::FakeJournalStore& store) {
                   store.on_set = [&](std::string_view plugin, std::string_view key) -> std::optional<bool> {
@@ -1937,7 +1937,7 @@ TEST_CASE("session bridge: a cancel after the last answer was held only stores t
 }
 
 TEST_CASE("session bridge: a clean stop tries once more to store an answer it was holding",
-          "[session_bridge][stream][v2_p8]") {
+          "[session_bridge][stream]") {
     std::atomic<bool> fail_streams{false};
     Harness h{one_user(), {}, [&](yuzu::test::FakeJournalStore& store) {
                   store.on_set = [&](std::string_view plugin, std::string_view key) -> std::optional<bool> {
@@ -1996,7 +1996,7 @@ TEST_CASE("session bridge: a survey row removed outside the bridge reads as not 
     CHECK(h.events("store_failed") == 0);
 }
 
-TEST_CASE("session bridge: a helper that ends in time is not closed", "[session_bridge][stream][v2_p8]") {
+TEST_CASE("session bridge: a helper that ends in time is not closed", "[session_bridge][stream]") {
     Harness h;
     helper_answers(h, {"answer|yes"}, YUZU_COLLECT_DONE);
     const std::string id = stream_id_in(h.defer());
@@ -2009,7 +2009,7 @@ TEST_CASE("session bridge: a helper that ends in time is not closed", "[session_
 }
 
 TEST_CASE("session bridge: a survey held back for room reads pending until it has some",
-          "[session_bridge][stream][v2_p2]") {
+          "[session_bridge][stream]") {
     yuzu::test::FakeJournalStore store;
     g_clock_offset = 0;
     const std::int64_t now = test_wall();

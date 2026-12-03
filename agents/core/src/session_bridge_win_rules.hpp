@@ -68,8 +68,8 @@ inline constexpr std::string_view kLocalSystemSid = "S-1-5-18";
 }
 
 /// What the helper's user may do to the pipe: FILE_GENERIC_READ (0x120089) and FILE_WRITE_DATA
-/// (0x2), as the UCB-0 probe built it. Never FILE_CREATE_PIPE_INSTANCE (FILE_APPEND_DATA, 0x4):
-/// the user cannot add an instance of the daemon's pipe.
+/// (0x2), as ADR-3003's Stage-0 spike validated it. Never FILE_CREATE_PIPE_INSTANCE
+/// (FILE_APPEND_DATA, 0x4): the user cannot add an instance of the daemon's pipe.
 inline constexpr std::uint32_t kPipeUserAccess = 0x00120089u | 0x00000002u;
 static_assert((kPipeUserAccess & 0x00000004u) == 0);
 
