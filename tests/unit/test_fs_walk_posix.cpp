@@ -1105,10 +1105,8 @@ TEST_CASE("fs_walk_posix: a refused mount is judged on one spelling before anyth
 
 TEST_CASE("fs_walk_posix: open_checked says permission_denied for a file the account may not read",
           "[fs_walk][fs_posix]") {
-    if (::geteuid() == 0) {
-        WARN("running as root: a mode 000 file is still readable, the refusal cannot be staged here");
-        return;
-    }
+    if (::geteuid() == 0)
+        SKIP("running as root: a mode 000 file is still readable, the refusal cannot be staged here");
     Tree t;
     write_file(t.root / "locked.txt", "secret");
     REQUIRE(::chmod((t.root / "locked.txt").c_str(), 0000) == 0);
