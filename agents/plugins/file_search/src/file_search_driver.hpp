@@ -11,7 +11,8 @@
  *   3. drop abandoned workers that have returned; two still blocked in a volume answer `busy`;
  *   4. read the mount table (unreadable or malformed answers `failed`, mount_table_unreadable), plan the
  *      volumes and check the cursor against the plan (a changed unit set ends the search with
- *      mount_table_changed);
+ *      mount_table_changed, and the same mounts under the other source with the retryable
+ *      source_changed);
  *   5. the current volume is stalled (an abandoned worker is still blocked in it): emit it as stalled,
  *      count one gap and move on to the next volume without walking;
  *   6. otherwise run the unit's slice on a worker through the bounded runner (slice time + grace, plus the
