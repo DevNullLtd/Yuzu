@@ -566,9 +566,10 @@ TEST_CASE("file_search ntfs source: another volume serial on a page or a names b
 
 TEST_CASE("file_search ntfs source: a volume serial of zero binds like any other, so a later page of another volume ends volume_changed",
           "[file_search][file_search_ntfs]") {
+    // No record on either page, so no names batch can end the slice first: only the page serial compare can.
     Fake f;
-    three_pages(f);
-    // the first page reports serial 0 (a real value on some volumes), every later page another one
+    f.page(0, 100, {});
+    // the first page reports serial 0 (a real value on some volumes), the end page another one
     f.page_hook = [&f](win::UsnEnumPage& p) {
         p.volume_serial = f.page_calls.back().first == 0 ? 0 : 7;
     };
@@ -578,12 +579,11 @@ TEST_CASE("file_search ntfs source: a volume serial of zero binds like any other
 
     // a resumed slice whose position carries serial 0 stays bound to it
     f.page_hook = [](win::UsnEnumPage& p) { p.volume_serial = 7; };
-    f.emitted.clear();
     fsr::Position zero = at_position(100, 0);
     zero.root_dev = 0;
     r = f.slice(zero);
     CHECK(r.end == SourceEnd::volume_changed);
-    CHECK(f.emitted.empty());
+    CHECK(r.walk.stop != ci::Stop::complete);
 }
 
 TEST_CASE("file_search ntfs source: a read that times out ends the slice where it stands, pending when nothing advanced",
