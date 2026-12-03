@@ -6,6 +6,7 @@
 #include "mcp_jsonrpc.hpp" // mcp::json_exceeds_depth / kMcpMaxJsonDepth
 #include "web_utils.hpp"   // audit_token
 
+#include <algorithm>
 #include <expected>
 #include <limits>
 #include <map>
@@ -390,21 +391,30 @@ Reply effective(const Stores& s, const std::string& agent_id) {
         return store_unavailable(docs.error());
     // A read route: a degraded kill-switch read is a 503, never a document that reports every
     // collector off.
-    std::map<std::string, bool> killed;
+    const auto killed =
+        cs::fold_kill_switches([&s](std::string_view plugin, std::string_view action) {
+            return s.plugin_config_store->get_kill_switch(plugin, action);
+        });
+    if (!killed)
+        return unavailable("kill-switch read unavailable");
+    // Listed: the collection plugins, then each carried key once (the collector key appears twice
+    // in kKillCarried).
     json kill_list = json::array();
     for (const auto p : cs::kCollectionPlugins) {
-        const auto ks = s.plugin_config_store->get_kill_switch(p, "");
-        if (!ks)
-            return unavailable("kill-switch read unavailable");
-        killed[std::string{p}] = !ks->enabled;
-        if (!ks->enabled)
+        if (killed->at(std::string{p}))
             kill_list.push_back(std::string{p});
+    }
+    for (const auto& c : cs::kKillCarried) {
+        const std::string key{c.key};
+        if (killed->at(key) &&
+            std::find(kill_list.begin(), kill_list.end(), key) == kill_list.end())
+            kill_list.push_back(key);
     }
     std::vector<cs::GroupNode> tree;
     tree.reserve(groups->size());
     for (const auto& g : *groups)
         tree.push_back(cs::GroupNode{g.id, g.parent_id, g.created_at});
-    const auto resolved = cs::resolve(*member_groups, tree, *docs, killed);
+    const auto resolved = cs::resolve(*member_groups, tree, *docs, *killed);
     if (!resolved)
         return unavailable("settings could not be resolved");
     return ok({{"agent_id", agent_id},

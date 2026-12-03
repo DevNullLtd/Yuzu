@@ -3,12 +3,14 @@
  *
  * Action:
  *   "search" -- root (mandatory, absolute), pattern (mandatory, leaf-name glob), kinds (files, directories
- *               or both), cursor (the token of the previous slice; empty for the first). One call is one
- *               slice of the search: the caller loops on the cursor until a slice answers with none.
+ *               or both), cursor (the token of the previous slice; empty for the first), and the optional
+ *               filters version and product. One call is one slice of the search: the caller loops on the
+ *               cursor until a slice answers with none.
  *
- * Wire rows (file_search_rows.hpp): match, extents, volume, gap, coverage and cursor rows, then exactly one
- * `search` trailer last. Names, types, sizes, times and extents only: a matched file is opened for its
- * facts and never read, and no file content is read or hashed.
+ * Wire rows (file_search_rows.hpp): match, extents, version (only with a filter), volume, gap, coverage and
+ * cursor rows, then exactly one `search` trailer last. Names, types, sizes, times and extents: a matched file
+ * is opened for its facts and read only when a version or product filter is present, and then only its
+ * executable header, through one bounded agent-core function; no file content is returned or hashed.
  *
  * SHIPPED LEGS. Linux, macOS and Windows. All three descriptor legs are declared unconditionally so the
  * capability-matrix generator sees a complete, stable shape. The plugin is ON by default on every OS (the
@@ -72,22 +74,30 @@ const YuzuActionDescriptor kActionDescriptors[] = {
         {YUZU_SUPPORT_CONSTRAINED, 1,
          "resumable sorted depth-first search of the requested root, one slice per call, through no-follow "
          "directory opens; the mount table from /proc/<pid>/mountinfo decides which mounts are searched; "
-         "the extents of every matched regular file from FIEMAP; matched files are opened and never read",
+         "the extents of every matched regular file from FIEMAP; matched files are opened and read only "
+         "when a version filter asks, by one bounded agent-core read of the executable header",
          "constrained: only local filesystem types on the allow-list are searched and every other mount is "
          "reported by its own row; names compare byte for byte; a directory the agent cannot search is a "
          "gap, and the capability that lets the agent search directories of other accounts is held on the "
          "walking thread only around directory opens, directory listings and the leaf open (hygiene, not a "
-         "boundary); the verdict reads partial when any mount, directory or name was not searched"},
+         "boundary), and the same capability is raised for the open of a matched file's header when a "
+         "version filter asks; an ELF matches a version filter only through a versioned SONAME (a numeric "
+         "tail), and a PE's file version is read on every OS; a product filter is refused "
+         "(product_unsupported); the verdict reads partial when any mount, directory or name was not "
+         "searched"},
         /* .macos_leg   = */
         {YUZU_SUPPORT_CONSTRAINED, 1,
          "resumable sorted depth-first search of the requested root, one slice per call, through no-follow "
          "directory opens; the mount table from getmntinfo_r_np decides which mounts are searched; the "
          "extents of every matched regular file from F_LOG2PHYS_EXT; dataless files are never "
-         "materialised; matched files are opened and never read",
+         "materialised; matched files are opened and read only when a version filter asks, by one bounded "
+         "agent-core read of the executable header",
          "constrained: names compare by Unicode normalisation and case folding whatever the volume's own "
          "rule, so a case-sensitive volume can over-match; folders protected by the system's privacy "
          "controls are permission-denied gaps; a search rooted at / reaches the data volume through its "
-         "firmlinks and reads partial; the verdict reads partial when any mount, directory or name was not "
+         "firmlinks and reads partial; a version filter matches the version a file declares (a Mach-O's dylib "
+         "current version, else its source version, or a PE's file version), and a product filter is refused "
+         "(product_unsupported); the verdict reads partial when any mount, directory or name was not "
          "searched"},
         /* .windows_leg = */
         {YUZU_SUPPORT_CONSTRAINED, 1,
@@ -95,12 +105,15 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "opens; the volume type and the drive type decide whether it is searched; the extents of every "
          "matched file from FSCTL_GET_RETRIEVAL_POINTERS on an attribute-only handle, after "
          "FSCTL_GET_EXTERNAL_BACKING rules out an externally backed file; matched files are opened for "
-         "their attributes and never read",
+         "their attributes and read only when a version or product filter asks, by one bounded agent-core "
+         "read that re-opens the file itself",
          "constrained: fixed NTFS, ReFS, FAT, FAT32 and exFAT volumes only; names compare upper-cased; links, "
          "junctions and mount points are skipped and counted; a populated cloud-synced folder is searched; "
          "placeholder and offline files and folders are never opened, except that each folder of the "
          "operator-named root's own path is opened (never listed) before any listing decision (tracked in "
-         "#8755); file ids are reported on NTFS only; a folder the agent's token is refused is a gap; the "
+         "#8755); file ids are reported on NTFS only; a folder the agent's token is refused is a gap; with "
+         "a filter, a link or other reparse-point file and a placeholder or offline file are never opened "
+         "for data and are a version_unreadable gap; the product filter matches the PE ProductName; the "
          "search takes no extra privilege; the verdict reads partial when any volume, directory or name was "
          "not searched"},
     },
@@ -207,7 +220,8 @@ public:
     std::string_view version() const noexcept override { return "1.0.0"; }
     std::string_view description() const noexcept override {
         return "On-demand, resumable search of the local disks by file or directory name, with the extents "
-               "of every matched file; names, types, sizes, times and extents only";
+               "of every matched file; names, types, sizes, times and extents, and with a filter the version and "
+               "product a file's header declares";
     }
 
     const char* const* actions() const noexcept override {
@@ -255,7 +269,8 @@ public:
         return fs_plugin::execute_search(ctx, action, params.get("root"), params.get("pattern"),
                                          params.get("kinds"), params.get("cursor"), &fs_plugin::os_name_semantics,
                                          &fs_plugin::run_live_slice, &after_slice, fs_plugin::kExceptionProvenance,
-                                         &fs_plugin::os_normalise_root);
+                                         &fs_plugin::os_normalise_root, params.get("version"), params.get("product"),
+                                         fs_plugin::os_product_filter_supported());
     }
 };
 

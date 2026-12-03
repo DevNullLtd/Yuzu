@@ -592,14 +592,24 @@ unpacked (the archive's directory and, when needed, two small entries are read).
   between archives, so one blocked read is not interrupted. On the packaged Linux unit the agent
   holds `CAP_DAC_READ_SEARCH`, so permission-restricted directories are readable there and
   `dir_unreadable` is rare.
-- **Switching it off.** The kill switch (`PUT /api/v1/plugin-config/component_inventory/kill-switch`,
-  with `action` set to `scan`) turns the action off. The permanent
-  customer opt-out of ADR-0028 Decisions 2 and 8 is still open (#7737).
+- **Switching it off.** The kill switch (`PUT /api/v1/plugin-config/component_inventory/kill-switch?action=scan`)
+  turns the action off, and with it Java archives in the daily
+  collection. The plugin-wide switch, or a switch on the `sweep` action, stops the whole daily
+  component collection on every device; see "How to opt out" in
+  [The Daily Sync](daily-sync.md#how-to-opt-out).
 - **What the rows reveal.** Names, versions, paths and application folder names as they appear on
   disk, which is a detailed software inventory for the device; the names of nested libraries can
   reveal a customer's internal dependency names.
-- **When it runs.** On demand only, as an instruction. The daily report does not carry these rows
-  yet, so they do not appear in the software inventory views.
+- **When it runs.** On demand, as an instruction, and with the daily sync: the rows are sent with
+  the daily software sync, one walk for all kinds, and appear in the software inventory views
+  (`GET /api/v1/inventory/software/components`). See [The Daily Sync](daily-sync.md#components-in-the-daily-sync).
+- **When the walk stops at a limit.** The daily collection holds its bounds per collection, for all
+  kinds together, with the 45 seconds and 400,000 directory entries of one cycle. When a walk stops
+  at a limit, the rows it did not reach this time are **removed** from that device's list (all of a
+  kind's rows when it reached none), and they return when a later walk reaches them. One shared
+  budget for all kinds makes this more frequent on large hosts. The device reads `unconfirmed`,
+  never `current`, and is listed by the coverage filter of the hosts route; absence from a
+  component search is not proof for it.
 
 ### Native libraries (`component_inventory`, `native`)
 
@@ -607,12 +617,14 @@ The `component_inventory` plugin's `native` action (instruction `crossplatform.c
 lists the versioned shared libraries shipped inside applications: ELF `.so` files on Linux,
 Mach-O `.dylib` files on macOS and PE `.dll` files on Windows. It reads each library's header in-process;
 no process is started.
-**It is switched off until an operator enables it** (below).
+**It is on by default**, on demand and in the daily collection, and an operator can switch it off
+(below).
 
-- **Switching it on.** The server refuses the action until an operator lifts its kill-switch row:
-  `PUT /api/v1/plugin-config/component_inventory/kill-switch` with `action` set to `native` and
-  `enabled` true. The row is separate from `scan`, which stays on. A server restart never overwrites
-  an operator's own setting.
+- **Switching it off.** `PUT /api/v1/plugin-config/component_inventory/kill-switch?action=native`
+  with `enabled` false in the body refuses the action and stops native libraries in the daily
+  collection: the kind is not walked and its rows leave each device's list at its next report. The
+  row is separate from `scan`, which stays on. No `component_inventory.native` row exists unless an
+  operator sets one, and a switch an operator set is kept (see [Upgrading](upgrading.md)).
 - **Where.** Linux: `/opt` and `/usr/local/lib`. macOS: `/Applications`, `/usr/local` and
   `/opt/homebrew`. Windows: `Program Files` and `Program Files (x86)` on fixed local drives, the same
   roots as `scan` (declared `supported` on the measured scope, one host, Windows 11 build 26200, an elevated administrator session; it answers `constrained` at the 5,000-row cap or when a directory is refused). The
@@ -656,8 +668,9 @@ no process is started.
 - **What it costs, and who can run it.** The same roles and `Inventory` read grant as `scan`; a live
   read of up to 45 seconds on one device that cannot be cancelled once started. `native` publishes
   no heartbeat cost counters.
-- **When it runs.** On demand only, as an instruction, once enabled. The daily report does not
-  carry these rows yet.
+- **When it runs.** On demand, as an instruction, and with the daily sync (one walk for all
+  kinds, see [The Daily Sync](daily-sync.md#components-in-the-daily-sync)). A native walk that
+  stops at a limit removes the rows it did not reach, as described for Java above.
 
 ### Python distributions and Node packages (`component_inventory`, `python` and `node`)
 
@@ -710,8 +723,11 @@ file in-process; no process is started, no `python` or `node` is run and no scri
 - **What it costs, and who can run it.** The same roles and `Inventory` read grant as `scan`; a live
   read of up to 45 seconds on one device that cannot be cancelled once started. `python` and `node`
   publish no heartbeat cost counters.
-- **When it runs.** On demand only, as an instruction. The daily report does not carry these rows,
-  so they do not appear in the software inventory views.
+- **When it runs.** On demand, as an instruction, and with the daily sync (one walk for all kinds,
+  see [The Daily Sync](daily-sync.md#components-in-the-daily-sync)); the rows appear in the
+  software inventory views. On Windows neither kind is collected yet: such a device's section
+  carries `python=na,node=na` and is listed by the coverage filter for those kinds. A walk that
+  stops at a limit removes the rows it did not reach, as described for Java above.
 
 ### Install type, scope and location, and the sectioned report
 
@@ -849,175 +865,21 @@ whole source name.
 
 ## How the sync behaves (and why it's quiet on the network)
 
-- **Daily, per source.** Installed software syncs every ~24 h.
-- **Spread, not lockstep.** Each endpoint picks a stable, per-agent time offset,
-  so a fleet does not all report at once (installed software: see the nightly
-  window below). A freshly enrolled (or long-offline) agent does its first sync
-  shortly after connecting, jittered to avoid a mass-enrollment thundering herd.
-- **Nightly window for installed software.** The regular daily installed-software
-  sync runs at a stable per-agent moment between 01:00 and 05:00 on the
-  endpoint's own clock and time zone. The first sync after enrolment, retries
-  after a skipped or refused sync, and an operator's Sync now can still land
-  outside it. Because the window is local, a fleet in one time zone reports
-  within four hours of the day, about six times the per-second rate of an even
-  spread. An endpoint with no time zone configured (a container, a VDI image, a
-  service with `TZ` unset) uses UTC, and 01:00 to 05:00 UTC can be working hours
-  where its users are. A laptop that is off during its window syncs when it next
-  wakes (see Gentle catch-up) and then returns to the next window. The window
-  is a collection setting (see Collection settings below); the agent's own
-  moment between 01:00 and 05:00 applies until the agent has applied a saved
-  document.
-- **Gentle catch-up.** An agent that was switched off, or a laptop that slept
-  through its sync, does not report the moment it wakes. A sync more than 15
-  minutes overdue is spread over the next 30 minutes by a stable per-agent
-  offset, and a schedule more than two days ahead (a clock stepped back) is
-  corrected the same way. The rule also applies while the server is
-  unreachable: an agent retries every 30 seconds for up to 15 minutes, then
-  pauses for its offset (up to 30 minutes) before the next burst.
-- **Sync now can be spread too.** The agent's `__sync__.now` command takes a
-  list of sources and an optional `delay_max_s` (0 to 86400 seconds); with it
-  the agent reports at a stable offset within that many seconds instead of
-  immediately. A Sync now for a group, a scope or the whole fleet sends
-  `delay_max_s` whenever the run needs spreading: an estimate of the spread
-  that keeps the fleet's reports under one budget (the agent keeps a sync it
-  already armed sooner, so a device may still report earlier). A single device
-  stays immediate. If its first send fails (the server is unreachable), the
-  retries follow the pattern in Gentle catch-up, so it can arrive up to about
-  45 minutes after the click.
-- **Sections and deltas.** The installed-software report is sectioned per source (see "The
-  per-source report (blob v3)"). The first report, and any section the server asks for again, is
-  sent in full; after that a changed source sends only a delta (the rows that left by hash, the
-  rows that arrived) and an unchanged source sends nothing. A source that did not answer sends a
-  status-only section naming why; the server keeps its previous rows. Sources run one at a time,
-  each on its own bounded worker (120 s for `installed_apps`, `windows_optional_features` and
-  `hardware`, 60 s for the rest), so one plugin that hangs costs its own sections only, and it is
-  not entered again, by any of its actions, while the earlier run is still going (`busy`). A first report larger than one
-  call (20,000 rows or 3 MiB) is split across successive calls 30 seconds apart. A source whose
-  rows alone cannot fit in one report is `oversize` and sends no rows. Sync now and a server request
-  for the whole source resend every section in full; there is no weekly full resend of this report,
-  because a section that has drifted is refused by the server and asked for again on its own.
-  A worker abandoned at its limit is left to finish inside its plugin: at shutdown the agent waits up
-  to 3 seconds for such workers, then exits with code 3 rather than unload a plugin under one (the
-  log carries a critical `collector worker(s) still inside a plugin` line); a stop that lands while a
-  source is still waiting out its limit ends in the 20-second shutdown watchdog (exit code 4). On
-  Windows that exit happens before the service reports stopped, so the Service Control Manager's
-  recovery action restarts the agent after 60 seconds even when an operator asked for the stop
-  (bounded to three restarts a day; a later stop with no worker inside a plugin stops cleanly).
-- **Hash-skip.** If a device's installed software hasn't changed since its last
-  successful sync, the agent sends only a small **content hash** (the `v3:` report hash, over the
-  sections it holds) instead of any section. The server replies asking for the full list only when it can't match
-  the hash (e.g. a fresh/restored server). Unlike the other sources, the installed-software
-  report has no weekly full resend: the server checks every delta against the section it holds
-  and asks for the full section again when they differ.
-- **Resilient.** Sync state is kept on the agent and survives reconnects and
-  reboots; a failed sync simply retries on the next cycle.
+This section moved to [The Daily Sync](daily-sync.md#how-the-sync-behaves-and-why-its-quiet-on-the-network),
+which covers the schedule, hash-skip, full sends and what a timeout does for every source.
+
 
 ## Collection settings
 
-How often installed software is collected, in which local-time window, in which
-time zone, and which collectors run is set per management group. Each group
-holds one document (an interval of 1 hour to 7 days, an optional window, a zone,
-a switch per collector and a priority), written through
-`PUT /api/v1/inventory/software/collection-settings/{group_id}`
-([REST API](rest-api.md#software-collection-settings)). Settings are managed by
-fleet administrators (the global `ManagementGroup:Write` grant, or the
-administrator role while RBAC enforcement is off); group-scoped delegation is
-not part of this build.
-
-A device belongs to many groups, so the server resolves one document for it:
-each group the device belongs to is a branch (a group that is an ancestor of
-another of its groups gives way to the nearer one), the nearest group with a
-document wins inside a branch, priority decides between branches, and the root
-group's document is the fleet-wide default layer. The plugin kill switches
-always win over a document, and registered apps collection cannot be turned off
-by a document. A window needs a whole-day interval because the agent fires a
-window once per local day.
-
-The server shows the effective result for a device
-(`GET /api/v1/inventory/software/hosts/{agent_id}/collection-settings`), and
-saving a document never starts a collection. How a saved document reaches the
-machines is described next.
+This section moved to [The Daily Sync](daily-sync.md#collection-settings): how often installed
+software is collected, in which local-time window and time zone, and which collectors run, set per
+management group.
 
 ### How saved settings reach machines
 
-Delivery is driven by the agent's heartbeat; there is no push when a document is
-saved and no background job. Each heartbeat carries the version of the settings
-the agent last applied (the status tag `yuzu.inv_settings_version`: a 64-character
-hex digest, or `none` when nothing has been applied). The server works out which
-document applies to that agent and, when the two versions differ, sends it once.
-The agent checks the document, stores it, and from then on reports the new version.
+This section moved to [The Daily Sync](daily-sync.md#how-saved-settings-reach-machines): how a saved
+document and the plugin kill switches reach the machines.
 
-- **How soon.** A change reaches a device on its first heartbeat after the server
-  re-reads the stored settings, which it does when its copy is older than 60
-  seconds. A change in a device's group membership is picked up when the server's
-  copy of that device's groups is older than 10 minutes. Settings and kill
-  switches are therefore effective on machines within about a minute of a save,
-  plus one heartbeat, and a membership change within about ten.
-- **The fleet default is not pushed.** A device that has never applied a document
-  and whose effective settings are the built-in default (24 hours, 01:00 to
-  05:00, every collector on) is left alone: it already behaves that way. When the
-  last document that applied to a device is removed, the default is sent so the
-  device returns to it.
-- **Gateway-attached agents.** The server hands the document to the gateway, which
-  queues it for the agent. A send that the server counts as `sent` is accepted,
-  not confirmed; the heartbeat that follows is the confirmation, because the
-  agent then reports the new version.
-- **The re-push gap.** The same version is not sent to one agent again within 5
-  minutes. A document that changed in the meantime is sent at once. If a send is
-  lost, or the agent could not apply it, the next heartbeat after the gap sends
-  it again. An agent whose daily sync is not running (disabled with
-  `--inventory-disable`, or still starting after a reconnect) stores the document
-  and reports its version all the same, so it is not sent again; with
-  `--inventory-disable` nothing is collected, whatever the document says.
-- **Restarts.** Server state is in memory and is rebuilt from heartbeats, so a
-  restart loses nothing; an agent whose version differs is simply sent the
-  document. The agent keeps the applied document across a restart and re-checks it
-  at start-up; a stored copy that fails the check is dropped, the agent reports
-  `none` and the server sends it again.
-- **Agents refuse what they cannot apply.** A document that is malformed, over 4096
-  bytes, out of range, missing a collector switch, or whose version is not the
-  SHA-256 of its text is refused, nothing changes, and the agent keeps the
-  settings it had. Nothing is ever partly applied.
-
-**What the agent does with a document.** It sets how often installed software is
-collected and in which window, and which collectors run. It does not start a
-collection: an interval or window that changes re-places a future sync to the
-agent's own next slot, and a sync that is already due still goes. A collector
-switched off is not run, its rows are not served from a cache, and its section of
-the report is `disabled` (switched off on purpose, not a failure). A collector
-that is on but whose plugin is not loaded, or that has nothing to collect on the
-OS, is `not_collected`. Switching a collector back on collects afresh.
-
-**Registered apps and the kill switch.** A document cannot turn registered apps
-collection off, but a plugin kill switch on it is carried into the delivered
-settings, and the agent honours it as sent: collection stops on the machine and
-the agent still reports the version it really applied. Only the plugin-wide kill
-switch is carried: a switch set for one operating system or one action does not
-stop that collector's daily collection.
-
-**Intervals of several days.** Without a window, a device syncs one interval after
-its last clean sync, at the agent's own offset. With a window (which needs a
-whole-day interval), the device syncs inside the window on the day one interval
-after its last clean sync, at the agent's own moment in it; a 7-day interval with
-a 01:00 to 05:00 window therefore syncs once a week, overnight. A retry after a
-skipped sync still comes in the next daily window.
-
-**Time zones.** In this release a named time zone is stored, delivered and shown,
-but the window runs in the machine's own local time; the agent does not convert
-between zones. A device given a named zone reports `yuzu.inv_settings_tz` as
-`machine_local` in its heartbeat to say so. Choose windows with that in mind for
-fleets that span zones.
-
-The delivery is counted by `yuzu_server_inventory_settings_push_total`,
-`yuzu_server_inventory_settings_push_degrade_total` and
-`yuzu_server_inventory_settings_reconcile_exceptions_total` (see
-[Metrics](metrics.md)), and an alert, `YuzuInventorySettingsPushLoop`, fires when
-the server keeps re-sending settings.
-
-The same documents are reachable by agentic clients over MCP, and each tool returns what its REST
-route returns: `list_software_collection_settings`, `get_software_collection_settings`,
-`set_software_collection_settings` (supervised tier, approval-gated, audited ahead of the write
-like the REST `PUT`) and `get_software_host_collection_settings`.
 
 ## Reading the inventory
 
@@ -1205,13 +1067,13 @@ curl -H "Authorization: Bearer $TOKEN" \
 curl -H "Authorization: Bearer $TOKEN" \
   "$SERVER/api/v1/inventory/software?agent_id=<agent-id>"
 
-# The zero-day question, in one call each. Which devices run an affected version range of a
+# A newly disclosed flaw, in one call each. Which devices run an affected version range of a
 # title, still confirmed by their last poll (status=current), with the fleet totals for an
 # unfiltered caller (a version filter reads the totals live, so it is not affected by the
 # catalogue ceiling):
 curl -H "Authorization: Bearer $TOKEN" \
   "$SERVER/api/v1/inventory/software?name=OpenSSL&version_min=3.0.0&version_max=3.0.6&status=current"
-# The same for a component bundled inside applications (empty until agents report components):
+# The same for a component bundled inside applications:
 curl -H "Authorization: Bearer $TOKEN" \
   "$SERVER/api/v1/inventory/software/components?name=log4j-core&version_min=2.0&version_max=2.14.1"
 # The same range as a vers: string (percent-encoded: >= is %3E%3D, | is %7C, < is %3C), which can
@@ -1370,7 +1232,7 @@ Three REST reads show how installed-software collection is going. Parameters and
 [REST API](rest-api.md#get-apiv1inventorysoftwarehosts).
 
 - **`GET /api/v1/inventory/software/plugin-health`** is the fleet view: one entry per facet (collector) with the number of devices in each status, the share timing out or failing, collection time and bytes read (p50, p95, max) and the ten slowest devices. Start here.
-- **`GET /api/v1/inventory/software/hosts`** and **`/hosts/{agent_id}`** are the per-device view: each device's last report time and, per facet, the status, the short `token` explaining it, when it was last confirmed, and what the last collection cost. Use `q` to find a device by hostname or agent id among the devices the roster holds (seen in the last 30 days, the newest 100,000: a search that finds nothing proves nothing while `roster_truncated` is `true`, and a device quiet for over 30 days is listed but not matched; tracked by #7790), and `last_synced_before` to list devices that have gone quiet.
+- **`GET /api/v1/inventory/software/hosts`** and **`/hosts/{agent_id}`** are the per-device view: each device's last report time and, per facet, the status, the short `token` explaining it, when it was last confirmed, and what the last collection cost. Use `q` to find a device by hostname or agent id among the devices the roster holds (seen in the last 30 days, the newest 100,000: a search that finds nothing proves nothing while `roster_truncated` is `true`, and a device quiet for over 30 days is listed but not matched; tracked by #7790), and `last_synced_before` to list devices that have gone quiet. `component_coverage=incomplete` (with `component_kind`) lists the devices whose component inventory is incomplete: never sent, switched off, status-only, partial or still in the first-collection hold ([The Daily Sync](daily-sync.md#which-devices-have-incomplete-coverage)); it is REST only, and the MCP tool `list_software_hosts` does not take it yet.
 - **`GET /api/v1/inventory/software/summary`** gives devices reporting and stale (no report for 48 hours), install, removal and upgrade counts for the last 24 hours and 7 days, and the catalogue size.
 
 **MCP access.** Each read has an MCP twin that returns the same `data` object as the route: `list_software_hosts`, `get_software_host`, `list_software_changes`, `get_software_summary` and `get_software_plugin_health`. They need the same `Inventory:Read` grant, apply the same management-group scope, and are strict about input: an unknown argument or an out-of-range value is refused where the REST route clamps. A device outside the caller's scope and an unknown device answer the same not-found.
@@ -1423,7 +1285,7 @@ authed-only destination) — old bookmarks and links keep working, nothing to ch
 your end beyond expecting a redirect. The sidebar's **Estate** group carries two separate links in its
 place, **Hardware** and **Software**, each its own page:
 
-- **`/hardware`** — a ServiceNow-style Configuration-Item list and record; the successor
+- **`/hardware`** — a CMDB-style Configuration-Item list and record; the successor
   to the old **Devices** tab, extended with a generic action runner. The list shows
   hostname, **IP** (new — read live from the Echo fleet-snapshot cache, so it is honestly
   blank once a device goes offline rather than a stale last-known address), OS,
@@ -1895,7 +1757,7 @@ trade-off (README caveat 1). There is no switch for the user-prefix walk alone. 
 setting `plugins.pkg_inventory=false` and the plugin-wide kill switch each switch off all three
 `pkg_inventory` facets of the scheduled collection; an on-demand `pkg_inventory.packages` dispatch still
 walks the user homes unless the plugin kill switch is set (a kill switch set for one operating system or one action does not stop the
-daily collection; see [Collection settings](#collection-settings)); otherwise remove or re-own the
+daily collection; see [Collection settings](daily-sync.md#collection-settings)); otherwise remove or re-own the
 prefix. A `timeout` or `busy` token recovers when the worker returns or the agent restarts (the
 paragraph above). The first sync of a build that fills `install_location` can also add one `remove`
 and one `install` per Homebrew row to a carried database's change feed; see [Upgrading](upgrading.md),
@@ -2258,7 +2120,7 @@ The server keeps the dates after which a software title or an operating system v
 
 A second daily-sync source, **`device_ci`** (ADR-0016 source #3), is live on the
 agent and server. It collects the machine's stable hardware/OS identity — a
-ServiceNow-CMDB-style configuration item — and persists one row per device in the
+CMDB-style configuration item — and persists one row per device in the
 Postgres schema **`device_inventory_store`** (table `device_ci`): manufacturer,
 model, **serial number**, **system UUID**, BIOS vendor/version/date, CPU
 model/cores/threads, RAM, a disk summary, **primary MAC** + MAC summary + NIC
@@ -2269,30 +2131,10 @@ record's content last changed. It moves only when the content hash changes, so t
 that finds nothing new leaves it alone, unlike `last_seen`. It is deleted with the row when the
 device is decommissioned.
 
-It is collected via the existing `hardware` (incl. a new `system` action for
-serial + UUID), `device_identity`, `os_info`, and `network_config` plugins. It
-**excludes volatile telemetry** — free disk space, uptime, IP addresses —
-deliberately: those change between cycles and would flip the content hash every
-sync, defeating the hash-skip protocol.
+The agent's side moved to [The Daily Sync](daily-sync.md#device-identity-inventory-device_ci): how
+the record is collected and what it excludes, the Windows reads, scope and privacy, and the sections
+and levels the agent sends.
 
-- **Windows domain and adapter reads.** On Windows, if the domain-join read or the
-  network adapter read gets no answer within 5 seconds, or the adapter read fails,
-  the agent skips that `device_ci` cycle; the stored record stays as it was, and a
-  read that stays hung or keeps failing keeps it from updating.
-- **Scope / privacy.** Machine-scope only (no per-user data), but serial/UUID/MAC
-  are device-persistent identifiers — treat as potentially personal data where a
-  device is person-assigned. The same **`--inventory-disable`** flag suppresses
-  `device_ci` along with the other sources (it gates the whole daily-sync thread). A volume
-  or partition mount point under a user profile or under `/Volumes` is replaced with
-  `[redacted]` before it is sent. That removes one route to a personal name and is not a
-  consent mechanism; other folder mounts, free text in the other columns, and the device
-  name, domain and OU are sent as the machine reports them.
-- **Pipes in firmware text.** The `hardware` plugin writes a literal `|` in a CPU model or a
-  memory slot as `\|` and a backslash as `/`, on every OS, so the record's cores, threads and RAM are
-  summed from the right columns whatever the firmware text holds (#7040). A pipe, backslash or line
-  break in those fields changes the device's record once: it re-uploads with the corrected figures.
-  Known limit: a pipe in a disk model, adapter or the scalar fields of the record is still
-  split on every pipe, so a disk model with one reads wrongly (#7957).
 - **Observability.** Ingest shares
   `yuzu_inventory_ingest_total{source="device_ci"}` +
   `yuzu_inventory_ingest_duration_seconds{source="device_ci"}`; read degrades use
@@ -2446,31 +2288,6 @@ sync, defeating the hash-skip protocol.
   `Inventory:Read` credential and share the per-replica bulk-read slots (see [Server
   administration](server-admin.md#bulk-device-ci-read-concurrency)). Details and the client loop:
   [REST API](rest-api.md#get-apiv1inventoryremovals).
-- **What the agent sends.** An agent that carries this change always sends the versioned
-  record; there is no flag to fall back to the earlier format, and `--inventory-disable`
-  still stops the collection. Each section reports one of four levels:
-  `ok`, `constrained` (partial: read the reason), `unavailable` (the data could not be
-  read on this host) and `permission_denied` (the agent was refused). A section that is
-  `unavailable` or `permission_denied` carries **no rows**, so an empty list under those
-  levels means "not collected", not "the device has none". A reason of the form
-  `<os>:planned` means the collector for that OS is not shipped yet; `agent:action_absent`
-  means the installed plugin predates the section; `agent:plugin_not_loaded` means the
-  disk plugin is not loaded on that host; `agent:windows_volumes_unbounded` means the
-  Windows volume probe was not run, because it has no deadline and the daily sync must not
-  block on a wedged drive, so the Windows `volume` section is `unavailable` with no rows;
-  `agent:mount_points_redacted` means at least one mount point under a user profile or under
-  `/Volumes` was replaced with `[redacted]` and the rest of the row is unchanged. The Windows reason
-  is expected on every Windows host and needs no action; the operator-triggered `volumes` action
-  still works there. To see how many devices report each state, query
-  `SELECT kind, level, reason, count(*) FROM device_inventory_store.device_ci_section GROUP BY kind, level, reason ORDER BY kind, count(*) DESC;`.
-  A reason ending `agent_cap:<kept>/<total>`
-  means the agent kept only the first `kept` of `total` rows (it caps each list to
-  the same limits the server applies, and trims the least valuable lists first if the whole
-  record would be too large); `server_cap:<n>` is the server's own cap. Sections fail
-  independently: one section being unavailable never stops the others, or the base device
-  fields, from being reported.
-
-On Windows the `chassis`, `baseboard`, `swap` and `machine_id` sections now report data (and the `cpu` and `dimm` rows carry the socket, stepping and DIMM identity columns); Linux and macOS still report `<os>:planned` for the four. A Windows section that could not be read reports `constrained`, `permission_denied` or `unavailable` with a reason token such as `smbios:win32_5`, `windows:machine_guid:absent` or `wmi:<class>:<cause>` (where `<class>` is `processors`, `memory`, `disks`, `pagefile_usage` or `pagefile_setting`); the full token list is in the Result status table of the hardware plugin README (`agents/plugins/hardware/README.md`). On Windows the `cpu`, `dimm` and `disk` sections also carry a non-`ok` status (with the reason token) when their WMI query fails, instead of reading as an empty `ok` section. The Windows `disk` section reads `constrained` (reason `windows:disks:call_in_progress`, `windows:disks:abandoned_call_pending`, `windows:disks:deadline_exceeded` or `windows:disks:probe_unverified`) when the read of the drives' bus and media does not complete or cannot be re-checked: its rows keep index, model and size, the interface reads `unknown`, the media type reads `unknown` or `Removable`, and the disk summary shows that until a later read completes (a drive that answers late keeps this until its call returns, and one that never answers keeps it until the agent restarts). All section values are stored in the device record and returned by `GET /api/v1/hardware/{id}` (the chassis, baseboard and machine-id values in `ci`, and every section's status, reason, source and rows in `ci.sections`; a `constrained` section reads as incomplete, and an `unavailable` or `permission_denied` one shows its reason and no rows). The MCP `get_hardware_ci` tool returns the same body and its output schema declares the new keys. They are not yet shown on the Hardware pages. The Hardware list search (`q`) also matches the chassis asset tag, chassis serial and board serial.
 
 The operator-facing read surface — the **Hardware** list's CI columns and the CI
 record's **Overview** lens — is live; see the **`/hardware`** bullet above for its
@@ -2484,13 +2301,8 @@ derives machine-scope executable usage evidence read-only from Echo's `usage` fo
 the typed Postgres schema **`app_usage_store`**: per-executable run counts, total
 seconds, first/last-seen, and a distinct-user count over a 30-day sliding window.
 
-- **Scope / privacy.** No pid, command line, or user name is ever emitted —
-  `distinct_users` is a `COUNT(DISTINCT user)` only. Even so, executable names and
-  run times are a working-hours/presence proxy: a host whose interactive tools
-  cluster their usage in a narrow daily window says something about when its
-  operator is active, regardless of who that operator is — treat this source as
-  behaviorally sensitive. The same **`--inventory-disable`** flag suppresses
-  `app_usage` along with the other sources (it gates the whole daily-sync thread).
+- **Agent side.** The scope and privacy of what is collected is in
+  [The Daily Sync](daily-sync.md#app-usage-inventory-app_usage), with the per-host executable cap.
 - **Observability.** Ingest shares `yuzu_inventory_ingest_total{source="app_usage"}`
   + `yuzu_inventory_ingest_duration_seconds{source="app_usage"}`; read degrades use
   `yuzu_inventory_read_degrade_total{source="app_usage"}`. The store joins
@@ -2501,16 +2313,6 @@ seconds, first/last-seen, and a distinct-user count over a 30-day sliding window
   `get_agent_app_usage`), scoped to the device and floored to Administrator under
   RBAC-off. See `docs/authz-model.md` §4 and the `execution_artifacts`/`app_usage`
   rows in `.claude/routed-concerns.md`.
-- **Per-host executable cap.** The agent-side `last_used` action is capped at 5000
-  distinct executables in the retained window; a host past the cap still reports
-  5000 of them (lexicographically first by `exe_key`, not by recency or any usage
-  metric) plus a trailing truncation marker (never a silent drop). Known
-  limitation, tracked in
-  [#4489](https://github.com/Tr3kkR/Yuzu/issues/4489): a host that stays
-  *continuously* over the cap has its whole daily-sync cycle skipped rather than
-  syncing a partial result — build servers, CI runners and dev workstations with
-  heavy toolchain churn are the plausible case. There is currently no
-  operator-facing alert for this state.
 
 ## Certificate inventory (`certificate_inventory`) - server side
 
