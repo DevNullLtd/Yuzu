@@ -61,7 +61,9 @@ metadata:
     counts a matched placeholder or offline file without naming it. Two exceptions to the cloud rule, both tracked in #8755: the operator-named
     root's own path, whose components are opened (never listed) before any listing decision,
     and, on the file records, the parent folder of a matched local file, opened by id for its
-    attributes only.
+    attributes only, together with every folder hop of a resolved path that opens a recall-marked
+    folder before its attributes are rechecked. Recovery: the plugin kill switch
+    (action search, os windows) turns the search off.
   tags: [filesystem, search, inventory, extents]
 
 spec:
