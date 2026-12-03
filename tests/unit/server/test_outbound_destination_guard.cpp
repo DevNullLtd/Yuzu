@@ -5,19 +5,27 @@
  *
  * Scope under test (owner ruling): unspecified, link-local / metadata, multicast and reserved are
  * refused; loopback and private ranges are NOT; a name is resolved once and the vetted answer is
- * the connect target.
+ * the connect target. The DestinationPolicy tier (legacy_delivery) applies one per-address rule,
+ * exercised below through the literal path and the resolved-answer path alike.
  */
 #include "outbound_destination_guard.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
 #include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <iterator>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 using namespace yuzu::server;
 
 namespace {
+// The policy the webhook and offload-target deliveries pass.
+constexpr DestinationPolicy kLegacy = DestinationPolicy::legacy_delivery();
+
 net::ResolveResult answer(std::vector<std::string> a) {
     net::ResolveResult r;
     r.status = a.empty() ? net::ResolveStatus::kNotFound : net::ResolveStatus::kOk;
@@ -53,7 +61,7 @@ TEST_CASE("destination guard: a refused literal is refused at delivery without a
           "[outbound_destination_guard][security]") {
     int lookups = 0;
     auto lookup = [&](const std::string&) { ++lookups; return answer({"8.8.8.8"}); };
-    const auto v = vet_delivery_destination("http://169.254.169.254/x", std::chrono::seconds(1), lookup);
+    const auto v = vet_delivery_destination("http://169.254.169.254/x", kLegacy, std::chrono::seconds(1), lookup);
     CHECK(v.verdict == DestinationVerdict::Refused);
     CHECK(std::string{v.refused_class} == "link-local");
     CHECK(lookups == 0);
@@ -61,10 +69,10 @@ TEST_CASE("destination guard: a refused literal is refused at delivery without a
 
 TEST_CASE("destination guard: a literal loopback or private host is allowed and needs no pin",
           "[outbound_destination_guard][security]") {
-    const auto lo = vet_delivery_destination("http://127.0.0.1:1/h");
+    const auto lo = vet_delivery_destination("http://127.0.0.1:1/h", kLegacy);
     CHECK(lo.verdict == DestinationVerdict::Allow);
     CHECK(lo.pinned_ips.empty());
-    CHECK(vet_delivery_destination("http://10.0.0.5/h").verdict == DestinationVerdict::Allow);
+    CHECK(vet_delivery_destination("http://10.0.0.5/h", kLegacy).verdict == DestinationVerdict::Allow);
 }
 
 TEST_CASE("destination guard: a name resolving to a never-allowed address is refused",
@@ -73,7 +81,7 @@ TEST_CASE("destination guard: a name resolving to a never-allowed address is ref
                             "::ffff:169.254.169.254"}) {
         INFO(bad);
         auto lookup = [&](const std::string&) { return answer({bad}); };
-        const auto v = vet_delivery_destination("https://hooks.example.com/x",
+        const auto v = vet_delivery_destination("https://hooks.example.com/x", kLegacy,
                                                 std::chrono::seconds(1), lookup);
         CHECK(v.verdict == DestinationVerdict::Refused);
         CHECK(v.pinned_ips.empty());
@@ -83,10 +91,10 @@ TEST_CASE("destination guard: a name resolving to a never-allowed address is ref
 TEST_CASE("destination guard: ANY refused answer refuses the whole name",
           "[outbound_destination_guard][security]") {
     auto lookup = [](const std::string&) { return answer({"93.184.216.34", "169.254.169.254"}); };
-    CHECK(vet_delivery_destination("http://mixed.example/x", std::chrono::seconds(1), lookup).verdict ==
+    CHECK(vet_delivery_destination("http://mixed.example/x", kLegacy, std::chrono::seconds(1), lookup).verdict ==
           DestinationVerdict::Refused);
     auto reversed = [](const std::string&) { return answer({"169.254.169.254", "93.184.216.34"}); };
-    CHECK(vet_delivery_destination("http://mixed.example/x", std::chrono::seconds(1), reversed).verdict ==
+    CHECK(vet_delivery_destination("http://mixed.example/x", kLegacy, std::chrono::seconds(1), reversed).verdict ==
           DestinationVerdict::Refused);
 }
 
@@ -98,7 +106,7 @@ TEST_CASE("destination guard: a vetted name is resolved ONCE and pinned to the v
     auto rebinding = [&](const std::string&) {
         return ++lookups == 1 ? answer({"93.184.216.34"}) : answer({"169.254.169.254"});
     };
-    const auto v = vet_delivery_destination("https://hooks.example.com:8443/x?y=1",
+    const auto v = vet_delivery_destination("https://hooks.example.com:8443/x?y=1", kLegacy,
                                             std::chrono::seconds(1), rebinding);
     CHECK(v.verdict == DestinationVerdict::Allow);
     REQUIRE(v.pinned_ips.size() == 1);
@@ -110,7 +118,7 @@ TEST_CASE("destination guard: a vetted name is resolved ONCE and pinned to the v
 TEST_CASE("destination guard: a private answer for a name is allowed (loopback and RFC 1918 are not refused)",
           "[outbound_destination_guard][security]") {
     auto lookup = [](const std::string&) { return answer({"10.0.0.7"}); };
-    const auto v = vet_delivery_destination("http://siem.internal/x", std::chrono::seconds(1), lookup);
+    const auto v = vet_delivery_destination("http://siem.internal/x", kLegacy, std::chrono::seconds(1), lookup);
     CHECK(v.verdict == DestinationVerdict::Allow);
     REQUIRE(v.pinned_ips.size() == 1);
     CHECK(v.pinned_ips[0] == "10.0.0.7");
@@ -118,12 +126,12 @@ TEST_CASE("destination guard: a private answer for a name is allowed (loopback a
 
 TEST_CASE("destination guard: an unresolvable name fails closed", "[outbound_destination_guard][security]") {
     auto none = [](const std::string&) { return answer({}); };
-    CHECK(vet_delivery_destination("http://nope.example/x", std::chrono::seconds(1), none).verdict ==
+    CHECK(vet_delivery_destination("http://nope.example/x", kLegacy, std::chrono::seconds(1), none).verdict ==
           DestinationVerdict::Unresolved);
     auto garbage = [](const std::string&) { return answer({"not-an-address"}); };
-    CHECK(vet_delivery_destination("http://x.example/x", std::chrono::seconds(1), garbage).verdict ==
+    CHECK(vet_delivery_destination("http://x.example/x", kLegacy, std::chrono::seconds(1), garbage).verdict ==
           DestinationVerdict::Unresolved);
-    CHECK(vet_delivery_destination("http:///x").verdict == DestinationVerdict::Unresolved);
+    CHECK(vet_delivery_destination("http:///x", kLegacy).verdict == DestinationVerdict::Unresolved);
 }
 
 TEST_CASE("destination guard: numeric spellings the resolver accepts are refused at create",
@@ -147,7 +155,7 @@ TEST_CASE("destination guard: a dual-stack name keeps every vetted address, IPv4
     auto lookup = [](const std::string&) {
         return answer({"2606:4700::1111", "93.184.216.34", "2606:4700::1112", "1.1.1.1"});
     };
-    const auto v = vet_delivery_destination("https://dual.example/x", std::chrono::seconds(1), lookup);
+    const auto v = vet_delivery_destination("https://dual.example/x", kLegacy, std::chrono::seconds(1), lookup);
     REQUIRE(v.verdict == DestinationVerdict::Allow);
     REQUIRE(v.pinned_ips.size() == 4);
     CHECK(v.pinned_ips[0] == "93.184.216.34");
@@ -158,7 +166,7 @@ TEST_CASE("destination guard: a dual-stack name keeps every vetted address, IPv4
     auto mixed = [](const std::string&) {
         return answer({"2606:4700::1111", "93.184.216.34", "fe80::1"});
     };
-    CHECK(vet_delivery_destination("https://dual.example/x", std::chrono::seconds(1), mixed).verdict ==
+    CHECK(vet_delivery_destination("https://dual.example/x", kLegacy, std::chrono::seconds(1), mixed).verdict ==
           DestinationVerdict::Refused);
 }
 
@@ -170,7 +178,7 @@ TEST_CASE("destination guard: delivery resolves through a pool of its own",
     const auto before = delivery_resolver_outcome_counts();
     const auto process_before = net::detail::process_pool()->outcome_counts();
     auto lookup = [](const std::string&) { return answer({"93.184.216.34"}); };
-    (void)vet_delivery_destination("http://pool.example/x", std::chrono::seconds(1), lookup);
+    (void)vet_delivery_destination("http://pool.example/x", kLegacy, std::chrono::seconds(1), lookup);
     const auto after = delivery_resolver_outcome_counts();
     const auto process_after = net::detail::process_pool()->outcome_counts();
     CHECK(after[static_cast<std::size_t>(net::ResolveStatus::kOk)] ==
@@ -180,7 +188,7 @@ TEST_CASE("destination guard: delivery resolves through a pool of its own",
 
     // An injected, saturated pool declines (Unresolved) without touching any other pool.
     auto tiny = std::make_shared<net::ResolverPool>(0);
-    const auto v = vet_delivery_destination("http://busy.example/x", std::chrono::seconds(1), lookup, tiny);
+    const auto v = vet_delivery_destination("http://busy.example/x", kLegacy, std::chrono::seconds(1), lookup, tiny);
     CHECK(v.verdict == DestinationVerdict::ResolverBusy); // not "the name does not resolve"
     CHECK(std::string{destination_cause(v.verdict)} == "destination_resolver_busy");
 }
@@ -203,8 +211,8 @@ TEST_CASE("destination guard: the cause labels are the closed pair", "[outbound_
 
 TEST_CASE("destination guard: an empty resolver answer fails closed and a malformed authority is not judged",
           "[outbound_destination_guard][security]") {
-    CHECK(vet_resolved_addresses("h.example", {}).verdict == DestinationVerdict::Unresolved);
-    CHECK(vet_resolved_addresses("h.example", {"93.184.216.34"}).verdict == DestinationVerdict::Allow);
+    CHECK(vet_resolved_addresses("h.example", kLegacy, {}).verdict == DestinationVerdict::Unresolved);
+    CHECK(vet_resolved_addresses("h.example", kLegacy, {"93.184.216.34"}).verdict == DestinationVerdict::Allow);
     CHECK(detail::bare_host("[]").empty());
     CHECK(detail::bare_host("[::1]:8080") == "::1");
     CHECK(detail::bare_host("host.example:8080") == "host.example");
@@ -227,4 +235,171 @@ TEST_CASE("RefusalThrottle: at capacity a recent target stays throttled (evictio
     CHECK_FALSE(t.admit(2, t0 + std::chrono::seconds(3)));  // still inside its window: throttled
     CHECK_FALSE(t.admit(100000, t0 + std::chrono::seconds(3)));
     CHECK(t.admit(1, t0 + std::chrono::seconds(3)));         // the evicted one is a first sighting
+}
+
+// ---------------------------------------------------------------------------------------------
+// DestinationPolicy. Each address is judged through BOTH entry points (a literal host and a resolver
+// answer) and the two must agree: one rule, not two.
+// ---------------------------------------------------------------------------------------------
+namespace {
+using oidc_class = yuzu::server::oidc::egress::AddressClass;
+
+// The lookup returns not-found, so a literal that wrongly reached the resolver would read Unresolved
+// and fail the check; nothing here can reach the real getaddrinfo.
+VettedDestination literal_verdict(const DestinationPolicy& policy, const std::string& addr) {
+    const std::string url = addr.find(':') == std::string::npos ? "http://" + addr + "/h"
+                                                                : "http://[" + addr + "]/h";
+    auto never = [](const std::string&) { return answer({}); };
+    return vet_delivery_destination(url, policy, std::chrono::seconds(1), never);
+}
+
+// Expect `want` for `addr` from both the literal path and the resolved path. A literal never pins; a
+// resolved Allow pins exactly the vetted address and a Refused answer pins nothing. When Refused,
+// also the fixed class label.
+void check_both(const DestinationPolicy& policy, const std::string& addr, DestinationVerdict want,
+                const char* refused_class = "") {
+    INFO(addr);
+    const auto lit = literal_verdict(policy, addr);
+    const auto res = vet_resolved_addresses("h.example", policy, {addr});
+    CHECK(lit.verdict == want);
+    CHECK(res.verdict == want);
+    CHECK(lit.pinned_ips.empty());
+    if (want == DestinationVerdict::Allow) {
+        REQUIRE(res.pinned_ips.size() == 1);
+        CHECK(res.pinned_ips[0] == addr);
+    } else {
+        CHECK(res.pinned_ips.empty());
+    }
+    if (want == DestinationVerdict::Refused) {
+        CHECK(std::string{lit.refused_class} == refused_class);
+        CHECK(std::string{res.refused_class} == refused_class);
+    }
+}
+
+constexpr auto kAllow = DestinationVerdict::Allow;
+constexpr auto kRefused = DestinationVerdict::Refused;
+} // namespace
+
+// Not an independent oracle: class_ruling is built from the same decision() call, so this only
+// catches an edit that makes the two diverge. The independent expectations are the hard-coded
+// per-class table below. Every underlying value, so a class added to the enum later is judged too.
+TEST_CASE("destination policy: the legacy tier tracks the egress decision for every address class value",
+          "[outbound_destination_guard][security]") {
+    using Tier = DestinationPolicy::AddressTier;
+    using yuzu::server::oidc::egress::decision;
+    using yuzu::server::oidc::egress::Verdict;
+    for (unsigned v = 0; v < 256; ++v) {
+        const auto c = static_cast<oidc_class>(v);
+        INFO(v);
+        CHECK((detail::class_ruling(Tier::LegacyDelivery, c) == detail::ClassRuling::Allow) ==
+              (decision(c, /*allow_private=*/true) == Verdict::Allow));
+        if (detail::destination_class_never_allowed(c))
+            CHECK(detail::class_ruling(Tier::LegacyDelivery, c) == detail::ClassRuling::Refuse);
+        if (c == oidc_class::Loopback)
+            CHECK(detail::class_ruling(Tier::LegacyDelivery, c) == detail::ClassRuling::Allow);
+    }
+}
+
+TEST_CASE("destination policy: per-class legacy verdicts, literal and resolved paths agree",
+          "[outbound_destination_guard][security]") {
+    struct Row {
+        oidc_class cls;
+        const char* addr;
+        bool legacy_allowed;
+    };
+    const Row rows[] = {
+        {oidc_class::Public, "93.184.216.34", true},
+        {oidc_class::Loopback, "127.0.0.1", true},
+        {oidc_class::Private, "10.0.0.5", true},
+        {oidc_class::CarrierGradeNat, "100.64.0.1", true},
+        {oidc_class::UniqueLocal, "fd00::1", true},
+        {oidc_class::OtherNonGlobal, "192.0.2.1", true},
+        {oidc_class::Unspecified, "0.0.0.0", false},
+        {oidc_class::LinkLocal, "169.254.0.1", false},
+        {oidc_class::CloudMetadata, "168.63.129.16", false},
+        {oidc_class::Multicast, "224.0.0.1", false},
+        {oidc_class::Reserved, "240.0.0.1", false},
+    };
+    // Coverage guard: every named class has a row (a new enum value without one fails here).
+    std::size_t named = 0;
+    for (unsigned v = 0; v < 256; ++v)
+        if (std::string{yuzu::server::oidc::egress::class_name(static_cast<oidc_class>(v))} != "unknown")
+            ++named;
+    CHECK(named == std::size(rows));
+    for (const auto& r : rows) {
+        INFO(r.addr);
+        REQUIRE(yuzu::server::oidc::egress::classify_literal(r.addr) == r.cls);
+        const char* label = yuzu::server::oidc::egress::class_name(r.cls);
+        check_both(kLegacy, r.addr, r.legacy_allowed ? kAllow : kRefused, label);
+    }
+}
+
+TEST_CASE("destination policy: legacy_delivery allows loopback, private and embedded private forms",
+          "[outbound_destination_guard][security]") {
+    check_both(kLegacy, "::1", kAllow);
+    check_both(kLegacy, "::ffff:10.0.0.5", kAllow);
+    check_both(kLegacy, "::ffff:93.184.216.34", kAllow);
+    check_both(kLegacy, "64:ff9b::a00:5", kAllow);  // NAT64 embedding 10.0.0.5
+    check_both(kLegacy, "2002:a00:5::", kAllow);     // 6to4 embedding 10.0.0.5
+    check_both(kLegacy, "::ffff:169.254.169.254", kRefused, "link-local");
+    check_both(kLegacy, "64:ff9b::a9fe:a9fe", kRefused, "link-local"); // NAT64 embedding the metadata address
+    check_both(kLegacy, "2002:a9fe:a9fe::", kRefused, "link-local");   // 6to4 embedding the metadata address
+}
+
+TEST_CASE("destination policy: one refused answer refuses the whole name, in either order",
+          "[outbound_destination_guard][security]") {
+    auto fwd = [](const std::string&) { return answer({"93.184.216.34", "169.254.169.254"}); };
+    auto rev = [](const std::string&) { return answer({"169.254.169.254", "93.184.216.34"}); };
+    CHECK(vet_delivery_destination("http://m.example/x", kLegacy, std::chrono::seconds(1), fwd).verdict == kRefused);
+    CHECK(vet_delivery_destination("http://m.example/x", kLegacy, std::chrono::seconds(1), rev).verdict == kRefused);
+    // A private member of an otherwise public answer is acceptable to the legacy callers.
+    auto mixed = [](const std::string&) { return answer({"93.184.216.34", "10.0.0.5"}); };
+    CHECK(vet_delivery_destination("http://m.example/x", kLegacy, std::chrono::seconds(1), mixed).verdict == kAllow);
+}
+
+TEST_CASE("destination policy: the never-allowed tier is refused",
+          "[outbound_destination_guard][security]") {
+    struct Row {
+        const char* addr;
+        const char* label;
+    };
+    const Row rows[] = {{"169.254.169.254", "link-local"}, {"169.254.0.1", "link-local"},
+                        {"fe80::1", "link-local"},         {"0.1.2.3", "unspecified"},
+                        {"224.0.0.1", "multicast"},        {"240.0.0.1", "reserved"},
+                        {"100.100.100.200", "cloud-metadata"},
+                        {"::ffff:169.254.169.254", "link-local"}};
+    for (const auto& r : rows)
+        check_both(kLegacy, r.addr, kRefused, r.label);
+}
+
+TEST_CASE("destination policy: a policy is a required argument with no default",
+          "[outbound_destination_guard][security]") {
+    using Tier = DestinationPolicy::AddressTier;
+    CHECK_FALSE(std::is_default_constructible_v<DestinationPolicy>);
+    CHECK_FALSE(std::is_convertible_v<std::chrono::seconds, DestinationPolicy>);
+    CHECK_FALSE(std::is_convertible_v<bool, DestinationPolicy>);
+    CHECK_FALSE(std::is_convertible_v<Tier, DestinationPolicy>);
+    CHECK_FALSE(std::is_constructible_v<DestinationPolicy, Tier>);
+    CHECK_FALSE(std::is_constructible_v<DestinationPolicy, std::chrono::seconds>);
+    // So a timeout passed where the policy belongs does not compile; every call in this file states
+    // its policy.
+}
+
+TEST_CASE("destination policy: a tier value with no ruling is refused",
+          "[outbound_destination_guard][security]") {
+    using oidc_class = yuzu::server::oidc::egress::AddressClass;
+    const auto unknown_tier = static_cast<DestinationPolicy::AddressTier>(7);
+    // Public and private classes alike: fail closed, never an allow by fallthrough.
+    CHECK(detail::class_ruling(unknown_tier, oidc_class::Public) == detail::ClassRuling::Refuse);
+    CHECK(detail::class_ruling(unknown_tier, oidc_class::Loopback) == detail::ClassRuling::Refuse);
+}
+
+TEST_CASE("destination policy: a refusal uses the closed verdict and cause label set",
+          "[outbound_destination_guard]") {
+    const auto v = vet_resolved_addresses("h.example", kLegacy, {"169.254.169.254"});
+    CHECK(v.verdict == DestinationVerdict::Refused);
+    CHECK(std::string{destination_cause(v.verdict)} == "destination_refused");
+    CHECK(std::string{destination_cause(DestinationVerdict::Unresolved)} == "destination_unresolved");
+    CHECK(std::string{destination_cause(DestinationVerdict::ResolverBusy)} == "destination_resolver_busy");
+    CHECK(std::string{vet_resolved_addresses("h.example", kLegacy, {"not-an-address"}).refused_class}.empty());
 }
