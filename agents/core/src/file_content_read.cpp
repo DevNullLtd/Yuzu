@@ -14,6 +14,7 @@
 #include <fs_walk_win.hpp>
 #else
 #include <fs_walk_posix.hpp>
+#include <local_path_policy.hpp>
 #endif
 #if defined(__APPLE__)
 #include <macos_dataless_off.hpp>
@@ -67,6 +68,13 @@ std::atomic<bool> g_dataless_guard_failure{false};
     if (!opened)
         return refusal(opened.error());
     const int fd = opened->file.fd();
+    // The refused-mount list is a test of spelling. The filesystem the OPEN file lives on is judged too, before
+    // any stamp or read: a network, FUSE or pseudo filesystem is refused whatever path text reached it.
+    int fs_err = 0;
+    if (const auto r = yuzu::shared::local_path::posix_fd_refusal(fd, fs_err);
+        r != yuzu::shared::local_path::Refusal::none)
+        return refusal(r == yuzu::shared::local_path::Refusal::unresolvable ? fr::ReadStatus::io
+                                                                              : fr::ReadStatus::mount_refused);
     return fr::stamped_chunk([fd] { return fsw::content_stamp(fd); },
                              [&] { return fsw::pread_range(fd, offset, asked); }, asked);
 #endif

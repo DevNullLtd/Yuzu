@@ -77,6 +77,7 @@
 
 #include <file_search_position.hpp>
 #include <fs_read.hpp>
+#include <local_path_policy.hpp>
 #include <network_fstype.hpp>
 #include <posix_dir_walk.hpp>
 #include <posix_secure_read.hpp>
@@ -210,6 +211,31 @@ inline constexpr int kMountHopRefused = EXDEV;
     return ReadStatus::io;
 }
 
+// The one spelling a refused-mount judgement compares: ASCII-lower-case on macOS, whose default volumes are
+// case-insensitive (`/volumes/nas` is `/Volumes/nas`), unchanged elsewhere. A non-ASCII case or normalisation
+// variant is not folded (the descriptor check of the content read is what refuses a mount that spelling reaches).
+[[nodiscard]] inline std::string judged_spelling([[maybe_unused]] std::string path) {
+#if defined(__APPLE__)
+    for (char& c : path)
+        if (c >= 'A' && c <= 'Z')
+            c = static_cast<char>(c - 'A' + 'a');
+#endif
+    return path;
+}
+
+// The refused mounts as open_checked judges them: each absolute entry in the same collapsed spelling as the path
+// it is compared with (`//` and `.` collapse, a trailing slash goes, "/" stays), then folded as above. A relative
+// entry can match no absolute path and is kept as given.
+[[nodiscard]] inline std::vector<std::string> judged_mounts(const std::vector<std::string>& mounts) {
+    std::vector<std::string> out;
+    out.reserve(mounts.size());
+    for (const auto& m : mounts) {
+        std::string spelled = local_path::posix_spelling(m, {}, /*resolve_dotdot=*/false);
+        out.push_back(judged_spelling(spelled.empty() ? m : std::move(spelled)));
+    }
+    return out;
+}
+
 // A container host's table runs to tens of megabytes, so it is streamed line-wise rather than held
 // whole. A line longer than kMaxMountLine is a failure, not skipped: skipping would hide a mount from
 // the guard. Every completed line is length-checked, not just the unfinished tail. `take` is handed each
@@ -340,8 +366,8 @@ class PosixFs {
 public:
     explicit PosixFs(const std::vector<std::string>& network_mounts = {}, AccessLog log = {},
                      PosixFsOptions opts = {})
-        : mounts_(network_mounts.begin(), network_mounts.end()), log_(std::move(log)),
-          opts_(std::move(opts)) {
+        : mounts_(network_mounts.begin(), network_mounts.end()), judged_(posix_detail::judged_mounts(network_mounts)),
+          log_(std::move(log)), opts_(std::move(opts)) {
         if (!opts_.read_dir)
             opts_.read_dir = [](DIR* d) { return ::readdir(d); };
     }
@@ -386,18 +412,36 @@ public:
     // Opens the regular file `path` (absolute) one component at a time from "/", no link followed at any
     // component, the leaf opened without blocking, and answers the reason when it does not open (the table
     // in the banner). The one open both open_file and the bounded content reader go through.
+    //
+    // The refused mounts are judged BEFORE anything is opened, on the path rebuilt from its components (`//` and
+    // `.` collapse, as the hops are opened), by component boundary, with a "/" entry matching every path, and
+    // ASCII-case-insensitively on macOS: one judgement for the leaf and every hop, however the caller spelled it.
+    // The leaf is then typed with fstatat(AT_SYMLINK_NOFOLLOW) and a link or a non-regular leaf (a device node,
+    // FIFO or socket) is refused without being opened; the open that follows still refuses what changed since.
     [[nodiscard]] std::expected<shared::FileOpen, fs_read::ReadStatus> open_checked(const std::string& path) const {
         using fs_read::ReadStatus;
         const std::size_t slash = path.rfind('/');
         if (slash == std::string::npos || slash + 1 == path.size() || path.find('\0') != std::string::npos)
             return std::unexpected(ReadStatus::invalid);
-        if (mounts_.contains(path))
-            return std::unexpected(ReadStatus::mount_refused);
         const std::string leaf = path.substr(slash + 1);
+        if (leaf == "." || leaf == "..")
+            return std::unexpected(ReadStatus::invalid);
+        const std::string spelled = local_path::posix_spelling(path, {}, /*resolve_dotdot=*/false);
+        if (spelled.empty()) // not absolute
+            return std::unexpected(ReadStatus::invalid);
+        if (local_path::posix_under_mount(posix_detail::judged_spelling(spelled), judged_))
+            return std::unexpected(ReadStatus::mount_refused);
         const Acquired parent = acquire(slash == 0 ? std::string{"/"} : path.substr(0, slash));
         if (!parent.opened())
             return std::unexpected(parent.link ? ReadStatus::link : posix_detail::read_status_of(parent.err));
         posix_detail::note(log_, path);
+        struct stat typed {};
+        if (::fstatat(parent.fd(), leaf.c_str(), &typed, AT_SYMLINK_NOFOLLOW) != 0)
+            return std::unexpected(posix_detail::read_status_of(errno));
+        if (S_ISLNK(typed.st_mode))
+            return std::unexpected(ReadStatus::link);
+        if (!S_ISREG(typed.st_mode))
+            return std::unexpected(ReadStatus::not_regular);
         shared::FileOpen f = shared::open_file_no_follow_at(parent.fd(), leaf.c_str());
         if (!f.opened()) {
             if (f.error == shared::ReadError::symlink_refused)
@@ -649,7 +693,8 @@ private:
     // kMaxPositionDepth + 1 in all (a Position names at most kMaxPositionDepth directories).
     static constexpr std::size_t kMaxHeld = yuzu::shared::file_search::kMaxPositionDepth;
 
-    std::unordered_set<std::string> mounts_;
+    std::unordered_set<std::string> mounts_; // exact, as given: the hop and entry tests of the walk
+    std::vector<std::string> judged_;        // the same, in the spelling open_checked judges a path in
     AccessLog log_;
     PosixFsOptions opts_;
     mutable std::vector<Held> stack_;

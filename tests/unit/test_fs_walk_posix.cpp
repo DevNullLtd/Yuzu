@@ -1007,6 +1007,7 @@ TEST_CASE("fs_walk_posix: open_checked says why a file did not open, and open_fi
     CHECK(reason(fs_plain, t.root / "link_dir" / "inner" / "deep.txt") == ReadStatus::link); // a link at an ancestor
     CHECK(reason(fs_plain, fifo) == ReadStatus::not_regular);                           // opened non-blocking, never waited on
     CHECK(reason(fs_plain, t.root / "dir") == ReadStatus::not_regular);                 // a directory
+    CHECK(reason(fs_plain, "/dev/null") == ReadStatus::not_regular);                    // a device node, typed before it is opened
     CHECK(reason(fs_plain, t.root / "nope.txt") == ReadStatus::not_found);
     CHECK(reason(fs_plain, t.root / "plain.txt" / "below") == ReadStatus::not_found);    // a file used as a directory
     CHECK(reason(fs_mounts, t.root / "dir" / "inner" / "deep.txt") == ReadStatus::mount_refused); // under the mount
@@ -1023,6 +1024,83 @@ TEST_CASE("fs_walk_posix: open_checked says why a file did not open, and open_fi
     }
     CHECK(fs_plain.open_file((t.root / "plain.txt").string()).has_value());
     CHECK_FALSE(fs_mounts.open_file(refused_mount + "/deep.txt").has_value());
+}
+
+TEST_CASE("fs_walk_posix: a refused mount is judged on one spelling before anything is opened (GOV-B1)",
+          "[fs_walk][fs_posix]") {
+    using fs_read::ReadStatus;
+    Tree t;
+    REQUIRE(fs::create_directories(t.root / "dir" / "inner"));
+    write_file(t.root / "dir" / "inner" / "deep.txt", "deep");
+    write_file(t.root / "dir" / "outer.txt", "outer");
+    const std::string mount = (t.root / "dir" / "inner").string();
+    const std::string deep = (t.root / "dir" / "inner" / "deep.txt").string();
+    const std::string outer = (t.root / "dir" / "outer.txt").string();
+    REQUIRE(deep.find("/inner/") != std::string::npos);
+
+    std::vector<std::string> accessed;
+    const auto reason = [&](const std::vector<std::string>& mounts, const std::string& path) {
+        accessed.clear();
+        const PosixFs fs{mounts, [&accessed](const std::string& p) { accessed.push_back(p); }};
+        const auto opened = fs.open_checked(path);
+        return opened ? ReadStatus::ok : opened.error();
+    };
+
+    CHECK(reason({mount}, outer) == ReadStatus::ok); // control: a sibling of the mount is read
+    CHECK(reason({mount + "x"}, deep) == ReadStatus::ok); // a name that merely starts like the mount is not it
+
+    SECTION("the plain spelling") {
+        CHECK(reason({mount}, deep) == ReadStatus::mount_refused);
+        CHECK(reason({mount}, mount + "/deep.txt") == ReadStatus::mount_refused);
+        CHECK(accessed.empty()); // judged before any directory was opened
+    }
+    SECTION("a doubled slash inside the path, or at its start") {
+        std::string doubled = deep;
+        doubled.insert(doubled.find("/inner/"), "/");
+        CHECK(reason({mount}, doubled) == ReadStatus::mount_refused);
+        CHECK(reason({mount}, "/" + deep) == ReadStatus::mount_refused);
+        CHECK(accessed.empty());
+    }
+    SECTION("a refused entry with a trailing slash, a doubled slash or a dot in it") {
+        std::string doubled = mount;
+        doubled.insert(doubled.find("/inner"), "/");
+        for (const std::string& entry : {mount + "/", mount + "//", doubled, mount + "/."}) {
+            INFO(entry);
+            CHECK(reason({entry}, deep) == ReadStatus::mount_refused);
+            CHECK(reason({entry}, mount + "/deep.txt") == ReadStatus::mount_refused);
+            CHECK(accessed.empty());
+        }
+    }
+    SECTION("a \"/\" entry refuses every path before the root is opened") {
+        for (const std::string& entry : {std::string{"/"}, std::string{"//"}}) {
+            CHECK(reason({entry}, deep) == ReadStatus::mount_refused);
+            CHECK(reason({entry}, outer) == ReadStatus::mount_refused);
+            CHECK(accessed.empty());
+        }
+    }
+    SECTION("case: folded on macOS, exact elsewhere") {
+        std::string upper = mount;
+        for (char& c : upper)
+            if (c >= 'a' && c <= 'z')
+                c = static_cast<char>(c - 'a' + 'A');
+        REQUIRE(upper != mount);
+#if defined(__APPLE__)
+        CHECK(reason({upper}, deep) == ReadStatus::mount_refused);
+        CHECK(accessed.empty());
+#else
+        CHECK(reason({upper}, deep) == ReadStatus::ok); // a case-sensitive filesystem: a different name
+#endif
+    }
+    SECTION("a dot as the leaf is invalid, never typed or opened") {
+        CHECK(reason({}, (t.root / "dir" / "inner").string() + "/.") == ReadStatus::invalid);
+        CHECK(reason({}, (t.root / "dir" / "inner").string() + "/..") == ReadStatus::invalid);
+        CHECK(accessed.empty());
+    }
+#if defined(__linux__)
+    SECTION("the leg itself answers for a pseudo-filesystem file as before; the content read refuses it by descriptor") {
+        CHECK(reason({}, "/proc/version") == ReadStatus::ok);
+    }
+#endif
 }
 
 TEST_CASE("fs_walk_posix: open_checked says permission_denied for a file the account may not read",

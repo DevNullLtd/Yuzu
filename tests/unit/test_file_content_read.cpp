@@ -257,6 +257,45 @@ TEST_CASE("file content read: special files, links, a directory, a missing file 
           fr::ReadStatus::mount_refused);
 }
 
+TEST_CASE("file content read: a refused mount is refused on any spelling, and \"/\" refuses everything (GOV-B1)",
+          "[fs_read][file_content_read]") {
+    Tree t;
+    REQUIRE(fs::create_directories(t.root / "dir" / "inner"));
+    write_file(t.root / "dir" / "inner" / "deep.txt", "deep");
+    write_file(t.root / "dir" / "outer.txt", "outer");
+    const std::string mount = (t.root / "dir" / "inner").string();
+    const std::string deep = (t.root / "dir" / "inner" / "deep.txt").string();
+    REQUIRE(deep.find("/inner/") != std::string::npos);
+
+    const auto status_of = [&](const std::string& path, const std::vector<std::string>& refused) {
+        const agent::FileContentRead r =
+            agent::read_file_content_chunk(path, refused, 0, 100, kPatient);
+        REQUIRE(r.status == BoundedStatus::Completed);
+        CHECK(r.chunk.bytes.empty() == (r.chunk.status != fr::ReadStatus::ok));
+        return r.chunk.status;
+    };
+    CHECK(status_of((t.root / "dir" / "outer.txt").string(), {mount}) == fr::ReadStatus::ok); // control
+    CHECK(status_of(deep, {mount}) == fr::ReadStatus::mount_refused);
+    CHECK(status_of(deep, {"/"}) == fr::ReadStatus::mount_refused);
+    CHECK(status_of((t.root / "dir" / "outer.txt").string(), {"/"}) == fr::ReadStatus::mount_refused);
+    CHECK(status_of(deep, {mount + "/"}) == fr::ReadStatus::mount_refused);
+    std::string doubled = deep;
+    doubled.insert(doubled.find("/inner/"), "/");
+    CHECK(status_of(doubled, {mount}) == fr::ReadStatus::mount_refused);
+    CHECK(status_of("/" + deep, {mount}) == fr::ReadStatus::mount_refused);
+}
+
+#if defined(__linux__)
+TEST_CASE("file content read: a pseudo-filesystem file is refused by the opened descriptor, whatever the list says",
+          "[fs_read][file_content_read]") {
+    // /proc/version is a regular file, so the leg opens it; the descriptor's filesystem is what refuses the read.
+    const agent::FileContentRead r = agent::read_file_content_chunk("/proc/version", {}, 0, 100, kPatient);
+    REQUIRE(r.status == BoundedStatus::Completed);
+    CHECK(r.chunk.status == fr::ReadStatus::mount_refused);
+    CHECK(r.chunk.bytes.empty());
+}
+#endif
+
 TEST_CASE("file content read: a request over 1 MiB is cut, and an empty or out-of-range request is invalid (P4)",
           "[fs_read][file_content_read]") {
     Tree t;
