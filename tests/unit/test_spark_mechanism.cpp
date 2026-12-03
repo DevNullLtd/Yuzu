@@ -4801,6 +4801,23 @@ TEST_CASE(YUZU_SPARK_8985_POLLFAIL_CHILD_CASE_NAME, "[.][8985-pollfail-child]") 
 TEST_CASE("Service mechanism (Linux, private bus): a poll() failure stops accepting watches and "
           "reads inert, never boot_inert (#8985)",
           "[spark][mechanism][linux][8985][pollfail]") {
+    // This scenario needs RLIMIT_NOFILE at 1 (poll() fails with EINVAL only when nfds exceeds the
+    // soft limit), and the ASan+UBSan runtime needs file descriptors of its own: UBSan's vptr
+    // check opens a pipe on its first sight of each polymorphic type, so the instrumented child
+    // aborts inside the one-descriptor window (measured, #8985: "CHECK failed:
+    // sanitizer_posix_libcdep.cpp ... pipe(fds)"). Pre-warming one type is not enough because
+    // the worker reaches several more (callbacks, sinks) inside the window. The two requirements
+    // are incompatible, so the case does not run in an address-sanitizer build; ThreadSanitizer
+    // and plain builds run it.
+#if defined(__SANITIZE_ADDRESS__)
+    SKIP("the poll-failure case lowers RLIMIT_NOFILE to 1, which the ASan+UBSan runtime cannot "
+         "tolerate");
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+    SKIP("the poll-failure case lowers RLIMIT_NOFILE to 1, which the ASan+UBSan runtime cannot "
+         "tolerate");
+#endif
+#endif
     const std::string daemon = find_on_path("dbus-daemon");
     if (daemon.empty())
         skip_or_fail_dbus("dbus-daemon is not installed: the private-bus poll-failure case needs "
