@@ -9,12 +9,13 @@
  * the walker's legs (fs_walk_posix.hpp, fs_walk_win.hpp). Nothing here opens, reads or names a path.
  *
  * STATUSES. A chunk is `ok` or says why not: not_found, link (a link at any hop, or a leaf reparse point),
- * not_regular (a directory, FIFO, device or socket), placeholder (a cloud placeholder or offline file, or a
- * macOS dataless file), mount_refused (a refused mount, or a volume that is not a fixed local disk),
- * permission_denied, refused (the leg refused it for a reason it cannot tell apart: see the Windows table in
- * fs_walk_win.hpp, or a macOS read whose dataless guard could not be set), io, unanswered (the bounded call
- * did not complete), changed (the file's stamp moved while this chunk was read) and invalid (the request, or
- * the chunk function's answer, broke the contract).
+ * not_regular (a directory, FIFO, device node or socket on POSIX; a Windows directory leaf is `refused`),
+ * placeholder (a cloud placeholder or offline file, or a macOS dataless file), mount_refused (a refused mount,
+ * a network, FUSE or pseudo filesystem under an opened POSIX file, or a Windows volume that is not a fixed
+ * local disk), permission_denied, refused (the leg refused it for a reason it cannot tell apart: see the
+ * Windows table in fs_walk_win.hpp, or a macOS read whose dataless guard could not be set), io, unanswered
+ * (the bounded call did not complete), changed (the file's stamp moved while this chunk was read) and invalid
+ * (the request, or the chunk function's answer, broke the contract).
  *
  * ONE CHUNK, STAMPED BEFORE AND AFTER (stamped_chunk). A chunk function stamps the handle it reads from,
  * reads, and stamps the same handle again. Two stamps that differ are `changed` with no bytes, so a file
@@ -26,15 +27,15 @@
  * against the deadline (budget_time) and the byte budget (budget_bytes), then asks the chunk function for
  * min(chunk_bytes, kMaxChunkBytes, bytes left). Every chunk's stamp must equal the first one's, or `expect`
  * when the caller resumes an earlier read: a difference ends the read `failed`, status `changed`, with no
- * bytes. A chunk that is not ok ends the read `failed` with its status (`changed` for a changed one), NO bytes: a partial answer is never returned as
- * if it were whole, and next_offset and stamp go back to the call's own offset and `expect`, so a resume can
- * never skip what that read discarded. A budget, deadline or stop end keeps the bytes read so far and sets
- * next_offset, so a caller resumes at next_offset with expect = stamp and reassembles the file byte for byte;
- * nothing is truncated. A read that ends before its first chunk (a stop, a deadline already passed, a zero byte
- * budget) has seen no file: its stamp is empty, and an empty stamp passed back as `expect` is no expectation.
- * Every answer of the chunk function is validated before it is used: more bytes than asked, no
- * bytes without end of file, or bytes that would carry the offset past UINT64_MAX end the read
- * failed/invalid.
+ * bytes. A chunk that is not ok ends the read `failed` with its status (`changed` for a changed one), NO bytes:
+ * a partial answer is never returned as if it were whole, and next_offset and stamp go back to the call's own
+ * offset and `expect`, so a resume can never skip what that read discarded. A budget, deadline or stop end
+ * keeps the bytes read so far and sets next_offset, so a caller resumes at next_offset with expect = stamp and
+ * reassembles the file byte for byte; nothing is truncated. A read that ends before its first chunk (a stop, a
+ * deadline already passed, a zero byte budget) has seen no file: its stamp is empty, and an empty stamp passed
+ * back as `expect` is no expectation. Every answer of the chunk function is validated before it is used: more
+ * bytes than asked, no bytes without end of file, or bytes that would carry the offset past UINT64_MAX end the
+ * read failed/invalid.
  *
  * THE DEADLINE IS A BETWEEN-CHUNK CHECK. The loop never interrupts a chunk in flight and keeps its answer,
  * so the worst case past the deadline is ONE chunk call, which the chunk function bounds itself
@@ -132,7 +133,7 @@ enum class ReadStop {
     budget_bytes,  // the byte budget is spent; resume at next_offset
     budget_time,   // the deadline passed between chunks; resume at next_offset
     stopped,       // the stop hook said so; resume at next_offset
-    failed,        // a chunk was not ok, or the stamp moved (status says why, `changed` for a moved stamp); no bytes
+    failed,        // a chunk was not ok or the stamp moved (status says why: `changed` for a moved stamp); no bytes
 };
 
 struct ReadResult {
@@ -141,7 +142,8 @@ struct ReadResult {
     std::string bytes;                         // only for complete, budget_bytes, budget_time and stopped
     std::uint64_t next_offset{0};              // the first byte not yet read; a failed read: `offset`
     /// The file's stamp: pass it back as `expect` to resume. Empty until a chunk was read or `expect` was given
-    /// (a read that ended before its first chunk has seen no file), and `expect` again after a failed end, so the pair (next_offset, stamp) always resumes the read from where the caller's own state left off.
+    /// (a read that ended before its first chunk has seen no file), and `expect` again after a failed end, so the
+    /// pair (next_offset, stamp) always resumes the read from where the caller's own state left off.
     std::optional<FileStamp> stamp;
 };
 

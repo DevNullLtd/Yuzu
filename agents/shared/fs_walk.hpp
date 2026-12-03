@@ -724,8 +724,9 @@ private:
  * listing with error is a dir_unreadable gap, or a permission_denied or dataless gap when its cause says
  * the directory was refused rather than unreadable. A listing that is truncated or longer than
  * max_dir_entries is a dir_truncated gap and NONE of its entries is visited (a partial listing cannot
- * be resumed soundly and must not read as searched), unless the paged mode below is on. A listing whose dev is non-zero and differs from
- * the root listing's non-zero dev is an other_device gap and none of its entries is visited. A
+ * be resumed soundly and must not read as searched), unless the paged mode below is on. A listing whose dev
+ * is non-zero and differs from the root listing's non-zero dev is an other_device gap and none of its
+ * entries is visited. A
  * directory deeper than limits.max_depth (capped at file_search::kMaxPositionDepth, the deepest a
  * Position can name) is a depth gap; its entry is still visited. Gaps are capped at kMaxOrderedGaps,
  * further ones counted in gaps_dropped.
@@ -753,27 +754,26 @@ private:
  * restart). A slice that ends before any step completed returns `resume` itself.
  *
  * RESUME. (In the paged mode the first page of a resumed directory starts at the frame name, or above `after`,
- * rather than at the start; the rest is unchanged.) Frames are matched by name against the sorted real listings: entries below the frame name are
- * skipped, an entry equal to it that is Type::dir is entered WITHOUT visiting its entry again, and in
- * the innermost directory entries with name <= after are skipped. When a name is missing or no longer a
- * directory the remaining frames are dropped and the walk continues with the first entry >= the name,
- * treated as new. A cursor name is never joined into a path that is listed unless that exact name
- * appeared as a Type::dir entry of the parent's real listing in this call. When a frame's recorded
- * identity half (device or file id) is known and the listing reads it as another value OR as unknown (0)
- * (the directory was replaced), or the same holds for resume.root_dev/root_file_id against the root
- * listing, `restarted` is set and that subtree (or the root) starts from its first entry: duplicates are
- * possible, a silent skip is not. The RAW reading is compared, so a half that was known never survives
- * an unknown reading; a half that was unknown and is now known is refinement, never a restart. A name
- * a Position cannot hold (valid_component false) is reported as a name_too_long gap, and an entry that
- * carries DirEntry::gap as a gap with the leg's cause; neither costs entry budget, is visited or entered,
- * or is placed in the position, and neither is ever matched against a resume frame: a gap-bearing entry
- * that carries the frame's name leaves the frame for the next searchable entry, so a real directory of
- * that name that follows is still resumed, not restarted. Listings re-read on the resume path are NOT charged to
- * max_entries (only entries after the resume point are), so a deep resume cannot exhaust the budget
- * before progressing. `advanced` is true when the returned position is later than `resume` in
- * file_search::walk_order or the walk completed. A slice with restarted false NEVER returns a position
- * earlier than `resume`; a restart may. A slice that ends with advanced false and restarted false is a
- * stall (the caller's governor counts it).
+ * rather than at the start; the rest is unchanged.) Frames are matched by name against the sorted real
+ * listings: entries below the frame name are skipped, an entry equal to it that is Type::dir is entered WITHOUT
+ * visiting its entry again, and in the innermost directory entries with name <= after are skipped. When a name
+ * is missing or no longer a directory the remaining frames are dropped and the walk continues with the first
+ * entry >= the name, treated as new. A cursor name is never joined into a path that is listed unless that exact
+ * name appeared as a Type::dir entry of the parent's real listing in this call. When a frame's recorded
+ * identity half (device or file id) is known and the listing reads it as another value OR as unknown (0) (the
+ * directory was replaced), or the same holds for resume.root_dev/root_file_id against the root listing,
+ * `restarted` is set and that subtree (or the root) starts from its first entry: duplicates are possible, a
+ * silent skip is not. The RAW reading is compared, so a half that was known never survives an unknown reading;
+ * a half that was unknown and is now known is refinement, never a restart. A name a Position cannot hold
+ * (valid_component false) is reported as a name_too_long gap, and an entry that carries DirEntry::gap as a gap
+ * with the leg's cause; neither costs entry budget, is visited or entered, or is placed in the position, and
+ * neither is ever matched against a resume frame: a gap-bearing entry that carries the frame's name leaves the
+ * frame for the next searchable entry, so a real directory of that name that follows is still resumed, not
+ * restarted. Listings re-read on the resume path are NOT charged to max_entries (only entries after the resume
+ * point are), so a deep resume cannot exhaust the budget before progressing. `advanced` is true when the
+ * returned position is later than `resume` in file_search::walk_order or the walk completed. A slice with
+ * restarted false NEVER returns a position earlier than `resume`; a restart may. A slice that ends with
+ * advanced false and restarted false is a stall (the caller's governor counts it).
  *
  * NOT DETECTED. Resume goes by name and by the identity of the directories on the resume path, so a
  * change between slices that moves neither is not seen and leaves no gap: an entry added at or before
@@ -788,12 +788,16 @@ private:
  * ask, and then a directory over max_dir_entries is the dir_truncated gap above, exactly as before). A directory
  * is listed in sorted pages of max_dir_entries names: each page is a FRESH listing of the names above a floor (the
  * resume position's frame name or `after` for the first page of a resumed directory, then the last name of the
- * page before), so nothing is held between pages and no entry is skipped. The Position is unchanged: its `after`
+ * page before), so nothing is held between pages and, in a directory that keeps its identity, no entry is
+ * skipped. The Position is unchanged: its `after`
  * and frame names are the floor, so there is no cursor or wire change. A slice may end between two pages, at
  * the position of the last completed entry; the next slice resumes above it. A page that does not fit
  * max_retained_bytes is a memory_cap gap, a page fault is one gap with the leg's cause (the directory counts as
  * completed), and a run of entries with equal names longer than a page is a dir_truncated gap, never a silent cut.
- * IDENTITY: a replaced directory is told by the (device, file id) its pages report. A directory whose page says
+ * IDENTITY: a replaced directory is told by the (device, file id) its pages report, which is the identity the
+ * NOT DETECTED paragraph above limits: a replacement that reports the identity of the directory it replaced
+ * (an inode a filesystem reuses, a file index a volume does not keep unique) is not seen, and entries it holds
+ * below the floor are then missed. A directory whose page says
  * more follows but reports NO file id is never paged: it is the dir_truncated gap above, none of its entries
  * visited and no further page fetched (a replacement could not be told, and the resume would silently skip or
  * repeat). When a later page reports another identity than the first, `restarted` is set and the directory
@@ -806,10 +810,10 @@ private:
  *
  * MEMORY. The sorted listings of the directories currently entered are held and the entry budget does
  * NOT bound them (descending through first children counts one entry per level while every level holds
- * a full listing: 32 levels of 50,000 names with the defaults; in the paged mode one page per level). Each held listing is charged the sum of
- * its name bytes plus entries * sizeof(DirEntry), and the charge is returned when the walk leaves the
- * directory. A directory (the root included, and one re-entered on the resume path) whose listing would
- * take the total over `max_retained_bytes` is not entered: a memory_cap gap, none of its entries is
+ * a full listing: 32 levels of 50,000 names with the defaults; in the paged mode one page per level). Each held
+ * listing is charged the sum of its name bytes plus entries * sizeof(DirEntry), and the charge is returned
+ * when the walk leaves the directory. A directory (the root included, and one re-entered on the resume path)
+ * whose listing would take the total over `max_retained_bytes` is not entered: a memory_cap gap, none of its entries is
  * visited, and the walk continues with its next sibling. With the default 50,000-entry listing cap and
  * 765-byte names one listing is about 41 MB (39.5 MiB), so a single directory always fits and the cap bites only
  * on a chain of very large ancestors. retained_bytes_peak reports the high-water mark.

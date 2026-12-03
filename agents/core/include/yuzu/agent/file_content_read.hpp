@@ -14,16 +14,25 @@
  * through the walker's legs (fs_walk_posix.hpp, fs_walk_win.hpp), hop by hop, so a file swapped between two
  * chunks is a different file the stamp then shows (`changed`), never a stale handle.
  *
- * WHAT A CHUNK READS. Regular files only, no link or reparse point followed at any hop, no special file (FIFO,
- * device, socket: a FIFO is opened without blocking and refused), no file on a refused mount (POSIX), and on
- * Windows only a file on a fixed local volume. A request of 0 bytes, or an offset the OS offset type cannot hold
- * with the request added, is `invalid` before any open. The chunk is at most 1 MiB. The file is stamped on its
- * own handle before and after the read (fs_read::stamped_chunk), so a rewrite during the read is `changed`
- * and no bytes are returned; eof is a short read, never the stamped size.
+ * WHAT A CHUNK READS. Regular files only, no link or reparse point followed at any hop, no special file (a FIFO,
+ * device node or socket is typed before the open and never opened), and on Windows only a file on a fixed local
+ * volume. On POSIX the path is judged against `refused_mounts` on one spelling before anything is opened, and
+ * the filesystem of the OPENED file is judged too, before any stamp or read: a network, FUSE or pseudo
+ * filesystem (/proc, /sys) is `mount_refused` whatever the list says or however the path was spelled. A request
+ * of 0 bytes, or an offset the OS offset type cannot hold with the request added, is `invalid` before any
+ * open. The chunk is at most 1 MiB. The file is stamped on its own handle before and after the read
+ * (fs_read::stamped_chunk), so a rewrite during the read is `changed` and no bytes are returned; eof is a short
+ * read, never the stamped size.
+ *
+ * DEVICE LOAD IS THE CALLER'S. This call checks no device load and yields to none: a caller that must back off a
+ * busy device passes fs_read::read_bounded a stop hook (file_search::LoadTracker is the existing one), asked
+ * before every chunk.
  *
  * WHY A CHUNK WAS REFUSED, per OS (the full tables are the banners of fs_walk_posix.hpp and fs_walk_win.hpp):
- *   POSIX    mount_refused (the path or a hop is a refused mount), link, not_found, permission_denied,
- *            placeholder (macOS: a dataless file, EDEADLK), not_regular, invalid, io. On macOS the read runs
+ *   POSIX    mount_refused (the path is, or lies under, a refused mount; or the opened file is on a network,
+ *            FUSE or pseudo filesystem), link, not_found, permission_denied, placeholder (macOS: a dataless file,
+ *            EDEADLK), not_regular (a socket included), invalid (a relative path, a "." or ".." leaf, a NUL, or a
+ *            kernel EINVAL), io. On macOS the read runs
  *            with dataless materialisation switched OFF for the worker thread, from before the open until after
  *            the read; when that cannot be done the chunk is `refused` and nothing is opened.
  *   Windows  not_found, mount_refused (a volume that is not a fixed local disk), placeholder, not_regular, link
@@ -43,6 +52,10 @@
  *   - In the default view a hydrated cloud file reads as a plain file.
  *   - Change detection is by stamp (device, file id, size, mtime): a writer that restores size and time between
  *     the two stamps, or a mapped write whose time has not moved yet, is not seen.
+ *   - The refused-mount list is a test of spelling (ASCII-folded on macOS). A mount that no listed spelling and
+ *     no fold reaches (a non-ASCII case or normalisation variant, a reverse firmlink spelling, an unlisted
+ *     mount) is opened before the descriptor check refuses the read: a hang guard only, and a hang holds this
+ *     call's slot until the OS returns (fs_walk_posix.hpp, REFUSED MOUNTS).
  *   - A multi-chunk read can run one chunk call past its own deadline (fs_read.hpp); this call is bounded by
  *     kFileContentDeadline.
  *   - Each chunk opens by full path (hop by hop; on Windows two opens, plus one thread hand-off): fine for a
@@ -73,8 +86,9 @@ struct FileContentRead {
 };
 
 /// One chunk of the file at `path` (absolute, in the walker's form: `/` separated, and on Windows `X:/dir/file`
-/// as WTF-8) from `offset`, at most min(max_bytes, 1 MiB) bytes, waiting at most `deadline`. `refused_mounts` are mount points the call never opens or looks under (POSIX; ignored on
-/// Windows, which reads fixed local volumes only).
+/// as WTF-8) from `offset`, at most min(max_bytes, 1 MiB) bytes, waiting at most `deadline`. `refused_mounts` are
+/// mount points the call never opens or looks under (POSIX; ignored on Windows, which reads fixed local volumes
+/// only).
 [[nodiscard]] YUZU_EXPORT FileContentRead read_file_content_chunk(const std::string& path,
                                                                   const std::vector<std::string>& refused_mounts,
                                                                   std::uint64_t offset, std::size_t max_bytes,

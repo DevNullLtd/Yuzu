@@ -33,13 +33,13 @@
  * the handle that was opened and checked, never by path again.
  *
  * VOLUMES. Only DRIVE_FIXED volumes are walked. At planning a root on a mapped network drive, a removable,
- * optical or RAM drive is dropped and counted (roots_network_skipped, informational), a root whose drive
- * type cannot be told is dropped and constrains the answer (mount_table_unreadable), and so does a
- * known-folder path that names no walkable directory; a UNC path is counted like a network drive. The
- * drive type is asked AGAIN before every directory open and every file open (volume_is_fixed), because a
- * drive letter can be re-pointed inside the scan window; a drive that is no longer fixed is a refused open,
- * which the walk reports as dir_unreadable or a changed archive, never as an empty directory. Nothing
- * below a root can leave its volume, because a volume mount point is a reparse point.
+ * optical or RAM drive is dropped and counted (roots_network_skipped, informational), a root whose drive type
+ * cannot be told is dropped and constrains the answer (mount_table_unreadable), and so does a known-folder path
+ * that names no walkable directory; a UNC path is counted like a network drive. The drive type is asked AGAIN
+ * before every directory open and every file open (volume_is_fixed; the content open asks it once, for its two
+ * opens), because a drive letter can be re-pointed inside the scan window; a drive that is no longer fixed is a
+ * refused open, which the walk reports as dir_unreadable or a changed archive, never as an empty directory.
+ * Nothing below a root can leave its volume, because a volume mount point is a reparse point.
  *
  * RESIDUALS, stated plainly:
  *  - NtCreateFile, GetFileInformationByHandleEx and ReadFile carry no deadline of their own. The 45 s
@@ -61,7 +61,8 @@
  *
  * THE CONTENT OPEN (open_for_content), for the bounded content reader (fs_read.hpp). The reader never
  * hands a file a data right until the file has shown it is a plain local file:
- *   1. a path that is not a walk path is `refused`; a volume that is not a fixed local disk is mount_refused;
+ *   1. a path that is not a walk path is `refused`; a volume that is not a fixed local disk is mount_refused
+ *      (asked once, for both opens);
  *   2. an ATTRIBUTE-ONLY handle (FILE_READ_ATTRIBUTES | SYNCHRONIZE, no data right) is opened, its attributes
  *      are read and content_read_refusal decides them, and GetFileType must say a disk; any refusal returns
  *      here, and NO data-capable open is made; the probe is closed;
@@ -83,7 +84,8 @@
  * (absent) or `refused` (refused and unsupported). On Windows an access denial, a reparse point at an
  * ANCESTOR, a directory leaf (refused by the kernel under FILE_NON_DIRECTORY_FILE before a handle exists)
  * and a name the NT open cannot spell are therefore all `refused`; `permission_denied` is never produced
- * here, and `link` means a leaf reparse point only.
+ * here, and `link` means a leaf reparse point that is not a directory only. A directory-junction leaf is a
+ * directory to the kernel and is `refused`.
  */
 #pragma once
 

@@ -54,17 +54,32 @@
  *
  * WHY A CONTENT OPEN FAILED (PosixFs::open_checked, for the bounded content reader, fs_read.hpp). open_file
  * answers only "not opened"; open_checked answers the reason, from what the leg already records
- * (Acquired::err and Acquired::link, and kMountHopRefused):
- *   mount_refused      the path, or a hop of it, is a mount point the leg was told to avoid
- *   link               a hop or the leaf is a link (ELOOP on the leaf; a failed hop that probes as a link)
+ * (Acquired::err and Acquired::link, and kMountHopRefused) and from one fstatat of the leaf:
+ *   mount_refused      the path, normalised, is a refused mount or lies under one (see REFUSED MOUNTS)
+ *   link               a hop or the leaf is a link (the leaf is typed with fstatat(AT_SYMLINK_NOFOLLOW) before
+ *                      it is opened; a failed hop that probes as a link; ELOOP on the open)
  *   not_found          ENOENT or ENOTDIR
  *   permission_denied  EACCES or EPERM
  *   placeholder        EDEADLK (macOS: a dataless file or directory with materialisation off)
- *   not_regular        opened, and not a regular file (a directory, FIFO, device or socket; a FIFO is opened
- *                      O_NONBLOCK, never waited on)
- *   invalid            a path that is not absolute, has no leaf or holds a NUL
+ *   not_regular        the leaf is not a regular file: a directory, FIFO, device node or socket. It is typed by
+ *                      the fstatat above and NEVER opened (a device node can act on open: /dev/watchdog); the
+ *                      same answer if the open finds it changed since
+ *   invalid            a path that is not absolute, has no leaf, has "." or ".." as its leaf or holds a NUL; also
+ *                      any EINVAL the kernel answers
  *   io                 anything else
  * content_stamp(fd) is the stamp of an open descriptor (fs_read::stamped_chunk): device, inode, size, mtime.
+ *
+ * REFUSED MOUNTS (open_checked). The mounts the leg was given are judged BEFORE anything is opened, on the path
+ * rebuilt from its components (a doubled slash and "." collapse, as the hops are opened), by component boundary,
+ * with a "/" entry matching every path, and ASCII-case-insensitively on macOS; the entries are collapsed the
+ * same way (a trailing slash goes). That is the one judgement for the leaf and every hop, however the caller
+ * spelled the path. It is a test of SPELLING. The filesystem of the OPENED file is not judged here: the bounded
+ * content read does that on the descriptor (local_path::posix_fd_refusal), so a network, FUSE or pseudo
+ * filesystem is refused whatever spelling reached it. RESIDUAL, stated plainly: a spelling the judgement does not
+ * fold (a non-ASCII case or normalisation variant, a reverse firmlink spelling) or a mount nobody listed is
+ * opened (its directory hops, and the leaf) before that descriptor check refuses the read: a hang guard only, and
+ * a hang there holds the content read's single-flight slot until the OS returns (tracked as a hardening issue).
+ * The walk's own hop and entry tests (acquire_*, list, match_facts, classify_dirent) are exact and unchanged.
  *
  * No Windows code: the Windows leg of this seam is fs_walk_win.hpp, and the file search has had a Windows
  * leg of its own since #8738 (file_search_win.cpp).
