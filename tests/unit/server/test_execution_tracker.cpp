@@ -4335,6 +4335,11 @@ TEST_CASE("ExecutionTracker: WS-2a mark_cancelled durably appends a terminal "
     CHECK(rows[0].event_type == "execution-completed");
     CHECK(rows[0].is_terminal);
     CHECK(rows[0].data.find("cancelled") != std::string::npos);
+    // The MCP description and manual say this final carries neither count (#3844).
+    const auto final_data = nlohmann::json::parse(rows[0].data);
+    CHECK(final_data.at("status") == "cancelled");
+    CHECK_FALSE(final_data.contains("agents_success"));
+    CHECK_FALSE(final_data.contains("agents_failure"));
 }
 
 // #3845: `mark_cancelled_checked` is the three-way form of `mark_cancelled`. The cancel route
@@ -4876,6 +4881,11 @@ TEST_CASE("ExecutionTracker: reap_stuck_running_executions cancels an old "
     CHECK(rows[0].event_type == "execution-completed");
     CHECK(rows[0].is_terminal);
     CHECK(rows[0].data.find("cancelled") != std::string::npos);
+    // The MCP description and manual say this final carries neither count (#3844).
+    const auto final_data = nlohmann::json::parse(rows[0].data);
+    CHECK(final_data.at("status") == "cancelled");
+    CHECK_FALSE(final_data.contains("agents_success"));
+    CHECK_FALSE(final_data.contains("agents_failure"));
 }
 
 TEST_CASE("ExecutionTracker: #3844 a stuck-execution reap whose commit was reported "
