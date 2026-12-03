@@ -4761,8 +4761,11 @@ S1Outcome5766 run_s1_iteration_5766(std::mt19937& rng) {
     // The first offer() has given up on the parked send (cycles are counted at the loop tail):
     // it is an orphan on an emptied lane.
     REQUIRE(spin_until([&] { return f.worker.loop_cycles_for_test() >= 1; }, 5s));
-    // The startup traffic (the `armed` of "cmp" and the `disarmed` just enqueued) has drained:
-    // anything the lifecycle sink sees beyond this is the traffic thread's.
+    // The compliance outbox has drained (`outbox_size()` counts the compliance lane only, so
+    // the lifecycle lane is NOT awaited here: the fixture's own `disarmed` delivery can still
+    // land after the baseline below). The lifecycle conjunct of the anti-vacuity wait is
+    // therefore one of three legs, not proof of traffic by itself; the other two (`ops >= 3`
+    // and a compliance offer beyond the baseline) are what keep dead traffic from passing.
     REQUIRE(spin_until([&] { return f.rig.rt->outbox_size() == 0; }, 5s));
     const int lifecycle_baseline = f.sink.lifecycle_invocations.load();
     const auto offers_baseline = f.compliance().offer_calls_for_test();
@@ -4796,8 +4799,9 @@ S1Outcome5766 run_s1_iteration_5766(std::mt19937& rng) {
             traffic.join();
     }};
 
-    // Anti-vacuity: the traffic is real before the race starts. Lifecycle deliveries beyond the
-    // startup baseline can only come from the traffic thread; an offer() beyond the first means
+    // Anti-vacuity: the traffic is real before the race starts. `ops` counts the traffic
+    // thread's own iterations; a lifecycle delivery beyond the baseline is the traffic thread's
+    // unless it is the fixture's late `disarmed` (see above); an offer() beyond the first means
     // a traffic verdict reached the compliance lane behind the parked orphan.
     REQUIRE(spin_until(
         [&] {

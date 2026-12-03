@@ -4858,7 +4858,7 @@ void start_hung_sibling(Rig& r, HungSibling& hs, const fs::path& path) {
     hs.armer = std::thread([&hs, p = path.string(), id = *raw] {
         hs.slot = hs.r.spark->arm(id, SparkSpec{SparkType::File, FileSparkParams{p}});
     });
-    REQUIRE(r.fm->wait_entered_hang(5s));
+    REQUIRE(r.fm->wait_entered_hang(30s)); // event-driven (returns the moment the arm is parked)
 }
 
 /// What the Lost leaves behind that the recovery assertions compare against.
@@ -4966,7 +4966,9 @@ std::size_t sent_index_of(Rig& r, const std::string& event_id) {
 /// re-arm `armed` entry sits between the errored entry and the new verdict in `seq`.
 void check_rearm_ordering(Rig& r, const fs::path& path, const LostRule& lost, const Recovery& rec,
                           const OutboxEntry& verdict) {
-    REQUIRE_FALSE(rec.armed.empty());
+    // Exactly one re-arm `armed` entry: each case below re-arms the rule once (one second watch,
+    // asserted below), so a second `armed` would mean a duplicate attach, not a legal variant.
+    REQUIRE(rec.armed.size() == 1);
     CHECK(rec.armed.front().seq > lost.errored.seq);
     CHECK(rec.armed.front().seq < verdict.seq);
     CHECK(verdict.seq > lost.errored.seq);
@@ -4975,10 +4977,17 @@ void check_rearm_ordering(Rig& r, const fs::path& path, const LostRule& lost, co
     // source is not asserted here.
     CHECK(r.fm->watch_calls(file_key(path)) == 2);
     CHECK(r.fm->unwatch_calls(file_key(path)) == 1);
-    // Sink order. This is true by this case's own serialisation (the errored entry was
-    // recorded and the sink settled before the push), so it is NOT evidence about the
-    // cross-lane hold.
-    CHECK(sent_index_of(r, lost.errored.event_id) < sent_index_of(r, verdict.event_id));
+    // Sink arrival order. errored < armed holds by this case's own serialisation (the errored
+    // entry was recorded and the sink settled before the push), so it is NOT hold evidence on
+    // its own. armed < verdict is the cross-lane delivery-order evidence for the recovery pair:
+    // the re-arm `armed` lifecycle entry and the verdict travel on different lanes, and only the
+    // cross-lane hold keeps the sink order equal to the seq order. (It is still not a proof of
+    // the hold's bound: it shows the order in these runs, not why.)
+    const auto errored_at = sent_index_of(r, lost.errored.event_id);
+    const auto armed_at = sent_index_of(r, rec.armed.front().event_id);
+    const auto verdict_at = sent_index_of(r, verdict.event_id);
+    CHECK(errored_at < armed_at);
+    CHECK(armed_at < verdict_at);
 }
 
 } // namespace
