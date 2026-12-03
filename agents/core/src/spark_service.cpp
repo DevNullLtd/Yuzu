@@ -256,6 +256,7 @@ public:
         worker_dead_.store(false, std::memory_order_release);
         backend_down_.store(false, std::memory_order_release);
         pulse_.reset();
+        reopen_failure_logged_ = false;
         thread_ = std::thread([this] { run(); });
         started_ = true;
     }
@@ -477,7 +478,7 @@ private:
     /// stall deadline. The reply and the error are owned by RAII objects, and the log line is
     /// written after both are released, from a copy of the error name. Only the bus-supplied
     /// error NAME is ever logged, never its message.
-    bool bus_answers_getid(sd_bus* nb) {
+    bool bus_answers_getid(sd_bus* nb, std::string& why) {
         ScopedBusError err;
         std::unique_ptr<sd_bus_message, decltype(&sd_bus_message_unref)> reply{
             nullptr, &sd_bus_message_unref};
@@ -488,9 +489,11 @@ private:
         reply.reset(raw_reply);
         if (r >= 0)
             return true;
-        std::string name = err.err.name ? err.err.name : "(none)";
+        const bool named = err.err.name != nullptr;
+        std::string name = named ? err.err.name : "(none)";
         reply.reset();
         sd_bus_error_free(&err.err);
+        why = named ? name : err_str(-r);
         spdlog::debug("spark_service: reopened system bus did not answer GetId (name='{}', {}); "
                       "staying down",
                       name, err_str(-r));
@@ -1051,7 +1054,13 @@ private:
             //    whose reconcile deadline passed.
             if (!bus_ok_) {
                 sd_bus* nb = nullptr;
-                const bool opened = sd_bus_open_system(&nb) >= 0 && nb;
+                const int open_rc = sd_bus_open_system(&nb);
+                const bool opened = open_rc >= 0 && nb;
+                // The reason reported once per outage if this attempt fails: an errno text or
+                // the bus-supplied error name, never a raw bus message.
+                std::string why = opened ? std::string{}
+                                         : (open_rc < 0 ? err_str(-open_rc)
+                                                        : std::string("no bus"));
                 // The candidate connection is owned here until the swap below releases it into
                 // `bus`/`bus_` (#8985), so a failed open, a failed probe and an exception all
                 // drop it without a manual unref.
@@ -1059,7 +1068,7 @@ private:
                 // A connection that opened but does not answer a bus-level call is treated
                 // exactly like a failed open (#8985): the probe runs BEFORE the swap, so a dead
                 // connection never replaces the old one nor reads as a recovery.
-                const bool reopened = opened && bus_answers_getid(cand.get());
+                const bool reopened = opened && bus_answers_getid(cand.get(), why);
                 if (reopened) {
                     // Slot-before-bus: drop every unit's match (each holds a
                     // ref on the OLD connection) before releasing our own
@@ -1114,11 +1123,24 @@ private:
                         // read healthy while the re-arm pass can still find the new connection
                         // dead.
                         backend_down_.store(false, std::memory_order_release);
+                        reopen_failure_logged_ = false;
                         fault_all(false, "recovered", faults); // only now confirmed still up
                         spdlog::info("spark_service: system bus reconnected");
                     }
                     dispatch(emits, faults, established);
                 } else {
+                    // One info line per outage (#8985): after the single `bus lost (` warning
+                    // an operator would otherwise see nothing until the bus returns. Later
+                    // failed reopens of the same outage log at debug only.
+                    if (!reopen_failure_logged_) {
+                        reopen_failure_logged_ = true;
+                        spdlog::info("spark_service: system bus reopen failed ({}); retrying "
+                                     "every {} s",
+                                     why,
+                                     std::chrono::duration_cast<std::chrono::seconds>(
+                                         absent_retry())
+                                         .count());
+                    }
                     // stays down; retried again after absent_retry() (kAbsentRetryMs unless
                     // lowered by a test), not on every loop pass
                     pace_reopen_retry();
@@ -1240,6 +1262,10 @@ private:
     // Poll-thread-confined (no lock): touched only from run(), and from stop()
     // after the thread has joined.
     bool bus_ok_{true};
+    /// True once the current bus outage has logged its one "reopen failed" info line (#8985):
+    /// the failed reopens that follow log at debug only. Reset by start() before the thread
+    /// exists and at the one site that clears `backend_down_`, so each outage logs once.
+    bool reopen_failure_logged_{false};
     /// Whether the mechanism-wide Subscribe() call currently holds (H7, rung 9c
     /// PR-6 item 1) — set by the `subscribe` lambda in run(), on every call
     /// (initial connect AND every reopen). A per-unit PropertiesChanged match

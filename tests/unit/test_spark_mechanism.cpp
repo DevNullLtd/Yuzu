@@ -5124,11 +5124,20 @@ TEST_CASE("Service mechanism (Linux, private bus): a dead bus is retried every a
     rig.await('T', 40000ms);
     int status = 0;
     const bool exited = yuzu::test::spin_until([&] { return rig.child.try_reap(status); }, 10000ms);
-    INFO("child tokens: " << rig.reports << "\nchild output:\n" << slurp(rig.child_log));
+    const std::string log = slurp(rig.child_log);
+    INFO("child tokens: " << rig.reports << "\nchild output:\n" << log);
     CHECK(rig.reports.find('B') != std::string::npos);
     CHECK(rig.reports.find('K') != std::string::npos); // CPU/wall under 0.5
     CHECK(rig.reports.find('S') == std::string::npos); // not spinning
     CHECK(rig.reports.find('T') != std::string::npos);
+    // The daemon stayed down for the child's whole 1.9 s window, at least 5 retry periods of
+    // 200 ms, so several reopens failed; the operator still reads exactly ONE info line for the
+    // outage (the failed reopens themselves log at debug).
+    std::size_t failed_lines = 0;
+    for (auto at = log.find("system bus reopen failed"); at != std::string::npos;
+         at = log.find("system bus reopen failed", at + 1))
+        ++failed_lines;
+    CHECK(failed_lines == 1);
     REQUIRE(exited);
     CHECK(WIFEXITED(status));
     CHECK(WEXITSTATUS(status) == 0);
