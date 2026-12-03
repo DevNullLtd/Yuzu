@@ -512,7 +512,7 @@ using ReadOnce = std::function<std::optional<std::size_t>(std::uint64_t offset, 
             return std::nullopt;
         if (*n == 0)
             break;
-        got += std::min(*n, len - got);
+        got += (std::min)(*n, len - got);
     }
     out.resize(got);
     return out;

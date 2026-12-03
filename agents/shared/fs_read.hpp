@@ -226,7 +226,7 @@ template <class StampFn, class ReadFn>
             return fail(c.status); // `changed` included: a chunk that says the stamp moved ends the read like any other
         // The answer is validated before it is used: a chunk function is a boundary.
         if (c.bytes.size() > asked || (c.bytes.empty() && !c.eof) ||
-            c.bytes.size() > std::numeric_limits<std::uint64_t>::max() - out.next_offset)
+            c.bytes.size() > (std::numeric_limits<std::uint64_t>::max)() - out.next_offset)
             return fail(ReadStatus::invalid);
         if (!out.stamp)
             out.stamp = c.stamp; // the first chunk of a read that did not come with `expect`

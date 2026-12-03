@@ -105,7 +105,7 @@ FileContentRead read_file_content_chunk(const std::string& path, const std::vect
             FileContentRead out;
             // The OS offset type must hold the offset with the request added, and a request must ask for
             // something: both are refused before any open.
-            constexpr auto kMaxOffset = static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
+            constexpr auto kMaxOffset = static_cast<std::uint64_t>((std::numeric_limits<std::int64_t>::max)());
             if (max_bytes == 0 || offset > kMaxOffset || max_bytes > kMaxOffset - offset) {
                 out.chunk = refusal(fr::ReadStatus::invalid);
                 return out;
