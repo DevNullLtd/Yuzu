@@ -4813,8 +4813,12 @@ TEST_CASE("#5718 C1: flagged pushes racing the maintenance sweep and stop() neve
 // in-flight key, and the late refusal when the park is released fails the whole key, so every
 // subscriber (Guardian's rule included) is notified Lost.
 //
-// What this does NOT show: restart recovery (the boot re-arm walk), the operator census resync
-// push, the server side of the census, or any real File mechanism.
+// The operator census resync push (the third re-arm trigger) is covered by the last case of this
+// group, `[5676census]`, as a recovery that arrives; the other cases use an ordinary push.
+//
+// What this does NOT show: restart recovery (the boot re-arm walk), that a census push is ISSUED
+// after a local Lost (the server gate does not push after one), the server side of the census, or
+// any real File mechanism.
 // =============================================================================================
 namespace {
 
