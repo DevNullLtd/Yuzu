@@ -10,7 +10,10 @@
 
 #include <algorithm>
 #include <map>
+#include <optional>
+#include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace cs = yuzu::server::collection_settings;
@@ -361,6 +364,119 @@ TEST_CASE("collection settings resolve: kill switches always win", "[collection_
         const auto r = cs::resolve({"aa"}, tree, {doc("aa", make())}, {{"runtimes", false}});
         REQUIRE(r.has_value());
         CHECK(r->effective.plugins.at("runtimes"));
+    }
+}
+
+TEST_CASE("collection settings resolve: carried component kill switches",
+          "[collection_settings][resolve]") {
+    const std::vector<cs::GroupNode> tree{node("aa", "", 1)};
+    const auto text = [&](const std::map<std::string, bool>& killed) {
+        const auto r = cs::resolve({"aa"}, tree, {}, killed);
+        REQUIRE(r.has_value());
+        return cs::canonical_text(r->effective);
+    };
+    const std::string base = cs::canonical_text(cs::kFleetDefault.effective());
+    // The component lines sort before the six document keys ("component_" < "installed_apps").
+    const auto with_lines = [&](const std::string& lines) {
+        const std::string head = "v1\ninterval=86400\nwindow=60-300\ntz=\n";
+        return head + lines + base.substr(head.size());
+    };
+    const auto line = [](const std::string& key) { return "plugin." + key + "=0\n"; };
+
+    SECTION("no component kill: text and version equal the golden values") {
+        CHECK(text(kNoKills) == base);
+        CHECK(text({{"component_inventory", false}, {"component_inventory_native", false}}) == base);
+        const auto r = cs::resolve({"aa"}, tree, {}, kNoKills);
+        REQUIRE(r.has_value());
+        CHECK(r->version == "e27b0298c4ad0aabc3963e6dfa2ca5a3d60b687fa15315557385a020816d1696");
+    }
+    SECTION("the collector key and all four kind keys add exactly those five lines") {
+        CHECK(text({{"component_inventory", true},
+                    {"component_inventory_native", true},
+                    {"component_inventory_node", true},
+                    {"component_inventory_python", true},
+                    {"component_inventory_scan", true}}) ==
+              with_lines(line("component_inventory") + line("component_inventory_native") +
+                         line("component_inventory_node") + line("component_inventory_python") +
+                         line("component_inventory_scan")));
+    }
+    SECTION("the collector key and three kind keys add exactly those four lines") {
+        CHECK(text({{"component_inventory", true},
+                    {"component_inventory_node", true},
+                    {"component_inventory_python", true},
+                    {"component_inventory_scan", true}}) ==
+              with_lines(line("component_inventory") + line("component_inventory_node") +
+                         line("component_inventory_python") + line("component_inventory_scan")));
+    }
+    SECTION("an action=native kill adds exactly the native line") {
+        CHECK(text({{"component_inventory_native", true}}) ==
+              with_lines(line("component_inventory_native")));
+    }
+    SECTION("a sweep kill reads as the collector key alone: one line, never two") {
+        CHECK(text({{"component_inventory", true}}) == with_lines(line("component_inventory")));
+    }
+    SECTION("every carried key is a legal agent name and the table is sorted") {
+        std::string_view prev;
+        for (const auto& c : cs::kKillCarried) {
+            CHECK(c.key >= prev);
+            prev = c.key;
+            CHECK(c.key.size() <= 64);
+            CHECK(std::ranges::all_of(c.key, [](char ch) {
+                return (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_';
+            }));
+            CHECK_FALSE(cs::is_collection_plugin(c.key)); // never a document key
+        }
+    }
+    SECTION("a document carrying a component key is still refused") {
+        auto s = make();
+        s.plugins["component_inventory"] = false;
+        CHECK(invalid(s));
+    }
+}
+
+TEST_CASE("collection settings resolve: the kill fold ORs a key's entries and fails closed",
+          "[collection_settings][resolve]") {
+    struct Switch {
+        bool enabled;
+    };
+    // The store's get_kill_switch shape: every switch is on unless listed; `broken` cannot be read.
+    std::set<std::pair<std::string, std::string>> off;
+    std::optional<std::pair<std::string, std::string>> broken;
+    const auto get = [&](std::string_view plugin,
+                         std::string_view action) -> std::optional<Switch> {
+        const std::pair<std::string, std::string> key{plugin, action};
+        if (broken == key)
+            return std::nullopt;
+        return Switch{!off.contains(key)};
+    };
+
+    SECTION("nothing off: every plugin and carried key reads on") {
+        const auto killed = cs::fold_kill_switches(get);
+        REQUIRE(killed.has_value());
+        // 5: the distinct kKillCarried keys (component_inventory is listed twice).
+        CHECK(killed->size() == cs::kCollectionPlugins.size() + 5);
+        CHECK(std::ranges::none_of(*killed, [](const auto& kv) { return kv.second; }));
+    }
+    SECTION("the plugin-wide switch off and sweep on: the collector key reads off") {
+        off = {{"component_inventory", ""}};
+        const auto killed = cs::fold_kill_switches(get);
+        REQUIRE(killed.has_value());
+        CHECK(killed->at("component_inventory"));
+        CHECK_FALSE(killed->at("component_inventory_native"));
+    }
+    SECTION("sweep off and the plugin-wide switch on: the collector key reads off") {
+        off = {{"component_inventory", "sweep"}};
+        const auto killed = cs::fold_kill_switches(get);
+        REQUIRE(killed.has_value());
+        CHECK(killed->at("component_inventory"));
+    }
+    SECTION("one carried key that cannot be read answers nothing") {
+        broken = {"component_inventory", "native"};
+        CHECK_FALSE(cs::fold_kill_switches(get).has_value());
+    }
+    SECTION("one collection plugin that cannot be read answers nothing") {
+        broken = {"runtimes", ""};
+        CHECK_FALSE(cs::fold_kill_switches(get).has_value());
     }
 }
 

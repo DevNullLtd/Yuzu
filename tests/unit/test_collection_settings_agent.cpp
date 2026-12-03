@@ -316,6 +316,53 @@ TEST_CASE("settings: the collector list matches the installed-software collector
         CHECK(kSettingsCollectors[i - 1] < kSettingsCollectors[i]);
 }
 
+TEST_CASE("settings: the component switches are optional lines and an absent one reads as on",
+          "[collection_settings]") {
+    // The six required lines stay six: a document without the component lines is still complete.
+    CHECK(kSettingsCollectors.size() == 6);
+    CollectorEnabledSet bare;
+    const auto a = parse_settings_command(Params{{"version", kVersionA}, {"document", kDocA}});
+    REQUIRE(a.has_value());
+    bare.set(a->plugins);
+    CHECK(bare.enabled("component_inventory"));
+    for (const auto& [kind, action] : component_inventory_kinds()) {
+        static_cast<void>(kind);
+        CHECK(bare.enabled("component_inventory_" + std::string(action)));
+    }
+
+    // A document may carry them (ascending name order, like every plugin line) and they are applied
+    // as sent: the whole facet off, and one kind off beside kinds that are on.
+    const std::string doc =
+        "v1\ninterval=86400\nwindow=none\ntz=\n"
+        "plugin.component_inventory=0\nplugin.component_inventory_native=0\n"
+        "plugin.component_inventory_node=1\nplugin.component_inventory_python=1\n"
+        "plugin.component_inventory_scan=1\n"
+        "plugin.installed_apps=1\nplugin.middleware=1\nplugin.msi_packages=1\n"
+        "plugin.pkg_inventory=1\nplugin.runtimes=1\nplugin.windows_optional_features=1\n";
+    const auto r = parse_settings_command(self_consistent(doc));
+    REQUIRE(r.has_value());
+    CollectorEnabledSet set;
+    set.set(r->plugins);
+    CHECK_FALSE(set.enabled("component_inventory"));
+    CHECK_FALSE(set.enabled("component_inventory_native"));
+    CHECK(set.enabled("component_inventory_scan"));
+    CHECK(set.enabled("component_inventory_python"));
+    CHECK(set.enabled("component_inventory_node"));
+}
+
+TEST_CASE("settings: a snapshot of the switches is one copy that a later set does not change",
+          "[collection_settings]") {
+    CollectorEnabledSet set;
+    set.set({{"component_inventory", false}, {"component_inventory_native", true}});
+    const auto held = set.snapshot();
+    set.set({{"component_inventory_native", false}}); // the next document
+    CHECK_FALSE(CollectorEnabledSet::is_on(held, "component_inventory"));
+    CHECK(CollectorEnabledSet::is_on(held, "component_inventory_native"));
+    CHECK(CollectorEnabledSet::is_on(held, "component_inventory_scan")); // no entry: on
+    CHECK(CollectorEnabledSet::is_on(set.snapshot(), "component_inventory"));
+    CHECK_FALSE(CollectorEnabledSet::is_on(set.snapshot(), "component_inventory_native"));
+}
+
 TEST_CASE("settings: a valid command persists both keys, replies applied|version, and the tag follows",
           "[collection_settings]") {
     Rig r;
