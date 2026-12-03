@@ -100,6 +100,16 @@ constexpr std::uint64_t kHealthyReconcileMs = 60000;
 
 std::string err_str(int e) { return std::generic_category().message(e); }
 
+/// Owns an `sd_bus_error` (#8985): the destructor frees it on every path, including an
+/// exception between the call and the end of the scope. Not copyable or movable.
+struct ScopedBusError {
+    sd_bus_error err = SD_BUS_ERROR_NULL;
+    ScopedBusError() = default;
+    ScopedBusError(const ScopedBusError&) = delete;
+    ScopedBusError& operator=(const ScopedBusError&) = delete;
+    ~ScopedBusError() { sd_bus_error_free(&err); }
+};
+
 std::uint64_t monotonic_us() {
     struct timespec ts{};
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -459,21 +469,32 @@ private:
     /// carries a call round trip; it deliberately does NOT look at org.freedesktop.systemd1,
     /// because a bus with no systemd1 owner is unit ABSENCE by design here (see
     /// systemd_error_name_is_absence), not a bus fault. Like every other sd-bus call on this
-    /// worker it is synchronous, bounded by the sd-bus call timeout, and made inside the pulse
-    /// interval. Only the bus-supplied error NAME is ever logged, never its message.
+    /// worker it is synchronous and made inside the pulse interval. Its bound is the sd-bus
+    /// call timeout only once the connection has authenticated: a daemon that accepts the
+    /// connection but never authenticates can hold this call for the sd-bus connect/auth
+    /// timeout (measured 90 s, returning ENOTCONN), and stop()'s join waits that long. The
+    /// pre-existing subscribe() after the swap blocks the same way. 90 s is below the 180 s
+    /// stall deadline. The reply and the error are owned by RAII objects, and the log line is
+    /// written after both are released, from a copy of the error name. Only the bus-supplied
+    /// error NAME is ever logged, never its message.
     bool bus_answers_getid(sd_bus* nb) {
-        sd_bus_error err = SD_BUS_ERROR_NULL;
-        sd_bus_message* reply = nullptr;
+        ScopedBusError err;
+        std::unique_ptr<sd_bus_message, decltype(&sd_bus_message_unref)> reply{
+            nullptr, &sd_bus_message_unref};
+        sd_bus_message* raw_reply = nullptr;
         const int r = sd_bus_call_method(nb, "org.freedesktop.DBus", "/org/freedesktop/DBus",
-                                         "org.freedesktop.DBus", "GetId", &err, &reply, "");
-        if (r < 0)
-            spdlog::debug("spark_service: reopened system bus did not answer GetId (name='{}', {})"
-                          " — staying down",
-                          err.name ? err.name : "(none)", err_str(-r));
-        if (reply)
-            sd_bus_message_unref(reply);
-        sd_bus_error_free(&err);
-        return r >= 0;
+                                         "org.freedesktop.DBus", "GetId", &err.err, &raw_reply,
+                                         "");
+        reply.reset(raw_reply);
+        if (r >= 0)
+            return true;
+        std::string name = err.err.name ? err.err.name : "(none)";
+        reply.reset();
+        sd_bus_error_free(&err.err);
+        spdlog::debug("spark_service: reopened system bus did not answer GetId (name='{}', {}); "
+                      "staying down",
+                      name, err_str(-r));
+        return false;
     }
 
     /// A failed reopen advances every unit's backstop (worker-confined, no lock): the poll
@@ -1030,20 +1051,20 @@ private:
             //    whose reconcile deadline passed.
             if (!bus_ok_) {
                 sd_bus* nb = nullptr;
-                bool reopened = sd_bus_open_system(&nb) >= 0 && nb;
+                const bool opened = sd_bus_open_system(&nb) >= 0 && nb;
+                // The candidate connection is owned here until the swap below releases it into
+                // `bus`/`bus_` (#8985), so a failed open, a failed probe and an exception all
+                // drop it without a manual unref.
+                std::unique_ptr<sd_bus, decltype(&sd_bus_unref)> cand{nb, &sd_bus_unref};
                 // A connection that opened but does not answer a bus-level call is treated
                 // exactly like a failed open (#8985): the probe runs BEFORE the swap, so a dead
                 // connection never replaces the old one nor reads as a recovery.
-                if (reopened && !bus_answers_getid(nb)) {
-                    sd_bus_unref(nb);
-                    nb = nullptr;
-                    reopened = false;
-                }
+                const bool reopened = opened && bus_answers_getid(cand.get());
                 if (reopened) {
                     // Slot-before-bus: drop every unit's match (each holds a
                     // ref on the OLD connection) before releasing our own
                     // reference to it — mirrors guard_systemd.cpp's
-                    // reopen_bus ordering. Without this, `bus = nb` below
+                    // reopen_bus ordering. Without this, the swap below
                     // loses the only pointer that could ever unref the old
                     // connection, permanently leaking it + its fd on every
                     // reconnect (governance Gate-2 security-guardian finding)
@@ -1056,8 +1077,8 @@ private:
                         sd_bus_flush(bus);
                         sd_bus_unref(bus);
                     }
-                    bus = nb;
-                    bus_ = nb;
+                    bus = cand.release();
+                    bus_ = bus;
                     subscribe();
                     bus_ok_ = true;
                     // Don't declare "recovered" until the re-arm pass below
@@ -1098,8 +1119,6 @@ private:
                     }
                     dispatch(emits, faults, established);
                 } else {
-                    if (nb)
-                        sd_bus_unref(nb);
                     // stays down; retried again after absent_retry() (kAbsentRetryMs unless
                     // lowered by a test), not on every loop pass
                     pace_reopen_retry();
