@@ -60,7 +60,7 @@ static Execution make_execution(const std::string& definition_id = "def-001",
 }
 
 
-// #4990: the dispatch record is (command_id -> plugin, execution_id). These two helpers keep the
+// #4990: the dispatch record is (command_id -> plugin, action, execution_id). These two helpers keep the
 // pre-existing execution-id cases readable: they record under a fixed ordinary plugin and read the
 // execution id back; "no record" and "recorded with no execution id" are both reported as the
 // empty/absent execution id here, and the provenance cases below read the whole record.

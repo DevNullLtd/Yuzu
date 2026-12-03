@@ -4268,7 +4268,7 @@ public:
         // table/store, so a separate counter family. A pass that deletes
         // exactly the per-pass cap (50,000) is a saturated pass.
         metrics_.describe("yuzu_exec_correlation_reap_total",
-                          "Aged-out dispatch records (command_id -> plugin and execution_id) "
+                          "Aged-out dispatch records (command_id -> plugin, action, execution_id) "
                           "deleted by the clock-guarded retention sweep (HA WS-1(1b))",
                           "counter");
         metrics_.counter("yuzu_exec_correlation_reap_total");
@@ -4369,11 +4369,11 @@ public:
         // log-only, no counter, so a sustained write-side degrade (unlike a
         // reap failure) was invisible to Prometheus.
         metrics_.describe("yuzu_exec_correlation_write_degrade_total",
-                          "Command-dispatch-time command_id -> (plugin, execution_id) record "
-                          "writes that failed (pool exhausted or query error) - these commands' "
-                          "responses are stored as unverified (Forensics-tier) and the executions "
-                          "drawer misses their agent-transition events; dispatch itself is "
-                          "unaffected",
+                          "Command-dispatch-time command_id -> (plugin, action, execution_id) "
+                          "record writes that failed (pool exhausted or query error) - these "
+                          "commands' responses are stored as unverified (Forensics-tier) and "
+                          "the executions drawer misses their agent-transition events; dispatch "
+                          "itself is unaffected",
                           "counter");
         metrics_.counter("yuzu_exec_correlation_write_degrade_total");
         // Distinct from both counters above: this fires on the READ path
@@ -15916,8 +15916,8 @@ private:
                                                          .denied = classified.error()};
 
         agent_service_.record_send_time(command_id);
-        // PR 2 / UP2-4: command_id -> (plugin, execution_id) was recorded BEFORE any RPC, inside
-        // build_classified_command above (#4990).
+        // PR 2 / UP2-4: command_id -> (plugin, action, execution_id) was recorded BEFORE any RPC,
+        // inside build_classified_command above (#4990).
 
         if (arm == DispatchArm::None && !broadcast_on_none) {
             // Shared closure: NO TARGET NAMED AT ALL — reach NOBODY, not
@@ -22200,8 +22200,9 @@ private:
         // binds the kind's plugin and action (the record `build_classified_command` writes before
         // any frame is sent). `execution_tracker_` is read per call: it outlives every handler
         // because stop() joins the web thread (and force-exits on a 15 s wedge) before it
-        // resets the tracker. It is null only when no Postgres pool was built, in which case
-        // startup is refused. The lambda reports that as a degrade so the poll reads nothing;
+        // resets the tracker. It is null only when startup was refused (no Postgres pool was
+        // built, or `startup_failed_` was already set). The lambda reports that as a degrade so the
+        // poll reads nothing;
         // "tracker_unavailable" is a third degrade reason beyond pool_exhausted and query_failed,
         // harmless because the route reads only whether the reason is empty.
         device_routes_->set_command_record_fn(

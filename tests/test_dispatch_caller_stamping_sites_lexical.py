@@ -33,7 +33,13 @@ is never `.emplace`d, an alias definition, the struct definition, `DispatchCalle
 optional, a cast, a temporary outside a function body) FAILS as `UNCLASSIFIED use of DispatchCaller`: add a
 row or extend the scanner. The EXPECTED table below stays the primary decision record. Not seen at all: a
 construction that never names the type (a template `T c{}` instantiated with it, a deduced `auto` from a
-braced list), which is why this is a tripwire and not a proof.
+braced list). Known gaps, all best-effort limits of a lexical tripwire: a braced `return {{...}}` from a
+function returning `std::optional<DispatchCaller>`; a multi-declarator `DispatchCaller a, b;` that is
+assigned in the body (the by-value-parameter rule accepts it); a member declared `DispatchCaller caller;`
+whose fields are assigned from another scope or file (only the declaring scope is searched); and a stamp
+expression is only required to MENTION `token_scope_service` or `service_scoped`, not to be correct (the
+#9162 bundle gate pins the exact `derive_dispatch_caller` expression). This is why it is a tripwire and
+not a proof.
 
 Each site is keyed by (file, anchor, kind): the anchor is the nearest enclosing named function,
 plus the label of each enclosing lambda (`.field =` or `x.field =` it is assigned to, else `lambda`);
