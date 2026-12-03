@@ -635,6 +635,36 @@ size_t session_collector_count() const noexcept override { return std::size(kSes
 const char* const* session_storage_keys() const noexcept override { return kSessionStorageKeys; }
 ```
 
+The C declarations behind this (`sdk/include/yuzu/plugin.h`; `plugin.hpp` wraps the handles as
+`CommandContext`, `StreamContext` and `PluginContext`):
+
+```c
+/* the descriptor's appended fields (set them when you build the descriptor in C) */
+const YuzuSessionAction*    session_actions;    size_t session_action_count;      /* at most 32 */
+const YuzuSessionCollector* session_collectors; size_t session_collector_count;   /* at most 8 */
+const char* const*          session_storage_keys;           /* NULL-terminated, at most 16, or NULL */
+
+typedef struct { const char* action; uint32_t os_mask; uint32_t deadline_seconds;
+                 const char* deferred_collector; } YuzuSessionAction;
+typedef struct { const char* name; uint32_t os_mask; YuzuSessionCollectorFn run;
+                 const char* result_action; const char* cancel_action; } YuzuSessionCollector;
+
+/* descriptor.execute: runs a session action (C++: int execute(CommandContext&, string_view action, Params)).
+   A row is one write_output("key|value") call: yuzu_ctx_write_output(ctx, text) */
+typedef int (*YuzuCommandHandler)(YuzuCommandContext* ctx, const char* action,
+                                  const YuzuParam* params, size_t param_count);
+/* a collector: always a plain C function, with no virtual in the C++ wrapper. Returns a YUZU_COLLECT_* code */
+typedef int (*YuzuSessionCollectorFn)(YuzuPluginContext* plugin, YuzuStreamContext* stream,
+                                      const YuzuParam* params, size_t param_count);
+
+int     yuzu_stream_emit(YuzuStreamContext* stream, const char* row);   /* 0 on success; one row per call */
+int64_t yuzu_stream_expires_at(YuzuStreamContext* stream);
+int     yuzu_stream_on_cancel(YuzuStreamContext* stream, void (*fn)(void* user), void* user);
+int64_t yuzu_ctx_time_left_ms(YuzuCommandContext* ctx);
+const char* yuzu_ctx_storage_get(YuzuPluginContext* ctx, const char* key);  /* NULL if absent; else free with yuzu_free_string() */
+int     yuzu_ctx_storage_set(YuzuPluginContext* ctx, const char* key, const char* value);  /* 0 on success */
+```
+
 Every action named here, and the collector's `result_action` and `cancel_action`, must also be in the
 plugin's `actions[]`. `os_mask` says where an entry applies (`YUZU_SESSION_OS_LINUX 0x1`, `_MACOS 0x2`,
 `_WINDOWS 0x4`); **never `#ifdef` the tables on the target OS**.
