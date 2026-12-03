@@ -61,11 +61,12 @@ class EnsureErlangTests(unittest.TestCase):
         os.makedirs(self.path_dir)
         fake_erl(os.path.join(self.path_dir, "erl"), "99.1.1")
 
-    def source(self, pin="97.4", home=True, path_first=None, extra_env=None):
+    def source(self, pin="97.4", home=True, path_first=None, extra_env=None,
+               cwd=None, helper=HELPER):
         """Source the helper under set -euo pipefail; return (rc, erl, stderr)."""
         script = textwrap.dedent(f"""\
             set -euo pipefail
-            source "{HELPER}" {pin}
+            source "{helper}" {pin}
             echo "SURVIVED:$(command -v erl || true)"
             """)
         env = {"PATH": os.pathsep.join([path_first or self.path_dir,
@@ -75,7 +76,7 @@ class EnsureErlangTests(unittest.TestCase):
             env["HOME"] = self.home
         env.update(extra_env or {})
         out = subprocess.run([self.SHELL, "-c", script], capture_output=True, text=True,
-                             env=env, timeout=120)
+                             env=env, timeout=120, cwd=cwd)
         erl = ""
         for line in out.stdout.splitlines():
             if line.startswith("SURVIVED:"):
@@ -166,10 +167,21 @@ class EnsureErlangTests(unittest.TestCase):
         marker = os.path.join(self.tmp, "PLANTED_RAN")
         with open(os.path.join(planted, "erlang_toolchain.py"), "w") as f:
             f.write(f"open({marker!r}, 'w').close()\n")
-        rc, _, err = self.source(extra_env={
+        rc, erl, err = self.source(extra_env={
             "_yz_zsh_self": os.path.join(planted, "ensure-erlang.sh")})
         self.assertEqual(rc, 0, err)
         self.assertFalse(os.path.exists(marker), err)
+        # Positive control: the helper still ran and activated the pin.
+        self.assertEqual(erl, os.path.join(self.kerl_root, "bin", "erl"), err)
+
+    def test_sourcing_by_bare_name_from_the_scripts_dir_works(self):
+        # zsh's `source` finds a bare name in the current directory, but a
+        # re-entry `.` searches only $path: the helper must re-source itself
+        # by absolute path.
+        rc, erl, err = self.source(cwd=os.path.dirname(HELPER),
+                                   helper="ensure-erlang.sh")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(erl, os.path.join(self.kerl_root, "bin", "erl"), err)
 
     def test_an_invalid_pin_falls_back_to_the_default_never_looser(self):
         rc, _, err = self.source(pin="'28; rm -rf x'")
@@ -178,6 +190,13 @@ class EnsureErlangTests(unittest.TestCase):
         rc, _, err = self.source(pin="28..4")
         self.assertEqual(rc, 0, err)
         self.assertIn("using the pinned default", err)
+
+
+# The self-hosted Linux CI pool has no zsh (checked 2026-12-03), so in CI this
+# class skips and the zsh path is covered by local runs (macOS ships zsh).
+# YUZU_REQUIRE_ZSH_TESTS=1 turns a missing zsh into a failure instead.
+if os.environ.get("YUZU_REQUIRE_ZSH_TESTS") == "1" and sys.platform != "win32" and not ZSH:
+    raise SystemExit("YUZU_REQUIRE_ZSH_TESTS=1 but zsh is not on PATH")
 
 
 @unittest.skipIf(sys.platform == "win32" or not BASH or not ZSH, "POSIX zsh only")
@@ -194,7 +213,7 @@ class EnsureErlangFromZshTests(EnsureErlangTests):
 
     def test_the_callers_zsh_options_survive(self):
         script = textwrap.dedent(f"""\
-            setopt err_exit no_unset nomatch
+            setopt err_exit no_unset nomatch ksh_arrays sh_word_split extended_glob
             before="$(setopt)"
             source "{HELPER}" 96.1
             [[ "$(setopt)" == "$before" ]] && echo OPTIONS_RESTORED
@@ -204,6 +223,8 @@ class EnsureErlangFromZshTests(EnsureErlangTests):
                              env=env, timeout=120)
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertIn("OPTIONS_RESTORED", out.stdout, out.stderr)
+        # Positive control: the helper really ran its search.
+        self.assertIn("[ensure-erlang] no Erlang/OTP 96.1 or later 96.x found.", out.stderr)
 
 
 if __name__ == "__main__":

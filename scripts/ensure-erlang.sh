@@ -47,7 +47,9 @@
 # environment can never pick the directory whose erlang_toolchain.py runs;
 # under any other shell the variable is discarded before it is read.
 if [ -n "${ZSH_VERSION:-}" ] && [ -z "${BASH_VERSION:-}" ]; then
-    eval '_yz_zsh_here=${(%):-%x}'
+    # :a makes it absolute: the inner `.` searches only $path, so a bare name
+    # (`cd scripts && source ensure-erlang.sh`) would not be found again.
+    eval '_yz_zsh_here=${${(%):-%x}:a}'
     if [ "${_yz_zsh_self:-}" != "$_yz_zsh_here" ] || [ "$(emulate)" != sh ]; then
         case " ${zsh_eval_context[*]:-} " in
             *" file "*) ;;
