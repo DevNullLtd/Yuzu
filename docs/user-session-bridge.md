@@ -55,7 +55,7 @@ What it is not:
  |          stream owner thread + KV store      |         +-----------------------------------+
  |          SessionBackend (Windows backend)    |                   ^
  +----------------------------------------------+                   | started by Task Scheduler
-        |  RunEx(session id, 2 args)                                | (installer-registered task
+        |  RunEx(session id, 1 arg)                                 | (installer-registered task
         +---------------------------------------------------------- +  YuzuSessionHelper)
 ```
 
