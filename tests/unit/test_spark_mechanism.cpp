@@ -5367,14 +5367,15 @@ struct ReopenRig8985 {
     SpawnedChild child;
     std::string reports;
 
-    void start(const char* child_case) {
+    void start(const char* child_case, bool with_systemd1 = true,
+               std::vector<std::string> extra_env = {}) {
         const std::string daemon = find_on_path("dbus-daemon");
         if (daemon.empty())
             skip_or_fail_dbus("dbus-daemon is not installed: the private-bus reopen case needs it");
         std::error_code ec;
         std::filesystem::create_directories(scratch.path, ec);
         REQUIRE(!ec);
-        bus = std::make_unique<PrivateBus>(scratch.path, daemon);
+        bus = std::make_unique<PrivateBus>(scratch.path, daemon, with_systemd1);
         if (!bus->path_fits())
             skip_or_fail_dbus("the scratch socket path is too long for sockaddr_un: " + bus->sock());
         child_log = (scratch.path / "child.log").string();
@@ -5383,9 +5384,9 @@ struct ReopenRig8985 {
         REQUIRE(::pipe2(rpipe, O_CLOEXEC) == 0);
         report_r.reset(rpipe[0]);
         yuzu::agent::ScopedFd report_w{rpipe[1]};
-        child.adopt(spawn_hidden_case(self_exe(), child_case,
-                                      {"DBUS_SYSTEM_BUS_ADDRESS=" + bus->address()},
-                                      report_w.get(), child_log));
+        extra_env.push_back("DBUS_SYSTEM_BUS_ADDRESS=" + bus->address());
+        child.adopt(spawn_hidden_case(self_exe(), child_case, extra_env, report_w.get(),
+                                      child_log));
         report_w.reset();
     }
 
@@ -5453,6 +5454,181 @@ TEST_CASE("Service mechanism (Linux, private bus): a reopen with zero units reco
          at = log.find("system bus reconnected", at + 1))
         ++lines;
     CHECK(lines == 1);
+    REQUIRE(exited);
+    CHECK(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == 0);
+}
+
+// ── #8985: a system bus with no org.freedesktop.systemd1 owner is not capable ─────────────────
+//
+// A bus that answers but has no systemd on it cannot serve a Service spark: every unit would read
+// Stopped (absent) for ever, and `service` would be advertised as a capability. Two hidden
+// children on a private bus whose fake systemd1 owner the parent controls.
+//
+// At start (no owner): start() is boot-inert, exactly as for a bus that cannot be opened, and
+// watch() is refused. Tokens: "N" boot_inert and inert with the three runtime fields false, "W"
+// watch refused with the unsupported reason, "T" stop() returned and every stat cleared.
+//
+// On reopen (no owner): the daemon returns WITHOUT an owner, so the reopened connection answers
+// but is not accepted: the mechanism stays down and inert, retrying every absent_retry, until the
+// owner returns. The parent drives the phases through marker files in the scratch directory
+// (YUZU_8985_GATE_DIR); the child has no other channel from the parent. Tokens: "R" armed and
+// healthy, "B" bus lost, "H" backend_down and inert held across the whole no-owner window,
+// "C" recovered once the owner returned, "P" Poll coverage returned, "T" stop() returned.
+#define YUZU_SPARK_8985_NOOWNER_CHILD_CASE_NAME \
+    "Service 8985 child: start() on a bus with no systemd1 owner is boot-inert"
+#define YUZU_SPARK_8985_REOPEN_NOOWNER_CHILD_CASE_NAME \
+    "Service 8985 child: a reopened bus with no systemd1 owner stays down until one appears"
+
+TEST_CASE(YUZU_SPARK_8985_NOOWNER_CHILD_CASE_NAME, "[.][8985-noowner-child]") {
+    const int report_fd = private_bus_child_report_fd();
+    auto mech = make_service_mechanism();
+    REQUIRE(mech);
+    start_mechanism_8985(*mech);
+    const auto s = mech->stats();
+    CHECK(s.boot_inert);
+    CHECK(s.inert);
+    CHECK_FALSE(s.stalled);
+    CHECK_FALSE(s.worker_dead);
+    CHECK_FALSE(s.backend_down);
+    if (s.boot_inert && s.inert && !s.stalled && !s.worker_dead && !s.backend_down)
+        deaf_child_report(report_fd, "N\n");
+    const auto r = mech->watch("k-8985-noowner", absent_unit_params_8985("noowner"));
+    CHECK_FALSE(r.has_value());
+    if (!r.has_value()) {
+        CHECK(r.error().find("service sparks unsupported") != std::string::npos);
+        deaf_child_report(report_fd, "W\n");
+    }
+    mech->stop();
+    deaf_child_report(report_fd, "T\n");
+    expect_all_stats_false_8985(mech->stats());
+}
+
+namespace {
+/// Waits (bounded) for the parent's marker file `name` in the gate directory.
+bool await_gate_8985(const char* name, std::chrono::milliseconds bound) {
+    const char* dir = std::getenv("YUZU_8985_GATE_DIR");
+    if (dir == nullptr)
+        return false;
+    const auto path = std::filesystem::path{dir} / name;
+    return eventually_8985(
+        [&] {
+            std::error_code ec;
+            return std::filesystem::exists(path, ec);
+        },
+        bound);
+}
+
+/// Creates the marker file the child waits for.
+void open_gate_8985(const std::filesystem::path& dir, const char* name) {
+    std::ofstream f(dir / name, std::ios::binary | std::ios::trunc);
+    REQUIRE(f.good());
+}
+
+std::size_t count_lines_8985(const std::string& log, std::string_view needle) {
+    std::size_t n = 0;
+    for (auto at = log.find(needle); at != std::string::npos; at = log.find(needle, at + 1))
+        ++n;
+    return n;
+}
+} // namespace
+
+TEST_CASE(YUZU_SPARK_8985_REOPEN_NOOWNER_CHILD_CASE_NAME, "[.][8985-reopen-noowner-child]") {
+    spdlog::set_level(spdlog::level::debug); // each failed reopen attempt names its cause at debug
+    ReopenChild8985 ch;
+    ch.arm_and_report("k-8985-reopen-noowner");
+    REQUIRE(ch.await_lost());
+
+    // The daemon is back with no owner once the parent opens the first gate.
+    REQUIRE(await_gate_8985("daemon_back", 30000ms));
+    ch.poll_coverage.store(false, std::memory_order_release);
+    // At least three retry periods of 200 ms: the mechanism must read down and inert throughout.
+    const auto until = std::chrono::steady_clock::now() + 1200ms * yuzu::test::kSpinScale;
+    bool held = true;
+    while (std::chrono::steady_clock::now() < until) {
+        const auto s = ch.mech->stats();
+        if (!(s.backend_down && s.inert && !s.worker_dead && !s.boot_inert))
+            held = false;
+        std::this_thread::sleep_for(5ms);
+    }
+    CHECK(held);
+    CHECK_FALSE(ch.poll_coverage.load(std::memory_order_acquire));
+    if (held)
+        deaf_child_report(ch.report_fd, "H\n");
+
+    // The owner returns when the parent opens the second gate: the next retry accepts the bus.
+    REQUIRE(await_gate_8985("owner_back", 30000ms));
+    const bool recovered = eventually_8985(
+        [&] {
+            const auto s = ch.mech->stats();
+            return !s.backend_down && !s.inert;
+        },
+        60000ms);
+    CHECK(recovered);
+    if (recovered)
+        deaf_child_report(ch.report_fd, "C\n");
+    const bool covered =
+        eventually_8985([&] { return ch.poll_coverage.load(std::memory_order_acquire); }, 20000ms);
+    CHECK(covered);
+    if (covered)
+        deaf_child_report(ch.report_fd, "P\n");
+
+    ch.mech->stop();
+    deaf_child_report(ch.report_fd, "T\n");
+    expect_all_stats_false_8985(ch.mech->stats());
+}
+
+TEST_CASE("Service mechanism (Linux, private bus): a bus with no systemd1 owner is boot-inert at "
+          "start and refuses watches (#8985)",
+          "[spark][mechanism][linux][8985][noowner]") {
+    ReopenRig8985 rig;
+    rig.start(YUZU_SPARK_8985_NOOWNER_CHILD_CASE_NAME, /*with_systemd1=*/false);
+    rig.await('T', 40000ms);
+    int status = 0;
+    const bool exited = yuzu::test::spin_until([&] { return rig.child.try_reap(status); }, 10000ms);
+    const std::string log = slurp(rig.child_log);
+    INFO("child tokens: " << rig.reports << "\nchild output:\n" << log);
+    CHECK(rig.reports.find('N') != std::string::npos);
+    CHECK(rig.reports.find('W') != std::string::npos);
+    CHECK(rig.reports.find('T') != std::string::npos);
+    // The operator is told why, once, in words that name the missing owner.
+    CHECK(count_lines_8985(log, "no org.freedesktop.systemd1 owner") == 1);
+    REQUIRE(exited);
+    CHECK(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == 0);
+}
+
+TEST_CASE("Service mechanism (Linux, private bus): a reopened bus with no systemd1 owner stays "
+          "down and inert until an owner appears (#8985)",
+          "[spark][mechanism][linux][8985][reopen][noowner]") {
+    ReopenRig8985 rig;
+    // The gate directory is the rig's own scratch directory, which exists before the child runs.
+    rig.start(YUZU_SPARK_8985_REOPEN_NOOWNER_CHILD_CASE_NAME, /*with_systemd1=*/true,
+              {"YUZU_8985_GATE_DIR=" + rig.scratch.path.string()});
+    REQUIRE(rig.await('R', 15000ms));
+    rig.bus->kill(); // the daemon and the owner both go
+    REQUIRE(rig.await('B', 20000ms));
+    REQUIRE(rig.bus->restart_daemon_only()); // the daemon is back, with no systemd1 owner
+    open_gate_8985(rig.scratch.path, "daemon_back");
+    REQUIRE(rig.await('H', 30000ms));
+    // The no-owner window is over: nothing has reconnected yet.
+    const std::string before = slurp(rig.child_log);
+    CHECK(count_lines_8985(before, "system bus reconnected") == 0);
+    REQUIRE(rig.bus->start_systemd1()); // the owner returns
+    open_gate_8985(rig.scratch.path, "owner_back");
+    rig.await('T', 70000ms);
+    int status = 0;
+    const bool exited = yuzu::test::spin_until([&] { return rig.child.try_reap(status); }, 10000ms);
+    const std::string log = slurp(rig.child_log);
+    INFO("child tokens: " << rig.reports << "\nchild output:\n" << log);
+    for (const char t : {'R', 'B', 'H', 'C', 'P', 'T'})
+        CHECK(rig.reports.find(t) != std::string::npos);
+    // The no-owner window held at least three retry periods, so at least three attempts were
+    // refused for that reason (each is a debug line naming the cause).
+    CHECK(count_lines_8985(before, "no systemd1 owner on the reopened bus") >= 3);
+    // One outage, one info line, one recovery.
+    CHECK(count_lines_8985(log, "system bus reopen failed") == 1);
+    CHECK(count_lines_8985(log, "system bus reconnected") == 1);
     REQUIRE(exited);
     CHECK(WIFEXITED(status));
     CHECK(WEXITSTATUS(status) == 0);

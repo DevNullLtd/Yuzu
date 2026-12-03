@@ -244,13 +244,40 @@ public:
             started_ = true; // "started" so watch() reaches the inert_ rejection, not "not started"
             return;
         }
+        // The candidate connection is owned here until it is accepted into bus_ below (#8985), so
+        // every early return (a bus with no systemd1, a failed eventfd, an exception) drops it
+        // without a manual unref.
+        std::unique_ptr<sd_bus, decltype(&sd_bus_unref)> cand{bus, &sd_bus_unref};
+        // A bus that opened but has no org.freedesktop.systemd1 owner (a container, or a host
+        // without systemd) cannot serve a Service spark: every unit would read absent for ever
+        // and `service` would be advertised as a capability. It is boot-inert, exactly like a bus
+        // that could not be opened, so Guardian reclassifies the rule Unsupported (#8985). The
+        // probe is the first call on the connection, so it also proves the connection answers; it
+        // blocks start() for at most the sd-bus call timeout once the connection has
+        // authenticated, and up to the sd-bus connect/auth timeout (measured 90 s) for a daemon
+        // that accepts the connection but never authenticates.
+        std::string why;
+        const SystemdOwner owner = probe_systemd1_owner(cand.get(), why);
+        if (owner != SystemdOwner::HasOwner) {
+            if (owner == SystemdOwner::NoOwner)
+                spdlog::warn("spark_service: the system bus has no org.freedesktop.systemd1 owner "
+                             "— service sparks inert on this host (non-systemd host or container)");
+            else
+                spdlog::warn("spark_service: the system bus did not answer the "
+                             "org.freedesktop.systemd1 owner check ({}) — service sparks inert on "
+                             "this host",
+                             why);
+            inert_.store(true, std::memory_order_release);
+            started_ = true; // "started" so watch() reaches the inert_ rejection, not "not started"
+            return;
+        }
         int efd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
         if (efd < 0) {
-            sd_bus_unref(bus);
             inert_.store(true, std::memory_order_release);
             started_ = true;
             return;
         }
+        bus = cand.release();
         bus_ = bus;
         wake_fd_ = efd;
         stop_.store(false, std::memory_order_release);
@@ -291,8 +318,8 @@ public:
         if (!started_)
             return std::unexpected("service mechanism not started");
         if (inert_)
-            return std::unexpected("system bus unavailable — service sparks unsupported on this "
-                                   "host");
+            return std::unexpected("system bus unavailable or without a systemd1 owner — service "
+                                   "sparks unsupported on this host");
         pending_.push_back(Cmd{Cmd::Add, key, normalize_unit_name(sp->service_name), incarnation});
         wake();
         return {};
@@ -468,39 +495,41 @@ private:
 
     // ── Poll-thread-confined helpers (called only from run()) ──────────────
 
-    /// Bus-level liveness probe for a freshly reopened connection (#8985): one synchronous
-    /// `org.freedesktop.DBus.GetId` call to the bus daemon itself. It proves the connection
-    /// carries a call round trip; it deliberately does NOT look at org.freedesktop.systemd1,
-    /// because a bus with no systemd1 owner is unit ABSENCE by design here (see
-    /// systemd_error_name_is_absence), not a bus fault. Like every other sd-bus call on this
-    /// worker it is synchronous and made inside the pulse interval. Its bound is the sd-bus
-    /// call timeout only once the connection has authenticated: a daemon that accepts the
-    /// connection but never authenticates can hold this call for the sd-bus connect/auth
-    /// timeout (measured 90 s, returning ENOTCONN), and stop()'s join waits that long. The
-    /// pre-existing subscribe() after the swap blocks the same way. 90 s is below the 180 s
-    /// stall deadline. The reply and the error are owned by RAII objects, and the log line is
-    /// written after both are released, from a copy of the error name. Only the bus-supplied
-    /// error NAME is ever logged, never its message.
-    bool bus_answers_getid(sd_bus* nb, std::string& why) {
+    enum class SystemdOwner { HasOwner, NoOwner, NoAnswer };
+
+    /// The one bus-level probe (#8985): a synchronous `org.freedesktop.DBus.NameHasOwner` call
+    /// for `org.freedesktop.systemd1`, sent to the bus daemon itself. It proves two things at
+    /// once: the connection carries a call round trip, and systemd is on the bus. `HasOwner`
+    /// means both; `NoOwner` means the bus answered and no one owns the name (a bus the
+    /// Service mechanism cannot serve, so it is not capable); `NoAnswer` means the call
+    /// failed or the reply was not a boolean, with `why` set to the bus-supplied error name or
+    /// the errno text. It is used on a freshly opened connection only (start() and the reopen),
+    /// before the connection is used, so a dead or systemd-less connection is never accepted.
+    /// A runtime unit absence on a bus that HAS an owner is unchanged: ServiceUnknown and
+    /// NoSuchUnit still classify as a unit's absence (systemd_error_name_is_absence), not as a
+    /// bus fault. Like every other sd-bus call on the worker it is synchronous, made inside the
+    /// pulse interval. Its bound is the sd-bus call timeout only once the connection has
+    /// authenticated: a daemon that accepts the connection but never authenticates can hold this
+    /// call for the sd-bus connect/auth timeout (measured 90 s, returning ENOTCONN), and stop()'s
+    /// join waits that long. The pre-existing subscribe() after the swap blocks the same way. 90 s
+    /// is below the 180 s stall deadline. The reply and the error are owned by RAII objects, and
+    /// the error name is copied before they are released. Only the bus-supplied error NAME is ever
+    /// reported, never its message.
+    static SystemdOwner probe_systemd1_owner(sd_bus* nb, std::string& why) {
         ScopedBusError err;
         std::unique_ptr<sd_bus_message, decltype(&sd_bus_message_unref)> reply{
             nullptr, &sd_bus_message_unref};
         sd_bus_message* raw_reply = nullptr;
         const int r = sd_bus_call_method(nb, "org.freedesktop.DBus", "/org/freedesktop/DBus",
-                                         "org.freedesktop.DBus", "GetId", &err.err, &raw_reply,
-                                         "");
+                                         "org.freedesktop.DBus", "NameHasOwner", &err.err,
+                                         &raw_reply, "s", kDest);
         reply.reset(raw_reply);
-        if (r >= 0)
-            return true;
+        int has_owner = 0;
+        if (r >= 0 && sd_bus_message_read(reply.get(), "b", &has_owner) >= 0)
+            return has_owner != 0 ? SystemdOwner::HasOwner : SystemdOwner::NoOwner;
         const bool named = err.err.name != nullptr;
-        std::string name = named ? err.err.name : "(none)";
-        reply.reset();
-        sd_bus_error_free(&err.err);
-        why = named ? name : err_str(-r);
-        spdlog::debug("spark_service: reopened system bus did not answer GetId (name='{}', {}); "
-                      "staying down",
-                      name, err_str(-r));
-        return false;
+        why = named ? std::string{err.err.name} : err_str(r < 0 ? -r : EPROTO);
+        return SystemdOwner::NoAnswer;
     }
 
     /// A failed reopen advances every unit's backstop (worker-confined, no lock): the poll
@@ -1068,10 +1097,25 @@ private:
                 // `bus`/`bus_` (#8985), so a failed open, a failed probe and an exception all
                 // drop it without a manual unref.
                 std::unique_ptr<sd_bus, decltype(&sd_bus_unref)> cand{nb, &sd_bus_unref};
-                // A connection that opened but does not answer a bus-level call is treated
-                // exactly like a failed open (#8985): the probe runs BEFORE the swap, so a dead
+                // A connection that opened but does not answer the bus-level owner probe, or
+                // answers that nothing owns org.freedesktop.systemd1, is treated exactly like a
+                // failed open (#8985): the probe runs BEFORE the swap, so a dead or systemd-less
                 // connection never replaces the old one nor reads as a recovery.
-                const bool reopened = opened && bus_answers_getid(cand.get(), why);
+                bool reopened = false;
+                if (opened) {
+                    std::string detail;
+                    switch (probe_systemd1_owner(cand.get(), detail)) {
+                    case SystemdOwner::HasOwner:
+                        reopened = true;
+                        break;
+                    case SystemdOwner::NoOwner:
+                        why = "no systemd1 owner on the reopened bus";
+                        break;
+                    case SystemdOwner::NoAnswer:
+                        why = "the reopened bus did not answer the systemd1 owner check: " + detail;
+                        break;
+                    }
+                }
                 if (reopened) {
                     // Slot-before-bus: drop every unit's match (each holds a
                     // ref on the OLD connection) before releasing our own
@@ -1118,13 +1162,13 @@ private:
                     }
                     if (bus_ok_) {
                         // What this proves (#8985), and no more: the reopen connected, the bus
-                        // answered a bus-level GetId probe, and no re-arm in this pass reported
-                        // a transport failure. A bus with no systemd1 owner is unit absence by
-                        // design, not a bus fault, so it reads recovered here too. This is the
-                        // only place `backend_down_` clears and the only place the reconnect
-                        // is logged; clearing it at the provisional `bus_ok_ = true` above would
-                        // read healthy while the re-arm pass can still find the new connection
-                        // dead.
+                        // answered the bus-level owner probe with an owner for
+                        // org.freedesktop.systemd1, and no re-arm in this pass reported a
+                        // transport failure. A bus with no systemd1 owner never gets here: it is
+                        // refused at the probe, like a failed open. This is the only place
+                        // `backend_down_` clears and the only place the reconnect is logged;
+                        // clearing it at the provisional `bus_ok_ = true` above would read healthy
+                        // while the re-arm pass can still find the new connection dead.
                         backend_down_.store(false, std::memory_order_release);
                         reopen_failure_logged_ = false;
                         fault_all(false, "recovered", faults); // only now seen to survive the re-arm pass
@@ -1144,6 +1188,9 @@ private:
                                          absent_retry())
                                          .count());
                     }
+                    spdlog::debug("spark_service: system bus reopen attempt failed ({}); staying "
+                                  "down",
+                                  why);
                     // stays down; retried again after absent_retry() (kAbsentRetryMs unless
                     // lowered by a test), not on every loop pass
                     pace_reopen_retry();
