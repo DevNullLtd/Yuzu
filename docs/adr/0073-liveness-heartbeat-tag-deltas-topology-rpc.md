@@ -3842,7 +3842,13 @@ G2a register-once stopgap, ADR-0074 wave 0) as finding `g8p5-arch-1`.
   second decision or a second certificate verifier. The check runs after step 3 (the enrollment
   status read) and before step 4, under the step-2 lock, so a refusal leaves the route directory and
   the registry untouched, as the gate does before `registry_.register_agent` today. A reattach
-  carries no enrollment token, so its evidence is the witnessed certificate alone.
+  carries no enrollment token, so its evidence is the witnessed certificate alone. It is built as
+  ProxyRegister's `run_reregistration_gate` builds it (`gateway_service_impl.cpp`):
+  `transport_can_prove` is the kept `gateway_attests_peer_cert`; `cert_proves_identity` is
+  `attested_leaf_proves` over the kept PEM, called only when that marker is true, the mode is not
+  `off` and the hook is wired (a throw is no proof); `token_presented` is always false. The apply
+  helper's `TokenReenrol` route therefore cannot occur on reattach; if it ever did, it maps to
+  `UNPROVEN`, never to an adopt, and a unit test pins that mapping.
 - **Session-id authority alone was considered and rejected.** It would make reattach a path around
   the gate: a session admitted in `audit` mode without proof would be readmitted after a server
   restart under `enforce`, and an identity an operator revoked in the meantime would be reattached,
@@ -3860,13 +3866,19 @@ G2a register-once stopgap, ADR-0074 wave 0) as finding `g8p5-arch-1`.
 
 `UNPROVEN` disconnects, as `NOT_ENROLLED` does, because the fallback is the same: the agent
 reconnects with its jittered backoff and sends a fresh Register over a new TLS handshake, presenting
-whatever leaf it now holds. That covers the one case where the kept certificate cannot help: a
-session whose Register proved identity with a single-use token over a connection that presented no
-certificate. The token is not kept, so its reattach has no proof, is refused, and the agent's next
-connection presents the leaf that Register issued. The refusal is counted on the existing
-`yuzu_register_reregistration_total` family with a third `path` value, `gateway_reattach`, seeded to
-0 like the other two, and its audit row is the one the shared apply helper writes; reattach adds no
-second audit verb.
+whatever leaf it now holds. The kept certificate cannot help any session whose connection
+presented no certificate that proves the id but which holds a live leaf by the time it reattaches.
+That includes the commonest gateway case, a first enrolment over a certless bootstrap connection
+(ProxyRegister issues the leaf in its response, after the handshake), as well as a token
+re-enrolment over such a connection and a presented leaf that expired since Register. Under
+`enforce`, a server restart therefore disconnects every such agent once; it heals on the agent's
+next connection, which presents its leaf, so there is no lockout and no bypass, but those agents
+send a full Register during the restart storm. In `audit` (the default) they are admitted and
+counted. The outcome is counted on the existing `yuzu_register_reregistration_total` family with a
+third `path` value, `gateway_reattach`, seeded to 0 like the other two, and its audit rows are the
+ones the shared apply helper writes (`agent.reregistration_refused`,
+`agent.reregistration_unproven`), with `gateway_reattach` as the path in the audit sink's detail
+too, so they can be told apart from ProxyRegister's rows; reattach adds no second audit verb.
 
 **What this supersedes in the text above.**
 - D14, "What the gateway keeps per agent": the sentence "It keeps **no** ... certificate or
@@ -3874,13 +3886,23 @@ second audit verb.
   everything else, including the agent-supplied `machine_certificate`, `attestation_signature` and
   `attestation_provider`, the enrollment token and the CSR.
 - D14, step 3: "revocation ... does not gate reattach, just as it does not gate the ProxyRegister
-  fast path today" is no longer true of either path. Since #8356 a revoked, unexpired agent identity
+  fast path today" is no longer true of any of the three paths (Register, ProxyRegister, reattach). Since #8356 a revoked, unexpired agent identity
   is refused by the gate (`revoked_identity`), on Register, ProxyRegister and now reattach.
 - D14, "Authority is unchanged": replay and reattach authority rests on three things, not two: the
   gateway's peer authorization, the agent's durable enrolled status, and the WP01 proof of identity.
-- Slice 7b: "all three Register copies ... removed" keeps these two fields on the owner row and the
-  pending row; the server half adds the gate call and the `UNPROVEN` mapping.
+- Slice 7b: "replay sends ids" becomes ids plus the two witnessed fields, and "all three Register
+  copies ... removed" keeps these two fields on the owner row and the pending row; the server half
+  adds the gate call and the `UNPROVEN` mapping.
+- D14's `ReattachRefusal` enum comment and its outcome table gain `UNPROVEN`, as mapped above.
 - *Gateway memory*: "live state falls by the retained Register" is reduced by the kept certificate.
+- D8, "Combined Postgres rate after a server restart": a reattach now also costs the gate's
+  `CaStore::agent_leaf_state` read and, when a certificate is presented, the revocation read inside
+  `attested_leaf_proves`, both under the per-agent lock and in the default `audit` mode as well as
+  `enforce`. That is about six operations per reattach rather than four (about eight from ADR-0074
+  wave 2), so the combined per-replica figure rises accordingly; it is still unmeasured, and slice
+  7b's S1 run measures it.
+- *Tests*, S1: "no agent reconnects except `NO_RECORD`" becomes "except `NO_RECORD` and, under
+  `enforce`, `UNPROVEN`", and S1 records the `UNPROVEN` count for each N.
 
 **This is a connection fact, not registration state.** The certificate is the one the agent
 presented in the TLS handshake of the connection the gateway still holds, and the TLS
