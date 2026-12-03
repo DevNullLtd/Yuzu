@@ -392,8 +392,8 @@ Where to look:
 
 - **Agent log.** The bridge writes `session bridge:` lines (warnings and errors) to the agent log,
   and each command's `Command <id> finished (... provenance=<token>)` line carries the reason a
-  target was not reached. A Windows service agent logs to `yuzu-agent.log` under its data directory
-  by default. Retrieve a tail remotely with `device.agent_logging.get_log`. The helper has no log
+  target was not reached. A Windows service agent set up by the installer logs to `yuzu-agent.log`
+  under `{app}\logs`; one registered by hand without `--log-file` logs under its data directory. Retrieve a tail remotely with `device.agent_logging.get_log`. The helper has no log
   file of its own.
 - **Counter.** `yuzu_agent_session_bridge_events_total{event}` counts bridge events, but it is not
   scrapable today, so the log is the practical source.
