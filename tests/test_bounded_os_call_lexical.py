@@ -158,7 +158,7 @@ def seams():
     headers = core / "include" / "yuzu" / "agent"
     return {name
             for p in (*headers.glob("win_*.hpp"), headers / "proc_snapshot_read.hpp",
-                      core / "src" / "device_load_read.hpp")
+                      headers / "file_content_read.hpp", core / "src" / "device_load_read.hpp")
             for name in re.findall(r"\b(\w+_for_test)\s*\(", blank(p.read_text(encoding="utf-8")))}
 
 
@@ -229,6 +229,8 @@ class BoundedOsCall(unittest.TestCase):
     def test_tree(self):
         self.assertIn("read_vss_snapshots_for_test", self.seams)  # else (b) is vacuous
         self.assertIn("set_device_load_for_test", self.seams)
+        self.assertIn("set_file_content_for_test", self.seams)
+        self.assertIn("set_dataless_guard_failure_for_test", self.seams)
         self.assertEqual(self.run_gate(), [])
 
     def test_selftest_planted_violations_are_caught(self):
@@ -250,6 +252,8 @@ class BoundedOsCall(unittest.TestCase):
             (new, "auto r = read_vss_snapshots_for_test(d, f);", "seam for test binaries"),
             (new, "auto r = read_proc_snapshot_bounded_for_test(p, d, f);", "seam for test binaries"),
             (new, "yuzu::agent::detail::set_device_load_for_test(f, true);", "seam for test binaries"),
+            (new, "yuzu::agent::detail::set_file_content_for_test(f, true);", "seam for test binaries"),
+            (new, "yuzu::agent::detail::set_dataless_guard_failure_for_test(true);", "seam for test binaries"),
             (new, "void f(std::thread t) { t.detach(); }", "detaches a thread"),
             (new, "void f() { QueryAllTracesW(p, 4, &n); }", "calls QueryAllTracesW"),
             (new, "auto r = yuzu::agent::pkgdb::read_package_files(root, n, lim, {});",

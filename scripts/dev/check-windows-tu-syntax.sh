@@ -79,6 +79,7 @@ tus=(
     agents/plugins/file_search/src/file_search_shell.cpp # the OS-neutral shell (slot, worker runner, live slice), compiled on every OS
     agents/plugins/file_search/src/file_search_win.cpp # the Windows leg: volume, handle-relative leg, the two ioctls, name rule, key, profile roots
     agents/core/src/confined_fs_win.cpp # the handle-relative primitive the Windows leg stands on (ReparseDirs, open_file_attributes_at, the id class)
+    agents/core/src/file_content_read.cpp # the bounded file content read: the shared Windows leg's attribute-only probe, data open and ranged ReadFile
     agents/core/src/dism_bounded_call.cpp
     agents/core/src/battery_read.cpp # the Windows battery read power_health and the load check share
     agents/core/src/device_load_read.cpp # the Windows branch of the device load reading

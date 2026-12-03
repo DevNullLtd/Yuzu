@@ -577,6 +577,22 @@ struct Stamp {
     return out;
 }
 
+/// One positioned ReadFile on `h` as read_range's ReadOnce: the count read (0 at end of file), nullopt when the
+/// OS failed. `h` must stay open for as long as the result is used.
+[[nodiscard]] inline ReadOnce read_file_once(HANDLE h) {
+    return [h](std::uint64_t at, char* buf, std::size_t n) -> std::optional<std::size_t> {
+        OVERLAPPED where{};
+        where.Offset = static_cast<DWORD>(at & 0xFFFFFFFFu);
+        where.OffsetHigh = static_cast<DWORD>(at >> 32);
+        DWORD got = 0;
+        if (ReadFile(h, buf, static_cast<DWORD>(n), &got, &where))
+            return static_cast<std::size_t>(got);
+        if (GetLastError() == ERROR_HANDLE_EOF)
+            return std::size_t{0};
+        return std::nullopt;
+    };
+}
+
 [[nodiscard]] inline std::optional<FileView> open_regular_file(const std::string& path, const DriveClassTest& drive_class) {
     const auto wide = native_path_from_walk(path);
     if (!wide || !volume_is_fixed(path, drive_class)) // re-checked at every open, as in list_directory
@@ -598,18 +614,7 @@ struct Stamp {
     v.size = first->size;
     v.mtime = unix_seconds_from_filetime(first->last_write);
     v.read_at = [held](std::uint64_t offset, std::size_t len) {
-        return read_range(offset, len,
-                          [h = held->get()](std::uint64_t at, char* buf, std::size_t n) -> std::optional<std::size_t> {
-                              OVERLAPPED where{};
-                              where.Offset = static_cast<DWORD>(at & 0xFFFFFFFFu);
-                              where.OffsetHigh = static_cast<DWORD>(at >> 32);
-                              DWORD got = 0;
-                              if (ReadFile(h, buf, static_cast<DWORD>(n), &got, &where))
-                                  return static_cast<std::size_t>(got);
-                              if (GetLastError() == ERROR_HANDLE_EOF)
-                                  return std::size_t{0};
-                              return std::nullopt;
-                          });
+        return read_range(offset, len, read_file_once(held->get()));
     };
     v.unchanged = [held, size = first->size, last_write = first->last_write] {
         const auto now = win_detail::stamp_of(held->get());

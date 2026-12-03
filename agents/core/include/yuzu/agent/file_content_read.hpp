@@ -1,0 +1,111 @@
+#pragma once
+
+/**
+ * file_content_read.hpp -- agent core's bounded read of ONE chunk of a file's content: path and refused mounts
+ * in, copied bytes plus a stamp of the file out. A caller that wants more than one chunk joins calls with
+ * yuzu::shared::fs_read::read_bounded (agents/shared/fs_read.hpp), which owns the byte budget, the between-chunk
+ * deadline, the stop hook and the check that the file did not change.
+ *
+ * ONE BOUNDED CALL PER CHUNK (ADR-3008). The open and the read block (a dead mount, a stuck volume), so they run
+ * on an agent-core worker behind the single-flight driver, with a process-wide slot of its own, and the caller
+ * gets its thread back within the deadline it passes. The worker owns copies of every argument and of every
+ * descriptor or handle it opens, and returns copied bytes. One deadline covers the whole call: the path
+ * acquisition, the open or opens, the two stamps and one read of at most 1 MiB. Every call opens the file again
+ * through the walker's legs (fs_walk_posix.hpp, fs_walk_win.hpp), hop by hop, so a file swapped between two
+ * chunks is a different file the stamp then shows (`changed`), never a stale handle.
+ *
+ * WHAT A CHUNK READS. Regular files only, no link or reparse point followed at any hop, no special file (FIFO,
+ * device, socket: a FIFO is opened without blocking and refused), no file on a refused mount (POSIX), and on
+ * Windows only a file on a fixed local volume. A request of 0 bytes, or an offset the OS offset type cannot hold
+ * with the request added, is `invalid` before any open. The chunk is at most 1 MiB. The file is stamped on its
+ * own handle before and after the read (fs_read::stamped_chunk), so a rewrite during the read is `changed`
+ * and no bytes are returned; eof is a short read, never the stamped size.
+ *
+ * WHY A CHUNK WAS REFUSED, per OS (the full tables are the banners of fs_walk_posix.hpp and fs_walk_win.hpp):
+ *   POSIX    mount_refused (the path or a hop is a refused mount), link, not_found, permission_denied,
+ *            placeholder (macOS: a dataless file, EDEADLK), not_regular, invalid, io. On macOS the read runs
+ *            with dataless materialisation switched OFF for the worker thread, from before the open until after
+ *            the read; when that cannot be done the chunk is `refused` and nothing is opened.
+ *   Windows  not_found, mount_refused (a volume that is not a fixed local disk), placeholder, not_regular, link
+ *            (a leaf reparse point), io, and `refused` for every cause the shared opener folds together: an
+ *            access denial, a reparse point at an ancestor, a directory leaf and a name the NT open cannot
+ *            spell. `permission_denied` is never produced on Windows.
+ * Any call that did not complete (timed out, busy, abandoned, rejected) is `unanswered` (chunk_of).
+ *
+ * WINDOWS OPEN ORDER AND WHAT IT GIVES, BY CONSTRUCTION ONLY. An ATTRIBUTE-ONLY handle (FILE_READ_ATTRIBUTES |
+ * SYNCHRONIZE) is opened first and must show a plain local file; no data right is requested for a file whose
+ * attributes show a recall or offline bit. The data handle is then opened and checked again before any
+ * ReadFile. This header makes NO measured claim about recall.
+ *
+ * RESIDUALS.
+ *   - Whether an attribute-only open of a recall-on-open file recalls it is unmeasured (#8755).
+ *   - A file that becomes a placeholder between the data-handle check and the ReadFile is read.
+ *   - In the default view a hydrated cloud file reads as a plain file.
+ *   - Change detection is by stamp (device, file id, size, mtime): a writer that restores size and time between
+ *     the two stamps, or a mapped write whose time has not moved yet, is not seen.
+ *   - A multi-chunk read can run one chunk call past its own deadline (fs_read.hpp); this call is bounded by
+ *     kFileContentDeadline.
+ *   - Each chunk opens by full path (hop by hop; on Windows two opens, plus one thread hand-off): fine for a
+ *     certificate-sized file, a cost a bulk reader would feel.
+ */
+
+#include <fs_read.hpp>
+
+#include <yuzu/agent/bounded_status.hpp> // types only: a plugin includes this header (ADR-3008 D5)
+#include <yuzu/plugin.h>                 // YUZU_EXPORT
+
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace yuzu::agent {
+
+/// Bounds one chunk call: the open or opens, two stamps and a read of at most 1 MiB. ADR-3008 D6 sizes a call's
+/// deadline at 4x the worst healthy read, so a host that measures a chunk over 1,250 ms raises this.
+inline constexpr std::chrono::milliseconds kFileContentDeadline{5000};
+
+/// What one call answered. Unless `status` is Completed, `chunk` has nothing readable.
+struct FileContentRead {
+    BoundedStatus status = BoundedStatus::Rejected;
+    yuzu::shared::fs_read::Chunk chunk;
+};
+
+/// One chunk of the file at `path` (absolute, in the walker's form: `/` separated, and on Windows `X:/dir/file`
+/// as WTF-8) from `offset`, at most min(max_bytes, 1 MiB) bytes, waiting at most `deadline`. `refused_mounts` are mount points the call never opens or looks under (POSIX; ignored on
+/// Windows, which reads fixed local volumes only).
+[[nodiscard]] YUZU_EXPORT FileContentRead read_file_content_chunk(const std::string& path,
+                                                                  const std::vector<std::string>& refused_mounts,
+                                                                  std::uint64_t offset, std::size_t max_bytes,
+                                                                  std::chrono::milliseconds deadline);
+
+/// The chunk a caller hands fs_read::read_bounded: the answer when the call completed, else an `unanswered` chunk.
+[[nodiscard]] inline yuzu::shared::fs_read::Chunk chunk_of(const FileContentRead& read) {
+    if (read.status == BoundedStatus::Completed)
+        return read.chunk;
+    yuzu::shared::fs_read::Chunk none;
+    none.status = yuzu::shared::fs_read::ReadStatus::unanswered;
+    return none;
+}
+
+namespace detail {
+
+using FileContentFn = yuzu::shared::fs_read::Chunk (*)(const std::string& path, std::uint64_t offset,
+                                                       std::size_t max_bytes);
+
+/// TEST SEAM: `enable=true` makes the bounded worker run `fn(path, offset, max_bytes)` in place of the OS open and
+/// read, on agent core's worker thread (a null `fn` leaves the real read); `enable=false` restores the real read.
+/// Test-only, never reachable by an operator. Callers MUST restore (`enable=false`) before the test ends. The
+/// installed function must not throw and must touch only state that outlives the worker; a test that blocks one
+/// must release it and wait for the slot to recover before it ends.
+YUZU_EXPORT void set_file_content_for_test(FileContentFn fn, bool enable) noexcept;
+
+/// TEST SEAM: makes the macOS worker behave as if switching dataless materialisation off had failed, which
+/// `setiopolicy_np` cannot be made to do on a healthy host. A no-op on every other OS. It can only make the
+/// read refuse.
+YUZU_EXPORT void set_dataless_guard_failure_for_test(bool fail) noexcept;
+
+} // namespace detail
+
+} // namespace yuzu::agent
