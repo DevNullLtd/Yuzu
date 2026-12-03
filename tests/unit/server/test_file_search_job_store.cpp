@@ -231,7 +231,7 @@ TEST_CASE("FileSearchJobStore counts a write that could not run and never a guar
         CHECK_FALSE(fx.store().finish_job("nope", "canary", "failed", "x", 1));   // txn, no row
         CHECK_FALSE(claim(fx, "j1", "a1", 7, "e1").has_value());                  // wrong slice
         CHECK_FALSE(fx.store().revert_claim("j1", "a1", "e1"));                   // not in flight
-        CHECK_FALSE(fx.store().record_answer("j1", "a1", "e1", answer("done")).applied); // stale
+        CHECK_FALSE(fx.store().record_answer("j1", "a1", "e1", answer("done"), {}).applied); // stale
         CHECK(all_writes() == 0.0);
     }
 
