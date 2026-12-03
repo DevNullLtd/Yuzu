@@ -211,6 +211,58 @@ TEST_CASE("FileSearchJobStore counts a closed store's reads and writes by reason
     CHECK(writes("pool_acquire_timeout") == 0.0);
 }
 
+TEST_CASE("FileSearchJobStore counts a write that could not run and never a guarded miss",
+          "[pg][store][file_search_job]") {
+    JobPg fx;
+    yuzu::MetricsRegistry metrics;
+    fx.store().set_metrics(&metrics);
+    const auto writes = [&](const char* reason) {
+        return metrics
+            .counter("yuzu_server_file_search_job_store_write_degrade_total", {{"reason", reason}})
+            .value();
+    };
+    const auto all_writes = [&] {
+        return writes("store_not_open") + writes("pool_acquire_timeout") + writes("query_error");
+    };
+
+    SECTION("a guarded miss is not a degrade") {
+        create(fx, "j1", {"a1"});
+        CHECK_FALSE(fx.store().advance_job("nope", 1));                           // no such job
+        CHECK_FALSE(fx.store().finish_job("nope", "canary", "failed", "x", 1));   // txn, no row
+        CHECK_FALSE(claim(fx, "j1", "a1", 7, "e1").has_value());                  // wrong slice
+        CHECK_FALSE(fx.store().revert_claim("j1", "a1", "e1"));                   // not in flight
+        CHECK_FALSE(fx.store().record_answer("j1", "a1", "e1", answer("done")).applied); // stale
+        CHECK(all_writes() == 0.0);
+    }
+
+    SECTION("every connection leased out is a pool timeout, on a transaction and a statement") {
+        // Waits on the pool's own saturated-acquire deadline, a bounded wait and not a poll.
+        auto lease1 = fx.pool().try_acquire_for(std::chrono::milliseconds(1000));
+        auto lease2 = fx.pool().try_acquire_for(std::chrono::milliseconds(1000));
+        auto lease3 = fx.pool().try_acquire_for(std::chrono::milliseconds(1000));
+        auto lease4 = fx.pool().try_acquire_for(std::chrono::milliseconds(1000));
+        REQUIRE((lease1 && lease2 && lease3 && lease4));
+        CHECK(fx.store().create_job(make_job("j2"), {"a1"}, {}) == CreateResult::error);
+        CHECK(writes("pool_acquire_timeout") == 1.0);
+        CHECK_FALSE(fx.store().advance_job("j2", 1));
+        CHECK(writes("pool_acquire_timeout") == 2.0);
+        CHECK(writes("query_error") == 0.0);
+    }
+
+    SECTION("a statement that fails is one query error, never counted twice") {
+        create(fx, "j1", {"a1"});
+        fx.exec("ALTER TABLE file_search_job_store.job_device RENAME TO job_device_moved");
+        // finish_job's first statement runs, its second fails inside the transaction: the
+        // body counts it and run_txn must not count it again.
+        CHECK_FALSE(fx.store().finish_job("j1", "canary", "failed", "x", 5000));
+        CHECK(writes("query_error") == 1.0);
+        CHECK_FALSE(claim(fx, "j1", "a1", 0, "e1").has_value());
+        CHECK(writes("query_error") == 2.0);
+        CHECK(writes("pool_acquire_timeout") == 0.0);
+        fx.exec("ALTER TABLE file_search_job_store.job_device_moved RENAME TO job_device");
+    }
+}
+
 TEST_CASE("FileSearchJobStore list_active reports a lease timeout and a query error as faults",
           "[pg][store][file_search_job]") {
     JobPg fx;
@@ -230,6 +282,7 @@ TEST_CASE("FileSearchJobStore list_active reports a lease timeout and a query er
     }
 
     SECTION("every connection leased out is a pool timeout") {
+        // Waits on the pool's own saturated-acquire deadline, a bounded wait and not a poll.
         auto lease1 = fx.pool().try_acquire_for(std::chrono::milliseconds(1000));
         auto lease2 = fx.pool().try_acquire_for(std::chrono::milliseconds(1000));
         auto lease3 = fx.pool().try_acquire_for(std::chrono::milliseconds(1000));
