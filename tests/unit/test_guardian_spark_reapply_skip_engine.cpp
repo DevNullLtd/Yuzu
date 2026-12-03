@@ -4903,11 +4903,12 @@ LostRule drive_rule_to_lost(Rig& r, HungSibling& hs, const fs::path& path, const
     REQUIRE(yuzu::test::spin_until([&] { return r.lifecycle(rid, "errored") >= 1; }, 10s));
     // The discriminator for "the rule was really erased, not just reported errored". Without it
     // a Lost that only reports `errored` (the rule left in `rules_`) is not caught by anything
-    // below: the full_sync push calls the scoped detach_rules_except(push_ids) (#4415, #5719), which
-    // tears down and rebuilds a kept rule whose key is dead, faulted or unreadable, so the
-    // un-erased rule is torn down and rebuilt, `wait_armed(1)` passes at once, and every recovery
-    // assertion still holds (the difference is only an extra lifecycle `disarmed` entry from that
-    // teardown). Among the three #5676 layer B cases, mutant RB-1 is killed only here.
+    // below: with the guard removed, a measured run showed the full_sync push (the scoped
+    // detach_rules_except(push_ids), #4415, #5719) still rebuilding the un-erased rule (the log
+    // line reads "full_sync rebuilt 1 rule(s)" with first_attach=1 and every dead/faulted key
+    // counter 0), so `wait_armed(1)` passes at once and every recovery assertion still holds (the
+    // difference is only an extra lifecycle `disarmed` entry). Which arm decides that rebuild was
+    // not traced. Among the three #5676 layer B cases, mutant RB-1 is killed only here.
     REQUIRE(yuzu::test::spin_until([&] { return r.engine->spark_armed_rule_count() == 0; }, 10s));
     REQUIRE(r.settle());
     REQUIRE(r.fm->unwatch_calls(file_key(path)) == 1);
