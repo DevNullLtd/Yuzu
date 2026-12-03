@@ -44,7 +44,10 @@ after its last commit. On 30 October `dev` itself was moved by a direct push, wi
 request at all: GitHub's repository activity log records a `push` by a release authority
 fast-forwarding `dev` from `c262bc5e9` to `7937edebb` (the 0.15.0 promotion merge) at 13:01 UTC,
 the only direct push to `dev` it shows after 13 July (read with a non-admin token; the log may
-not be complete). Like the merges above, this is a structural gap, not a conduct finding (§5).
+not be complete). In the 0.16.0 cycle (28 November – 2 December) every pull request into `main`
+had an approving review, but the three back-merges into `dev` (#8941, #9075, #9217) merged with
+none, and the log shows no further direct push to `dev`. Like the merges above, this is a
+structural gap, not a conduct finding (§5).
 Read "one approving review is required" as the
 rule that applies to an ordinary contributor, not as a guarantee about every change.
 
@@ -143,7 +146,8 @@ into `feat/personal-data-commit-guard` six hours after #6042 had, and was re-lan
 Releases are tagged from `main`. Development never stops on `dev` while a release is in
 progress, so the lifecycle is a sequence of promotions from `dev` to `main` with release-only
 commits in between. The 0.14.0 release (29 September – 3 October 2026) and the 0.14.1 patch
-(7 October) are the worked example throughout.
+(7 October) are the worked example throughout; 0.16.0 (`v0.16.0-rc1` 28 November, `v0.16.0`
+30 November) is the most recent run of the whole cycle and is noted where it adds evidence.
 
 ### 3.1 Promote `dev` to `main`
 
@@ -174,7 +178,10 @@ accepts changes only by pull request, this is the only route. Three shapes have 
   moves — a push, or "Update branch" when a hotfix lands on `main` — close the PR, back-merge
   `main` into `dev` first if `main` gained a commit `dev` lacks (else every new candidate is
   refused the same way), pin the new candidate on a fresh branch and re-review. #6264 (`dev → main sync`, 21 October) was the same `--head dev` shape with no release
-  commit.
+  commit. 0.16.0 also used shape (c): `release/0.16.0-rc1` into `dev` (#8910), then `dev` into
+  `main` (#8922), opened with `--head dev`, the unpinned form described above. A hotfix (#8933)
+  merged to `main` after the promotion and before the tag, so `v0.16.0-rc1` is #8933's merge
+  commit, not the promotion's.
 
 **No merge to `main` while a `nightly-broken` issue is open** (CLAUDE.md → *CI architecture*).
 Check it immediately before merging, with an authenticated
@@ -237,7 +244,9 @@ check would have reported `main` a handful of commits ahead and `dev` several hu
 with check 9 red and the operator proceeding past the script's stop. `v0.15.0` is the one
 release where it would have passed: the direct push of §1 moved `dev` onto the promotion merge at
 13:01 UTC, the tag followed at 14:50 with both branches at `7937edebb`, and check 9 would have
-read 0/0 and passed — by bypass, not by any step a contributor can take. Until #6427 changes the
+read 0/0 and passed — by bypass, not by any step a contributor can take. At both 0.16.0 tags it
+was red again, with no direct push: `main` 4 ahead (2 without merges) and `dev` 51 ahead at
+`v0.16.0-rc1`, 9 (7) and 358 at `v0.16.0`. Until #6427 changes the
 check (it must tolerate the release-prep commit, which in shapes (a) and (b) reaches `dev`
 only through the back-merge, as well as merge commits), a red 9 is accepted only on this test,
 and every other check must pass. The result is written into the promotion PR's body (counts, the `git cherry` output, who judged it) so the judgement is
@@ -287,6 +296,9 @@ Unexplained +: NOT YET RUN          Judged by: NOT YET RUN
 Validated SHA: NOT YET RUN
 ```
 
+This record, and the Phase 1 check that reads it, arrive with this document's change to the
+release skill. No 0.16.0 pull request carries one: 0.16.0 was released before they existed.
+
 `origin/main^1` is the promotion merge's first parent only while that merge is still `main`'s
 tip; if a hotfix has landed since, diff the merge commit itself (`<merge>^1 <merge>`).
 
@@ -326,7 +338,11 @@ fragment into notes that are already published and deletes it — and the next v
 
 0.14.0 took seven candidates in five days (rc1 29 Sep → rc7 and final 3 Oct); most of the fixes between them were to the release tooling itself, and those fixes
 are merged (#5283 SBOM race, #5284 `promote --append`, #5488 re-publish guard, all on `main` and
-back-merged) — the next release does not start from the rc1 tooling.
+back-merged) — the next release does not start from the rc1 tooling. 0.16.0 took one candidate:
+after `v0.16.0-rc1`, two hotfixes merged to `main` (#8991, #8990), then #9010
+(`chore/v0.16.0-ga-prep`) ran `promote 0.16.0 --append --date 2026-11-30` to fold their
+fragments. A release-tooling fix (#9051) merged after #9010, so `v0.16.0` is #9051's merge
+commit.
 
 ### 3.5 After the release
 
@@ -340,7 +356,10 @@ back-merged) — the next release does not start from the rc1 tooling.
    (`7937edebb` is the first parent of `dev`'s next merge, #6772, on 30 October) with no
    back-merge PR: GitHub's activity log shows it was the direct bypass push of §1. For anyone
    without bypass the back-merge PR remains the route, and it is the one that leaves a review
-   trail. When
+   trail. 0.16.0 went back to back-merge PRs, one after each change to `main`: #8941 after
+   `v0.16.0-rc1`, #9075 after `v0.16.0`, and #9217 after a later fix to `main` (#9202). Their
+   branches were named `chore/backmerge-*`, not the skill's names, which remain the
+   instruction; all three merged with no approving review (§1). When
    `git merge-base --is-ancestor origin/main origin/dev` already holds there is nothing to
    carry and the merge is a no-op, but the PR is still opened for step 2's version bump. A
    back-merge PR must land as a **merge commit**, never squashed or rebased, or that
@@ -355,7 +374,9 @@ back-merged) — the next release does not start from the rc1 tooling.
    back-merge PR of step 1 (Phase 6 step 1). Practice has lagged: after 0.14.1 (7 October)
    `dev` still carried `0.14.1` on 24 October, and the bump happened at the next promotion;
    after 0.15.0 (30 October) it came three days later in a PR of its own (#6855,
-   `chore/post-release-bump-0.16.0`, 2 November).
+   `chore/post-release-bump-0.16.0`, 2 November). After 0.16.0 it came the same day, again in a
+   PR of its own rather than in the back-merge PR (#9076, `chore/post-release-bump-0.17.0`,
+   30 November).
 3. Patch releases follow the same path: `release/v0.14.1-prep` (#5540) promoted the changelog
    and bumped the version, then `v0.14.1` was tagged.
 4. **Post-tag inspection.** Nothing after the tag push checks these (§3.3 covers what preflight
@@ -457,13 +478,16 @@ may change, and this section is where the change should be recorded.
   shipped binaries, never a feature — is what authors have chosen, not a rule they were applying.
 - **Which released versions receive a hotfix is likewise the author's discretion.** In practice
   that has meant only the latest tagged line: every hotfix since 29 September 2026 targeted
-  0.14.x, and nothing has been ported to an older tag.
+  the line being released (0.14.x, then 0.16.0), none targeted 0.15.0, and nothing has been
+  ported to an older tag.
 - **Releases are cut by @fjarvis and @Tr3kkR.** They are the release authorities today: they
   decide the version, run the promotion and the tag, and own the `main`→`dev` back-merge. In
   the 0.14.0 and 0.14.1 cycles that was one person in practice: all 28 pull requests merged to
   `main` between 29 September and 24 October 2026 were authored and merged by the same release
   authority, with approving reviews from two other maintainers on 23 of them and no effective
-  approval on five (four never approved, one approval dismissed by a later push; §1). That is a
+  approval on five (four never approved, one approval dismissed by a later push; §1). The
+  0.16.0 cycle had the same shape: the same release authority authored and merged all seven
+  pull requests into `main` (#8922 to #9202), each approved by one other maintainer. That is a
   structural fact about the rulesets and staffing, not a conduct finding; the
   remedy is a compensating control (#6431), not a change of person.
 
@@ -476,9 +500,9 @@ reviewed?" is *no*; to "is the process documented and followed?" it is *yes, wit
 
 | Gap | Where stated | Tracked in | Owner / target |
 |---|---|---|---|
-| The one-approval rule can be bypassed (inferred from PR review states and the activity log — the bypass list itself is admin-only); five of the 28 `main` PRs since 29 Sep 2026, the #6271 back-merge into `dev`, and the 30 Oct direct push to `dev` — seven changes — had no effective approval, and there is no written emergency-change policy saying when bypass is acceptable or what record it leaves | §1 | #6431 | Unassigned — owner to be named in the issue's decision record; no target date set |
+| The one-approval rule can be bypassed (inferred from PR review states and the activity log — the bypass list itself is admin-only); five of the 28 `main` PRs since 29 Sep 2026, the #6271 back-merge into `dev`, and the 30 Oct direct push to `dev` — seven changes — had no effective approval, nor did the three 0.16.0 back-merges into `dev` (#8941, #9075, #9217), and there is no written emergency-change policy saying when bypass is acceptable or what record it leaves | §1 | #6431 | Unassigned — owner to be named in the issue's decision record; no target date set |
 | One role authors and merges every change to `main`, by bypass where no review was given; no compensating control (post-merge second review, bypass-use report, tag separated from merge) is in place | §5 | #6431 | as above |
-| No PR step can make preflight check 9 pass: it was red at every 0.14.x release, and `v0.15.0` passed it only after a direct bypass push; the operator's judgement is now written into the promotion PR body (§3.3), but neither the check nor the record is machine-verified beyond the tag binding | §3.3 | #6427 | Unassigned |
+| No PR step can make preflight check 9 pass: it was red at every 0.14.x and 0.16.0 tag, and `v0.15.0` passed it only after a direct bypass push; the operator's judgement is now written into the promotion PR body (§3.3), but neither the check nor the record is machine-verified beyond the tag binding | §3.3 | #6427 | Unassigned |
 | The governance review's only evidence is a committed `governance.d/` fragment that CI does not check for; a material share of code PRs lack one (figure, method and date in §2 step 3) | §2 step 3 | #6430 | Unassigned |
 
 ## 6. Verified against
@@ -488,7 +512,9 @@ Checked on 2026-10-24 at `dev` `21a489378`; re-checked on 2026-11-06 against `de
 bump history, and a second, independent pass the same day corrected §1 (the review-dismissal
 rule; the 30 October direct push to `dev`), §2 steps 5–6 and the long-lived-branch examples,
 §3.2 (where the release commit is made; the README test runs in CI), §3.3 (check 9 at `v0.15.0`),
-§4's hotfix commit range and the §5 gap table. The `release-process` rule in
+§4's hotfix commit range and the §5 gap table. Re-checked on 2026-12-03 against `dev`
+`6dee1825f` and `main` `dba19596b` for the 0.16.0 cycle: the 0.16.0 notes in §1, §3.1, §3.3,
+§3.4, §3.5 and §5 were added; the rulesets' required checks were unchanged. The `release-process` rule in
 `scripts/ci/doc-coupling.json` makes the *advisory* `Doc-coupling touch rule` job go red when a
 PR changes any of the files in the first group without touching this document or stating
 `doc-coupling-exempt: release-process — <reason>` in its body; it is not a required check and
@@ -508,7 +534,7 @@ state of the tracking issues in §5.
 | §1 naming table | head-branch names of the 680 PRs merged 2026-08-24 → 2026-10-24, re-run 2026-11-06 (`gh pr list --state merged --search "merged:2026-08-24..2026-10-24"`) |
 | §2 step 3 governance fragment | `.claude/skills/governance/SKILL.md` Gate 8 step 3; `.github/workflows/docs-lint.yml` "Governance-ledger linter self-test" comment |
 | §2 long-lived branches | #6145 → `feat/docs-drift-gate` → #6126; stranded sub-PRs: #6056 merged 2026-10-18T21:42Z then #6123 into the same branch at 23:49Z, re-landed by #6143; #6042 merged 14:02Z then #6078 at 20:06Z, re-landed by #6146 |
-| §3 worked example | #5113, #5299, #5318, #5540, #6264, #6271; 0.15.0 shape (c): #6725, #6773 (`v0.15.0^{commit}` = `7937edebb`, second parent `c262bc5e9` = #6725's merge), #6772 (first parent `7937edebb`), #6855; tags `v0.14.0-rc1` (2026-09-29) … `v0.14.0` (2026-10-03), `v0.14.1` (2026-10-07) |
-| §3.3 check 9 | `scripts/release-preflight.sh:132-137` (both counts must be 0); `git log --format='%h %p' -1 <tag>^{commit}` shows two parents for all three 0.14.x tags; `git rev-list --count` of `dev..main` / `main..dev` at the tag commits against `dev`'s tip at the time gave `main` 2–5 ahead and `dev` ~470–530 ahead at `v0.14.0` (the exact pair depends on which instant is taken for `dev`) and 5 / 1058 at `v0.14.1`; at `v0.15.0` (tagged 2026-10-30T14:50:59Z) both branches were at `7937edebb` after the 13:01Z direct push; `main`'s first-parent line since 2026-09-29 contains only PR merge commits |
+| §3 worked example | #5113, #5299, #5318, #5540, #6264, #6271; 0.15.0 shape (c): #6725, #6773 (`v0.15.0^{commit}` = `7937edebb`, second parent `c262bc5e9` = #6725's merge), #6772 (first parent `7937edebb`), #6855; 0.16.0: #8910, #8922 (head `dev`), #8933 (`v0.16.0-rc1^{commit}` = `4becdfabf`), #8991, #8990, #9010, #9051 (`v0.16.0^{commit}` = `3f8e52722`), #9202, back-merges #8941, #9075, #9217 (`reviewDecision` `REVIEW_REQUIRED` at merge), bump #9076; tags `v0.14.0-rc1` (2026-09-29) … `v0.14.0` (2026-10-03), `v0.14.1` (2026-10-07) |
+| §3.3 check 9 | `scripts/release-preflight.sh:132-137` (both counts must be 0); `git log --format='%h %p' -1 <tag>^{commit}` shows two parents for all three 0.14.x tags; `git rev-list --count` of `dev..main` / `main..dev` at the tag commits against `dev`'s tip at the time gave `main` 2–5 ahead and `dev` ~470–530 ahead at `v0.14.0` (the exact pair depends on which instant is taken for `dev`) and 5 / 1058 at `v0.14.1`; at `v0.15.0` (tagged 2026-10-30T14:50:59Z) both branches were at `7937edebb` after the 13:01Z direct push; at `v0.16.0-rc1` (tagged 2026-11-28T15:40:10Z) and `v0.16.0` (2026-11-30T09:35:09Z), counted against each branch's last first-parent commit before the tag time: 4 (2 without merges) / 51 and 9 (7) / 358; `main`'s first-parent line since 2026-09-29 contains only PR merge commits |
 | §4 hotfix sample | the 28 PRs merged to `main` 2026-09-29 → 2026-10-24; #5199, #5255, #5311, #5326, #5447, #5490, #5493, #6245 |
 | §5 who decides | the 2026-10-24 comment on #119 linked from §5; the merger/approver figures from the 28 `main` PRs (`gh pr list --base main --search "merged:>=2026-09-29" --json author,mergedBy,reviewDecision`) |
