@@ -823,8 +823,8 @@ public:
     /// out the production value. A zero or negative value keeps the production default.
     /// A SEPARATE setter, not a parameter of set_drain_worker_timing_for_test(): that function
     /// assigns every one of its members unconditionally, so a later call to it that sets only the
-    /// periodic bound would silently reset this threshold. MUST be called BEFORE
-    /// wire_spark_engine(), which reads it once to build the worker (the same ordering constraint
+    /// periodic bound would have silently reset this threshold had it been a parameter. MUST be
+    /// called BEFORE wire_spark_engine(), which reads it once to build the worker (the same ordering constraint
     /// as set_drain_worker_timing_for_test; a call afterward is silently inert). Not safe to call
     /// concurrently with wire_spark_engine(). No production caller.
     void set_drain_worker_send_stall_threshold_for_test(std::chrono::milliseconds threshold) {

@@ -424,7 +424,7 @@ public:
     }
     /// TEST-ONLY (#5766): the point still armed (0 once consumed, cleared or never set). Lets a
     /// test prove the fault fired: arms 2 and 3 count nothing of their own, so without this a
-    /// fired-and-swallowed fault and a never-reached arm look the same.
+    /// fired-and-swallowed fault and a never-reached arm look the same. No production caller.
     [[nodiscard]] int hold_read_fault_pending_for_test() const noexcept {
         return hold_read_fault_point_for_test_.load(std::memory_order_relaxed);
     }

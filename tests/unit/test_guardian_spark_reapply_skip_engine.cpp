@@ -4872,6 +4872,12 @@ struct LostRule {
 /// Brings `rid` (a file-exists rule on `path`) up while the sibling holds the File key's watch
 /// parked, then releases the park so the late refusal loses the key. Every wait is asserted.
 /// Returns once the rule is erased (`spark_armed_rule_count() == 0`) and the sink is quiet.
+///
+/// CURRENT-BEHAVIOUR PIN: the preconditions below (the rule stays erased, one unwatch, and the
+/// second watch only after the operator push) encode today's "no self-heal after a local Lost"
+/// behaviour, which `docs/spark-flip-gate.md` records as a deliberate deferral. A future design
+/// that re-arms the rule on its own is expected to fail them here, not at a recovery assertion;
+/// revise these tests with that design instead of treating the failure as a regression.
 LostRule drive_rule_to_lost(Rig& r, HungSibling& hs, const fs::path& path, const std::string& rid) {
     start_hung_sibling(r, hs, path);
     r.dispatch(push_bytes({file_rule(rid, path)}, kGen));
@@ -4897,10 +4903,11 @@ LostRule drive_rule_to_lost(Rig& r, HungSibling& hs, const fs::path& path, const
     REQUIRE(yuzu::test::spin_until([&] { return r.lifecycle(rid, "errored") >= 1; }, 10s));
     // The discriminator for "the rule was really erased, not just reported errored". Without it
     // a Lost that only reports `errored` (the rule left in `rules_`) is not caught by anything
-    // below: the full_sync push runs detach_all first, so the un-erased rule is torn down and
-    // rebuilt, `wait_armed(1)` passes at once, and every recovery assertion still holds (the
-    // difference is only an extra lifecycle `disarmed` entry from that teardown). Mutant RB-1 is
-    // killed here and nowhere else.
+    // below: the full_sync push calls the scoped detach_rules_except(push_ids) (#4415, #5719), which
+    // tears down and rebuilds a kept rule whose key is dead, faulted or unreadable, so the
+    // un-erased rule is torn down and rebuilt, `wait_armed(1)` passes at once, and every recovery
+    // assertion still holds (the difference is only an extra lifecycle `disarmed` entry from that
+    // teardown). Among the three #5676 layer B cases, mutant RB-1 is killed only here.
     REQUIRE(yuzu::test::spin_until([&] { return r.engine->spark_armed_rule_count() == 0; }, 10s));
     REQUIRE(r.settle());
     REQUIRE(r.fm->unwatch_calls(file_key(path)) == 1);
@@ -4954,8 +4961,8 @@ std::size_t sent_index_of(Rig& r, const std::string& event_id) {
 }
 
 /// What a re-armed rule must show regardless of the verdict: the re-attach reached the
-/// mechanism (a second watch on the key, after the one teardown of the Lost) and the re-arm
-/// `armed` entry sits between the errored entry and the new verdict in `seq`.
+/// mechanism (a second watch on the key, after the one unwatch that preceded the re-arm) and the
+/// re-arm `armed` entry sits between the errored entry and the new verdict in `seq`.
 void check_rearm_ordering(Rig& r, const fs::path& path, const LostRule& lost, const Recovery& rec,
                           const OutboxEntry& verdict) {
     REQUIRE_FALSE(rec.armed.empty());
@@ -4963,7 +4970,8 @@ void check_rearm_ordering(Rig& r, const fs::path& path, const LostRule& lost, co
     CHECK(rec.armed.front().seq < verdict.seq);
     CHECK(verdict.seq > lost.errored.seq);
     // The assertion that the re-arm reached the mechanism and was not skipped: the hung first
-    // watch and the re-arm are the two, the Lost's teardown the one unwatch.
+    // watch and the re-arm are the two; exactly one unwatch occurred before the re-arm, and its
+    // source is not asserted here.
     CHECK(r.fm->watch_calls(file_key(path)) == 2);
     CHECK(r.fm->unwatch_calls(file_key(path)) == 1);
     // Sink order. This is true by this case's own serialisation (the errored entry was
@@ -4988,8 +4996,9 @@ TEST_CASE("#5676 layer B: a lost rule re-armed by the next push emits its first 
     r.open();
     const auto path = r.make_file("g3pr2_5676b");
     HungSibling hs{r};
-    // One id per generator branch: the mutation evidence keys process-global "second attach of
-    // this id" mutants on the `g3pr2-` prefix, and both branches run in one process.
+    // One id per generator branch: the mutation evidence
+    // (governance.d/5766-g3-pr2-send-lane-and-recovery.7ac9Pt.mutants.md) keys process-global
+    // "second attach of this id" mutants on the `g3pr2-` prefix, and both branches run in one process.
     const std::string rid = same_generation ? "g3pr2-5676b-same" : "g3pr2-5676b-gen";
     const auto lost = drive_rule_to_lost(r, hs, path, rid);
 
@@ -5063,6 +5072,9 @@ TEST_CASE("#5676 layer B: a lost rule whose file is gone re-arms and reports dri
 TEST_CASE("#5676 layer B: an identical same-generation push is Suppressed while a receipt is pending, "
           "then recovers once the ledger drains",
           "[spark][guardian][reconcile][5676][5676bsuppress]") {
+    // CURRENT-BEHAVIOUR PIN (see drive_rule_to_lost): this case pins the decide_retry Suppress
+    // for an identical push while a receipt is pending, as it behaves today; a design that
+    // bypasses Suppress for an errored rule would change it on purpose.
     // The same-generation recovery in the first case is conditional on a drained ledger. Here a
     // Service sibling in the same push keeps its arm parked, so its receipt stays Pending, and
     // the identical push after the file key's Lost is Suppressed: nothing rebuilds. Releasing the

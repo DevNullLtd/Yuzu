@@ -3642,11 +3642,23 @@ TEST_CASE("journal_stats() forwards the drain worker's cross-lane hold release c
 
 namespace {
 
+/// The production send-stall threshold, restated locally so the CHECKs below compare against a
+/// plain constant instead of odr-using `GuardianOutboxSendExecutor::kGuardianSendStallThreshold`
+/// (a static constexpr member of an exported class: under dllimport an odr-use is a possible
+/// LNK2001 on MSVC). The static_assert reads it as a constant expression, which is not an odr-use,
+/// and fails the build if the production default ever moves.
+constexpr std::chrono::milliseconds kProductionStallThreshold{5000};
+static_assert(yuzu::agent::GuardianOutboxSendExecutor::kGuardianSendStallThreshold == kProductionStallThreshold,
+              "the F-case bounds assume the production send-stall threshold is 5 s; update both together");
+
 /// A never-started engine whose drain worker is driven by hand. Owns a gate that the detached send
 /// for event "c-5" parks on; the destructor opens it and waits the detached workers out BEFORE the
 /// engine goes away, so a REQUIRE unwind can never leave a parked send running against a dead
-/// engine. Declared state is ordered so the engine and spark engine die after the gate is open.
+/// engine. Declared state is ordered so the engine and spark engine die after the gate is open,
+/// and `db` is declared first so it is destroyed last: the KvStore closes before the file (and its
+/// -wal/-shm siblings) is removed, so the rig leaves no temp file behind.
 struct SendForwardRig {
+    yuzu::test::TempDbFile db{unique_kv_path()}; // declared first: destroyed last, after `kv` closes
     struct Gate {
         std::mutex mu;
         std::condition_variable cv;
@@ -3666,7 +3678,7 @@ struct SendForwardRig {
     explicit SendForwardRig(std::chrono::milliseconds stall_threshold = {}, bool throw_after_open = false,
                             const std::function<void(GuardianEngine&)>& pre_wire = {}) {
         gate->throw_after_open = throw_after_open;
-        auto opened = KvStore::open(unique_kv_path());
+        auto opened = KvStore::open(db.path);
         REQUIRE(opened.has_value());
         kv.emplace(std::move(*opened));
         REQUIRE(spark_engine.register_mechanism(SparkType::Service, std::make_unique<FakeServiceMechanism>())
@@ -3798,7 +3810,7 @@ TEST_CASE("#5766 F2 control: the engine seam installs the threshold the executor
     CHECK(rig.worker->wrapped_send_for_test(send_forward_entry("c-5", domain)) == SendResult::Retain);
     const auto snap = rig.exec(domain).in_flight_snapshot();
     REQUIRE(snap.running);
-    CHECK(snap.remaining_to_stall > yuzu::agent::GuardianOutboxSendExecutor::kGuardianSendStallThreshold);
+    CHECK(snap.remaining_to_stall > kProductionStallThreshold);
 }
 
 TEST_CASE("#5766 F2 setter contract: zero and negative keep the production threshold",
@@ -3813,10 +3825,11 @@ TEST_CASE("#5766 F2 setter contract: zero and negative keep the production thres
     CHECK(rig.worker->wrapped_send_for_test(send_forward_entry("c-5")) == SendResult::Retain);
     const auto snap = rig.worker->compliance_send_exec_for_test().in_flight_snapshot();
     REQUIRE(snap.running);
-    // One-sided on each side: more than 1 s proves it is not the zero a stalled-at-once threshold
-    // reads; at most the production constant proves nothing longer was installed.
-    CHECK(snap.remaining_to_stall > 1s);
-    CHECK(snap.remaining_to_stall <= yuzu::agent::GuardianOutboxSendExecutor::kGuardianSendStallThreshold);
+    // One-sided on each side: strictly positive distinguishes the correctly installed threshold
+    // (about 5 s remaining) from the 0 a stalled-at-once (negative threshold) reading gives; at most
+    // the production constant proves nothing longer was installed.
+    CHECK(snap.remaining_to_stall > 0ms);
+    CHECK(snap.remaining_to_stall <= kProductionStallThreshold);
     CHECK(rig.engine->journal_stats().send_stalls == 0);
 }
 
@@ -3837,7 +3850,7 @@ TEST_CASE("#5766 F2 setter contract: the timing setter cannot reset the stall th
     CHECK(rig.worker->wrapped_send_for_test(send_forward_entry("c-5")) == SendResult::Retain);
     const auto snap = rig.worker->compliance_send_exec_for_test().in_flight_snapshot();
     REQUIRE(snap.running);
-    CHECK(snap.remaining_to_stall > yuzu::agent::GuardianOutboxSendExecutor::kGuardianSendStallThreshold);
+    CHECK(snap.remaining_to_stall > kProductionStallThreshold);
 }
 
 // ---------------------------------------------------------------------------
@@ -13387,8 +13400,8 @@ TEST_CASE("#5605 CH-2 characterisation pin: a retarget followed by a crash moves
 // reachable from a unit test. This case pins the wrapper UP TO the callback, not the callback.
 //
 // The case needs no production hook. The marker is read inside the callback, so it is
-// unconditional (no `YUZU_FORCE_WORKER_MUTEX_GUARD` dependency): deleting the role in a
-// release build fails it too.
+// unconditional (no `YUZU_FORCE_WORKER_MUTEX_GUARD` dependency): a spike prototype showed
+// that deleting the role in a release build fails it too (not re-run on this committed case).
 // ---------------------------------------------------------------------------
 namespace {
 

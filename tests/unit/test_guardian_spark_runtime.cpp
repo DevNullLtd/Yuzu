@@ -707,12 +707,13 @@ TEST_CASE("#2818 poll backstop: revalidate_subscriptions detects and reports a d
 }
 
 namespace {
-/// Drains EVERY outbox domain (compliance, health and lifecycle) into one vector. `drain_all`
-/// keeps only the non-lifecycle lanes and `drain_lifecycle` keeps only lifecycle, and each
-/// discards the other lane's entries (it acks them as Sent), so a test that must see the
-/// lifecycle `armed` / `errored` entries AND the compliance edges, and compare their `seq`
-/// across the two lanes, needs its own all-domain drain.
-std::vector<OutboxEntry> drain_every_domain(GuardianSparkRuntime& rt) {
+/// Every entry a full drain would send, in send order (all domains), WITHOUT the
+/// compliance/health-only filtering drain_all applies. `drain_all` keeps only the non-lifecycle
+/// lanes and `drain_lifecycle` keeps only lifecycle, and each discards the other lane's entries
+/// (it acks them as Sent), so a test that must see the lifecycle `armed` / `errored` entries AND
+/// the compliance edges, and compare their `seq` across the two lanes, uses this drain. Defined
+/// here, ahead of its first user (the #5676 layer A case), and shared by the #3972 C1 cases below.
+std::vector<OutboxEntry> drain_everything(GuardianSparkRuntime& rt) {
     std::vector<OutboxEntry> got;
     rt.drain([&](const OutboxEntry& e) {
         got.push_back(e);
@@ -748,7 +749,8 @@ TEST_CASE("#5676 layer A: a rule re-attached after a lost subscription emits its
     auto r = std::make_shared<FakeReader>();
     auto b = std::make_shared<FakeBackend>();
     auto rt = make_rt(r, b);
-    // A distinctive id (not the file's usual "r1"): the mutation evidence keys a process-global
+    // A distinctive id (not the file's usual "r1"): the mutation evidence
+    // (governance.d/5766-g3-pr2-send-lane-and-recovery.7ac9Pt.mutants.md) keys a process-global
     // "second attach of this id" mutant on it, and a common id would trip on every other case.
     const std::string rid = "g3pr2-5676a";
     const auto spec = file_spec("/a");
@@ -759,7 +761,7 @@ TEST_CASE("#5676 layer A: a rule re-attached after a lost subscription emits its
     const int reads_before_first = r->reads.load();
     rt->evaluate_key(key, EvalReason::Convergence);
     REQUIRE(r->reads.load() > reads_before_first); // positive reach: the evaluation really read
-    const auto pre_lost = compliant_entries_for(drain_every_domain(*rt), rid);
+    const auto pre_lost = compliant_entries_for(drain_everything(*rt), rid);
     REQUIRE(pre_lost.size() == 1);
 
     // 2. The subscription dies; the backstop reports it Lost and the rule is really erased.
@@ -769,7 +771,7 @@ TEST_CASE("#5676 layer A: a rule re-attached after a lost subscription emits its
     REQUIRE(rt->rule_count() == 0);
     REQUIRE(rt->armed_key_count() == 0);
     std::vector<OutboxEntry> errored;
-    for (const auto& e : drain_every_domain(*rt))
+    for (const auto& e : drain_everything(*rt))
         if (e.domain == OutboxDomain::Lifecycle && e.rule_id == rid && e.lifecycle_kind == "errored")
             errored.push_back(e);
     REQUIRE(errored.size() == 1);
@@ -780,7 +782,7 @@ TEST_CASE("#5676 layer A: a rule re-attached after a lost subscription emits its
     const int reads_before_second = r->reads.load();
     rt->evaluate_key(key, EvalReason::Convergence);
     REQUIRE(r->reads.load() > reads_before_second);
-    const auto after = drain_every_domain(*rt);
+    const auto after = drain_everything(*rt);
 
     // 4. Exactly ONE new compliant entry, ordered after the errored entry, with the lifecycle
     //    `armed` of the re-attach between the two.
@@ -804,7 +806,7 @@ TEST_CASE("#5676 layer A: a rule re-attached after a lost subscription emits its
     rt->evaluate_key(key, EvalReason::Convergence);
     REQUIRE(r->reads.load() > reads_before_third);
     std::size_t further = 0;
-    for (const auto& e : drain_every_domain(*rt))
+    for (const auto& e : drain_everything(*rt))
         if (e.domain == OutboxDomain::Compliance && e.rule_id == rid)
             ++further;
     CHECK(further == 0);
@@ -1026,19 +1028,6 @@ TEST_CASE("drain does NOT let a stuck lifecycle head block compliance (Gate 4 UP
 // ── #3972 C1: per-entry sequence + empty-transition epochs ───────────────────
 // seq is stamped under outbox_mu_ at every enqueue site and read by nothing yet except
 // these tests; the cross-lane launch hold (a later commit) is its consumer.
-
-namespace {
-// Every entry a full drain would send, in send order (all domains), WITHOUT the
-// compliance/health-only filtering drain_all applies.
-std::vector<OutboxEntry> drain_everything(GuardianSparkRuntime& rt) {
-    std::vector<OutboxEntry> got;
-    rt.drain([&](const OutboxEntry& e) {
-        got.push_back(e);
-        return SendResult::Sent;
-    });
-    return got;
-}
-} // namespace
 
 TEST_CASE("#3972: seq is monotonic across lanes (armed < verdict < disarmed)",
           "[spark][runtime][outbox]") {

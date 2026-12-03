@@ -2994,9 +2994,7 @@ TEST_CASE("#3972 T11b: a Health entry is held, denied and released on the COMPLI
 namespace {
 
 struct OfferOutcome {
-    SendResult first{SendResult::Retain}; ///< the first call's decision: what the case asserts on
-    SendResult last{SendResult::Retain};  ///< the last call's result: Sent once the offer was consumed
-    int calls{0};
+    SendResult last{SendResult::Retain}; ///< the last call's result: Sent once the offer was consumed
 };
 
 /// Offers the SAME entry again (same event id) until its result is consumed (Sent) or `max_calls`
@@ -3010,10 +3008,7 @@ OfferOutcome offer_until_consumed(GuardianOutboxDrainWorker& w, const OutboxEntr
     OfferOutcome o;
     for (int i = 0; i < max_calls; ++i) {
         const auto r = w.wrapped_send_for_test(e);
-        if (i == 0)
-            o.first = r;
         o.last = r;
-        ++o.calls;
         if (r == SendResult::Sent)
             break;
     }
@@ -3174,8 +3169,8 @@ TEST_CASE("#5766 H3: a throwing first-denial epoch sample escapes nowhere and fa
         // The production catch relies on this: epoch_at_hold keeps the previous sample, and the
         // clock (held_since) set just before the read stays set. Here the previous sample is the
         // real epoch (taken by a successful first denial below), so keeping it means the next
-        // offer is a RELEASE, not another denial. Clearing the clock, zeroing the sample or
-        // re-stamping the clock in the catch each turn that release into a third denial.
+        // offer is a RELEASE, not another denial. Clearing the clock or zeroing the sample each
+        // turn that release into a third denial.
         // Allowance 1 so l-7's release spends the whole unit and l-8 is a fresh denial.
         HoldRig g(20, 0ms, 1);
         const auto l8 = hand_entry(OutboxDomain::Lifecycle, 8, "l-8");
@@ -3288,9 +3283,9 @@ TEST_CASE("#5766 C1: an allowance of 0 behaves as 1, and both differ from 2",
 TEST_CASE("#5766 C2: a non-positive hold behaves as zero",
           "[spark][guardian][drain][order][5766][5766c2]") {
     // Production H is a compile-time constant, so a negative value is reachable only from a test;
-    // this pins the "H <= 0 means the second call releases" sentence of the config header. It
-    // shares T11's mutants and is not an independent kill. apply_cross_lane_tail() is not
-    // exercised hand-fed.
+    // this pins the "hold <= 0 means one launch denial and then an immediate release" sentence of
+    // the config header. It shares T11's mutants and is not an independent kill.
+    // apply_cross_lane_tail() is not exercised hand-fed.
     const auto c5 = hand_entry(OutboxDomain::Compliance, 5, "c-5");
     const auto l7 = hand_entry(OutboxDomain::Lifecycle, 7, "l-7");
     const auto hold = GENERATE(std::chrono::milliseconds{-1}, std::chrono::milliseconds{0});
