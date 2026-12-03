@@ -4,8 +4,10 @@
 //
 // Every case is tagged [8985][pulse]. The pure cases use synthetic nanosecond values and read no
 // clock. The object cases read the steady clock only to let a real interval pass (a short sleep
-// against a 1 ns deadline), so none of them is timing sensitive: the age they check is at least
-// the sleep, never at most it.
+// against a 1 ns deadline), so none of them is timing sensitive: they assert lower bounds only,
+// never an upper bound. The age is measured on the steady clock and the sleep is timed by the
+// platform's sleep clock, which need not be the same clock, so a 2 ms sleep is checked against
+// a 1 ms floor rather than against 2 ms.
 //
 // What is NOT tested here: the concurrent ordering of a writer and a reader. That is argued in
 // the header (one word, so each store is a complete state; the reader reads the clock first and
@@ -22,6 +24,7 @@
 #include <cstdint>
 #include <stdexcept>
 #include <thread>
+#include <type_traits>
 
 using namespace std::chrono_literals;
 using yuzu::agent::SparkWorkerPulse;
@@ -37,6 +40,13 @@ void let_interval_pass() {
 }
 
 } // namespace
+
+// The interval guard must stay pinned in place: copying or moving it could close an interval
+// twice or leave one open. Mutation: drop any of the four deleted special members.
+static_assert(!std::is_copy_constructible_v<SparkWorkerPulse::Scope> &&
+              !std::is_copy_assignable_v<SparkWorkerPulse::Scope> &&
+              !std::is_move_constructible_v<SparkWorkerPulse::Scope> &&
+              !std::is_move_assignable_v<SparkWorkerPulse::Scope>);
 
 TEST_CASE("pulse: the shipped stall deadline is 180 s", "[8985][pulse]") {
     // Mutation: any other value (Ruling 66 fixes it).
@@ -105,7 +115,7 @@ TEST_CASE("pulse: begin opens an interval and end closes it", "[8985][pulse]") {
     let_interval_pass();
     CHECK(p.stalled(1ns));
     CHECK_FALSE(p.stalled(1h)); // under a long deadline the same interval is fine
-    CHECK(p.active_for() >= 2ms);
+    CHECK(p.active_for() >= 1ms);
     p.end();
     CHECK_FALSE(p.stalled(0ns));
     CHECK(p.active_for() == 0ns);
@@ -197,7 +207,7 @@ TEST_CASE("pulse: active_for is zero when parked and grows while active", "[8985
     p.begin();
     let_interval_pass();
     const auto first = p.active_for();
-    CHECK(first >= 2ms);
+    CHECK(first >= 1ms);
     std::this_thread::sleep_for(2ms);
     CHECK(p.active_for() > first);
     p.end();

@@ -120,7 +120,7 @@ public:
     }
 
     /// RAII interval: begin() on construction, end() on destruction (every exit path).
-    class Scope {
+    class [[nodiscard]] Scope {
     public:
         explicit Scope(SparkWorkerPulse& pulse) noexcept : pulse_(pulse) { pulse_.begin(); }
         ~Scope() { pulse_.end(); }

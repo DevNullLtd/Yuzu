@@ -4409,7 +4409,8 @@ TEST_CASE("Service mechanism (Linux, direct): a poll thread stuck in its first p
     // Queued right after start(), usually while the worker is still in its initial subscribe():
     // the first report is then made in the first pass, before the first poll, and only the
     // entry stamp covers it. When the worker has already reached poll, the post-poll stamp
-    // covers the pass instead, so this case cannot tell the two apart reliably (plan 4.4, M8).
+    // covers the pass instead, so this case cannot tell the two apart reliably (the 8985 stall
+    // mutant that drops the entry stamp is therefore only usually killed here).
     REQUIRE(mech->watch("k-8985-first", absent_unit_params_8985()).has_value());
     REQUIRE(gate.wait_entered());
 
@@ -4428,7 +4429,7 @@ TEST_CASE("Service mechanism (Linux, direct): a poll thread stuck in its first p
     CHECK(logged);
     if (logged) {
         CHECK(line.find("resuming") != std::string::npos);
-        CHECK(line.find("50 ms") != std::string::npos); // the deadline is stated
+        CHECK(line.find("(stall deadline 50 ms)") != std::string::npos); // the deadline is stated
     }
 }
 
@@ -4448,7 +4449,9 @@ TEST_CASE("Service mechanism (Linux, direct): a poll thread stuck in a pass afte
     }
     REQUIRE(mech->watch("k-8985-one", absent_unit_params_8985("one")).has_value());
     REQUIRE(eventually([&] { return gate.calls.load(std::memory_order_acquire) >= 1; }));
-    // Quiescent: the first pass has finished and the worker is parked in poll().
+    // The first pass has reported to its sink (the count above). reads_healthy is only
+    // `!stalled && !inert`, so it is also true during the first deadline of an active pass: it
+    // does not prove the worker has parked in poll().
     REQUIRE(eventually([&] { return reads_healthy_8985(*mech); }));
 
     gate.arm();
@@ -4494,8 +4497,8 @@ TEST_CASE("Service mechanism (Linux, direct): a parked idle poll thread never re
     CHECK(reads_healthy_8985(*mech));
 }
 
-TEST_CASE("Service mechanism (Linux, direct): a zero stall_deadline control leaves the deadline "
-          "unchanged (#8985)",
+TEST_CASE("Service mechanism (Linux, direct): a zero stall_deadline control does not reset a "
+          "long deadline to zero (#8985)",
           "[spark][mechanism][linux][8985][stall]") {
     SinkGate8985 gate;
     auto mech = make_service_mechanism();
@@ -4519,6 +4522,33 @@ TEST_CASE("Service mechanism (Linux, direct): a zero stall_deadline control leav
     CHECK_FALSE(mech->stats().stalled);
     CHECK_FALSE(mech->stats().inert);
     gate.release();
+}
+
+// The twin of the case above with a LOWERED deadline: together they pin "unchanged" (this one
+// fails if a zero control restores the 180 s default, the one above fails if it writes zero).
+TEST_CASE("Service mechanism (Linux, direct): a zero stall_deadline control leaves a lowered "
+          "deadline in force (#8985)",
+          "[spark][mechanism][linux][8985][stall]") {
+    SinkGate8985 gate;
+    auto mech = make_service_mechanism();
+    REQUIRE(mech);
+    GateReleaser8985 releaser{gate};
+    REQUIRE(mech->set_established_sink(gate_sink_8985(gate)));
+    set_stall_deadline_8985(*mech, 50ms);
+    ServiceMechanismTestControls zero; // every field zero: nothing to apply
+    REQUIRE(set_service_test_controls_for_test(*mech, std::move(zero)));
+    gate.arm();
+    start_mechanism_8985(*mech);
+    if (mech->stats().boot_inert) {
+        skip_or_fail_dbus("no system bus on this host: the Service stall case cannot run");
+        return;
+    }
+    REQUIRE(mech->watch("k-8985-zero-low", absent_unit_params_8985()).has_value());
+    REQUIRE(gate.wait_entered());
+    // The pass is stuck: it reads stalled only if the 50 ms deadline is still the one in force.
+    CHECK(eventually([&] { return reads_stalled_8985(*mech); }));
+    gate.release();
+    CHECK(eventually([&] { return reads_healthy_8985(*mech); }));
 }
 
 TEST_CASE("Service mechanism (Linux): a control carrying a Windows-only field is refused, and a "
@@ -4582,7 +4612,7 @@ TEST_CASE("Service mechanism (Linux, direct): a poll thread that died never read
     REQUIRE(mech->watch("k-8985-dead", absent_unit_params_8985()).has_value());
     REQUIRE(eventually([&] { return mech->stats().worker_dead; }));
     // The pulse Scope closed during unwinding, before the catch block published the death, so a
-    // dead worker is quiescent from the moment worker_dead is visible: hold that for three
+    // dead worker's pulse is closed from the moment worker_dead is visible: hold that for three
     // deadlines (a pulse that was never closed would read stalled after one).
     const auto until = std::chrono::steady_clock::now() + 3 * deadline;
     int bad_samples = 0;
@@ -4663,7 +4693,9 @@ TEST_CASE(YUZU_SPARK_8985_POLLFAIL_CHILD_CASE_NAME, "[.][8985-pollfail-child]") 
     // Poll coverage.
     REQUIRE(mech->watch("k-8985-pollfail", absent_unit_params_8985()).has_value());
     REQUIRE(eventually([&] { return poll_coverage.load(std::memory_order_acquire); }));
-    // Quiescent: the first pass is over and the worker is parked in poll().
+    // The first pass has reported its coverage. reads_healthy is only `!stalled && !inert`, so
+    // it is also true during the first deadline of an active pass; it does not prove the
+    // worker is parked in poll().
     REQUIRE(eventually([&] { return reads_healthy_8985(*mech); }));
     deaf_child_report(report_fd, "R\n");
 
@@ -4690,8 +4722,8 @@ TEST_CASE(YUZU_SPARK_8985_POLLFAIL_CHILD_CASE_NAME, "[.][8985-pollfail-child]") 
                 refusal = r.error();
                 return true;
             });
-            // A dead worker is quiescent: hold "not stalled" past three lowered deadlines (a
-            // pulse never closed on this exit would read stalled after one).
+            // A dead worker's pulse is closed: hold "not stalled" past three lowered deadlines
+            // (a pulse never closed on this exit would read stalled after one).
             const auto until = std::chrono::steady_clock::now() + 3 * deadline;
             while (std::chrono::steady_clock::now() < until) {
                 if (mech->stats().stalled)
@@ -14081,7 +14113,7 @@ TEST_CASE("Service mechanism (Windows, direct): an SCM thread stuck inside a pas
     if (logged) {
         CHECK(line.find("service mechanism") != std::string::npos);
         CHECK(line.find("resuming") != std::string::npos);
-        CHECK(line.find("50 ms") != std::string::npos); // the deadline is stated
+        CHECK(line.find("(stall deadline 50 ms)") != std::string::npos); // the deadline is stated
     }
 }
 
@@ -14117,8 +14149,8 @@ TEST_CASE("Service mechanism (Windows, direct): a parked idle SCM thread never r
     CHECK(reads_healthy_8985w(*mech));
 }
 
-TEST_CASE("Service mechanism (Windows, direct): a zero stall_deadline control leaves the "
-          "deadline unchanged (#8985)",
+TEST_CASE("Service mechanism (Windows, direct): a zero stall_deadline control does not reset "
+          "a long deadline to zero (#8985)",
           "[spark][mechanism][windows][8985][stall]") {
     SinkGate8985w gate;
     auto mech = make_service_mechanism();
@@ -14142,6 +14174,31 @@ TEST_CASE("Service mechanism (Windows, direct): a zero stall_deadline control le
     gate.release();
 }
 
+// The twin of the case above with a LOWERED deadline: together they pin "unchanged" (this one
+// fails if a zero control restores the 180 s default, the one above fails if it writes zero).
+TEST_CASE("Service mechanism (Windows, direct): a zero stall_deadline control leaves a lowered "
+          "deadline in force (#8985)",
+          "[spark][mechanism][windows][8985][stall]") {
+    SinkGate8985w gate;
+    auto mech = make_service_mechanism();
+    REQUIRE(mech);
+    GateReleaser8985w releaser{gate};
+    REQUIRE(mech->set_established_sink(gate_sink_8985w(gate)));
+    set_stall_deadline_8985w(*mech, 50ms);
+    ServiceMechanismTestControls zero; // every field zero: nothing to apply
+    REQUIRE(set_service_test_controls_for_test(*mech, std::move(zero)));
+    gate.arm();
+    start_service_mechanism_8985w(*mech);
+    REQUIRE_FALSE(mech->stats().boot_inert);
+    const auto spec = service_spec("Winmgmt");
+    REQUIRE(mech->watch(spark_key(spec), spec.params).has_value());
+    REQUIRE(gate.wait_entered());
+    // The pass is stuck: it reads stalled only if the 50 ms deadline is still the one in force.
+    CHECK(eventually([&] { return reads_stalled_8985w(*mech); }));
+    gate.release();
+    CHECK(eventually([&] { return reads_healthy_8985w(*mech); }));
+}
+
 TEST_CASE("Service mechanism (Windows, direct): an SCM thread that died never reads stalled "
           "(#8985)",
           "[spark][mechanism][windows][8985][stall]") {
@@ -14158,7 +14215,7 @@ TEST_CASE("Service mechanism (Windows, direct): an SCM thread that died never re
     REQUIRE(mech->watch(spark_key(spec), spec.params).has_value());
     REQUIRE(eventually([&] { return mech->stats().worker_dead; }));
     // The pulse Scope closed during unwinding, before the catch block published the death, so a
-    // dead worker is quiescent from the moment worker_dead is visible: hold that for three
+    // dead worker's pulse is closed from the moment worker_dead is visible: hold that for three
     // deadlines (a pulse that was never closed would read stalled after one).
     const auto until = std::chrono::steady_clock::now() + 3 * deadline;
     int bad_samples = 0;
