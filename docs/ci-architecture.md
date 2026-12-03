@@ -5291,10 +5291,14 @@ chain cases of `test_spark_mechanism.cpp` and the 36 cross-platform pure model c
 `test_spark_registry_chain.cpp`, so it is non-empty on Linux and macOS (36 cases) and the
 checker's `matched ZERO cases` guard holds there. The chain cases keep `[7877]` and every
 other tag; shards A, B, C and D carry `~[r3chain]`, so a `[r3chain]` case runs in F only, and F
-carries `~[f2sentinel]`, so E stays first. Standalone wall times of D and F on the Windows rig
-after the split: not yet measured (the figures belong here, with the rig, date and commit, and
-are re-measured whenever a chain case is added); the budget for each is at most 120 s
-standalone, and past that the shard is split, never given a longer timeout.
+carries `~[f2sentinel]`, so E stays first. Standalone wall times on the Windows rig (weecolin,
+quiet box, 2026-12-03, commit `ffbca72d3a`): D 118 s (100 cases, 98 passed, 2 skipped) and F
+45 s (76 cases: the 40 Windows chain cases and the 36 model cases, every case under 3 s), with E
+unchanged at 77 s. The same commit's concurrent `meson test --suite agent --num-processes 4` run
+passed 44 of 44 in 411 s (A 105 s, B 124 s, C 405 s, D 118 s, E 77 s, F 45 s). The figures are
+re-measured whenever a chain case is added; the budget for each is at most 120 s standalone, and
+past that the shard is split, never given a longer timeout. D at 118 s has almost no headroom,
+so a case added to D is a reason to re-measure.
 Every CI leg selects the shards by `--suite agent` (ci.yml Linux step and Windows step,
 nightly.yml windows-asan) or runs `meson test` unfiltered (macOS, nightly and
 sanitizer legs); none selects the old entry name. `agent tsan-heavy checkpoints`
