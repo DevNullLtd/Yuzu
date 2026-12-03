@@ -609,8 +609,9 @@ TEST_CASE("package_files request: the parameters and their closed refusal tokens
     CHECK(token("demo", "7", list) == "ok");
     CHECK(parse_package_request("demo:arm64", "7", list)->offset == 7);
     // A package name is only ever matched as text against the database's stanzas: it never becomes a path here, so a
-    // traversal-shaped name is an ordinary (absent) name. The one place a path is formed from database text is
-    // dpkg_list_leaf, which refuses a name holding '/' (test_dpkg_list_parsers.cpp).
+    // traversal-shaped name is an ordinary (absent) name. The one path formed from the package NAME is
+    // dpkg_list_leaf, which refuses '/' and NUL (test_dpkg_list_parsers.cpp); test_pkgdb_file_list.cpp (the
+    // traversal-name and hostile-stanza cases) pins that no path is formed and nothing is opened.
     for (const char* shaped : {"../x", "a/b", "/etc/passwd", ".", ".."})
         CHECK(token(shaped, "", "") == "ok");
     CHECK(token("", "", "") == "missing_package");
