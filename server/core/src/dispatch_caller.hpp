@@ -179,10 +179,14 @@ struct DispatchCaller {
     /// unchanged through `BundleOrchestrator::dispatch`, which rebuilds the caller per step and
     /// must pass it on (the #1398 defect class: a rebuild that drops a field silently defeats its
     /// gate). NOT carried by every caller built by hand rather than derived from a session (the REST
-    /// `caller_from_session` helpers, `DeploymentRoutes::caller_from_session`, headless and
-    /// `system` callers do not stamp it; MCP `quarantine_caller` DOES, from the session's
-    /// `token_scope_service`): a new surface that dispatches caller-chosen pairs on a
-    /// service-scoped token's behalf must stamp it. Not an approval field: it only narrows.
+    /// `caller_from_session` helpers, the REST result-set create literal,
+    /// `DeploymentRoutes::caller_from_session`, `caller_for_stored_username` (the schedule fire
+    /// path), headless and `system` callers do not stamp it; MCP `quarantine_caller` and the REST
+    /// bundle `pre_caller` DO, from the session's `token_scope_service`): a new surface that
+    /// dispatches caller-chosen pairs on a service-scoped token's behalf must stamp it.
+    /// `tests/test_dispatch_caller_stamping_sites_lexical.py` lists every construction site as
+    /// stamped or unstamped (#9193) and fails on an unlisted one. Not an approval field: it only
+    /// narrows.
     bool service_scoped = false;
 };
 

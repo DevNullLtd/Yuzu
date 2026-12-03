@@ -4999,6 +4999,17 @@ test('bundle service ceiling wiring lexical gate (#9162)',
   timeout: 90,
 )
 
+# #9193: every DispatchCaller construction site under server/core/src is a recorded decision, stamped
+# with `service_scoped` or knowingly not. A new site (or a half-stamped one, or a stale row) fails, so
+# a hand-built caller cannot silently skip the service-token ceiling. Own in-memory mutation
+# self-test, no build.
+test('dispatch caller stamping sites lexical gate (#9193)',
+  _python3_test,
+  args: [files('test_dispatch_caller_stamping_sites_lexical.py')],
+  suite: 'docs',
+  timeout: 90,
+)
+
 # #2182: static lexical gate pinning that agent.cpp still CALLS the tested OtaUpdateThread /
 # CtxSlot stop_seen() primitives (no AgentImpl seam exists to test that, #1492) and keeps the
 # flag-then-cancel_ctx() teardown order. Carries its own in-memory mutation self-test. No build
