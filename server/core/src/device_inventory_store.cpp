@@ -72,7 +72,8 @@ constexpr const char* kRemovalsRaiseClaimSql =
 // until the claim is 300 s old, `ReadError::kClaimWarming`). A valid row is left untouched AND
 // UNLOCKED: this is one MERGE whose MATCHED arm acts only on a damaged value, so this statement
 // never waits on a healthy row (an INSERT .. ON CONFLICT DO UPDATE .. WHERE locks the existing row
-// even when the WHERE is false; PostgreSQL 15 and later have MERGE, the documented floor is 16).
+// even when the WHERE is false; PostgreSQL 15 and later have MERGE, and the server refuses to
+// start below the shared floor of 16, pg/pg_server_floor.hpp, so no store checks the version).
 // It does NOT make the pass immune to an operator's open transaction on the row: the raise
 // (`kRemovalsRaiseClaimSql`) of a pass that deleted tombstones must write the row in the same
 // transaction as the delete, so it can wait for the operator's lock. Each lock wait is bounded by
@@ -99,8 +100,8 @@ constexpr const char* kRemovalsRepairClaimSql =
 // function raises, which is a degrade), and the oid names the removal table (it changes when the
 // table is dropped and recreated, as a dump restore does). A missing table yields NULL, a degrade.
 // A fourth input is the OPERATOR NONCE: the text of `retention_meta` key `removals_epoch_nonce`, or the
-// empty string when the row is absent (the normal state: nothing writes it but the documented operator
-// statement). The DBA runs that statement after a restore the other three inputs cannot see (two
+// empty string when the row is absent (the normal state: nothing writes it but `bump_removals_epoch`).
+// An administrator bumps it after a restore the other three inputs cannot see (two
 // promotions on the same timeline number, TRUNCATE RESTART IDENTITY, a snapshot reverted under a
 // stopped primary, a base backup restored without recovery, a data-only restore into the same table,
 // all listed at the declaration in device_inventory_store.hpp); the nonce is a fresh random value, so a
@@ -113,6 +114,24 @@ constexpr const char* kDatabaseEpochSql =
     "(to_regclass('device_inventory_store.device_removal')::oid)::text || ':' || "
     "coalesce((SELECT value FROM device_inventory_store.retention_meta "
     "WHERE key = 'removals_epoch_nonce'), ''), 'UTF8')), 'hex'), 1, 16)";
+
+// The operator epoch bump (`DeviceInventoryStore::bump_removals_epoch`): stores a fresh random nonce
+// under `retention_meta` key `removals_epoch_nonce`, the fourth input of `kDatabaseEpochSql`. Exposed
+// through `removals_epoch_bump_sql()` so a test can run the PRODUCTION text. The prune and the
+// every-pass repair never touch this row.
+constexpr const char* kRemovalsEpochBumpSql =
+    "INSERT INTO device_inventory_store.retention_meta (key, value) "
+    "VALUES ('removals_epoch_nonce', gen_random_uuid()::text) "
+    "ON CONFLICT (key) DO UPDATE SET value = excluded.value";
+// Bounds for the bump's one transaction. The statement timeout is the keyset read's (5 s) and bounds
+// each statement, the wait for the bump lock below included: it always fires before the 10 s lock
+// timeout set here, which stays as the explicit lock bound should the statement timeout ever be
+// raised. A bump that waits longer than 5 s behind another bump rolls back (kRolledBack, retryable).
+constexpr const char* kEpochBumpLockTimeoutMs = "10000";
+// Serialises bumps (taken first in the bump transaction; released at its end). The key is a fixed
+// text, never derived from the schema name.
+constexpr const char* kRemovalsEpochBumpLockSql =
+    "SELECT pg_advisory_xact_lock(hashtextextended('device_removals_epoch_bump', 0))";
 
 // Read-degrade reason labels (mirror SoftwareInventoryStore / the alert taxonomy).
 constexpr const char* kReasonStoreNotOpen = "store_not_open";
@@ -715,18 +734,6 @@ DeviceInventoryStore::DeviceInventoryStore(pg::PgPool& pool) : pool_(pool) {
                       pool_.last_error());
         return;
     }
-    if (!server_version_supported(PQserverVersion(lease.get()))) {
-        const int version = PQserverVersion(lease.get());
-        if (version == 0)
-            spdlog::error("DeviceInventoryStore: the server version could not be read (the connection "
-                          "is not usable) - device-CI persistence disabled; the server will not start");
-        else
-            spdlog::error("DeviceInventoryStore: PostgreSQL server version {} is older than 15 (the "
-                          "claim repair needs MERGE; the documented floor is 16) - device-CI "
-                          "persistence disabled; the server will not start",
-                          version);
-        return;
-    }
     if (!pg::PgMigrationRunner::run(lease.get(), kStoreName, migrations())) {
         spdlog::error("DeviceInventoryStore: schema migration failed — device-CI persistence "
                       "disabled");
@@ -1258,13 +1265,13 @@ DeviceCiKeysetStatement device_ci_keyset_statement(const DeviceCiKeysetQuery& q)
     return st;
 }
 
-std::optional<std::vector<DeviceCiRecord>>
+std::expected<std::vector<DeviceCiRecord>, CiReadError>
 DeviceInventoryStore::list_device_ci_after(const DeviceCiKeysetQuery& q) {
     if (!open_) {
         static DegradeSampler s;
         if (note_read_degrade(metrics_, kReasonStoreNotOpen, s).should_log)
             spdlog::warn("DeviceInventoryStore: keyset list on a closed store");
-        return std::nullopt;
+        return std::unexpected(CiReadError::kDegraded);
     }
     if (q.agent_ids && q.agent_ids->empty())
         return std::vector<DeviceCiRecord>{}; // a deny-all scope: nothing to read, no SQL
@@ -1274,14 +1281,17 @@ DeviceInventoryStore::list_device_ci_after(const DeviceCiKeysetQuery& q) {
     // Run in a transaction whose SELECT is capped by SET LOCAL statement_timeout (the
     // count_stale_agents idiom): this page holds one connection of the pool the RBAC and audit
     // stores share, so a slow SELECT is cancelled at 5 s rather than at the pool's 30 s default.
-    // A timeout errors the SELECT, rolls back and is a nullopt like any other query error.
+    // A timeout errors the SELECT and rolls back; it is the one failure reported apart from the
+    // others (`kStatementTimeout`, from the SELECT's SQLSTATE), because repeating the same page
+    // reproduces it. Every other failure is `kDegraded`.
     std::optional<std::vector<DeviceCiRecord>> out;
     bool entered = false;
     std::string err;
+    std::string sqlstate; // copied before the PgResult dies; empty unless the SELECT itself failed
     const bool ok = pool_.with_txn_for(kQueryAcquireTimeout, [&](PGconn* c) -> bool {
         entered = true;
         pg::PgResult t = pg::exec_params(
-            c, (std::string("SET LOCAL statement_timeout = '") + kKeysetStatementTimeout + "'").c_str(),
+            c, (std::string("SET LOCAL statement_timeout = '") + keyset_statement_timeout_ + "'").c_str(),
             std::vector<std::string>{});
         if (t.status() != PGRES_COMMAND_OK) {
             err = PQerrorMessage(c);
@@ -1290,6 +1300,8 @@ DeviceInventoryStore::list_device_ci_after(const DeviceCiKeysetQuery& q) {
         pg::PgResult res = pg::exec_params(c, sql.c_str(), params);
         if (res.status() != PGRES_TUPLES_OK) {
             err = PQerrorMessage(c);
+            if (const char* st = PQresultErrorField(res.get(), PG_DIAG_SQLSTATE))
+                sqlstate = st;
             return false;
         }
         const int rows = PQntuples(res.get());
@@ -1305,7 +1317,7 @@ DeviceInventoryStore::list_device_ci_after(const DeviceCiKeysetQuery& q) {
         return true;
     });
     if (ok)
-        return out;
+        return std::move(*out);
     // `entered == false` means the callback never ran: no connection within the bound, OR the
     // BEGIN on a leased connection failed (the helper does not tell the two apart, as in
     // instruction_store.cpp's insert path). The counter label keeps its existing `pool_acquire_
@@ -1323,7 +1335,7 @@ DeviceInventoryStore::list_device_ci_after(const DeviceCiKeysetQuery& q) {
                                                 : ::yuzu::log_key_token(err);
         spdlog::warn("DeviceInventoryStore: keyset list degraded: {}", cause);
     }
-    return std::nullopt;
+    return std::unexpected(ci_read_error_from_sqlstate(sqlstate.empty() ? nullptr : sqlstate.c_str()));
 }
 
 std::optional<std::int64_t> DeviceInventoryStore::device_ci_watermark() {
@@ -1475,6 +1487,93 @@ std::optional<std::string> DeviceInventoryStore::database_epoch() {
     return text;
 }
 
+std::expected<RemovalsEpochBump, EpochBumpError> DeviceInventoryStore::bump_removals_epoch() {
+    // An operator action, so a failure is logged every time and never counted on the shared
+    // read-degrade counter (it would trip the read-degrade alert for a write).
+    if (!open_) {
+        spdlog::warn("DeviceInventoryStore: removals epoch bump on a closed store");
+        return std::unexpected(EpochBumpError::kNotOpen);
+    }
+    // ONE transaction: bound the statement and the lock wait, upsert the nonce, then read the epoch
+    // back in the SAME transaction. A NULL or mis-shaped token (the removal table is missing, a standby
+    // raises in the WAL function) returns false and rolls the nonce back, so a bump that cannot name
+    // its new epoch changes nothing. The write-pause collation gate is deliberately NOT consulted: this
+    // touches `retention_meta` only, and a restore is exactly when collation may be paused.
+    std::string token;
+    std::string previous;
+    bool entered = false;
+    std::string err;
+    const bool ok = pool_.with_txn_for(kQueryAcquireTimeout, [&](PGconn* c) -> bool {
+        entered = true;
+        pg::PgResult t = pg::exec_params(
+            c, (std::string("SET LOCAL statement_timeout = '") + kKeysetStatementTimeout + "'").c_str(),
+            std::vector<std::string>{});
+        if (t.status() != PGRES_COMMAND_OK) {
+            err = PQerrorMessage(c);
+            return false;
+        }
+        pg::PgResult lt = pg::exec_params(c, "SELECT set_config('lock_timeout', $1, true)",
+                                          std::vector<std::string>{kEpochBumpLockTimeoutMs});
+        if (lt.status() != PGRES_TUPLES_OK) {
+            err = PQerrorMessage(c);
+            return false;
+        }
+        // Serialise bumps: a transaction-scoped advisory lock taken BEFORE the previous-epoch read and
+        // the upsert, so a second bump waits (bounded by the lock timeout above) until the first has
+        // committed and then reads the epoch THAT bump produced. Without it two bumps could both read
+        // the same previous epoch and each report it as the one it replaced.
+        pg::PgResult lk = pg::exec_params(c, kRemovalsEpochBumpLockSql, std::vector<std::string>{});
+        if (lk.status() != PGRES_TUPLES_OK) {
+            err = std::string("waiting for the bump lock: ") + PQerrorMessage(c);
+            return false;
+        }
+        // Reads one epoch token inside this transaction; false (with `err`) on a NULL or mis-shaped one.
+        const auto read_epoch = [&](std::string& out, const char* what) -> bool {
+            pg::PgResult ep = pg::exec_params(c, kDatabaseEpochSql, std::vector<std::string>{});
+            if (ep.status() != PGRES_TUPLES_OK) {
+                err = PQerrorMessage(c);
+                return false;
+            }
+            if (PQntuples(ep.get()) != 1 || PQnfields(ep.get()) != 1 || PQgetisnull(ep.get(), 0, 0)) {
+                err = std::string(what) + " epoch read returned no value";
+                return false;
+            }
+            std::string text = PQgetvalue(ep.get(), 0, 0);
+            if (text.size() != 19 || text.compare(0, 3, "e1:") != 0) {
+                err = std::string(what) + " epoch read returned a token of the wrong shape";
+                return false;
+            }
+            out = std::move(text);
+            return true;
+        };
+        std::string replaced;
+        if (!read_epoch(replaced, "previous"))
+            return false;
+        pg::PgResult up = pg::exec_params(c, kRemovalsEpochBumpSql, std::vector<std::string>{});
+        if (up.status() != PGRES_COMMAND_OK) {
+            err = PQerrorMessage(c);
+            return false;
+        }
+        std::string text;
+        if (!read_epoch(text, "new"))
+            return false;
+        previous = std::move(replaced);
+        token = std::move(text);
+        return true;
+    });
+    if (ok)
+        return RemovalsEpochBump{std::move(token), std::move(previous)};
+    const std::string cause = !entered ? "pool acquire timeout or BEGIN failed: " + pool_.last_error()
+                              : err.empty() ? std::string("commit failed")
+                                            : ::yuzu::log_key_token(err);
+    spdlog::warn("DeviceInventoryStore: removals epoch bump failed: {}", cause);
+    // `token` is set only when the body ran to its end, so a failure with it set is a COMMIT that did
+    // not confirm (outcome unknown); a failure without it inside the transaction is a definite rollback.
+    if (!entered)
+        return std::unexpected(EpochBumpError::kPoolTimeout);
+    return std::unexpected(token.empty() ? EpochBumpError::kRolledBack : EpochBumpError::kFailed);
+}
+
 std::optional<std::vector<DeviceRemovalRow>>
 DeviceInventoryStore::list_device_removals(const DeviceRemovalQuery& q) {
     if (!open_) {
@@ -1537,6 +1636,8 @@ DeviceInventoryStore::list_device_removals(const DeviceRemovalQuery& q) {
 }
 
 const char* DeviceInventoryStore::removals_repair_claim_sql() noexcept { return kRemovalsRepairClaimSql; }
+
+const char* DeviceInventoryStore::removals_epoch_bump_sql() noexcept { return kRemovalsEpochBumpSql; }
 
 // Clock-guarded retention of the removal feed (docs/clock-guarded-retention.md, all seven parts
 // through the shared helper), modelled on SoftwareInventoryStore::run_retention_prune_changes.

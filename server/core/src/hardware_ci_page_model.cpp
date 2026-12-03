@@ -312,6 +312,8 @@ std::string_view read_error_message(ReadError e) {
         // delta, which it already knows from holding a scoped credential.
         return "changed_since needs a credential with global read; a scope-confined credential "
                "cannot use a delta pull";
+    case ReadError::kStatementTimeout:
+        return "hardware CI records unavailable: the read exceeded the server's statement time limit";
     case ReadError::kCount: // a sentinel, not an error: answered like an out-of-range value
         break;
     }
@@ -380,6 +382,18 @@ ReadFailure describe_read_error(ReadError e, Surface surface) {
         f.domain_audit_row = true;
         f.audit_outcome = "denied";
         f.audit_detail = audit_detail_delta_needs_global_read(name);
+        return f;
+    case ReadError::kStatementTimeout:
+        // The page's SELECT was cancelled by its statement timeout. Deterministic for this request,
+        // so no retry hint and no Retry-After (a wait would reproduce it); the remediation names
+        // what to change. Audited like kDegraded, with its own detail.
+        f.unavailable = true;
+        f.retry_after_ms = -1;
+        f.retry_after_header = false;
+        f.remediation = kStatementTimeoutRemediation;
+        f.domain_audit_row = true;
+        f.audit_outcome = "failure";
+        f.audit_detail = std::format("hardware CI records ({}) state=statement timeout", name);
         return f;
     case ReadError::kCount: // a sentinel, not an error: answered like an out-of-range value
         break;
@@ -464,8 +478,9 @@ read_page(const Reader& read, const Request& rq, const authz::VisibleSet& scope,
             return std::unexpected(ReadError::kBusy);
     }
     auto rows = read(q);
-    if (!rows)
-        return std::unexpected(ReadError::kDegraded); // `slot` is released on this return
+    if (!rows) // `slot` is released on this return
+        return std::unexpected(rows.error() == CiReadError::kStatementTimeout ? ReadError::kStatementTimeout
+                                                                              : ReadError::kDegraded);
     out.hold = std::move(slot);
     const auto limit = static_cast<std::size_t>(want);
     // Rows left over for a later page: by the count (the extra row was seen) or by the byte budget.
@@ -577,6 +592,10 @@ std::string audit_detail(const Page& page, const Request& rq, std::string_view s
     out += confined ? " scope=authority_scoped" : " scope=fleet";
     if (page.byte_capped)
         out += " byte_capped=1";
+    // The delta marker, last: the request carried `changed_since` (0 included), so the page is a
+    // delta page and the audit trail can tell it from a full one.
+    if (rq.changed_since.has_value())
+        out += " delta=1";
     return out;
 }
 

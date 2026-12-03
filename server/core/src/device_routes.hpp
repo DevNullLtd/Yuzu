@@ -46,6 +46,7 @@
 #include "device_api.hpp"      // DeviceApi, DeviceListRow, DeviceDetail, DeviceReadError (ADR-0031 WS-A4)
 #include "dex_view_types.hpp"  // DexDispatchFn/DexResponsesFn/DexAuditFn/DexAgentResponse (store-free)
 #include "live_model.hpp"      // Live* row models + the live kind table/parsers (pure; #2146)
+#include "live_service_ceiling.hpp" // ServiceCeilingFn: the service-token ceiling over a live kind's pairs
 
 #include <httplib.h>
 #include <nlohmann/json.hpp>
@@ -313,6 +314,14 @@ public:
     using ResponsesFn = DexResponsesFn;
     using AuditFn = DexAuditFn;
 
+    /// The service-token ceiling over the pairs a "Get live info" card dispatches (the SAME function
+    /// the REST live read and the MCP `get_device_live` hold: `AuthRoutes::service_ceiling_pair`,
+    /// live_service_ceiling.hpp). The card dispatches as the system, so a service-scoped session
+    /// (`token_scope_service` non-empty) is held to the ITServiceOwner ceiling here BEFORE anything
+    /// is dispatched. UNWIRED means a service-scoped session is refused; a session that is not
+    /// service-scoped never reaches it and sees nothing different.
+    void set_service_ceiling_fn(live::ServiceCeilingFn fn) { service_ceiling_fn_ = std::move(fn); }
+
     /// `api` is the store-free `DeviceApi` seam (identity/list data — ADR-0031
     /// WS-A4 wave 2); `visible_set_fn` is this route's OWN confinement filter
     /// over `api->list_devices_basic()`'s unscoped rows; `dex_score_fn` backs the
@@ -343,6 +352,7 @@ private:
     DispatchFn dispatch_fn_;
     ResponsesFn responses_fn_;
     AuditFn audit_fn_;
+    live::ServiceCeilingFn service_ceiling_fn_; // see set_service_ceiling_fn
 };
 
 } // namespace yuzu::server

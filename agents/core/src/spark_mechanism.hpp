@@ -21,10 +21,15 @@
  * directory is sampled on its own schedule (5 s by default, operator-settable at
  * boot, 0 = off; path_verify_interval), run by the
  * File mechanism itself and NOT coalesced onto the SparkEngine's timer wheel.
+ * Since #7877 F2 the File mechanism also holds one extra directory handle and one
+ * small read per DISTINCT parent of the directories it holds (the parent watch),
+ * and runs one identity check per watched directory per namespace change that
+ * names it, at most one per 5 s per directory: O(distinct parents) resident,
+ * event-driven work on top.
  * The Windows Registry mechanism does the same per idle, healthy watch of either mode (an
  * Ancestor-mode watch since #7877 item 33; not the empty-subkey root-key watch, which has no
  * path to resolve) (#7836) WHEN ENABLED (off by default; opt-in at boot, floor 5 s): at the
- * operator's interval it re-opens the key's path on its existing probe lane (one
+ * operator's interval it re-opens the key's path on its own verification lane (one
  * short-lived detached worker per watched key per interval; the detection bound is
  * one interval plus a sweep wake plus the probe latency, plus the admission backoff
  * when the lane refused a launch).
@@ -55,6 +60,9 @@
 
 #include <yuzu/agent/spark.hpp>
 
+#include "spark_file_sentinel.hpp"
+
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -333,9 +341,12 @@ public:
 /// by default, every 5 s, and the operator can set the interval at boot with
 /// --spark-file-path-verify-interval SECONDS (#7877 item 48); the value reaches the
 /// factory below through this pure helper. The default does NOT change here: 5 s.
-/// Zero is OFF, with no verification of any kind: a renamed, moved or replaced watched
-/// directory stays healthy with no fault reported, and a directory that cannot be verified
-/// is no longer faulted. A value of 1..4 is raised to the 5 s floor, a value above the ceiling
+/// Zero switches the PERIODIC check off. It does not switch off the mechanism's watch on each
+/// watched directory's parent (#7877 F2), which has no setting: where that watch is armed a
+/// renamed, moved or replaced directory is still noticed at zero (one check at each
+/// establishment, and at most one per floor for a run of changes that name the directory);
+/// where it is not armed, such a directory stays healthy with no fault reported, and a
+/// directory that cannot be verified is not faulted. A value of 1..4 is raised to the 5 s floor, a value above the ceiling
 /// is lowered to it. A NEGATIVE value maps to the default (verification stays ON): that
 /// is defence for a direct caller of this helper, because the command-line check refuses
 /// a negative value before it can reach here. Unlike the Registry helper below, where a
@@ -343,6 +354,17 @@ public:
 /// detection.
 inline constexpr std::chrono::milliseconds kFilePathVerifyDefault{5'000};
 inline constexpr std::chrono::milliseconds kFilePathVerifyFloor{5'000};
+
+// Ordering dependency (#7877 F2): the parent watch spaces its own checks by
+// file_sentinel::kSentinelFloor, and a periodic check that finds that debt owed but not yet due
+// (the floor holds it back) takes it over and revalidates the parent (stage_verify_locked).
+// That is only sound while the periodic cadence is never faster than the sentinel floor, so a
+// periodic check never lands inside a window the floor still holds shut for a SHORTER time than
+// the floor itself. Neither constant can see the other in its own header, and the lexical gate
+// on the sentinel header (tests/test_file_sentinel_floor_lexical.py) cannot see this relation;
+// this is the one place both are visible.
+static_assert(kFilePathVerifyFloor >= file_sentinel::kSentinelFloor,
+              "the periodic check's floor must be at least the parent watch's floor");
 inline constexpr std::int64_t kFilePathVerifyMaxSeconds = 86'400;
 
 [[nodiscard]] constexpr std::chrono::milliseconds
@@ -484,6 +506,15 @@ make_service_mechanism(std::shared_ptr<std::atomic<std::size_t>> f3_counter);
 /// set-then-use contract as the engine's seams — no concurrent-access support.
 [[nodiscard]] YUZU_EXPORT bool
 set_file_retire_fault_hook_for_test(ISparkMechanism& mech, std::function<void()> hook);
+
+/// The steps of arming or keeping a File parent-directory watch (the "sentinel", #7877 F2)
+/// that FileMechanismTestControls::sentinel_fail_hook can fail.
+enum class FileSentinelStage : std::uint8_t {
+    Allocate,  ///< allocating the slot or its notify buffer (reads as std::bad_alloc)
+    Associate, ///< associating the parent handle with the completion port
+    Issue,     ///< issuing the slot's first read
+    Reissue    ///< issuing the next read after a completion
+};
 
 /// Test controls for the Windows File mechanism (#2012/#3840 PR-B2 - the
 /// off-lock discovery/open restructure, mirroring RegistryMechanismTestControls
@@ -725,6 +756,77 @@ struct FileMechanismTestControls {
     /// for a watch that has since been retired to the drain list is dropped, not
     /// replayed.
     bool release_suppressed_completions{false};
+
+    // ── Parent-directory watch, the "sentinel" (#7877 F2) ────────────────────────────────────
+    // Each comment below is the contract spark_file.cpp implements.
+
+    /// Forces the unarmed state for every probe built after the call: no parent directory is
+    /// opened and the member records the reason `disabled`. Replaced on every call, like the
+    /// hooks (false clears it). A watch held this way behaves as every watch did before the
+    /// parent watch existed, which is also what production does where a parent cannot be
+    /// watched, so a case that sets it pins a production state.
+    bool parent_sentinel_off{false};
+    /// The minimum spacing between two sentinel-driven identity checks of one directory, and
+    /// between two sentinel-driven invalidations of one shelter. Production value
+    /// file_sentinel::kSentinelFloor (5 s). Zero leaves the current value unchanged, so no
+    /// control can make the floor zero; a negative value is ignored the same way.
+    std::chrono::milliseconds sentinel_floor{0};
+    /// Size of the notify buffer of sentinel slots armed after the call. Production value
+    /// file_sentinel::kSentinelBufBytes. Zero leaves the current value unchanged; any other
+    /// value is raised to at least file_sentinel::kSentinelBufMinBytes. A small buffer is how
+    /// a test forces an overflow.
+    std::size_t sentinel_buffer_bytes{0};
+    /// Runs on the detached probe worker, with no lock, before the open of a PARENT directory
+    /// (in a discovery probe, in a standalone re-arm job, and in a sentinel-driven identity
+    /// check or a periodic one that found debt owed, which re-open the parent to revalidate the
+    /// slot). Returns 0 to run the real open,
+    /// or a Win32 error to fail it with (ERROR_ACCESS_DENIED reads as the reason `denied`).
+    /// May park (a hung parent open); the test must release it before stopping. The worker is
+    /// detached and never joined, and the hook is copied into it: capture shared state by
+    /// value, never a test local by reference. Null clears it.
+    std::function<unsigned long(std::wstring_view parent_dir)> sentinel_open_hook;
+    /// Runs under the mechanism's lock (it must not call back into the mechanism) at each
+    /// named stage of a sentinel slot, with the parent directory. Returning true fails that
+    /// stage. A failed stage must leave the member unarmed with a reason and must never fail a
+    /// worker pass or the commit of the watched directory. Null clears it.
+    std::function<bool(FileSentinelStage stage, std::wstring_view parent_dir)> sentinel_fail_hook;
+    /// Lowers the identity-check lane's own cap below its production value, so a staged check
+    /// is refused: the only deterministic route to the refused-launch branch. Zero leaves the
+    /// current value unchanged. Like probe_lane_cap, a lowered value stays lowered until a
+    /// later call raises it.
+    std::size_t verify_lane_cap{0};
+    /// Runs on the detached discovery-probe worker, with no lock, AFTER its opens (the parent
+    /// and the directory or shelter) and before it returns its result, with the directory
+    /// path being probed. Parking here holds a probe that has already looked, so a test can
+    /// change the world between the probe's opens and its commit. The test must release it
+    /// before stopping. The worker is detached and never joined, and the hook is copied into
+    /// it: capture shared state by value, never a test local by reference. Null clears it.
+    std::function<void(std::wstring_view dir)> probe_post_open_hook;
+    /// Added to the retiring count in the half-cap gate of sentinel-driven shelter
+    /// invalidation ONLY (never in the refusal of a new watch, and never in the exported
+    /// retiring figure), so a test can hold that gate closed without a real undrained read.
+    /// Replaced on every call (zero clears it).
+    std::size_t shelter_gate_retiring_bias{0};
+    /// Runs under the mechanism's lock, in check_health_edge_locked, ONLY when a health edge is
+    /// about to be staged (desired differs from reported), before anything is staged, with the
+    /// watch's directory. Throwing models that function's own allocation failing; the commit
+    /// of an establishment reaches it when it recovers a faulted watch, which is how a test
+    /// lands a throw between the commit's coverage marks and its confirming-check debt. The
+    /// hook runs on every such edge, so a test that wants one throw arms its own flag. Null
+    /// clears it (replaced on every call).
+    std::function<void(std::wstring_view dir)> health_edge_fail_hook;
+    /// Makes the NEXT extended-layout first read of a parent-watch slot fail with this Win32
+    /// error, without calling the system: the read is never issued, so the slot behaves exactly
+    /// as if the extended request had been refused with that error. Consumed by the first slot
+    /// armed after the call that finds an extended read to issue, then cleared (after
+    /// sentinel_extended_read_fail_count such reads). Zero (the default) leaves it off.
+    /// Replaced on every call, like the hooks.
+    unsigned long sentinel_extended_read_fail{0};
+    /// How many consecutive extended first reads fail with that error before the next one is
+    /// really issued (default 1: the first slot armed only). More than
+    /// fsn::kSentinelExtendedTransientStrikes drives a member into the strike bound. Ignored
+    /// while sentinel_extended_read_fail is zero. Replaced on every call.
+    unsigned sentinel_extended_read_fail_count{1};
 };
 
 /// Mechanism-internal counters the public SparkMechanismStats does not carry.
@@ -776,6 +878,76 @@ struct FileMechanismDebugCounters {
                                            ///< A second entry for the same watch id (swallow, re-arm, swallow
                                            ///< again) is legitimately dropped after the first replay re-arms it,
                                            ///< so a test asserting an exact count must allow for it
+
+    // ── Parent-directory watch, the "sentinel" (#7877 F2) ────────────────────────────────────
+    // Test-visible only; nothing here is exported as a metric.
+    // "Sentinel-driven" checks are counted apart from verify_launched and its siblings above,
+    // which keep meaning "periodic". The exceptions are verify_refused and verify_launch_failed,
+    // which count EVERY launch, periodic or sentinel-driven.
+
+    std::size_t live_sentinels{0};    ///< gauge: sentinel slots armed (one per distinct parent directory)
+    std::size_t sentinel_members{0};  ///< gauge: members attached across all slots
+    std::size_t sentinel_retiring{0}; ///< gauge: slots waiting for their cancelled read to drain
+    std::uint64_t sentinel_armed{0};  ///< slots armed, in a commit or by a re-arm job
+    /// Arms refused, by reason (index: file_sentinel::UnarmedReason).
+    std::array<std::uint64_t, file_sentinel::kUnarmedReasonCount> sentinel_unarmed{};
+    std::size_t sentinel_unarmed_now_target{0};  ///< gauge: watched directories with no sentinel (they
+                                                 ///< rest on the periodic check, or on nothing when it is off)
+    std::size_t sentinel_unarmed_now_shelter{0}; ///< gauge: shelters with no sentinel (they rest on the
+                                                 ///< slow re-confirmation only)
+    std::uint64_t sentinel_gate_deferred{0};     ///< due items a gate refused and restamped
+    std::uint64_t sentinel_shelter_reconfirms{0}; ///< slow re-confirmations staged for an unarmed shelter
+    std::uint64_t sentinel_freed_with_read_outstanding{0}; ///< process-global: slots destroyed while their
+                                                           ///< read was still outstanding (expected 0)
+    std::size_t sentinel_name_only{0};           ///< gauge: slots matching by name only (no file ids)
+    std::uint64_t sentinel_records{0};           ///< records read from sentinel buffers
+    std::uint64_t sentinel_records_matched{0};   ///< of those, records that named a member
+    std::uint64_t sentinel_overflows{0};         ///< completions with zero bytes, or a malformed buffer
+    std::uint64_t sentinel_debt_created{0};      ///< debt-creating facts noted on members
+    std::uint64_t sentinel_debt_starved{0};      ///< due debt unlaunched for three floors (once per episode)
+    std::uint64_t sentinel_verify_launched{0};   ///< sentinel-driven checks that started a worker
+    std::uint64_t sentinel_verify_same{0};
+    std::uint64_t sentinel_verify_lost{0};
+    std::uint64_t sentinel_verify_unverifiable{0};
+    std::uint64_t sentinel_same_resync{0};       ///< resync fires staged from a Same
+    std::uint64_t sentinel_retry_pulled{0};      ///< lost-directory retries pulled forward by a record
+    std::uint64_t sentinel_shelter_invalidations{0}; ///< sentinel-driven shelter invalidations
+    std::uint64_t sentinel_completion_failed{0}; ///< sentinel reads that completed in error or could not be reissued
+    std::uint64_t sentinel_rearm_launched{0};    ///< standalone re-arm jobs launched on the re-arm lane
+                                                 ///< (never in probe_launched)
+    std::uint64_t sentinel_rearm_failed{0};      ///< re-arm jobs or in-commit arms that failed
+    std::uint64_t sentinel_stale_slot{0};        ///< members found on a slot that is no longer their parent
+    std::uint64_t sentinel_stray_completion{0};  ///< completions for an unknown sentinel id (expected 0)
+    std::uint64_t sentinel_refcount_mismatch{0}; ///< computed at read time: slots whose member count
+                                                 ///< differs from a recount (expected 0)
+    std::uint64_t sentinel_records_matched_id_only{0}; ///< members a record reached by file id and not
+                                                       ///< by leaf name (an alias report)
+    std::uint64_t sentinel_shelter_live_teardowns{0};  ///< shelter invalidations that found the shelter's
+                                                       ///< read still live and retired it
+    std::uint64_t sentinel_maintenance_forced{0};      ///< unrelated completions that ran a full pass
+                                                       ///< because the owed maintenance deadline had passed
+    std::uint64_t sentinel_local_failures{0};          ///< sentinel failures caught inside a pass and
+                                                       ///< restamped with the doubling backoff
+    std::size_t sentinel_rearm_workers{0};             ///< gauge: re-arm lane workers alive, abandoned
+                                                       ///< ones included
+    // Observability closures of the #7877 F2 governance fix round. Test-visible only, one per
+    // latched warning, so a case can assert the warning's condition without capturing a log.
+    // They are the counters #7658 can export if the warnings are promoted to metrics.
+    std::uint64_t sentinel_extended_downgraded{0};     ///< slots armed in the plain (name-only) layout
+                                                       ///< after the extended read was refused; each
+                                                       ///< logs one warning naming an alias rename
+    std::uint64_t sentinel_extended_transient{0};      ///< extended reads refused with a resource-class
+                                                       ///< error on a watched directory: the arm failed
+                                                       ///< (retried); no downgrade until the strike bound
+                                                       ///< (after three retried refusals, on the fourth).
+                                                       ///< A shelter never counts here (it downgrades)
+    std::uint64_t sentinel_verify_hung_warned{0};      ///< check workers in flight for more than three
+                                                       ///< floors, once per member per episode
+    std::uint64_t sentinel_shelter_gate_warned{0};     ///< shelters whose sentinel-driven invalidation
+                                                       ///< was held by the retiring half-cap, once per
+                                                       ///< hold
+    std::uint64_t sentinel_retiring_cap_warned{0};     ///< times the sentinel retiring list reached its
+                                                       ///< cap (re-armed below half)
 };
 
 /// Returns true if `mech` is the Windows File mechanism and the controls were
@@ -815,6 +987,9 @@ struct RegistryMechanismTestControls {
     /// against the sweeper's own cadence. Null clears it.
     std::function<void()> emit_bookkeeping_hook;
     std::size_t probe_lane_cap{0};
+    /// The cap of the VERIFICATION lane (periodic path checks only; production value 4).
+    /// Zero leaves it unchanged, like `probe_lane_cap`.
+    std::size_t verify_lane_cap{0};
     std::size_t drain_lane_cap{0};
     std::size_t retiring_cap{0};
     std::chrono::milliseconds caller_wait_budget{0};
@@ -866,6 +1041,11 @@ struct RegistryMechanismTestControls {
     /// (#7877 item 32: the third consecutive undecided result faults the watch). Assigned
     /// (not "leave unchanged") on every control call, so a later call clears it.
     bool verify_fail_duplicate{false};
+    /// Every launch on the VERIFICATION lane answers LaunchFailed (a deterministic refusal
+    /// of a periodic path check, counted in `verify_admission_rejected`; establishments,
+    /// re-arms and retries use the probe lane and are unaffected). Assigned (not "leave
+    /// unchanged") on every control call, so a later call clears it.
+    bool verify_lane_fail_launch{false};
     /// Added to the watch serial recorded in every staged health edge (a Fault action), so a
     /// test can stage an edge for "another incarnation of the same key at the SAME address"
     /// without depending on the allocator reusing one (#8849). Nonzero makes the dispatch-time
@@ -892,16 +1072,23 @@ struct RegistryMechanismDebugCounters {
     std::uint64_t fault_failed{0};      ///< fault() threw on submit (sweeper path)
     std::uint64_t sweep_pass_failed{0}; ///< sweeper passes that threw and were retried
     std::uint64_t synthetic_fires{0};
+    /// Health edges STAGED by the sweeper (a re-staged failed edge counts again), not
+    /// distinct transitions.
     std::uint64_t health_edges{0};
     std::uint64_t emit_failed{0};    ///< emit() threw on submit (fire callback or sweeper)
     std::uint64_t resync_retries{0}; ///< restored resync debt re-staged by the sweeper
     std::uint64_t established_failed{0}; ///< established() threw when invoked
-    /// Periodic path verification probes actually launched. It also counts a
-    /// verification probe that is converted to the re-arm when a fire lands while the
-    /// verification is still Deferred or Pending (the launch path is shared, and the
-    /// probe is then the re-arm, not a judged verification): a test asserting an exact
-    /// number of opens per key must not run a fire concurrently.
+    /// Periodic path verification probes actually launched on the verification lane. It also
+    /// counts a verification that a fire converts into the re-arm AFTER it launched (a fire
+    /// while its job is Pending or running: the job is still a verification job and its
+    /// result is committed as the re-arm). A verification a fire converts while it is still
+    /// DEFERRED is not counted: it relaunches as an ordinary re-arm on the probe lane. A
+    /// test asserting an exact number of opens per key must not run a fire concurrently.
     std::uint64_t verify_launched{0};
+    /// Verification launches refused, of EITHER status (the lane at its cap, or a launch
+    /// failure), counted here INSTEAD of `probe_admission_rejected` / `probe_launch_failed`,
+    /// which count the refusals of arms, re-arms and retries only.
+    std::uint64_t verify_admission_rejected{0};
     std::uint64_t verify_lost{0};        ///< periodic path verifications that found the path lost
     std::uint64_t verify_undecided{0};   ///< periodic path verifications that could not decide
     /// Name verdicts (#7877 item 31, R1), all test-only like the rest. `verify_lost` and
@@ -989,6 +1176,7 @@ struct RegistryMechanismDebugCounters {
     /// The effective verification interval in ms (0 = off). Production default 0.
     std::int64_t path_verify_ms{0};
     std::size_t probe_workers_active{0};
+    std::size_t verify_workers_active{0}; ///< workers parked or running on the verification lane
     std::size_t drain_workers_active{0};
     std::size_t live_watches{0};
     std::size_t retiring{0};
@@ -1015,6 +1203,25 @@ registry_debug_counters_for_test(const ISparkMechanism& mech);
 /// std:: types in this header do.)
 [[nodiscard]] YUZU_EXPORT std::optional<std::wstring>
 registry_committed_name_for_test(const ISparkMechanism& mech, const std::string& spark_key);
+
+/// A copy of the scalars that decide how a Registry watch's launch is admitted and retried
+/// (test observer; none of them is reachable through the counters). Taken under the
+/// mechanism's lock on the caller's thread, so it must not be read while a thread parked by
+/// a test hook holds that lock.
+struct RegistryWatchAdmission {
+    enum class Probe : std::uint8_t { Idle, Deferred, Pending };
+    Probe probe{Probe::Idle};
+    bool verify_probe{false};
+    bool armed{false};
+    unsigned admission_attempts{0};
+    unsigned verify_admission_attempts{0};
+    std::chrono::milliseconds next_retry_in{0}; // next_retry_at - now, signed, negative when due
+};
+
+/// `nullopt` if `mech` is not the Windows Registry mechanism (every non-Windows platform
+/// included) or holds no watch for the key.
+[[nodiscard]] YUZU_EXPORT std::optional<RegistryWatchAdmission>
+registry_watch_admission_for_test(const ISparkMechanism& mech, const std::string& spark_key);
 
 /// Test controls for the Windows Service mechanism (#2012/#3840 PR-B3 - the
 /// probe-only `OpenServiceW` establishment restructure; unlike Registry/File
