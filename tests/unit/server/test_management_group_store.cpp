@@ -2572,6 +2572,28 @@ TEST_CASE("ManagementGroupStore: a failed status lookup is retried once, and eve
         CHECK(res->outcome == Outcome::kUnknown);
         CHECK(count("unknown") == 1.0);
     }
+    SECTION("no connection can be had for the lookup: tried twice, then unknown") {
+        const auto gid = dg_group(store, "dg-retry-lease");
+        std::vector<PgPool::Lease> held; // declared before the store's hook runs, freed at section end
+        store.set_commit_fault_for_test(Fault::kReportUnconfirmedAfterCommit, [&] {
+            // Take every free connection, so the lookups below cannot get a lease. A saturated
+            // pool fails the wait fast (saturated_fast_fail), so this is not a 2 s wait per try.
+            while (auto lease = pool.try_acquire_for(std::chrono::milliseconds(50)))
+                held.push_back(std::move(lease));
+        });
+        yuzu::test::LogCapture cap(spdlog::level::warn);
+        auto res = store.delete_group_recording_grants(gid, 10);
+        cap.stop();
+        REQUIRE(res.has_value());
+        CHECK(res->outcome == Outcome::kUnknown);
+        std::size_t lines = 0;
+        const std::string needle = "no connection for the transaction status lookup";
+        for (std::size_t at = cap.text().find(needle); at != std::string::npos;
+             at = cap.text().find(needle, at + 1))
+            ++lines;
+        CHECK(lines == 2);
+        CHECK(count("unknown") == 1.0);
+    }
     SECTION("an aborted status is counted as rolled_back and is not retried") {
         const auto gid = dg_group(store, "dg-count-rb");
         store.set_commit_fault_for_test(Fault::kRollBackAfterDelete);
