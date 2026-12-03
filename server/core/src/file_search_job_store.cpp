@@ -162,14 +162,25 @@ constexpr const char* kWriteDegradeMetric = "yuzu_server_file_search_job_store_w
 constexpr const char* kReasonNotOpen = "store_not_open";
 constexpr const char* kReasonPoolTimeout = "pool_acquire_timeout";
 constexpr const char* kReasonQueryError = "query_error";
+constexpr std::int64_t kDegradeWarnIntervalMs = 60'000;
 
 } // namespace
 
 void FileSearchJobStore::note_degrade(Dir dir, const char* reason) const {
-    // A query error is already logged with its SQLSTATE where it happened.
-    if (std::string_view(reason) != kReasonQueryError)
-        spdlog::warn("FileSearchJobStore: {} degraded (reason={})",
-                     dir == Dir::read ? "read" : "write", reason);
+    // A query error is already logged with its SQLSTATE where it happened. The others
+    // warn at most once a minute: one held tick repeats them per store call, and the
+    // counter below is the signal an operator alerts on.
+    if (std::string_view(reason) != kReasonQueryError) {
+        const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now().time_since_epoch())
+                             .count();
+        auto prev = last_warn_ms_.load(std::memory_order_relaxed);
+        if ((prev < 0 || now - prev >= kDegradeWarnIntervalMs) &&
+            last_warn_ms_.compare_exchange_strong(prev, now, std::memory_order_relaxed))
+            spdlog::warn("FileSearchJobStore: {} degraded (reason={}); further warnings for "
+                         "this store are held back for a minute, the counter keeps counting",
+                         dir == Dir::read ? "read" : "write", reason);
+    }
     if (metrics_ != nullptr)
         metrics_
             ->counter(dir == Dir::read ? kReadDegradeMetric : kWriteDegradeMetric,

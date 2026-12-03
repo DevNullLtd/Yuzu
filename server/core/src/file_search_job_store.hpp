@@ -27,6 +27,7 @@
 /// Acquires are bounded and no method hands a lease to its caller, so none is
 /// held across a dispatch.
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -207,6 +208,8 @@ private:
 
     pg::PgPool& pool_;
     yuzu::MetricsRegistry* metrics_{nullptr};
+    /// Steady-clock ms of the last non-query degrade warning, -1 before the first.
+    mutable std::atomic<std::int64_t> last_warn_ms_{-1};
     bool open_{false};
 };
 
