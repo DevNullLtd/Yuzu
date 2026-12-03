@@ -326,8 +326,8 @@ See [Server Administration — CLI flags](server-admin.md) for configuration and
 
 | Client type | Unauthenticated behavior |
 |---|---|
-| Page request (path does not start with `/api/` or `/events`) | 302 redirect to `/home` (the sign-in landing page), with `?next=<screen key>` when the path is one of its screens |
-| API request (path starts with `/api/` or is `/events`) | `401 Unauthorized` with JSON error body `{"error":"unauthorized"}` |
+| Page request (path does not start with `/api/`, `/mcp/` or `/events` and is not `/metrics`) | 302 redirect to `/home` (the sign-in landing page), with `?next=<screen key>` when the path is one of its screens |
+| Machine request (path starts with `/api/` or `/mcp/`, or is `/events` or `/metrics`) | `401 Unauthorized` with the A4 JSON error envelope (`code`, `message`, `correlation_id`, `retry_after_ms`), an `X-Correlation-Id` header carrying the same id, and `WWW-Authenticate: Bearer`; see [REST API](rest-api.md#json-envelope) |
 
 The middleware distinguishes browser from API by request path, not by the `Accept` header.
 
