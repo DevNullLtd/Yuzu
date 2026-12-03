@@ -691,7 +691,13 @@ any other action.
    `result_action` is in `actions[]` and is not a session action; a `cancel_action` is null or in
    `actions[]`, not a session action and not the `result_action`; for two collectors whose masks
    intersect, no name is shared between their `{result_action, cancel_action}` sets. Routing therefore
-   never depends on table order.
+   never depends on table order. **Choosing `deadline_seconds`:** it bounds a call without
+   `answer_window_minutes` end to end (section 5), and the call that starts a helper spends part of it
+   on the start (up to 10 s each for the task run, the pipe connection and `HelloAck`, section 3). Set
+   it to the longest legitimate run of `execute` plus about 30 s, as `interaction` does (a 270 s message
+   box is 300, a 120 s input 150, a 600 s survey 630, a balloon 30). Too low turns a slow but healthy
+   call into `status|timeout`; the value does not bound a survey's answer window, and the set-up of an
+   answer-later survey has its own 30 s bound.
 3. **Reserved parameters.** `session_user` and `answer_window_minutes` are the host's on a session
    action and are not passed to the plugin. That holds where the action is a session action on this
    OS; on an OS outside the action's `os_mask` the action runs in the daemon with its parameters as
