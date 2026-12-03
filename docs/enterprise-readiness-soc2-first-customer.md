@@ -1288,10 +1288,10 @@ changed); and an update whose commit the database does not acknowledge is not se
 `pg_xact_status` as a delete is, so it answers the same `503` and `store_error` row as a failed
 update although it may have been applied (the retry is idempotent). The stale-snapshot reach was ruled on by the project owner, relayed to the change's author as
 2026-11-16 (no retrievable record is linked); that ruling covers the reach only. The gaps above were recorded by the change's author afterwards. On
-2026-12-03 the project owner, who is also the author, accepted these as residuals and not as defects, as
+2026-12-03 the project owner, who is also the author, accepted these as residuals, as
 relayed in the working session only (no retrievable record is linked): the update commit
 acknowledgement gap, the missing grant count on an `outcome_unknown` row, the transaction id reuse and
-the delete and re-parent deadlock. The other gaps above are documented limits, not accepted risks. On
+the delete and re-parent deadlock. The other gaps above, except the rename gap named below, are documented limits, not accepted risks. On
 2026-12-01 the reach was adjudicated by Astra (gpt-6-astra), an AI model and not a person, at
 reviewed commit ecc8847778 by source inspection only (no tests were run); the verdict is accept with
 conditions. The project owner named Astra as the adjudicator and agreed with its findings, which is
