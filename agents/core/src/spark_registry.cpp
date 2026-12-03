@@ -2019,6 +2019,11 @@ public:
                 std::make_shared<const std::function<void()>>(std::move(c.emit_bookkeeping_hook));
         else
             emit_bookkeeping_hook_.reset();
+        if (c.failed_result_hook)
+            failed_result_hook_ =
+                std::make_shared<const std::function<void()>>(std::move(c.failed_result_hook));
+        else
+            failed_result_hook_.reset();
         if (c.probe_lane_cap)
             probe_lane_.set_cap_for_test(c.probe_lane_cap);
         if (c.verify_lane_cap)
@@ -2633,6 +2638,20 @@ private:
         w.undecided_warned = false;
     }
 
+    /// The harvest of an EVENT verification (`snap != 0`: nothing else sets it) ended WITHOUT a
+    /// decided, installed answer: a strike, an excused delete, a fault, an Ancestor re-commit, an
+    /// appearance, or a decided answer whose install degraded. The snapshot is void and the floor
+    /// holds (`snap = 0; due_at = max(now, last_launch_at + floor)`, registry_chain::void_snapshot);
+    /// `gen` and `settled` are untouched, so the debt stays owed. A harvest of a PERIODIC job
+    /// (`snap == 0`) owed nothing and touches no debt scalar, so the guard is here, once, for
+    /// design rows 7 to 9. The fire-converted resolution (row 10) has its own guarded call. Scalar
+    /// writes only, nothing allocates (the callers run it BEFORE anything that can throw). Under
+    /// mu_.
+    void void_event_snapshot_locked(RegWatch& w) noexcept {
+        if (w.chain.snap != 0)
+            registry_chain::void_snapshot(w.chain, Clock::now(), chain_floor());
+    }
+
     /// Genuine backend failure: retry on the 30 s doubling schedule, report the
     /// watch Faulted (the sweeper dispatches the edge). Under mu_.
     void fail_backend_locked(RegWatch& w, const char* reason) {
@@ -3036,6 +3055,9 @@ private:
         if (w.mode == WatchMode::Target && r.has_value() && r->ok &&
             r->mode == WatchMode::Ancestor) {
             verify_lost_.fetch_add(1, std::memory_order_relaxed);
+            if (w.chain.snap != 0)
+                chain_verify_lost_.fetch_add(1, std::memory_order_relaxed);
+            void_event_snapshot_locked(w); // row 9: scalars first, before anything that can throw
             work.dead_results.push_back(std::move(*r)); // reserved per visit: nothrow
             w.needs_resync = true;
             w.resync_epoch = ++resync_epoch_;
@@ -3053,6 +3075,9 @@ private:
         registry_verdict::TargetNameOutcome names;
         if (const char* lost = r.has_value() ? name_verdict_locked(w, *r, names) : nullptr) {
             verify_name_lost_.fetch_add(1, std::memory_order_relaxed);
+            if (w.chain.snap != 0)
+                chain_verify_lost_.fetch_add(1, std::memory_order_relaxed);
+            void_event_snapshot_locked(w); // row 9
             work.dead_results.push_back(std::move(*r)); // reserved per visit: nothrow
             w.needs_resync = true;
             w.resync_epoch = ++resync_epoch_;
@@ -3130,6 +3155,10 @@ private:
                 w.shelter_constrained_warned = false;
             }
         }
+        // This harvest is of an EVENT verification exactly when its snapshot is set (the snapshot
+        // rule: nothing else sets it, and every site that clears `verify_probe` consumes it). Read
+        // once, here, before any step below consumes it.
+        const bool event = w.chain.snap != 0;
         if (fault_now) {
             // The third consecutive undecided result. The warn above is staged BEFORE the move
             // of `*r` (it reads the result) and only when this blind episode has not warned
@@ -3146,15 +3175,66 @@ private:
             } else {
                 w.rearm_from_ancestor = true;
             }
+            // Row 9: the result and its chain are disposed (NOT installed: the retry re-establishes
+            // everything), the snapshot is void, the debt stays owed.
+            if (event)
+                chain_verify_unverifiable_.fetch_add(1, std::memory_order_relaxed);
+            void_event_snapshot_locked(w);
             if (r.has_value())
                 work.dead_results.push_back(std::move(*r)); // reserved per visit: nothrow
             fail_backend_locked(w, kReasonUnverifiable);
             return; // grace_counted stays true, as for the verdicts above
         }
-        if (r.has_value())
-            work.dead_results.push_back(std::move(*r));
+        // Rows 6 and 7 (design 4.2). THE ORDER IS BINDING: every scalar write and every move that
+        // cannot throw comes BEFORE the one allocating push (the Emit's key copy), so a throw
+        // there leaves an Idle watch with its debt already converted into resync debt
+        // (`needs_resync` set, which the sweeper re-stages), never a Pending watch with no call.
+        // (i) install: a DECIDED harvest installs whatever the job attempted (REPLACE) or keeps the
+        // installed chain (KEEP, where the stale tripwire lives); a strike or an excuse (row 7)
+        // installs only a chain the job actually attempted, and a missing or failed result (no
+        // result, `!ok`) never reaches the install: no KEEP decision, no tripwire. `installed`
+        // is false only when the install degraded at its entry (design 6.2): an installed partial
+        // or empty chain, `exhausted` included, counts as installed (E4-2).
+        const bool decided = gate == StrikeGate::Decided;
+        bool installed = false;
+        if (r.has_value() && r->ok &&
+            (decided || r->chain_result == registry_chain::ChainResult::Attempted))
+            installed = install_chain_locked(w, *r, work);
+        // (ii) the Idle / grace tail (today's, moved up).
         w.probe = ProbeState::Idle;
         w.grace_counted = false; // as after a commit
+        // (iii) chain debt, and the resync debt it converts into. A PERIODIC harvest (`snap == 0`)
+        // owed nothing: it settles nothing and stages no resync.
+        const bool stage_resync = event && decided && w.mode == WatchMode::Target;
+        if (event) {
+            if (decided) {
+                chain_verify_same_.fetch_add(1, std::memory_order_relaxed);
+                if (installed)
+                    registry_chain::settle_decided(w.chain, Clock::now(), chain_floor());
+                else
+                    registry_chain::void_snapshot(w.chain, Clock::now(), chain_floor());
+            } else {
+                chain_verify_unverifiable_.fetch_add(1, std::memory_order_relaxed);
+                registry_chain::void_snapshot(w.chain, Clock::now(), chain_floor());
+            }
+        }
+        if (stage_resync) {
+            // A decided Same after a signal is the resync trigger whatever the install did (an
+            // Ancestor watch has no key to have changed: it stages none).
+            w.needs_resync = true;
+            w.resync_epoch = ++resync_epoch_;
+        }
+        // (iv) the result (its chain was moved out by the install) goes off-lock.
+        if (r.has_value())
+            work.dead_results.push_back(std::move(*r)); // reserved per visit: nothrow
+        // (v) the ONE allocating step, last: the push copies the key and may throw.
+        if (stage_resync) {
+            work.actions.push_back(
+                {SweepWork::Action::Kind::Emit, w.spark_key, false, "", w.resync_epoch});
+            w.needs_resync = false; // submitted below; restored only if the submit throws
+            synthetic_fires_.fetch_add(1, std::memory_order_relaxed);
+            chain_same_resync_.fetch_add(1, std::memory_order_relaxed);
+        }
     }
 
     /// The verdict on a verification of an ANCESTOR-mode watch (#7877 item 33; under mu_, after
@@ -3173,17 +3253,26 @@ private:
         const AncestorAction act = ancestor_verdict(in);
         switch (act) {
         case AncestorAction::Appeared:
+            void_event_snapshot_locked(w); // row 9
             work.dead_results.push_back(std::move(*r)); // reserved per visit: nothrow
             retry_ancestor_appeared_locked(w);
             return;
         case AncestorAction::Recommit:
         case AncestorAction::RecommitDeeper:
             verify_ancestor_recommitted_.fetch_add(1, std::memory_order_relaxed);
+            // Row 8: an event verification's snapshot is void BEFORE the commit (the commit
+            // installs the carried chain, which REPLACES the old shelter's, and settles nothing:
+            // the first event verification on the new shelter settles with a Discard). A periodic
+            // one touches no debt scalar.
+            void_event_snapshot_locked(w);
             commit_locked(w, std::move(*r), work); // resets the streak, the flags, the warns
             return;
         case AncestorAction::FaultHeldLost:
         case AncestorAction::FaultRepointed:
             verify_name_lost_.fetch_add(1, std::memory_order_relaxed);
+            if (w.chain.snap != 0)
+                chain_verify_lost_.fetch_add(1, std::memory_order_relaxed);
+            void_event_snapshot_locked(w); // row 9
             if (r.has_value())
                 work.dead_results.push_back(std::move(*r)); // reserved per visit: nothrow
             w.rearm_from_ancestor = true;
@@ -3601,6 +3690,14 @@ private:
             resolve_verify_locked(w, std::move(r), work);
             return;
         }
+        // Row 10, common to all five fire-converted resolutions below (10a to 10e): this job was an
+        // event verification the target's fire turned into the watch's re-arm, so no decided
+        // harvest will ever consume its snapshot. Void it here, once, before any branch, so the
+        // snapshot invariant holds on every path (`snap != 0` implies an event verification is
+        // staged or outstanding) and the floor holds across the cycle. A fire-converted PERIODIC
+        // job (`snap == 0`) owed nothing: the helper leaves every debt scalar alone.
+        if (was_verification && !w.armed && w.chain.snap != 0)
+            registry_chain::fire_converted_void(w.chain, Clock::now(), chain_floor());
         if (r.has_value() && r->ok) {
             if (r->commit_unconfirmed) { // #7877 item 31, R1: retry, never commit it
                 work.dead_results.push_back(std::move(*r)); // reserved per visit: nothrow
@@ -3640,9 +3737,19 @@ private:
                          : "registry probe result could not be boxed";
         } else {
             reason = w.wait ? "registry re-arm failed" : "registry establishment failed";
-            spdlog::warn("spark_registry: probe for '{}' failed at {} (err={})",
-                         ::yuzu::log_key_token(w.spark_key), r->stage, r->err);
-            work.dead_results.push_back(std::move(*r));
+            // DIAGNOSTIC ONLY, and contained: the key token and the log line allocate, and the
+            // sweeper has already cleared `w.call` and (above) the verification flag, so a throw
+            // that escaped here would strand the watch Pending with no call and nothing to wake it
+            // (the pass-level unwind restores staged launches and actions, not this consumed
+            // harvest). Losing the line is acceptable; skipping the two statements below is not.
+            try {
+                if (failed_result_hook_ && *failed_result_hook_)
+                    (*failed_result_hook_)(); // test seam: a throw models bad_alloc in the diagnostic
+                spdlog::warn("spark_registry: probe for '{}' failed at {} (err={})",
+                             ::yuzu::log_key_token(w.spark_key), r->stage, r->err);
+            } catch (...) {
+            }
+            work.dead_results.push_back(std::move(*r)); // reserved per visit: nothrow
         }
         fail_backend_locked(w, reason);
     }
@@ -4567,6 +4674,8 @@ private:
     std::uint64_t fault_serial_skew_{0}; ///< test seam, under mu_: added to a staged edge's serial
     std::shared_ptr<const std::function<void()>> sweep_hook_; ///< test seam (sre6-1 coverage)
     std::shared_ptr<const std::function<void()>> emit_bookkeeping_hook_; ///< test seam (PR #4225 review)
+    /// Test seam, under mu_ (E4-1): runs inside the contained failed-result diagnostic.
+    std::shared_ptr<const std::function<void()>> failed_result_hook_;
     SparkDetachedLane probe_lane_;
     /// Periodic path verifications only. DECLARED BEFORE drain_lane_ (see the constructor).
     SparkDetachedLane verify_lane_;

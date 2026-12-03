@@ -1102,6 +1102,14 @@ struct RegistryMechanismTestControls {
     /// The chain stage hook (see RegistryChainStage). Like `name_hook`, a call that leaves it
     /// null clears any installed hook.
     RegistryChainHook chain_hook;
+    /// Runs on the sweeper thread, under the mechanism's lock, INSIDE the contained diagnostic of a
+    /// failed probe result (a present result whose fresh open failed: the "probe ... failed at"
+    /// line of resolve_probe_locked), before that line is formatted. Throwing here models an
+    /// allocation failure while the diagnostic is built (its key token and its log line allocate):
+    /// the watch must still be failed onto the backend retry ladder, never left Pending with no
+    /// call. It runs under the lock, so it must not park. A call that leaves it null clears any
+    /// installed hook, like `sweep_hook`.
+    std::function<void()> failed_result_hook;
 };
 
 /// Mechanism-internal counters the public SparkMechanismStats does not carry
