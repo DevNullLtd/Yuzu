@@ -460,7 +460,9 @@ that doc's adoption register). One pass runs hourly of steady time while records
    logs a warning. A **second pass that finds the very same facts goes ahead**; a different anomaly is
    declined again.
 3. A clean pass writes the new reading **first**, and only once that is stored deletes at most **16**
-   surveys, oldest window first.
+   surveys, oldest window first. A survey with a live collector, or an answer the store has not yet
+   taken, is left out of the pass whatever the clock says, and a later pass finds it again. A pass
+   that removed surveys logs how many and their ids (no answers, no account names).
 
 What a clock that stays wrong still does: ahead of real time, it declines once and then, on the
 identical repeat, deletes up to 16 surveys an hour, oldest first, before their 30 days are really up.
