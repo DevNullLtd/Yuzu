@@ -165,7 +165,7 @@ struct NtfsEmit {
     if (!text)
         return std::nullopt;
     for (std::size_t from = 1; from <= text->size();) { // every component, one after the leading separator
-        const std::size_t end = std::min(text->find('\\', from), text->size());
+        const std::size_t end = (std::min)(text->find('\\', from), text->size());
         if (!fsr::valid_component(std::string_view(*text).substr(from, end - from)))
             return std::nullopt;
         from = end + 1;
