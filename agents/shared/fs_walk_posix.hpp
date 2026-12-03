@@ -63,11 +63,13 @@
  *   placeholder        EDEADLK (macOS: a dataless file or directory with materialisation off)
  *   not_regular        the leaf is not a regular file: a directory, FIFO, device node or socket. It is typed by
  *                      the fstatat above and not opened then (a device node can act on open: /dev/watchdog). A
- *                      leaf swapped in between the typing and the open IS opened (O_NONBLOCK|O_NOFOLLOW), then
- *                      closed and refused on its descriptor with no read: it needs write access to the parent
- *                      and a race
- *   invalid            a path that is not absolute, has no leaf, has "." or ".." as its leaf, has a ".." in any other component, or holds a NUL; also
- *                      any EINVAL the kernel answers
+ *                      FIFO, device node or directory swapped in between the typing and the open IS opened
+ *                      (O_NONBLOCK|O_NOFOLLOW), then closed and refused on its descriptor with no read; a
+ *                      socket's open fails and reads `io`. Each needs write access to the parent and a race
+ *   invalid            a path that is not absolute, has no leaf, has "." or ".." as its leaf, has a ".." in any
+ *                      other component (refused before any hop is opened), or holds a NUL; also any EINVAL
+ *                      the kernel answers; a "." in the middle is one: the hop opener refuses it with EINVAL, after
+ *                      the hops before it are opened
  *   io                 anything else
  * content_stamp(fd) is the stamp of an open descriptor (fs_read::stamped_chunk): device, inode, size, mtime and
  * ctime (the status-change time: a write moves it, and an unprivileged writer cannot restore it). What a stamp
@@ -440,8 +442,8 @@ public:
     // `.` collapse in the judged spelling), by component boundary, with a "/" entry matching every path, and
     // ASCII-case-insensitively on macOS: one judgement for the leaf and every hop, however the caller spelled it.
     // The leaf is then typed with fstatat(AT_SYMLINK_NOFOLLOW) and a link or a non-regular leaf (a device node,
-    // FIFO or socket) is refused without being opened; a leaf swapped in between the typing and the open is opened
-    // non-blocking and refused on its descriptor, with no read (a socket cannot be opened: it reads as `io`).
+    // FIFO or socket) is refused without being opened; a FIFO, device node or directory swapped in between the typing
+    // and the open is opened non-blocking and refused on its descriptor, with no read (a socket's open fails: `io`).
     [[nodiscard]] std::expected<shared::FileOpen, fs_read::ReadStatus> open_checked(const std::string& path) const {
         using fs_read::ReadStatus;
         const std::size_t slash = path.rfind('/');

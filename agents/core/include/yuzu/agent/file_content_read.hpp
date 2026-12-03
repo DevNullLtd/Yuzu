@@ -15,8 +15,9 @@
  * chunks is a different file the stamp then shows (`changed`), never a stale handle.
  *
  * WHAT A CHUNK READS. Regular files only, no link or reparse point followed at any hop, no special file (a FIFO,
- * device node or socket is typed before the open and refused; a leaf swapped in for a regular file between the typing
- * and the open is opened non-blocking, closed and refused, with no read), and on Windows only a file on a fixed local
+ * device node or socket is typed before the open and refused; a FIFO, device node or directory swapped in for a regular
+ * file between the typing and the open is opened non-blocking, closed and refused, with no read; a socket's open
+ * fails and reads `io`), and on Windows only a file on a fixed local
  * volume. On POSIX the path is judged against `refused_mounts` on one spelling before anything is opened, and
  * the filesystem of the OPENED file is judged too, before any stamp or read: a network, FUSE or pseudo
  * filesystem (/proc, /sys) is `mount_refused` whatever the list says or however the path was spelled. A request
@@ -32,7 +33,7 @@
  * WHY A CHUNK WAS REFUSED, per OS (the full tables are the banners of fs_walk_posix.hpp and fs_walk_win.hpp):
  *   POSIX    mount_refused (the path is, or lies under, a refused mount; or the opened file is on a network,
  *            FUSE or pseudo filesystem), link, not_found, permission_denied, placeholder (macOS: a dataless file,
- *            EDEADLK), not_regular (a socket included; one swapped in after the typing cannot be opened and reads io), invalid (a relative path, a "." or ".." leaf, a ".." in any other component, a NUL, or a
+ *            EDEADLK), not_regular (a socket included; one swapped in after the typing cannot be opened and reads io), invalid (a relative path, a "." or ".." leaf, a ".." in any other component (a "." in the middle is refused by the hop opener after the hops before it are opened), a NUL, or a
  *            kernel EINVAL), io. On macOS the read runs
  *            with dataless materialisation switched OFF for the worker thread, from before the open until after
  *            the read; when that cannot be done the chunk is `refused` and nothing is opened.
