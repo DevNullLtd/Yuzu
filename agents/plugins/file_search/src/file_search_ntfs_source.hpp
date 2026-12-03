@@ -202,7 +202,7 @@ public:
         }
         std::tie(page_start_, last_) = *at;
         serial_ = resume.root_dev;
-        have_serial_ = !resume.after.empty(); // a resumed read already bound a serial, even a zero one
+        have_serial_ = !resume.after.empty() || resume.root_dev != 0; // a resumed read already bound a serial, even a zero one
         pages();
         if (moved_)
             walk.position = fsr::Position{serial_, 0, {}, frn_position(page_start_, last_)};
