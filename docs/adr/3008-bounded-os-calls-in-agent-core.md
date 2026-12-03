@@ -117,8 +117,8 @@ covers the wait for the slot and the call together.
 
 ### D5. The plugin boundary
 
-- Of the headers this decision adds, a plugin includes `bounded_status.hpp` and the `win_*.hpp`
-  headers only. It does not include `bounded_single_flight.hpp`.
+- Of the headers this decision adds, a plugin includes `bounded_status.hpp`, the `win_*.hpp` headers
+  and `file_content_read.hpp` only. It does not include `bounded_single_flight.hpp`.
 - One transitive exception: `process_introspect` includes `proc_snapshot_read.hpp` for its status
   type, and that header includes the driver. Instantiating the driver there does not compile
   (`YUZU_AGENT_CORE_CONSUMER`).
@@ -130,7 +130,9 @@ covers the wait for the slot and the call together.
   callers. Existing plugin-local sites are frozen by `tests/test_bounded_os_call_lexical.py` until
   each moves. The gate also refuses the listed direct Windows calls (`OpenFileById` among them), any
   spelling of `FSCTL_ENUM_USN_DATA`, `FSCTL_QUERY_USN_JOURNAL` or `FSCTL_GET_NTFS_VOLUME_DATA`, a
-  direct include of the driver and a `_for_test` seam in plugin sources.
+  direct include of the driver, a `_for_test` seam in plugin sources and any spelling of
+  `read_file_content_chunk` in a plugin (its allow-list is empty: the first plugin that reads a file's
+  content adds its file to the gate, on purpose).
 
 ### D6. Deadline sizing
 
@@ -164,7 +166,12 @@ OS. One deadline covers the path acquisition, the open or opens, the two stamps 
 opens the file again through the shared walker legs on every call and returns copied bytes. A multi-chunk read
 (`yuzu::shared::fs_read::read_bounded`) checks its own deadline between calls and does not pass the remainder
 down, so a read can end one chunk call past its deadline: a caller that needs a hard bound sets its deadline one
-chunk deadline early.
+chunk deadline early. What one call reads is confined: a regular file only, with no link or reparse point
+followed, none on a refused mount or on a network, FUSE or pseudo filesystem, none the OS marks as a cloud
+placeholder or offline file, and on macOS only with dataless materialisation switched off, else the call is
+refused. The refused-mount list is a test of spelling, so the reader reintroduces the D7 residual: a hang on a
+mount nothing refused abandons the worker and holds `g_content_slot` until the OS returns, and every call in
+between answers `Abandoned`.
 
 The time of `read_usn_enum_page` grows with the unused records one call passes, not with its buffer,
 so its constant covers a limited gap only: the header states how large, and a caller that must cover
@@ -172,12 +179,16 @@ more passes a longer deadline.
 
 Measurement for `read_physical_drives` (PR #8939, 2026-11-28, one bare-metal Windows 11 host with one NVMe drive, MSVC debug build, measured while another build was running): five runs of the whole `hardware.disks` action, which includes two WMI queries and the process start of the capture tool, took 73 to 80 ms. The 5000 ms deadline is about 60 times the worst of them.
 
-Measurement for `read_file_content_chunk` (2026-12-03, the macOS development host: Apple M4, macOS 27.2, debug build, idle, a 3 MiB file in the page cache): 400 sequential calls per size, each including the worker hand-off and the open through the legs. A 262,144-byte chunk took p50 0.13 ms, p95 0.15 ms, worst 1.49 ms; a 1,048,576-byte chunk took p50 0.15 ms, p95 0.17 ms, worst 0.21 ms. The 5000 ms deadline is more than 3,000 times the worst of them. A cold file, a network or spinning disk, and Linux and Windows hosts are not covered by this figure; D6 needs the deadline at least four times the worst healthy read on a real host, so a host that measures a chunk over 1,250 ms raises the constant.
+Measurement for `read_file_content_chunk` (2026-12-03, the macOS development host: Apple M4, macOS 27.2, debug build, idle, a 3 MiB file in the page cache): 400 sequential calls per size, each including the worker hand-off and the open through the legs. A 262,144-byte chunk took p50 0.13 ms, p95 0.15 ms, worst 1.49 ms; a 1,048,576-byte chunk took p50 0.15 ms, p95 0.17 ms, worst 0.21 ms. The 5000 ms deadline is more than 3,000 times the worst of them.
 
+Measurement for `read_file_content_chunk` on Windows (2026-12-03, one Windows 11 Pro host, OS build 10.0.26200, an NTFS volume, MSVC debug build, a 3 MiB file in the page cache on a Defender-excluded path, not idle: a Linux build ran on the same box; a throwaway program with the same loop, not committed): two runs of 400 sequential calls per size. A 262,144-byte chunk took p50 0.403 and 0.503 ms, p95 0.532 and 0.645 ms, worst 0.643 and 0.806 ms; a 1,048,576-byte chunk took p50 0.825 and 0.839 ms, p95 1.041 and 1.127 ms, worst 3.002 and 2.608 ms. The 5000 ms deadline is more than 1,600 times the worst of them.
+
+Linux was not measured. A cold file, and a network or spinning disk, are not covered by these figures; D6 needs the deadline at least four times the worst healthy read on a real host, so a host that measures a chunk over 1,250 ms raises the constant.
 
 ### D7. Not covered; stays in #3925
 
-- File reads on dead network mounts.
+- File reads on dead network mounts (including a `read_file_content_chunk` of a path on a mount nothing
+  refused).
 - The reconnect thread-pool join.
 - The busy-worker and queue-depth metric.
 - The `disk_actions` `DeviceIoControl` volume reads.
