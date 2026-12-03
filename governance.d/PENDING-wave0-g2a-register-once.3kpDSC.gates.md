@@ -74,3 +74,15 @@ No C++. Erlang-only; no new process, port, socket, ETS table or file. New ETS re
 ## Verdict
 
 PASS. No blocking row raised or open. Code head 585443b52; eunit 2488/2488, dialyzer clean, ledger lint clean. LOCAL ONLY.
+
+## Gate 8 pass 5 — origin/dev merge (2026-12-03)
+
+Range `2632c5341..2d99780f25`: clean merge of origin/dev `b8f1014dc6` (#7144 landed; brings #8356 WP01, #9223, #8183, F29 into the branch's files). Step 0: SKILL.md, CLAUDE.md and three routed tables match origin/dev; routed-concerns-software-estate.md differs only in the Forensics-tier row (origin/dev moved to `2c2c807169`), so rows were matched against origin/dev. Routing set: branch files the merge changed (yuzu_gw_agent, yuzu_gw_registry, yuzu_gw_upstream) plus the request producer yuzu_gw_agent_service. Matched rows: PKI / re-registration (the stored request now carries #8356's gateway witness fields: security-guardian + cpp-safety + gateway-erlang + docs-writer) and Gateway origin trust (yuzu_gw_agent_service.erl: + architect).
+
+- Gate 2: security-guardian PASS (witness fields stored and replayed byte-identically to pre-branch; server re-validates a replayed PEM on every ProxyRegister and fails closed; redaction whole-request; no cross-agent row read; WP01 refusal breaker-neutral, stored copy untouched). docs-writer: g8p5-doc-1 LOW, g8p5-doc-3 INFO.
+- Gate 3: gateway-erlang PASS (F29 guard callers handle invalid_session; register-once holds; PEM ~0.9 KiB for P-256 leaves); a late first instance raised g8p5-gw-2 (refuted, see ledger) and reported eunit 2956/2956. cpp-safety PASS (16 KiB cap, RAII BIO/X509, fail-closed re-validation). architect PASS + g8p5-arch-1 NICE (ADR-0073 slice 7b predates #8356; deferred, the coordinator raises the issue).
+- Gate 4: unhappy-path PASS, risk register R10-R13 (R10 WP01 refusal of a replay leaves the agent connected but unknown upstream until it re-registers: pre-existing #8356 behaviour, follow-up outside this branch; R11 F29 safe; R12 expired stored cert at owner restart gives disconnected_only, pre-existing; R13 #9223 adopt coherent). Gate 5 skipped (no Gate 4 findings). happy-path, consistency-auditor, quality-engineer, performance and Gate 6 not re-run: no normal-path logic, contract, test, hot-path, metric, alert, audit or upgrade-note change in the branch's files.
+- Gate 7: `6bf2f0cf67` (doc-1, doc-3), `e4f0807f32` (g8p5-gw-1, raised on the first fix diff). Comments and fragment only.
+- Gate 8 fix diffs: docs-writer and gateway-erlang re-ran on each fix diff: all closed, no new findings.
+
+Verdict pass 5: PASS. No blocking row raised or open.
