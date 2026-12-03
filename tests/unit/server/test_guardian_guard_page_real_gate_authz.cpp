@@ -532,6 +532,25 @@ TEST_CASE("guard page: guaranteed_state.rule.view is audited for both shapes, th
     }
 }
 
+// G7b. An unknown guard id for a confined caller: the existence answer is the same one the REST
+// twin gives, and the view is audited like any other confined view, with zero devices.
+TEST_CASE("guard page: PIN - an unknown guard id for a confined caller is the not-found page, audited with agents=0",
+          "[guardian][guard_page][authz][audit][pg]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, s3_guard_tpl);
+    Rig r{db.dsn()};
+
+    auto res = r.get(r.mint("bob"), "/fragments/guardian/guard/g-no-such-guard/page");
+    CHECK(res.status == 200);
+    CHECK(res.body.find("Guard not found") != std::string::npos);
+    CHECK(has_none_of(res.body, {kNameMarker, kBaselineMarker, "bob-host", "alice-host"}));
+
+    auto rows = r.audit_rows("guaranteed_state.rule.view");
+    REQUIRE(rows.size() == 1);
+    CHECK(rows[0].principal == "bob");
+    CHECK(rows[0].target_id == "g-no-such-guard");
+    CHECK(rows[0].detail.find("scope=confined agents=0") != std::string::npos);
+}
+
 // G8. An unwired list-read gate must refuse, never fall through to an ungated render. Red today:
 // the page has no such gate, so a global holder is served the full page.
 TEST_CASE("guard page: an unwired list-read gate is a 503, never an ungated page",
