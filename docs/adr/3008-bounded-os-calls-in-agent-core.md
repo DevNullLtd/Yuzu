@@ -168,7 +168,8 @@ opens the file again through the shared walker legs on every call and returns co
 down, so a read can end one chunk call past its deadline: a caller that needs a hard bound sets its deadline one
 chunk deadline early. What one call reads is confined: a regular file only, with no link or reparse point
 followed, none on a refused mount or on a network, FUSE or pseudo filesystem, none the OS marks as a cloud
-placeholder or offline file, and on macOS only with dataless materialisation switched off, else the call is
+placeholder or offline file at the open (a file that becomes one between that check and the read is read: the
+residual is stated in the `file_content_read.hpp` banner), and on macOS only with dataless materialisation switched off, else the call is
 refused. The refused-mount list is a test of spelling, so the reader reintroduces the D7 residual: a hang on a
 mount nothing refused abandons the worker and holds `g_content_slot` until the OS returns, and every call in
 between answers `Abandoned`.
