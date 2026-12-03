@@ -5337,6 +5337,11 @@ private:
     /// plugin is shut down; safe to call again. The object lives on for any command thread still in
     /// it (it is declared before thread_pool_).
     void stop_session_bridge() noexcept {
+        // The store's busy budget drops to the stop budget first (#5604, as GuardianEngine::stop()
+        // does), so a bridge write waiting on a locked store ends in time. Terminal: every caller
+        // is a final stop.
+        if (kv_store_)
+            kv_store_->set_busy_timeout(kKvStoreStopBusyTimeout);
         if (session_bridge_)
             session_bridge_->stop();
     }

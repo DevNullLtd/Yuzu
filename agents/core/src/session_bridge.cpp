@@ -1128,6 +1128,8 @@ void SessionBridge::Impl::run_purge_locked(std::int64_t now_w) {
 void SessionBridge::Impl::retry_commits_locked(std::int64_t now_w, SteadyTime& next) {
     for (auto& [id, o] : open)
         for (std::size_t i = 0; i < o.runs.size(); ++i) {
+            if (halted.load()) // a stop has begun: it stores what is held, and this pass must not wait
+                return;
             auto& run = o.runs[i];
             if (!run.commit)
                 continue;
@@ -1155,6 +1157,9 @@ bool SessionBridge::Impl::try_commit_locked(OpenRecord& o, std::size_t member,
         return false;
     }
     if (write_record_locked(candidate)) {
+        if (run.commit_attempts != 0)
+            spdlog::info("session bridge: the outcome of survey {} was stored after {} failed tries",
+                         o.rec.id, run.commit_attempts);
         o.rec = std::move(candidate);
         o.dirty = false;
         run.commit.reset();
@@ -1485,6 +1490,8 @@ void SessionBridge::Impl::step_streams(bool relist_now, SteadyTime& next) {
 
     retry_claims_locked(now_w, now_s, next);
     retry_commits_locked(now_w, next);
+    if (halted.load())
+        return;
     if (!index.empty() && now_s >= next_purge) {
         run_purge_locked(now_w);
         next_purge = now_s + kPurgeEvery;
@@ -1512,6 +1519,8 @@ void SessionBridge::Impl::step_streams(bool relist_now, SteadyTime& next) {
     bool have_sessions = false;
     if (waiting() && (relist_now || !listed_once || backoff_ended() ||
                       now_s >= last_list + std::chrono::seconds{stream::kRelistSeconds})) {
+        if (halted.load())
+            return;
         sl.unlock();
         const SessionListing listing = backend->list_sessions(now() + kStartBound);
         sl.lock();
@@ -1873,6 +1882,13 @@ void SessionBridge::stop() noexcept {
     impl_->halted = true;
     {
         const std::lock_guard lock(impl_->smu); // a stream action waiting for the store
+        // The answers the store has not taken are tried first, before anything waits on the timer
+        // thread: a pass parked in a listing or a helper start would otherwise hold them past
+        // the shutdown deadline, and a hard exit skips every later try.
+        try {
+            impl_->flush_commits_locked(impl_->env.wall());
+        } catch (...) { // NOLINT(bugprone-empty-catch) -- a lost write is what a crash would have cost
+        }
     }
     impl_->loaded_cv.notify_all();
     impl_->wake.notify_all();
@@ -1888,10 +1904,24 @@ void SessionBridge::stop() noexcept {
         channel->shut();
     }
     // Their readers have ended every run: an outcome the store has not yet taken gets one more
-    // try, so a clean stop loses no answer a restart could have kept.
+    // try, so a clean stop loses no answer a restart could have kept. What the store still has not
+    // taken is lost, and the log says which surveys it was.
     try {
         const std::lock_guard lock(impl_->smu);
         impl_->flush_commits_locked(impl_->env.wall());
+        std::size_t held = 0;
+        std::string surveys;
+        for (const auto& [id, o] : impl_->open) {
+            const auto n = std::ranges::count_if(o.runs, [](const MemberRun& r) { return r.commit.has_value(); });
+            if (n == 0)
+                continue;
+            held += static_cast<std::size_t>(n);
+            surveys += (surveys.empty() ? "" : ", ") + id;
+        }
+        if (held != 0)
+            spdlog::error("session bridge: {} answer(s) for survey(s) {} were not stored and are lost: "
+                          "the store was still failing at the stop",
+                          held, surveys);
     } catch (...) { // NOLINT(bugprone-empty-catch) -- a lost write is what a crash would have cost
     }
 }

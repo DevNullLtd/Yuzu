@@ -217,6 +217,10 @@ exists, copy it into this table and change its row.
   the first time a form was shown is always kept.
 - **Limits.** At most 16 surveys open at once, 500 kept and 32 MiB of records in all. A survey that
   does not fit is **refused with the limit named**. Nothing unread is ever deleted to make room.
+- **An answer the store has not taken.** The form closes when the person submits; the agent writes
+  the answer after that. If the write fails it is kept in memory and tried again, and a clean stop
+  tries once more. It is lost only to a crash, or to a store that is still failing at the stop; the
+  agent's log then lists the surveys it was lost from.
 - **Retention is a clock-guarded purge.** It deletes at most 16 surveys an hour, and holds back once
   (with a logged warning) when the clock looks wrong. It cannot tell a permanently wrong clock from
   a right one: a device clock set far ahead can still bring deletion forward, so read

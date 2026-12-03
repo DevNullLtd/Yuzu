@@ -1980,6 +1980,47 @@ TEST_CASE("session bridge: a clean stop tries once more to store an answer it wa
         CHECK(has_line(h.result_of(id), "state|pending"));
         CHECK_FALSE(has_line(h.result_of(id), "answer|yes"));
     }
+    SECTION("the timer is parked in a session listing: the stop stores the answer before it ends") {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool park = false, parked = false, release = false;
+        std::atomic<int> lists{0};
+        h.backend->on_list = [&] {
+            ++lists;
+            std::unique_lock lock(mu);
+            if (!park)
+                return;
+            parked = true;
+            cv.notify_all();
+            cv.wait(lock, [&] { return release; });
+        };
+        fail_streams = false; // the store is back; the backoff (5 s of a clock no one moves) holds the answer
+        // A second survey, for a user who is not signed in, keeps the bridge thread listing sessions.
+        REQUIRE_FALSE(stream_id_in(h.defer({{"session_user", "CORP\\other"}}, "cmd-other")).empty());
+        REQUIRE(yuzu::test::spin_until([&] { return lists >= 2; }, kHang)); // its own look, and the thread's
+        CHECK(has_line(h.result_of(id), "state|pending")); // still held
+        {
+            const std::lock_guard lock(mu);
+            park = true;
+        }
+        h.bridge->poke(); // the thread lists the sessions again and parks there
+        {
+            std::unique_lock lock(mu);
+            REQUIRE(cv.wait_for(lock, kHang, [&] { return parked; }));
+        }
+        std::thread stopper([&] { h.bridge->stop(); });
+        const bool stored = h.watch.until([&] {
+            const auto row = h.store.get_entry("__bridge__", "stream/" + id);
+            return row && *row && (*row)->find("answer|yes") != std::string::npos;
+        });
+        {
+            const std::lock_guard lock(mu);
+            release = true;
+        }
+        cv.notify_all();
+        stopper.join();
+        CHECK(stored); // written by the stop while the listing was still held
+    }
 }
 
 TEST_CASE("session bridge: a survey row removed outside the bridge reads as not found",
