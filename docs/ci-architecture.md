@@ -1333,7 +1333,9 @@ after Trivy:
   source in it is; NVD supplies the OTP runtime's matches). Each image whose OS packages Trivy scanned
   also needs that OS family's provider (`alpine`, `debian` or `ubuntu`) captured within 72 hours, or
   that image fails (`grype DB provider <family> is stale`); a lagging provider refuses only the images
-  on its OS. A missing provider, or a capture time that is unreadable or more than an hour in the
+  on its OS. The four chisel images are covered on Ubuntu (their `status.d` records give Trivy OS
+  packages), so a stale `ubuntu` provider refuses them; `tests/test_image_vuln_gate.py` pins that for
+  each name. A missing provider, or a capture time that is unreadable or more than an hour in the
   future, always fails; a capture that is only older than 72 hours fails unless a reviewed provider
   waiver for that provider is in force ("Provider waivers" below), and then the image passes
   DEGRADED. Every scan runs with DB updates and the update check off and grype's own 72-hour age

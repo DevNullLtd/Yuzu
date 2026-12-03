@@ -43,6 +43,7 @@ BANNED = (
     "NetShareEnum", "NetUserEnum", "NetLocalGroupGetMembers", "NetSessionEnum",
     "NetGetJoinInformation", "WTSEnumerateSessions(?:Ex)?[AW]?",
     "WTSQuerySessionInformation(?:Ex)?[AW]?", "CreateVssBackupComponents", "GetAdaptersAddresses",
+    "QueryAllTraces[AW]?",
     "OpenFileById",
 )
 BANNED_CODES = ("FSCTL_ENUM_USN_DATA", "FSCTL_QUERY_USN_JOURNAL", "FSCTL_GET_NTFS_VOLUME_DATA")
@@ -116,6 +117,9 @@ WIRED = (
      1),
     ("filesystem_posture/src/filesystem_posture_win.cpp", r"\bread_vss_snapshots\s*\(",
      r"[\s\S]*?\bprovenance\.append\s*\(\s*\)\s*\.append\s*\(\s*mark\.cause\s*\)\s*;", 1),
+    # The ETW session read is the pure report's only input.
+    ("system_hardening/src/system_hardening_win.cpp", r"\bread_etw_sessions\s*\(",
+     r"[^;]*;\s*const\s+auto\s+report\s*=\s*trace::build_trace_report\s*\(\s*read\s*\)\s*;", 1),
     # The one allowed spelling of read_host_packages (see ALLOWED) is the HostReader default.
     ("installed_apps/src/installed_apps_pkgdb_read.hpp", r"\bread_host_packages\b",
      r"\s*\)\s*\{", 1),
@@ -247,6 +251,7 @@ class BoundedOsCall(unittest.TestCase):
             (new, "auto r = read_proc_snapshot_bounded_for_test(p, d, f);", "seam for test binaries"),
             (new, "yuzu::agent::detail::set_device_load_for_test(f, true);", "seam for test binaries"),
             (new, "void f(std::thread t) { t.detach(); }", "detaches a thread"),
+            (new, "void f() { QueryAllTracesW(p, 4, &n); }", "calls QueryAllTracesW"),
             (new, "auto r = yuzu::agent::pkgdb::read_package_files(root, n, lim, {});",
              "names read_package_files"),
             (new, "auto r = yuzu::agent::pkgdb::read_host_packages(root, lim, {});",
@@ -269,6 +274,7 @@ class BoundedOsCall(unittest.TestCase):
         identity = "device_identity/src/device_identity_plugin.cpp"
         network = "network_config/src/network_config_plugin.cpp"
         posture = "filesystem_posture/src/filesystem_posture_win.cpp"
+        hardening = "system_hardening/src/system_hardening_win.cpp"
         guard = r"if \(yuzu::agent::forward_bounded_failure\("
         # (file, what to break, its replacement, how often it occurs): one occurrence at a time.
         for name, pattern, replacement, expected in (
@@ -289,6 +295,7 @@ class BoundedOsCall(unittest.TestCase):
             (identity, r"yuzu::agent::forward_bounded_failure\([^;]*;", "", 1),
             (network, r"yuzu::agent::forward_bounded_failure\([^;]*;", "", 1),
             (posture, r"provenance\.append\([^;]*mark\.cause\);", "", 1),
+            (hardening, r"trace::build_trace_report\(read\)", "trace::build_trace_report(other)", 1),
         ):
             src = self.srcs[name]
             matches = list(re.finditer(pattern, src))

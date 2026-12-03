@@ -1804,7 +1804,7 @@ ADR-0070 D5/R1: operators register third-party CRL sources through `/api/v1/cryp
 
 ### 42.2 Exploit-Mitigation and Kernel-Hardening Posture :white_check_mark: `T2` *(new row, v4.1)*
 
-`system_hardening` plugin `posture`: a fixed key allowlist (never an unbounded `/proc/sys` or sysctl walk, never a shell-out), each key reporting a value, `absent` or `unreadable`, on all three OSes (`Security:Read`). *(Evidence: `agents/plugins/system_hardening/README.md`.)*
+`system_hardening` plugin `posture`: a fixed key allowlist (never an unbounded `/proc/sys` or sysctl walk, never a shell-out), each key reporting a value, `absent` or `unreadable`, on all three OSes (`Security:Read`). `trace_sessions` (Windows only): the host's ETW trace sessions through one bounded `QueryAllTracesW` read, a session named only when it is on a closed allowlist and every other session a count, complete only when the agent runs as LocalSystem or an elevated administrator (any other account reads `CONSTRAINED` `trace_sessions:restricted_view`). *(Evidence: `agents/plugins/system_hardening/README.md`.)*
 
 ### 42.3 Management-Plane Posture :white_check_mark: `T2` *(new row, v4.1)*
 
@@ -1844,7 +1844,7 @@ ADR-0070 D5/R1: operators register third-party CRL sources through `/api/v1/cryp
 
 ### 42.12 Process Introspection :large_orange_diamond: `T2` *(new row, 2026-11-16)*
 
-`process_introspect` plugin `inspect`: one pid and one facet per request (`resource_limits`, `sigmasks`, `caps`, `seccomp`, `oom`, `sched`) as numbers, masks and fixed tokens — never file or memory contents, environment values, socket payloads or command-line arguments. Forensics securable, default-off, AdminOrApproval, single-target. Linux and macOS constrained (macOS reads only the `sched` nice value through libproc, never a task port; the other five facets answer a permanent `unsupported`), Windows planned. *(Evidence: `agents/plugins/process_introspect/README.md`.)*
+`process_introspect` plugin `inspect`: one pid and one facet per request (`resource_limits`, `sigmasks`, `caps`, `seccomp`, `oom`, `sched`) as numbers, masks and fixed tokens — never file or memory contents, environment values, socket payloads or command-line arguments. Forensics securable, default-off, AdminOrApproval, single-target. Linux, macOS and Windows constrained (macOS reads only the `sched` nice value through libproc, never a task port; Windows reads only the `sched` priority class and CPU list through one limited-rights process handle; on both the other five facets answer a permanent `unsupported`). *(Evidence: `agents/plugins/process_introspect/README.md`.)*
 
 ---
 
@@ -1920,7 +1920,7 @@ ADR-0070 D5/R1: operators register third-party CRL sources through `/api/v1/cryp
 | update_source_trust | - | Y | - | Security |
 | mgmt_posture | - | 🟡 | Y | Security |
 | remote_access_audit | - | 🟡 | Y | Security |
-| process_introspect | - | 🟡 | 🟡 | Security |
+| process_introspect | 🟡 | 🟡 | 🟡 | Security |
 | shares | Y | Y | Y | Network |
 | virtualization | 🟡 | Y | Y | System Info |
 | agent_logging | Y | Y | Y | Agent Mgmt |
