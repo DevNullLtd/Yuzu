@@ -564,6 +564,7 @@ agent_test_exe = executable(
     'unit/test_bundle_id_read.cpp',            # #4710: agent-core bounded bundle-id pass driver (portable; the CF reader is injected)
     'unit/test_proc_snapshot_read.cpp',        # SRE-1: agent-core bounded process snapshot driver (portable; the reader is injected; one real-API case on Windows)
     'unit/test_bounded_single_flight.cpp',      # the shared single-flight slot, bounded driver and status mapping (portable; the call is injected)
+    'unit/test_binary_version_read.cpp',        # agent-core bounded binary version read: the driver over an injected reader, and real files under a temp tree (POSIX; Windows drive and Volume GUID roots); [bounded_os_call][agent]
     'unit/test_win_wts_sessions.cpp',           # agent-core bounded WTS session read (injected reader on every OS; one real-API case on Windows)
     'unit/test_win_share_enum.cpp',             # agent-core bounded share enumeration
     'unit/test_win_ntfs_enum.cpp',              # agent-core bounded NTFS enumeration (injected readers and the names loop on every OS; real-API cases on Windows)
@@ -664,6 +665,7 @@ agent_test_exe = executable(
     'unit/test_binary_header_pe.cpp',      # shared PE version-resource reader (agents/shared/binary_header_pe.hpp): synthesised images + a real capture, portable
     'unit/test_binary_header_elf.cpp',     # shared ELF header/program-header/note/SONAME reader (agents/shared/binary_header_elf.hpp): synthesised images + a real capture, portable
     'unit/test_binary_header_macho.cpp',   # shared Mach-O thin/universal header + load-command reader (agents/shared/binary_header_macho.hpp): synthesised images + real captures, portable
+    'unit/test_binary_version.cpp',        # shared version/product adapter over the three readers (agents/shared/binary_version.hpp): real captures patched in memory, portable; [binary_version]
     'unit/test_printing_identity.cpp',           # #4679: getpwuid_r-shaped, ERANGE-growing, fail-closed identity lookup (POSIX)
     'unit/test_printing_parsers.cpp',            # Wave 9 PR9.1b
     'unit/test_printing_local_dispatcher.cpp',   # Wave 9 PR9.1b
@@ -4450,7 +4452,7 @@ test('process_introspect no-task-port lexical gate',
 
 # file_search's definition contract (content/definitions/file_search.yaml): the row_kind-first
 # field_1..field_6 columns pinned to the wire rows the plugin and the shared coverage header emit
-# (nine row kinds, plus the planned-leg status row), the root/pattern/kinds/cursor parameter grammar
+# (ten row kinds), the root/pattern/kinds/cursor/version/product parameter grammar
 # and its bounds, the approval mode against the catalogue gate and the never-disclosed wording.
 test('file_search definition columns',
   _python3_test,
@@ -5059,6 +5061,18 @@ test('firewall Windows release-guard wiring lexical gate',
   timeout: 30,
 )
 
+# Firewall containment (Windows apply): static lexical gate pinning where WinLeg sets
+# StepResult::untouched: the wrapper line, and `wrote = true` ahead of each first write, the second
+# one outside the `if` that stores the disabled-rules list. The leg is `_WIN32` COM code, so no
+# macOS or Linux build observes an assignment deleted or moved. Carries its own in-memory mutation
+# self-test. No build required; well under a second.
+test('firewall Windows apply-untouched wiring lexical gate',
+  _python3_test,
+  args: [files('test_firewall_apply_untouched_wiring_lexical.py')],
+  suite: 'agent',
+  timeout: 30,
+)
+
 # Firewall state and rules reads: static lexical gate over the OS-specific wiring that only that OS
 # compiles. macOS: every pf read is run_bounded_subprocess(sudo_wrap(fq::pfctl_*_argv())) with stderr
 # unmerged and no /sbin/pfctl literal (a bare pfctl exits 1 for the least-privilege account).
@@ -5102,6 +5116,33 @@ test('guardian emit-pair stamp wiring lexical gate (UP-14)',
 test('agent command-dedup wiring lexical gate (#3668)',
   _python3_test,
   args: [files('test_agent_command_dedup_wiring_lexical.py')],
+  suite: 'agent',
+  timeout: 30,
+)
+
+# The yuzu.kv_store_reset and yuzu.kv_store_unavailable heartbeat tags: the heartbeat loop has no
+# unit seam (#1492), so this pins the one guarded write of each in agent.cpp. Carries its own
+# in-memory mutation self-tests. No build required.
+test('agent kv_store heartbeat tags wiring lexical gate',
+  _python3_test,
+  args: [files('test_kv_store_heartbeat_tags_wiring_lexical.py')],
+  suite: 'agent',
+  timeout: 30,
+)
+
+# Windows-only statements in kv_store.cpp, the shared permissions pass and the owner probe, pinned
+# lexically so they are checked on every host. (1) The positive owner test's two callers (the
+# probe file KvStore creates before a move, and the pass's main-file check): no unit seam makes
+# the owner read fail at either, so this pins both statements and refuses a negated
+# foreign_owner( call in either file. (2) The call of that probe ahead of the move. (3) The
+# refusal for a kv_store.db name the pass could not examine: its three call sites, and the tests
+# after the second pass and in the end-of-open pass. (4) The pass's test of the main file ahead of
+# a sidecar's removal, for which there is no unit case. (5) The owner probe's volume check ahead
+# of its owner read. The gate's own banner lists each pin. Carries its own in-memory mutation
+# self-test. No build required.
+test('agent kv_store owner test wiring lexical gate',
+  _python3_test,
+  args: [files('test_kv_store_owner_test_wiring_lexical.py')],
   suite: 'agent',
   timeout: 30,
 )
