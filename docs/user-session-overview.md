@@ -370,7 +370,7 @@ Common ones:
 | `bridge:call_timeout`, `bridge:channel_closed`, `bridge:helper_idle_exit`, `bridge:busy`, `bridge:store_unavailable` | The helper was reached but the call did not finish. | Retry once. Do not retry in a loop: the form is shown to a person. |
 | `bridge:released` | The agent lost its link to the server while the call waited, so it stopped waiting (the form may have been seen). | Retry once, when the agent is back. |
 | `bridge:plugin_not_loaded` | The helper started but did not load the plugin the call is for, so nothing was sent. | Is the plugin file readable by the user, unchanged since the agent started, and not blocked? The agent log names the plugin the helper did not load. |
-| `bridge:no_backend` | This operating system has no bridge backend. | Not expected today: no plugin asks for the bridge on macOS or Linux yet, so their dialogs never route here. |
+| `bridge:no_backend` | This operating system has no bridge backend. It also means the bridge did not start, or has stopped, on an OS that has one. | On macOS and Linux this is not expected today: no plugin asks for the bridge there yet, so their dialogs never route here. On Windows read the agent log: `session bridge not started: ...` says why. |
 | `bridge:store_full` | A survey was refused: 16 open, 500 kept or 32 MiB. | Cancel or wait for old surveys; the refusal names the limit. |
 
 Other things you may see:
