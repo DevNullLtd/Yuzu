@@ -256,20 +256,6 @@ inline constexpr int kMountHopRefused = EXDEV;
     return out;
 }
 
-// True when any component of `path` is exactly "..".
-[[nodiscard]] inline bool has_dotdot_component(std::string_view path) {
-    for (std::size_t i = 0; i < path.size();) {
-        const std::size_t j = path.find('/', i);
-        const std::string_view part = path.substr(i, j == std::string_view::npos ? j : j - i);
-        if (part == "..")
-            return true;
-        if (j == std::string_view::npos)
-            break;
-        i = j + 1;
-    }
-    return false;
-}
-
 // A container host's table runs to tens of megabytes, so it is streamed line-wise rather than held
 // whole. A line longer than kMaxMountLine is a failure, not skipped: skipping would hide a mount from
 // the guard. Every completed line is length-checked, not just the unfinished tail. `take` is handed each
@@ -468,7 +454,8 @@ public:
             return std::unexpected(ReadStatus::invalid);
         // A ".." anywhere is refused: acquire() opens each component in turn, so "/tmp/../mnt/dead/f" would walk into
         // /mnt/dead before a test of the kept spelling (which still reads "/tmp/../mnt/dead/f") could see it.
-        if (posix_detail::has_dotdot_component(path))
+        const auto parts = components_of(path);
+        if (!parts || std::ranges::find(*parts, "..") != parts->end())
             return std::unexpected(ReadStatus::invalid);
         if (local_path::posix_under_mount(posix_detail::judged_spelling(spelled), judged_))
             return std::unexpected(ReadStatus::mount_refused);
