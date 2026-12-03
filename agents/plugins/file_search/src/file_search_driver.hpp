@@ -583,9 +583,13 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
     if (!plan.valid)
         return conclude(seed_envelope(inner, plan), {}, Status::failed,
                         fsr::to_token(fsr::Reason::mount_table_unreadable), {}, 0);
-    if (outer && outer->units_hash != plan.units_hash)
-        return conclude(seed_envelope(inner, plan), {}, Status::failed,
-                        fsr::to_token(fsr::Reason::mount_table_changed), {}, 0);
+    if (outer && outer->units_hash != plan.units_hash) {
+        // the same mounts under the other source (a facts read that did not answer this time, an agent no longer
+        // elevated) is retryable with the same cursor; any other difference is a changed mount table, terminal
+        const auto why = outer->units_hash == plan.other_source_hash ? fsr::Reason::source_changed
+                                                                       : fsr::Reason::mount_table_changed;
+        return conclude(seed_envelope(inner, plan), {}, Status::failed, fsr::to_token(why), {}, 0);
+    }
     if (outer && outer->index >= plan.units.size())
         return bare(Status::invalid, to_token(RequestError::bad_cursor));
 

@@ -160,6 +160,7 @@ struct VolumePlan {
     std::vector<Refused> refused;
     std::size_t volumes_dropped{0};
     std::string units_hash;   // 16 lowercase hex digits
+    std::string other_source_hash; // units_hash with every unit's source swapped (walk <-> NTFS file records)
     std::string refused_hash; // 16 lowercase hex digits
 };
 
@@ -212,6 +213,15 @@ inline constexpr const char* kMacosDataVolume = "/System/Volumes/Data";
             parts.emplace_back(kNtfsEnumSource);
     }
     return detail::hash16("yuzu.file_search.units.v1", parts);
+}
+
+/// The hash a plan would have had under the OTHER source for every unit: the same mounts, the choice between
+/// the walk and the NTFS file records flipped. A cursor whose hash equals it was issued for these mounts and
+/// is refused only because that choice differs now (`source_changed`, retryable), not because a mount changed.
+[[nodiscard]] inline std::string other_source_hash(std::vector<Unit> units) {
+    for (auto& u : units)
+        u.source = u.source == UnitSource::ntfs_enum ? UnitSource::walk : UnitSource::ntfs_enum;
+    return units_hash(units);
 }
 
 /// Covers the refused rows: mount point and reason of each, in order.
@@ -338,6 +348,7 @@ inline constexpr std::string_view kWindowsRemoteDrive = "remote";
     }
     plan.refused = std::move(refused);
     plan.units_hash = units_hash(plan.units);
+    plan.other_source_hash = other_source_hash(plan.units);
     plan.refused_hash = refused_hash(plan.refused);
     return plan;
 }

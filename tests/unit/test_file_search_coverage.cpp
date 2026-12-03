@@ -228,6 +228,7 @@ TEST_CASE("coverage: every reason and gap cause is spelled, and the shared token
         {Reason::firmlinks_only, "firmlinks_only"},
         {Reason::device_busy, "device_busy"},
         {Reason::ntfs_read_failed, "ntfs_read_failed"},
+        {Reason::source_changed, "source_changed"},
     };
     std::set<std::string> seen;
     for (const auto& [r, token] : reasons) {

@@ -3038,7 +3038,7 @@ TEST_CASE("file_search driver: a cursor is bound to its source, and stands when 
         const int calls = n.rig.runner_calls;
         const SliceResult changed = checked_slice(make_request(kCtl, "/C:", "files", cursor), n.rig.b);
         CHECK(changed.status == Status::failed);
-        CHECK(changed.reason == "mount_table_changed");
+        CHECK(changed.reason == "source_changed"); // retryable: the same mounts, the other source
         CHECK(changed.cursor.empty());
         CHECK(n.rig.runner_calls == calls);
         n.use(issued_by_records ? std::string(kNtfsEnumSource) : std::string("volume-guid"));

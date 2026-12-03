@@ -55,7 +55,10 @@ enum class Reason {
     // the device was busy: nothing was started, the slice ended early, or a busy slice made no progress
     device_busy,
     // a read of a volume's NTFS file records failed: the search ends
-    ntfs_read_failed
+    ntfs_read_failed,
+    // the cursor was issued under the other volume source (the NTFS file records or the walk) for the same
+    // mounts: retryable with the same cursor once the choice is the same again
+    source_changed
 };
 
 // Whether a volume's matches carry extents; `unsupported` says a volume cannot report them.
@@ -117,6 +120,8 @@ enum class Extents { not_collected, collected, unsupported };
         return "device_busy";
     case Reason::ntfs_read_failed:
         return "ntfs_read_failed";
+    case Reason::source_changed:
+        return "source_changed";
     }
     return "unknown";
 }
