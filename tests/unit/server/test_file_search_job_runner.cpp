@@ -651,7 +651,9 @@ TEST_CASE("FileSearchJobRunner: a store that cannot list its active jobs holds t
     RunnerPg fx;
     auto runner = fx.make_runner();
     const auto job = fx.create(runner, agents(3));
-    // The job's window is over: an idle-looking tick would fail it as job_window.
+    // The job's window is over, so a tick that could read the store would fail it as
+    // job_window. This pins the hold: a tick that cannot read the store decides nothing.
+    // The typed failure itself, as distinct from an idle store, is pinned in the store test.
     fx.now = fx.job(job).deadline_at_ms + 1;
     fx.resolver_asked.clear();
     fx.admin_asked.clear();
