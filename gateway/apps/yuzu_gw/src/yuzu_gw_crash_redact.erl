@@ -2,8 +2,9 @@
 %%% @doc Logger primary filter that keeps registration credentials out of the
 %%% crash reports of the gateway processes that hold a RegisterRequest (#1197).
 %%%
-%%% Three processes hold or are sent a RegisterRequest (enrollment_token,
-%%% machine_certificate, csr_pem):
+%%% Three processes hold or are sent a RegisterRequest (credentials:
+%%% enrollment_token, machine_certificate, csr_pem; it also carries the agent's
+%%% attested certificate PEM and a witness flag, which are public, not secret):
 %%%   - yuzu_gw_upstream: its replay queue and its mailbox;
 %%%   - yuzu_gw_agent (one per connected agent): the stored `register_req';
 %%%   - yuzu_gw_registry: the `register' call, which carries the stored_request()

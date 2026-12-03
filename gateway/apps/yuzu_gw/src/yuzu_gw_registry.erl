@@ -8,7 +8,8 @@
 %%%   registry and must relearn every agent the gateway already holds). For an
 %%%   agent owner started by yuzu_gw_agent_sup that is `{owner, Key}', the key
 %%%   of its owner-table row, which holds the one stored copy (the row used to
-%%%   hold a second, about 27 KiB for an agent with 69 plugins); for an owner
+%%%   hold a second, about 27 KiB for an agent with 69 plugins, measured
+%%%   2026-10-26, before the attested certificate was added); for an owner
 %%%   started directly it is the request itself. The replay reads resolve it
 %%%   through stored_request/1.
 %%% ETS (`yuzu_gw_pending`): pending Register→Subscribe state with TTL.
