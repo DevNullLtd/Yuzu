@@ -33,6 +33,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -233,7 +234,10 @@ inline void append(std::string& dir, const std::string& name) {
 /// dev, file_id and error are the leg's to fill.
 class PageSelector {
 public:
-    PageSelector(ListFloor floor, std::size_t cap) : floor_(std::move(floor)), cap_(cap) {}
+    // cap + 1 entries are kept to know whether the page is the last, so the cap stops one short of SIZE_MAX:
+    // a cap of SIZE_MAX would wrap that to 0, pop every entry and report a populated directory empty and complete.
+    PageSelector(ListFloor floor, std::size_t cap)
+        : floor_(std::move(floor)), cap_((std::min)(cap, (std::numeric_limits<std::size_t>::max)() - 1)) {}
 
     /// Whether an entry with this name could still enter the page, so a leg can skip typing (and statting) the
     /// names that cannot.

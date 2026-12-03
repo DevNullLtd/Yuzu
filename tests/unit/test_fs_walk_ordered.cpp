@@ -67,6 +67,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <functional>
+#include <limits>
 #include <map>
 #include <set>
 #include <string>
@@ -1789,6 +1790,13 @@ TEST_CASE("PageSelector: the floor, the cut, the run rule and the gap twin", "[f
         const auto page = select({}, 2, {F("b"), F("b"), F("b"), F("c")});
         CHECK(page.entries.empty());
         CHECK(page.truncated);
+    }
+    SECTION("a cap of SIZE_MAX keeps every entry and is never a silent empty page") {
+        for (const std::size_t cap : {std::numeric_limits<std::size_t>::max(), std::numeric_limits<std::size_t>::max() - 1}) {
+            const auto page = select({}, cap, five);
+            CHECK(names(page) == Strs{"a", "b", "c", "d", "e"});
+            CHECK_FALSE(page.truncated);
+        }
     }
     SECTION("wants says which names can still enter a full page") {
         PageSelector page({}, 2);
