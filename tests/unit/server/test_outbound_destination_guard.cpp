@@ -366,7 +366,7 @@ TEST_CASE("destination policy: the never-allowed tier is refused",
     const Row rows[] = {{"169.254.169.254", "link-local"}, {"169.254.0.1", "link-local"},
                         {"fe80::1", "link-local"},         {"0.1.2.3", "unspecified"},
                         {"224.0.0.1", "multicast"},        {"240.0.0.1", "reserved"},
-                        {"100.100.100.200", "cloud-metadata"},
+                        {"100.100.100.200", "cloud-metadata"}, // personal-data-ok: cloud metadata test vector
                         {"::ffff:169.254.169.254", "link-local"}};
     for (const auto& r : rows)
         check_both(kLegacy, r.addr, kRefused, r.label);
