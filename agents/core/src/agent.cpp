@@ -5314,8 +5314,8 @@ private:
                     listed.push_back({{handle.source_path(), std::string{handle.sha256()}},
                                       handle.descriptor()});
             // The bridge's one reach into the dedup store: it resolves the claim a crash left on a
-            // stream-owning command. It runs only on the bridge thread, which stop() joins before
-            // the store is destroyed (stop_session_bridge() is called on every exit path).
+            // stream-owning command. It runs only on the bridge thread, which stop() joins; and
+            // command_dedup_ is declared before session_bridge_, so the store outlives the bridge.
             ClaimRecorder recorder;
             if (command_dedup_)
                 recorder = [store = command_dedup_.get()](std::string_view command_id,
@@ -5676,8 +5676,18 @@ private:
     std::unique_ptr<ISignalObserver> dex_observer_;
     // Declared BEFORE thread_pool_ (it outlives every pool and is read by the heartbeat thread).
     std::shared_ptr<PoolGauge> pool_gauge_ = std::make_shared<PoolGauge>();
+    // HA WS-0 (ADR-2002): durable command replay protection + terminal-outcome
+    // replay. Replaces the former in-memory double-buffer dedup sets (cleared on
+    // every reconnect, no outcome memory). Nullable — if the store fails to open
+    // the agent runs with replay protection degraded (logged at boot). Set once
+    // during startup and never reassigned, so the reader thread and the dispatch
+    // workers read the pointer freely; the store serialises its own access.
+    // Declared BEFORE session_bridge_: the bridge's claim recorder holds a raw pointer to it, so the
+    // store must be destroyed after the bridge, whatever path ended the run.
+    std::unique_ptr<CommandDedupStore> command_dedup_;
     // Declared BEFORE thread_pool_: command threads wait inside it (stop_session_bridge() releases
-    // them), so it must outlive every pool. Uses metrics_ and kv_store_, declared above.
+    // them), so it must outlive every pool. Uses metrics_, kv_store_ and command_dedup_, declared
+    // above.
     std::unique_ptr<SessionBridge> session_bridge_;
     std::unique_ptr<ThreadPool> thread_pool_;
     // F3 orphan-exit accounting for mechanism-internal detached workers
@@ -5849,13 +5859,6 @@ private:
     std::string latest_snapshot_;                  // last JSON produced by pump
     std::atomic<uint64_t> latest_snapshot_seq_{0}; // monotonically increases on each new snapshot
 
-    // HA WS-0 (ADR-2002): durable command replay protection + terminal-outcome
-    // replay. Replaces the former in-memory double-buffer dedup sets (cleared on
-    // every reconnect, no outcome memory). Nullable — if the store fails to open
-    // the agent runs with replay protection degraded (logged at boot). Set once
-    // during startup and never reassigned, so the reader thread and the dispatch
-    // workers read the pointer freely; the store serialises its own access.
-    std::unique_ptr<CommandDedupStore> command_dedup_;
     /// Set just before the command pool is destroyed on a reconnect (cleared when a pool is created):
     /// tasks that have not started their plugin reject instead of starting or sleeping a stagger.
     std::atomic<bool> command_pool_closing_{false};
