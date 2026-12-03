@@ -669,6 +669,15 @@ Every action named here, and the collector's `result_action` and `cancel_action`
 plugin's `actions[]`. `os_mask` says where an entry applies (`YUZU_SESSION_OS_LINUX 0x1`, `_MACOS 0x2`,
 `_WINDOWS 0x4`); **never `#ifdef` the tables on the target OS**.
 
+**What runs when.** A session action's own `execute` is what a call without `answer_window_minutes`
+runs: in each reached session's helper, with `session_user` and `answer_window_minutes` removed, after
+the plugin's `init()` has run there (with no config, and a store that lives in memory only). Its rows
+and return code are the call's answer (section 5). Every session action therefore needs a working
+`execute`, whether or not it names a `deferred_collector`. With `answer_window_minutes` on an action
+that names one, `execute` is not called for that dispatch: the collector runs instead, with the same
+parameters (section 6). On an OS with no entry for the action, `execute` runs in the daemon, as for
+any other action.
+
 ### 12.2 Normative rules
 
 1. **Declared, not discovered.** An action runs in a session only if the descriptor says so for the
@@ -690,7 +699,12 @@ plugin's `actions[]`. `os_mask` says where an entry applies (`YUZU_SESSION_OS_LI
    action with no `deferred_collector` is refused.
 4. **The result and cancel actions are served by the agent core** from its store, on every OS where the
    collector is declared. The plugin's own `execute` sees them only elsewhere; it should answer a
-   plain error, as `interaction` does.
+   plain error, as `interaction` does. Their names are free: any identifier (rule 2) that is in
+   `actions[]` and obeys the uniqueness rules there. `survey_result` and `survey_cancel` are
+   `interaction`'s choice, not the host's. Whatever they are called, they take the same two selectors
+   as section 6 (`stream_id` or `survey_command_id`, exactly one); the core reads no other parameter
+   of them, and a collector's result and cancel actions act only on a survey of the plugin that
+   declared them.
 5. **No thread, no detach.** Plugin code starts no thread and never calls `.detach(` (the helper and the
    daemon own all threads; a form runs on the worker thread that runs its action or collector, and
    pumps its own messages there). Enforced by `tests/test_bounded_os_call_lexical.py`.
