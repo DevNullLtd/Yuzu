@@ -487,8 +487,8 @@ try_recover(Predecessor, #data{agent_id = AgentId, stream_pid = StreamPid} = Dat
 %% (restart and replay both read it there, see replay_ref/1): the process does
 %% not keep another copy (it was about 27 KiB for an agent with 69 plugins,
 %% measured 2026-10-26, before the agent's attested certificate was added to
-%% it: about 1 to 2 KB more with `witness_client_cert'). An owner started
-%% directly keeps it.
+%% it: about 1 to 2 KB more when the agent presents a client certificate). An
+%% owner started directly keeps it.
 drop_request(#data{owner_key = undefined} = Data) -> Data;
 drop_request(Data)                                -> Data#data{register_req = #{}}.
 
