@@ -24,6 +24,7 @@
 #include "file_search_request.hpp"
 #include "file_search_rows.hpp"
 #include "file_search_state.hpp"
+#include "file_search_test_support.hpp"
 #include "file_search_volumes.hpp"
 
 #include <file_search_coverage.hpp>
@@ -32,6 +33,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -345,4 +347,71 @@ TEST_CASE("file_search constants: the raised bounds and the relations that tie t
     CHECK(fsr::kMaxNameBytes == 765);
     CHECK(fsr::kMaxCursorTokenBytes == 65'408);
     CHECK(yuzu::shared::fs_walk::kMaxOrderedRetainedBytes == 48u * 1024 * 1024);
+}
+
+// ---- the version row ----
+
+namespace {
+
+yuzu::shared::binary_version::BinaryVersionFacts declared(yuzu::shared::binary_version::VersionSource source,
+                                                          std::vector<std::uint32_t> version,
+                                                          std::vector<std::uint32_t> product_version = {},
+                                                          std::string product = "") {
+    yuzu::shared::binary_version::BinaryVersionFacts f;
+    f.outcome = yuzu::shared::binary_version::Outcome::ok;
+    f.source = source;
+    f.version = std::move(version);
+    f.product_version = std::move(product_version);
+    f.product_name = std::move(product);
+    return f;
+}
+
+} // namespace
+
+TEST_CASE("file_search rows: a version row has seven columns and ends signature=not_checked",
+          "[file_search][file_search_rows]") {
+    using yuzu::shared::binary_version::VersionSource;
+    const std::string row = format_version_row({0x2a, 0x7b}, declared(VersionSource::pe_fixed, {10, 0, 19041, 1}, {10, 0, 19041, 1}, "Microsoft Windows"));
+    CHECK(row == "version|000000000000002a:000000000000007b|pe_fixed|10.0.19041.1|10.0.19041.1|Microsoft Windows|signature=not_checked");
+    CHECK(columns(row) == 7);
+    CHECK(row.ends_with("|signature=not_checked"));
+    const std::string unknown = format_version_row({}, declared(VersionSource::elf_soname, {3}));
+    CHECK(unknown == "version|-|elf_soname|3|-|-|signature=not_checked"); // no identity, no product: dashes
+    CHECK(columns(unknown) == 7);
+}
+
+TEST_CASE("file_search rows: a pe_strings version row carries - for both versions", "[file_search][file_search_rows]") {
+    using yuzu::shared::binary_version::VersionSource;
+    const std::string row = format_version_row({1, 2}, declared(VersionSource::pe_strings, {}, {}, "Yuzu Fixture"));
+    const auto cols = yuzu::file_search_test::split(row);
+    REQUIRE(cols.size() == 7);
+    CHECK(cols[2] == "pe_strings");
+    CHECK(cols[3] == "-");
+    CHECK(cols[4] == "-");
+    CHECK(cols[5] == "Yuzu Fixture");
+}
+
+TEST_CASE("file_search rows: a product name holding the delimiter, a percent and a control byte is escaped",
+          "[file_search][file_search_rows]") {
+    using yuzu::shared::binary_version::VersionSource;
+    const std::string row =
+        format_version_row({1, 2}, declared(VersionSource::pe_fixed, {1}, {}, std::string("a|b%c\x01\n\xFF", 8)));
+    CHECK(columns(row) == 7); // the delimiter never splits the product column
+    CHECK(row.find('\n') == std::string::npos);
+    CHECK(row.find("a%7Cb%25c%01%0A%FF|signature") != std::string::npos);
+    // a bidirectional control is a well-formed scalar: it passes, as in every path column
+    CHECK(format_version_row({1, 2}, declared(VersionSource::pe_fixed, {1}, {}, "a\xE2\x80\xAEz")).find("a\xE2\x80\xAEz|sig") !=
+          std::string::npos);
+}
+
+TEST_CASE("file_search rows: the longest version row fits its bound, which fits a match row's",
+          "[file_search][file_search_rows]") {
+    using yuzu::shared::binary_version::VersionSource;
+    const std::vector<std::uint32_t> five(5, 4294967295u);
+    const std::string row =
+        format_version_row({~std::uint64_t{0}, ~std::uint64_t{0}},
+                           declared(VersionSource::macho_source, five, five, std::string(yuzu::shared::binary_version::kMaxProductNameBytes, '|')));
+    CHECK(row.size() <= kMaxVersionRowBytes);
+    CHECK(row.size() > kMaxVersionRowBytes - 100); // the bound is the worst case, not slack
+    CHECK(kMaxVersionRowBytes <= kMaxMatchRowBytes);
 }

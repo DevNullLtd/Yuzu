@@ -18,8 +18,10 @@
  *   macOS  dataless materialisation off for the whole walk (a dataless file or directory then fails its open
  *          instead of downloading inside a call the deadline cannot interrupt), and the throttled disk class.
  *
- * NO CONTENT IS READ. A matched regular file is opened (O_RDONLY | O_NONBLOCK | O_NOFOLLOW) for its size,
- * time and extents and never read; no file content is read or hashed anywhere in this plugin.
+ * A MATCHED FILE IS READ ONLY WHEN A FILTER ASKS. It is opened (O_RDONLY | O_NONBLOCK | O_NOFOLLOW) for its
+ * size, time and extents and not read. With a `version` filter, one bounded agent-core call
+ * (yuzu::agent::read_binary_version, made once, in os_make_leg) re-opens it and reads its executable header;
+ * this plugin spells no read of its own and hashes nothing, and no file content is ever returned.
  */
 #include "file_search_execute.hpp"
 
@@ -155,6 +157,16 @@ UnitLeg os_make_leg(const Unit& unit) {
     out.ops = std::move(leg.ops);
     out.root_state = std::move(leg.root_state);
     out.facts = [facts = std::move(leg.facts), cell](const std::string& dir, const fsw::DirEntry& entry) {
+    // The header read of a name match, when the search carries a filter: the absolute path and the identity the
+    // listing gave the file, handed to the one bounded agent-core read, which re-opens the file itself.
+    out.version = [](const std::string& dir, const ci::DirEntry& entry, fsr::FileIdentity id) {
+        yuzu::agent::BinaryVersionRequest request;
+        request.path = ci::walk_detail::join(dir, entry.name);
+        request.expected_dev = id.dev;
+        request.expected_id = id.file_id;
+        return version_facts_of(yuzu::agent::read_binary_version(request, yuzu::agent::kBinaryVersionDeadline));
+    };
+    out.facts = [facts = std::move(leg.facts), cell](const std::string& dir, const ci::DirEntry& entry) {
         *cell = FileExtents{};
         cell->state = ExtentsState::failed; // stays so when the leg never reached the extent reader
         FileFacts f;
@@ -259,6 +271,11 @@ std::expected<std::string, RequestError> os_normalise_root(std::string_view raw)
 /// A POSIX unit has no profile directories beyond the path rule of is_user_profile_path.
 std::vector<std::string> os_user_roots(const Unit&) {
     return {};
+}
+
+/// The product name is a PE's alone: no POSIX header declares one.
+bool os_product_filter_supported() noexcept {
+    return false;
 }
 
 } // namespace yuzu::file_search

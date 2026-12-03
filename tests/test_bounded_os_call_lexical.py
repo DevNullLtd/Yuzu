@@ -7,8 +7,8 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
       firewall plugin only; and no spelling at all of the three NTFS-only control codes the NTFS
       reads use (BANNED_CODES: a code is an argument, so a call pattern would not see it);
   (b) no include of the agent-core driver bounded_single_flight.hpp, and no use of a *_for_test
-      seam declared in agents/core/include/yuzu/agent/win_*.hpp, proc_snapshot_read.hpp or
-      agents/core/src/device_load_read.hpp;
+      seam declared in agents/core/include/yuzu/agent/win_*.hpp, proc_snapshot_read.hpp,
+      binary_version_read.hpp or agents/core/src/device_load_read.hpp;
   (c) the per-file count of `bounded_call*(` sites equals GRANDFATHERED. A new file or a higher
       count fails; a lower count fails until the table is lowered, so the freeze only ratchets down;
   (d) each WIRED site keeps the text that handles a bounded answer, in shells no unit test reaches:
@@ -166,6 +166,7 @@ def seams():
     return {name
             for p in (*headers.glob("win_*.hpp"), headers / "proc_snapshot_read.hpp",
                       headers / "file_content_read.hpp", core / "src" / "device_load_read.hpp")
+                      headers / "binary_version_read.hpp", core / "src" / "device_load_read.hpp")
             for name in re.findall(r"\b(\w+_for_test)\s*\(", blank(p.read_text(encoding="utf-8")))}
 
 
@@ -239,6 +240,7 @@ class BoundedOsCall(unittest.TestCase):
 
     def test_tree(self):
         self.assertIn("read_vss_snapshots_for_test", self.seams)  # else (b) is vacuous
+        self.assertIn("read_binary_version_for_test", self.seams)  # the file_search header read's seam
         self.assertIn("set_device_load_for_test", self.seams)
         self.assertIn("set_file_content_for_test", self.seams)
         self.assertIn("set_dataless_guard_failure_for_test", self.seams)
@@ -262,6 +264,7 @@ class BoundedOsCall(unittest.TestCase):
             (new, '  #  include "bounded_single_flight.hpp"', "agent-core only"),
             (new, "auto r = read_vss_snapshots_for_test(d, f);", "seam for test binaries"),
             (new, "auto r = read_proc_snapshot_bounded_for_test(p, d, f);", "seam for test binaries"),
+            (new, "auto r = read_binary_version_for_test(q, d, f);", "seam for test binaries"),
             (new, "yuzu::agent::detail::set_device_load_for_test(f, true);", "seam for test binaries"),
             (new, "yuzu::agent::detail::set_file_content_for_test(f, true);", "seam for test binaries"),
             (new, "yuzu::agent::detail::set_dataless_guard_failure_for_test(true);", "seam for test binaries"),

@@ -54,6 +54,7 @@
 #include <yuzu/plugin.h>
 #include <yuzu/plugin.hpp>
 
+#include "binary_header_test_util.hpp"
 #include "file_search_execute.hpp"
 #include "file_search_rows.hpp"
 #include "file_search_test_support.hpp"
@@ -186,6 +187,7 @@ std::optional<LoadedPlugin> load_plugin() {
 /// One search call's parameters, owned so the YuzuParam pointers stay valid for the call.
 struct Call {
     std::string root, pattern, kinds, cursor;
+    std::string version{}, product{};
     [[nodiscard]] yuzu::agent::LocalDispatcher::Result run(const YuzuPluginDescriptor* d) const {
         std::vector<YuzuParam> params;
         params.push_back({"root", root.c_str()});
@@ -194,6 +196,10 @@ struct Call {
             params.push_back({"kinds", kinds.c_str()});
         if (!cursor.empty())
             params.push_back({"cursor", cursor.c_str()});
+        if (!version.empty())
+            params.push_back({"version", version.c_str()});
+        if (!product.empty())
+            params.push_back({"product", product.c_str()});
         yuzu::agent::LocalDispatcher dispatcher;
         return dispatcher.run(d, "search", params);
     }
@@ -430,6 +436,12 @@ TEST_CASE("file_search plugin (Windows): a missing or malformed root answers one
     check({"C:\\", "", "", ""}, "missing_pattern", "-|seq=0|q=-|");
     check({"C:\\", "ab", "", ""}, "pattern_too_few_literals", "-|seq=0|q=-|");
     check({"C:\\", "yuzu-fs-control-*.bin", "everything", ""}, "bad_kinds", "-|seq=0|q=-|");
+    // A filter outside its grammar, or with kinds other than files, is refused the same way, before any slice.
+    // Windows answers a product filter, so there is no product_unsupported here.
+    check({"C:\\", "yuzu-fs-control-*.bin", "", "", "1.x", ""}, "bad_version", "-|seq=0|q=-|");
+    check({"C:\\", "yuzu-fs-control-*.bin", "", "", "", std::string("a\tb")}, "bad_product", "-|seq=0|q=-|");
+    check({"C:\\", "yuzu-fs-control-*.bin", "directories", "", ">=1", ""}, "filter_kinds", "-|seq=0|q=-|");
+    check({"C:\\", "yuzu-fs-control-*.bin", "both", "", "", "Windows"}, "filter_kinds", "-|seq=0|q=-|");
     // A forged cursor is refused by the driver, before the mount table is read: the root need not exist.
     check({"C:\\does\\not\\exist", "yuzu-fs-control-*.bin", "", "fsv1.0.0000000000000000.0000000000000000.forged"},
           "bad_cursor", std::string{kSemantics} + "|seq=0|q=");
@@ -585,6 +597,59 @@ TEST_CASE("file_search plugin (Windows): one real search over a fixture finds th
     }
 }
 
+TEST_CASE("file_search plugin (Windows): a version filter over a fixture reports the header that declares it, and only that",
+          "[file_search][file_search_dispatcher][file_search_real]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    const QuietDeviceLoad quiet_load;
+    yuzu::agent::StandalonePluginContext pctx("file_search", {});
+    REQUIRE(plugin->descriptor->init(pctx.get()) == 0);
+    yuzu::test::ScopeExit shutdown_on_exit{[&] { plugin->descriptor->shutdown(pctx.get()); }};
+
+    Fixture fx{"yuzu_test_fs_disp_"};
+    const std::string salt = fx.root.filename().string();
+    const std::string stem = "yuzu-fs-ver-" + salt + "-";
+    // The committed PE capture, copied: 1.2.3.4. A text file beside it declares nothing.
+    write_file(fx.root / (stem + "pe.bin"), bhtest::load_fixture("pe_version.bin"));
+    write_file(fx.root / (stem + "text.bin"), "not a binary");
+
+    const Search hit = search_all(plugin->descriptor, {fx.root.string(), stem + "*.bin", "", "", "=1.2", ""});
+    REQUIRE_FALSE(hit.slices.empty());
+    const bool searched = fixture_was_searched(hit);
+    require_searched_when_searchable(fx.root, hit, searched);
+    CHECK(hit.last().rc == 0);
+    if (!searched) {
+        CHECK(std::ranges::none_of(hit.rows, [](const std::string& r) { return starts(r, "match|"); }));
+        return;
+    }
+    CHECK(found_paths(hit) == std::vector<std::string>{label_of(fx.root) + "/" + stem + "pe.bin"}); // the text declares nothing
+    const auto match = std::ranges::find_if(hit.rows, [](const std::string& r) { return starts(r, "match|"); });
+    REQUIRE(match != hit.rows.end());
+    const auto m = split(*match);
+    const auto ver = std::ranges::find_if(hit.rows, [&](const std::string& r) { return starts(r, "version|" + m[3] + "|"); });
+    REQUIRE(ver != hit.rows.end());
+    const auto v = split(*ver);
+    REQUIRE(v.size() == 7);
+    CHECK(v[2] == "pe_fixed");
+    CHECK(v[3] == "1.2.3.4");
+    CHECK(v[5] == "Yuzu Fixture");
+    CHECK(v[6] == "signature=not_checked");
+    CHECK(std::ranges::count_if(hit.rows, [](const std::string& r) { return starts(r, "version|"); }) == 1);
+    CHECK(std::ranges::none_of(hit.rows, [](const std::string& r) { return starts(r, "gap|"); }));
+    CHECK(std::ranges::any_of(hit.rows, [](const std::string& r) { return starts(r, "coverage|complete|"); }));
+
+    // a filter nothing declares: no match, no gap, and coverage still complete
+    const Search miss = search_all(plugin->descriptor, {fx.root.string(), stem + "*.bin", "", "", ">=9.9", ""});
+    CHECK(found_paths(miss).empty());
+    CHECK(std::ranges::none_of(miss.rows, [](const std::string& r) { return starts(r, "version|") || starts(r, "gap|"); }));
+    CHECK(std::ranges::any_of(miss.rows, [](const std::string& r) { return starts(r, "coverage|complete|"); }));
+    check_quiet_coverage(hit.rows);
+    check_quiet_coverage(miss.rows);
+}
+
 TEST_CASE("file_search plugin (Windows): init pins the module, so it stays mapped after the handle that loaded it is released",
           "[file_search][file_search_dispatcher][file_search_pin]") {
     const fs::path path = find_plugin();
@@ -669,6 +734,13 @@ TEST_CASE("file_search plugin: a missing or malformed parameter answers one type
     check({"/", "", "", ""}, "missing_pattern", "-|seq=0|q=-|");
     check({"/", "ab", "", ""}, "pattern_too_few_literals", "-|seq=0|q=-|");
     check({"/", "yuzu-fs-control-*.bin", "everything", ""}, "bad_kinds", "-|seq=0|q=-|");
+    // A filter outside its grammar, or with kinds other than files, is refused the same way, before any slice.
+    check({"/", "yuzu-fs-control-*.bin", "", "", "1.x", ""}, "bad_version", "-|seq=0|q=-|");
+    check({"/", "yuzu-fs-control-*.bin", "", "", "", std::string("a\tb")}, "bad_product", "-|seq=0|q=-|");
+    check({"/", "yuzu-fs-control-*.bin", "directories", "", ">=1", ""}, "filter_kinds", "-|seq=0|q=-|");
+    // Linux and macOS cannot answer a product filter: a clear refusal, never a silent no-match (it is judged
+    // before the kinds, so a product filter with kinds=both answers product_unsupported here, not filter_kinds).
+    check({"/", "yuzu-fs-control-*.bin", "", "", "", "Windows"}, "product_unsupported", "-|seq=0|q=-|");
     // A forged cursor is refused by the driver, before the mount table is read: the root need not exist.
     check({"/does/not/exist", "yuzu-fs-control-*.bin", "", "fsv1.0.0000000000000000.0000000000000000.forged"},
           "bad_cursor", std::string{kSemantics} + "|seq=0|q=");
@@ -762,6 +834,71 @@ TEST_CASE("file_search plugin: one real search over a fixture finds the controls
         CHECK(std::ranges::any_of(s.rows, [](const std::string& r) { return starts(r, "volume|") && r.find("|not_searched|") != std::string::npos; }));
         CHECK(std::ranges::any_of(s.rows, [](const std::string& r) { return starts(r, "coverage|partial|"); }));
     }
+}
+
+TEST_CASE("file_search plugin: a version filter over a fixture reports the headers that declare it, and only those",
+          "[file_search][file_search_dispatcher][file_search_real]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    const QuietDeviceLoad quiet_load;
+    yuzu::agent::StandalonePluginContext pctx("file_search", {});
+    REQUIRE(plugin->descriptor->init(pctx.get()) == 0);
+    yuzu::test::ScopeExit shutdown_on_exit{[&] { plugin->descriptor->shutdown(pctx.get()); }};
+
+    Fixture fx{"yuzu_test_fs_disp_"};
+    const std::string salt = fx.root.filename().string();
+    const std::string stem = "yuzu-fs-ver-" + salt + "-";
+    // The committed header captures, copied: 1.2.3.4 (PE), 1.2.3 (Mach-O dylib), 1 (ELF SONAME), and a text file.
+    write_file(fx.root / (stem + "pe.bin"), bhtest::load_fixture("pe_version.bin"));
+    write_file(fx.root / "sub" / (stem + "macho.bin"), bhtest::load_fixture("macho_thin.bin"));
+    write_file(fx.root / (stem + "elf.bin"), bhtest::load_fixture("elf_shared.bin"));
+    write_file(fx.root / (stem + "text.bin"), "not a binary");
+
+    const Search hit = search_all(plugin->descriptor, {fx.root.string(), stem + "*.bin", "", "", "=1.2", ""});
+    REQUIRE_FALSE(hit.slices.empty());
+    const bool searched = fixture_was_searched(hit);
+    require_searched_when_searchable(fx.root, hit, searched);
+    CHECK(hit.last().rc == 0);
+    if (!searched) {
+        CHECK(std::ranges::none_of(hit.rows, [](const std::string& r) { return starts(r, "match|"); }));
+        return;
+    }
+    const fs::path pe = fx.root / (stem + "pe.bin");
+    const fs::path macho = fx.root / "sub" / (stem + "macho.bin");
+    std::vector<std::string> expected{pe.string(), macho.string()};
+    std::ranges::sort(expected);
+    CHECK(found_paths(hit) == expected); // the ELF declares 1, the text declares nothing
+    std::size_t versions = 0;
+    for (const auto& row : hit.rows) {
+        if (!starts(row, "match|"))
+            continue;
+        const auto m = split(row);
+        const std::string path = *fsr::decode_name(m[1]);
+        const auto it = std::ranges::find_if(hit.rows, [&](const std::string& r) { return starts(r, "version|" + m[3] + "|"); });
+        REQUIRE(it != hit.rows.end());
+        ++versions;
+        const auto v = split(*it);
+        REQUIRE(v.size() == 7);
+        CHECK(v[2] == (path == pe.string() ? "pe_fixed" : "macho_dylib"));
+        CHECK(v[3] == (path == pe.string() ? "1.2.3.4" : "1.2.3"));
+        CHECK(v[5] == (path == pe.string() ? "Yuzu Fixture" : "-"));
+        CHECK(v[6] == "signature=not_checked");
+    }
+    CHECK(versions == 2);
+    CHECK(std::ranges::count_if(hit.rows, [](const std::string& r) { return starts(r, "version|"); }) == 2);
+    CHECK(std::ranges::none_of(hit.rows, [](const std::string& r) { return starts(r, "gap|"); }));
+    CHECK(std::ranges::any_of(hit.rows, [](const std::string& r) { return starts(r, "coverage|complete|"); }));
+
+    // a filter nothing declares: no match, no gap, and coverage still complete
+    const Search miss = search_all(plugin->descriptor, {fx.root.string(), stem + "*.bin", "", "", ">=9.9", ""});
+    CHECK(found_paths(miss).empty());
+    CHECK(std::ranges::none_of(miss.rows, [](const std::string& r) { return starts(r, "version|") || starts(r, "gap|"); }));
+    CHECK(std::ranges::any_of(miss.rows, [](const std::string& r) { return starts(r, "coverage|complete|"); }));
+    check_quiet_coverage(hit.rows);
+    check_quiet_coverage(miss.rows);
 }
 
 TEST_CASE("file_search plugin: the name rule of the OS decides whether a different spelling matches",
