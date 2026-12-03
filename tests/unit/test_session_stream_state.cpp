@@ -185,6 +185,7 @@ TEST_CASE("survey state: the budgets add up", "[session_bridge][stream_state]") 
     CHECK(stream::kRecordMaxBytes ==
           stream::kFirstRecordMax + stream::kMaxMembers * stream::kMemberGrowthMax);
     CHECK(stream::kHorizonSeconds == 32 * kDay);
+    CHECK(stream::kMaxRetainedBytes == std::size_t{32} * 1024 * 1024); // the owner's 32 MiB, as a literal
 
     // The worst record the budgets allow really fits inside kRecordMaxBytes.
     auto rec = survey({});

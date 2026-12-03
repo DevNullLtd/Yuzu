@@ -1118,6 +1118,8 @@ TEST_CASE("session bridge: stop gives all its goodbyes one bound", "[session_bri
         byes.push_back(pipe->send_until.back());
     }
     CHECK(byes[0] == byes[1]);
+    CHECK(byes[0] != (SteadyTime::max)()); // a bound, not an unbounded wait
+    CHECK(byes[0] <= test_now() + kHelperSendBound); // and the one stop() takes, no later
 }
 
 // ── Surveys ──────────────────────────────────────────────────────────────────
@@ -2327,6 +2329,11 @@ TEST_CASE("session bridge: the least that fits 500 surveys and 32 MiB, and no mo
     }
     // The 501st is refused, naming the survey limit.
     CHECK(defer(*bridge, "cmd-501").lines.front() == "status|error|survey store full (limit 500 surveys)");
+    // Refused, never evicted: all 500 are still stored and the oldest still reads whole.
+    const auto after_501 = kv->list_keys_sized("__bridge__", "stream/");
+    REQUIRE(after_501);
+    CHECK(after_501->size() == 500);
+    CHECK(result(*bridge, ids.front()).lines[1] == "state|complete");
     bridge.reset();
 
     // One record purged: the room left is what the exact total says, and not a byte more.
@@ -2347,6 +2354,9 @@ TEST_CASE("session bridge: the least that fits 500 surveys and 32 MiB, and no mo
     const auto too_big = defer(*bridge, "cmd-big");
     CHECK(too_big.lines.front() == "status|error|survey store full (limit 32 MiB)");
     CHECK(too_big.provenance == "bridge:store_full");
+    const auto after_big = kv->list_keys_sized("__bridge__", "stream/");
+    REQUIRE(after_big);
+    CHECK(after_big->size() == 499); // the refusal stored nothing and evicted nothing
     bridge.reset();
     bridge = make(users(members_that_fit));
     CHECK(defer(*bridge, "cmd-fits").rc == 0);
