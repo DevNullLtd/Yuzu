@@ -29081,4 +29081,1004 @@ TEST_CASE("Registry mechanism (Windows): a recovery edge whose submission throws
     CHECK(eventually([&] { return counters().probe_workers_active == 0; }, kDeafBound));
 }
 
+// ═══ #7877 R3 PR-A commit A-5 part 2: the Registry ancestor chain, ESTABLISHMENT cases ════════
+//
+// ONE delimited block (F2 shares this file: no F2 case and no existing case body is touched). It
+// proves what the chain does at establishment and at a re-arm, driven by the `chain` test control
+// (the production seed is FALSE) and an interval above 0. NOT here, because each needs the
+// consumer (debt, event verification, the decided-harvest install) that a later commit adds, and
+// is MOVED TO A-6: W2, W3, W4, W5, W6, W17, W18, W19, W21, W24, W26, W33, W36, W37, the recovery
+// halves of W10 (the next periodic verification installs a complete chain), W34 section 2 and the
+// install counts of W35.
+//
+// Rules the block keeps (plan 8.1, E3-6, E3-7):
+//   - every key is salted per case (SaltedHkcuTree, RegShelterRig, RegRootShelterRig, RegLinkRig,
+//     ClassKeyRig); nothing renames or deletes HKCU\Software or HKCU\Software\Yuzu;
+//   - the chain registers HKCU\Software (node 1), which every other watch of the host shares: an
+//     exact count is asserted only where a shared node cannot feed it (the per-watch node count
+//     and cause, the hook invocation counts, the install counts); `chain_signals` and
+//     `chain_callbacks_entered` are lower bounds, or exact zero only for a watch with no node;
+//   - the per-site open counters are CUT (plan ruling 1): the tests count INVOCATIONS of
+//     `chain_hook` (open(level), notify(level)) and of `name_hook`. A hook count is an ATTEMPT
+//     count: a mutation that keeps the hook call and removes only the open is pin 1's job;
+//   - a watch's path is Software\<salted>\A\B\T (five components, four chain nodes). Software\Yuzu
+//     is not used (a node shared with every other Yuzu test), so the plan's "K = 6, nodes 5" reads
+//     here "K = 5, nodes 4"; the rule it states is the same.
+namespace {
+
+[[nodiscard]] constexpr std::size_t chain_slot(registry_chain::ChainCause c) {
+    return static_cast<std::size_t>(c);
+}
+[[nodiscard]] std::uint64_t chain_partial_of(const RegistryMechanismDebugCounters& c,
+                                             registry_chain::ChainCause cause) {
+    return c.chain_partial_total[chain_slot(cause)];
+}
+[[nodiscard]] std::uint64_t chain_partial_sum(const RegistryMechanismDebugCounters& c) {
+    std::uint64_t n = 0;
+    for (const auto v : c.chain_partial_total)
+        n += v;
+    return n;
+}
+
+/// The chain hook's state. Shared by value into the hook (the hook runs on detached probe workers
+/// and, for the install-side stages, under the mechanism's lock), so the state is a shared_ptr
+/// every holder keeps alive. The mutex is a leaf: nothing here calls back into the mechanism, and
+/// a case never holds it while it reads the mechanism's counters.
+struct ChainHookState {
+    struct Call {
+        RegistryChainStage stage;
+        std::size_t level;
+    };
+    mutable std::mutex mu;
+    std::vector<Call> calls;
+    std::map<std::pair<int, std::size_t>, long> inject; ///< (stage, level) -> the raw status to inject
+    std::set<int> throws;                                ///< stages whose call throws bad_alloc
+    std::chrono::milliseconds slow_open{0};              ///< a nap inside every open-stage call
+
+    void inject_code(RegistryChainStage s, std::size_t level, long code) {
+        std::lock_guard lk(mu);
+        inject[{static_cast<int>(s), level}] = code;
+    }
+    void throw_at(RegistryChainStage s) {
+        std::lock_guard lk(mu);
+        throws.insert(static_cast<int>(s));
+    }
+    void clear_injections() {
+        std::lock_guard lk(mu);
+        inject.clear();
+        throws.clear();
+    }
+    void set_slow_open(std::chrono::milliseconds nap) {
+        std::lock_guard lk(mu);
+        slow_open = nap;
+    }
+    void clear_calls() {
+        std::lock_guard lk(mu);
+        calls.clear();
+    }
+    [[nodiscard]] std::size_t count(RegistryChainStage s) const {
+        std::lock_guard lk(mu);
+        std::size_t n = 0;
+        for (const auto& c : calls)
+            n += c.stage == s ? 1 : 0;
+        return n;
+    }
+    [[nodiscard]] std::size_t count(RegistryChainStage s, std::size_t level) const {
+        std::lock_guard lk(mu);
+        std::size_t n = 0;
+        for (const auto& c : calls)
+            n += (c.stage == s && c.level == level) ? 1 : 0;
+        return n;
+    }
+    /// The worker-side stages (reserve, event, wait, open, notify): zero for a watch that never
+    /// armed a chain.
+    [[nodiscard]] std::size_t worker_stage_calls() const {
+        std::lock_guard lk(mu);
+        std::size_t n = 0;
+        for (const auto& c : calls)
+            n += (c.stage == RegistryChainStage::reserve || c.stage == RegistryChainStage::event ||
+                  c.stage == RegistryChainStage::wait || c.stage == RegistryChainStage::open ||
+                  c.stage == RegistryChainStage::notify)
+                     ? 1
+                     : 0;
+        return n;
+    }
+    /// The record-only stages the install performed, in order (repoint, disarm, retire).
+    [[nodiscard]] std::vector<RegistryChainStage> record_sequence() const {
+        std::lock_guard lk(mu);
+        std::vector<RegistryChainStage> out;
+        for (const auto& c : calls)
+            if (c.stage == RegistryChainStage::repoint || c.stage == RegistryChainStage::disarm ||
+                c.stage == RegistryChainStage::retire)
+                out.push_back(c.stage);
+        return out;
+    }
+
+    [[nodiscard]] static RegistryChainHook hook(const std::shared_ptr<ChainHookState>& st) {
+        return [st](RegistryChainStage s, std::size_t level) -> std::optional<long> {
+            std::optional<long> code;
+            bool do_throw = false;
+            std::chrono::milliseconds nap{0};
+            {
+                std::lock_guard lk(st->mu);
+                st->calls.push_back({s, level});
+                if (const auto it = st->inject.find({static_cast<int>(s), level});
+                    it != st->inject.end())
+                    code = it->second;
+                do_throw = st->throws.count(static_cast<int>(s)) != 0;
+                if (s == RegistryChainStage::open)
+                    nap = st->slow_open;
+            }
+            if (nap.count() > 0)
+                std::this_thread::sleep_for(nap);
+            if (do_throw)
+                throw std::bad_alloc();
+            return code;
+        };
+    }
+};
+
+/// rename_controls with the chain turned ON (the seed is FALSE), the hook installed, and the
+/// interval the caller names (it must be above 0: the one-switch rule keeps the chain off at 0).
+/// `strike` widens the backend retry like strike_controls, for the Ancestor-mode legs.
+[[nodiscard]] RegistryMechanismTestControls chain_controls(std::chrono::milliseconds verify,
+                                                           const std::shared_ptr<ChainHookState>& st,
+                                                           bool chain = true, bool strike = false) {
+    auto ctl = rename_controls(verify);
+    if (strike)
+        ctl.backend_retry_base = 2000ms;
+    ctl.chain = chain;
+    ctl.chain_hook = ChainHookState::hook(st);
+    return ctl;
+}
+
+/// HKCU\Software\<salted>\A\B\T: a watched target of five components, four chain nodes
+/// (Software, <salted>, A, B). Declare it BEFORE the harness.
+struct ChainRig : SaltedHkcuTree {
+    static constexpr std::size_t kNodes = 4;
+    std::string rel{"A\\B\\T"};
+    std::string path;
+    bool ok{false};
+    explicit ChainRig(const char* tag) : SaltedHkcuTree(tag), path(full("A\\B\\T")) {
+        ok = make(rel);
+    }
+    [[nodiscard]] bool write_target(DWORD v) const { return write(rel, v); }
+};
+
+/// The handles the process gains while ONE watch is established under `ctl` and settled: a
+/// reference for what a given chain shape owns (keys, event, wait). A first call in a process
+/// creates lazily-built state, so a case calls this once to warm up and discards that result.
+[[nodiscard]] DWORD established_handle_delta(const std::string& path,
+                                             RegistryMechanismTestControls ctl) {
+    std::this_thread::sleep_for(300ms);
+    const DWORD before = process_handle_count();
+    DWORD after = 0;
+    {
+        RegVerifyHarness h({path}, std::move(ctl));
+        REQUIRE(quiesced(h));
+        after = process_handle_count();
+        h.engine.stop();
+    }
+    return after - before;
+}
+
+/// The checks every "establishment stands" case shares: the watch is healthy, Notification-
+/// covered, never faulted, and the sweeper and the backend never failed.
+void check_establishment_stands(RegVerifyHarness& h) {
+    const auto c = h.counters();
+    CHECK(h.all_notification());
+    CHECK(h.engine.stats().armed_faulted == 0);
+    CHECK(faulted_events(h) == 0);
+    CHECK(c.probe_backend_failed == 0);
+    CHECK(c.sweep_pass_failed == 0);
+}
+
+} // namespace
+
+// W1: establishment arms a COMPLETE chain on every ancestor. The hook counts are the attempt
+// counts (one open and one notify per level 1..4, nothing at level 0 or 5), the install repoints
+// then retires (a first install), and the CONFIRMING open stays: the fresh name is read twice
+// (the capture, then the confirming by-path read) with the chain on, exactly as with it off.
+// Mutation pinned: M14, the confirming open skipped when a chain is wanted -> the fresh-name
+// count drops to one.
+TEST_CASE("Registry chain (real mechanism): establishment arms a complete chain on every ancestor "
+          "and leaves the confirming open in place (#7877 R3 A-5, W1)",
+          "[spark][mechanism][windows][5719][7877]") {
+    ChainRig rig("chain_w1");
+    REQUIRE(rig.ok);
+    constexpr std::size_t kFreshReads = 2; // the capture, then the confirming read
+    SECTION("positive control: chain = false arms nothing and still confirms") {
+        auto kn = std::make_shared<KeyedNameCount>();
+        auto st = std::make_shared<ChainHookState>();
+        auto ctl = chain_controls(60s, st, /*chain=*/false);
+        ctl.name_hook = keyed_count_hook(kn);
+        RegVerifyHarness h({rig.path}, ctl);
+        const auto c = h.counters();
+        CHECK(st->worker_stage_calls() == 0);
+        CHECK(c.chain_nodes_live == 0);
+        CHECK(c.chain_installed_total == 0);
+        CHECK(chain_partial_sum(c) == 0);
+        CHECK(c.chain_kept_stale == 0);
+        CHECK(kn->fresh_for(rig.path) == static_cast<int>(kFreshReads));
+        check_establishment_stands(h);
+        h.engine.stop();
+    }
+    SECTION("chain = true") {
+        auto kn = std::make_shared<KeyedNameCount>();
+        auto st = std::make_shared<ChainHookState>();
+        auto ctl = chain_controls(60s, st);
+        ctl.name_hook = keyed_count_hook(kn);
+        RegVerifyHarness h({rig.path}, ctl);
+        const auto c = h.counters();
+        CHECK(c.chain_nodes_live == ChainRig::kNodes);
+        CHECK(c.chain_partial_now == 0);
+        CHECK(c.chain_kept_stale == 0);
+        CHECK(c.chain_installed_total == 1);
+        CHECK(c.chain_installed_partial == 0);
+        CHECK(chain_partial_of(c, registry_chain::ChainCause::complete) == 1);
+        CHECK(chain_partial_sum(c) == 1);
+        // One open and one notify registration per ancestor level, none anywhere else.
+        for (std::size_t level = 1; level <= ChainRig::kNodes; ++level) {
+            INFO("level " << level);
+            CHECK(st->count(RegistryChainStage::open, level) == 1);
+            CHECK(st->count(RegistryChainStage::notify, level) == 1);
+        }
+        CHECK(st->count(RegistryChainStage::open) == ChainRig::kNodes);
+        CHECK(st->count(RegistryChainStage::notify) == ChainRig::kNodes);
+        CHECK(st->count(RegistryChainStage::reserve) == 1);
+        CHECK(st->count(RegistryChainStage::event) == 1);
+        CHECK(st->count(RegistryChainStage::wait) == 1);
+        CHECK(st->count(RegistryChainStage::install) == 1);
+        CHECK(st->record_sequence() ==
+              std::vector<RegistryChainStage>{RegistryChainStage::repoint,
+                                              RegistryChainStage::retire});
+        // The confirming open is still made: the same two fresh-name reads as with the chain off.
+        CHECK(kn->fresh_for(rig.path) == static_cast<int>(kFreshReads));
+        check_establishment_stands(h);
+        h.engine.stop();
+    }
+}
+
+// W7: an HKCR watch holds no chain even with `chain = true` (the structural exclusion: a merged
+// hive has no ancestors of its own to arm). Nothing worker-side runs for it, no counter moves, no
+// callback is entered across a shadowing and its recovery, and a watch whose key is two
+// components deep (so a chain of one node WOULD be expected) is not marked stale: the KEEP
+// tripwire's `off` exemption.
+// Positive control: the same controls give an HKCU watch of the same depth a chain.
+// Mutation pinned: M47, the row-11 tripwire without the `off` exemption -> chain_kept_stale 1.
+TEST_CASE("Registry chain (real mechanism): an HKCR watch holds no chain even with the chain on "
+          "(#7877 R3 A-5, W7)",
+          "[spark][mechanism][windows][5719][7877]") {
+    skip_hkcr_case_under_local_system(); // a premise mismatch, not a missing privilege
+    if (!hklm_classes_writable())
+        skip_or_fail_registry("HKLM\\SOFTWARE\\Classes is not writable with this token: the HKCR "
+                              "cases need a machine class key");
+    {
+        // The positive control: an HKCU watch under the same controls arms its chain.
+        SaltedHkcuTree tree("chain_w7_ctl");
+        REQUIRE(tree.make("child"));
+        auto st = std::make_shared<ChainHookState>();
+        RegVerifyHarness h({tree.full("child")}, chain_controls(60s, st));
+        CHECK(h.counters().chain_nodes_live == 2); // Software and <salted>
+        h.engine.stop();
+    }
+    ClassKeyRig rig("chain_w7");
+    REQUIRE(rig.create_machine());
+    auto st = std::make_shared<ChainHookState>();
+    RegVerifyHarness h({rig.rel_child}, chain_controls(20ms, st), nullptr, "HKCR");
+    REQUIRE(eventually([&] { return h.counters().verify_launched >= 3; }, kDeafBound));
+    {
+        const auto c = h.counters();
+        CHECK(st->worker_stage_calls() == 0);
+        CHECK(c.chain_nodes_live == 0);
+        CHECK(c.chain_partial_now == 0);
+        CHECK(c.chain_installed_total == 0);
+        CHECK(chain_partial_sum(c) == 0);
+        CHECK(c.chain_signals == 0);
+        CHECK(c.chain_kept_stale == 0);
+    }
+    // A change across the shadowing: the per-user key appears over the machine key, the watch
+    // faults as re-pointed and the retry recovers onto it. Through all of it the chain stays off.
+    h.apply(chain_controls(60s, st));
+    std::this_thread::sleep_for(100ms);
+    REQUIRE(rig.create_user());
+    h.apply(chain_controls(50ms, st));
+    CHECK(eventually([&] { return faulted_events(h) >= 1; }, kDeafBound));
+    const auto fired0 = h.fired();
+    const auto rsyn0 = h.counters().synthetic_fires;
+    REQUIRE(eventually([&] { return h.settled(fired0, rsyn0); }, kDeafBound));
+    const auto c = h.counters();
+    CHECK(st->worker_stage_calls() == 0);
+    CHECK(c.chain_nodes_live == 0);
+    CHECK(c.chain_installed_total == 0);
+    CHECK(chain_partial_sum(c) == 0);
+    CHECK(c.chain_signals == 0);
+    CHECK(c.chain_kept_stale == 0);
+    CHECK(registry_chain_callbacks_entered_for_test(*h.raw).value_or(1) == 0);
+    h.engine.stop();
+}
+
+// W8: a path with a literal `WOW6432Node` component under the salted root is chained like any
+// other: four nodes, one of them that component, opened by its literal name. The native-view rule
+// is pin 8's (no KEY_WOW64_* token in R); this proves the literal treatment of the component,
+// not redirection behaviour.
+// Positive control: the same shape without the component arms the same count one level shallower.
+TEST_CASE("Registry chain (real mechanism): a literal WOW6432Node component is a chain node like "
+          "any other (#7877 R3 A-5, W8)",
+          "[spark][mechanism][windows][5719][7877]") {
+    SaltedHkcuTree tree("chain_w8");
+    REQUIRE(tree.make("WOW6432Node\\B\\T"));
+    REQUIRE(tree.make("B\\T"));
+    auto st = std::make_shared<ChainHookState>();
+    RegVerifyHarness h({tree.full("WOW6432Node\\B\\T")}, chain_controls(60s, st));
+    auto c = h.counters();
+    CHECK(c.chain_nodes_live == 4); // Software, <salted>, WOW6432Node, B
+    CHECK(chain_partial_of(c, registry_chain::ChainCause::complete) == 1);
+    CHECK(chain_partial_sum(c) == 1);
+    for (std::size_t level = 1; level <= 4; ++level) {
+        INFO("level " << level);
+        CHECK(st->count(RegistryChainStage::open, level) == 1);
+        CHECK(st->count(RegistryChainStage::notify, level) == 1);
+    }
+    CHECK(st->count(RegistryChainStage::open) == 4);
+    check_establishment_stands(h);
+    h.engine.stop();
+
+    // The control: without the component the path is one level shallower, so three nodes.
+    auto st2 = std::make_shared<ChainHookState>();
+    RegVerifyHarness h2({tree.full("B\\T")}, chain_controls(60s, st2));
+    c = h2.counters();
+    CHECK(c.chain_nodes_live == 3);
+    CHECK(st2->count(RegistryChainStage::open) == 3);
+    h2.engine.stop();
+}
+
+// W13: an empty subkey (a watch on the hive root itself, driven directly: the engine refuses it)
+// holds no chain with `chain = true` either: no stage runs, no counter moves, the tripwire does
+// not trip (zero held, zero expected). The `notifications_consumed` bound the plan cites is not
+// asserted: the root-key watch listens on the shared HKCU root, so that count is a property of the
+// host (the plan's line reference no longer carries it).
+// Positive control (its own section): a Target watch driven the same way arms four nodes.
+TEST_CASE("Registry chain (real mechanism): an empty-subkey root-key watch holds no chain with the "
+          "chain on (#7877 R3 A-5, W13)",
+          "[spark][mechanism][windows][5719][7877]") {
+    ChainRig rig("chain_w13");
+    REQUIRE(rig.ok);
+    auto st = std::make_shared<ChainHookState>();
+    auto mech = make_registry_mechanism();
+    REQUIRE(mech != nullptr);
+    auto ctl = chain_controls(20ms, st);
+    ctl.caller_wait_budget = 5000ms; // the initial probe commits inside watch() itself
+    REQUIRE(set_registry_test_controls_for_test(*mech, std::move(ctl)));
+    mech->start([](const std::string&, SparkData) {},
+                [](const std::string&, bool, std::string_view) {});
+    const auto counters = [&] {
+        return registry_debug_counters_for_test(*mech).value_or(RegistryMechanismDebugCounters{});
+    };
+    SECTION("the root-key watch") {
+        const auto spec = registry_spec("HKCU", "");
+        const std::string key = spark_key(spec);
+        const auto armed = mech->watch(key, spec.params);
+        if (!armed.has_value()) {
+            mech->stop();
+            skip_or_fail_registry("the Registry mechanism refuses a root-key watch (" +
+                                  armed.error() + "): the empty-subkey skip is review-only");
+        }
+        std::this_thread::sleep_for(300ms); // several sweeper cadences
+        const auto c = counters();
+        CHECK(st->worker_stage_calls() == 0);
+        CHECK(c.chain_nodes_live == 0);
+        CHECK(c.chain_partial_now == 0);
+        CHECK(c.chain_installed_total == 0);
+        CHECK(chain_partial_sum(c) == 0);
+        CHECK(c.chain_signals == 0);
+        CHECK(c.chain_kept_stale == 0);
+        CHECK(c.verify_launched == 0); // and it is never verified
+        mech->stop();
+    }
+    SECTION("positive control: a Target watch driven the same way arms its chain") {
+        const auto spec = registry_spec("HKCU", rig.path);
+        const auto armed = mech->watch(spark_key(spec), spec.params);
+        REQUIRE(armed.has_value());
+        const auto c = counters();
+        CHECK(c.chain_nodes_live == ChainRig::kNodes);
+        CHECK(st->count(RegistryChainStage::open) == ChainRig::kNodes);
+        mech->stop();
+    }
+}
+
+// W14: no partial chain leaks on any exit. A chain armed with its level-3 node refused (three of
+// four nodes, a chain event, a chain wait) is torn down by unwatch and by stop: the process
+// handle count after twelve cycles is the count before them. Positive control: every cycle checks
+// that the partial chain really existed (three nodes live) before it is torn down.
+// Mutation pinned: M17, drain_watch skipping the chain wait -> a wait object (a kernel handle)
+// leaks per cycle.
+TEST_CASE("Registry chain (real mechanism): a partial chain leaks nothing on unwatch or on stop "
+          "(#7877 R3 A-5, W14)",
+          "[spark][mechanism][windows][5719][7877]") {
+    ChainRig rig("chain_w14");
+    REQUIRE(rig.ok);
+    const auto cycle = [&](bool explicit_unwatch) {
+        auto st = std::make_shared<ChainHookState>();
+        st->inject_code(RegistryChainStage::open, 3, ERROR_ACCESS_DENIED);
+        auto mech = make_registry_mechanism();
+        REQUIRE(mech != nullptr);
+        auto ctl = chain_controls(60s, st);
+        ctl.caller_wait_budget = 5000ms;
+        REQUIRE(set_registry_test_controls_for_test(*mech, std::move(ctl)));
+        mech->start([](const std::string&, SparkData) {},
+                    [](const std::string&, bool, std::string_view) {});
+        const auto spec = registry_spec("HKCU", rig.path);
+        const std::string key = spark_key(spec);
+        const auto armed = mech->watch(key, spec.params);
+        REQUIRE(armed.has_value());
+        const auto c = registry_debug_counters_for_test(*mech).value_or(RegistryMechanismDebugCounters{});
+        CHECK(c.chain_nodes_live == ChainRig::kNodes - 1); // the partial chain really existed
+        CHECK(chain_partial_of(c, registry_chain::ChainCause::denied) == 1);
+        if (explicit_unwatch)
+            mech->unwatch(key);
+        mech->stop();
+    };
+    const auto run = [&](bool explicit_unwatch) {
+        for (int i = 0; i < 2; ++i) // warm up: lazily created process-wide state is not a leak
+            cycle(explicit_unwatch);
+        std::this_thread::sleep_for(300ms);
+        const DWORD before = process_handle_count();
+        for (int i = 0; i < 12; ++i)
+            cycle(explicit_unwatch);
+        std::this_thread::sleep_for(300ms);
+        const DWORD after = process_handle_count();
+        INFO("process handles before " << before << ", after " << after);
+        CHECK(after <= before + 5);
+    };
+    SECTION("unwatch, then stop") { run(true); }
+    SECTION("stop with the partial watch still live") { run(false); }
+}
+
+namespace {
+
+/// One W10 stage: what is injected, and what establishment must then own. `handles_missing` is
+/// the number of kernel handles the chain's end state lacks against a complete chain (the keys
+/// never opened or closed again, the chain event, the chain wait), measured against a reference
+/// establishment of the same key in the same process.
+struct W10Stage {
+    const char* tag;
+    RegistryChainStage stage;
+    std::size_t level;
+    long code;
+    bool throws;
+    registry_chain::ChainCause cause;
+    std::uint64_t nodes;     ///< chain_nodes_live after establishment
+    std::uint64_t installed; ///< chain_installed_total (the install-throws stage installs nothing)
+    DWORD handles_missing;
+};
+
+void run_w10_stage(const W10Stage& s) {
+    ChainRig rig(s.tag);
+    REQUIRE(rig.ok);
+    {
+        auto warm = std::make_shared<ChainHookState>(); // lazily created process-wide state
+        (void)established_handle_delta(rig.path, chain_controls(60s, warm));
+    }
+    DWORD d_ref = 0;
+    {
+        auto ref = std::make_shared<ChainHookState>();
+        d_ref = established_handle_delta(rig.path, chain_controls(60s, ref));
+    }
+    auto st = std::make_shared<ChainHookState>();
+    if (s.throws)
+        st->throw_at(s.stage);
+    else
+        st->inject_code(s.stage, s.level, s.code);
+    std::this_thread::sleep_for(300ms);
+    const DWORD before = process_handle_count();
+    RegVerifyHarness h({rig.path}, chain_controls(60s, st));
+    REQUIRE(quiesced(h));
+    const DWORD after = process_handle_count();
+    const auto c = h.counters();
+    // The establishment stands: healthy, covered, no fault, no backend or sweeper failure.
+    check_establishment_stands(h);
+    // The cause is exactly the injected one, counted once and nowhere else.
+    CHECK(chain_partial_of(c, s.cause) == 1);
+    CHECK(chain_partial_sum(c) == 1);
+    CHECK(c.chain_installed_total == s.installed);
+    CHECK(c.chain_nodes_live == s.nodes);
+    // The gauge counts a watch whose recorded cause is partial, installed chain or not: a failed
+    // install leaves `install_failed` on the watch (the next periodic verification repairs it).
+    CHECK(c.chain_partial_now == (registry_chain::is_partial(s.cause) ? 1u : 0u));
+    // The injection was reached (the positive control of every stage).
+    CHECK(st->count(s.stage, s.level) >= 1);
+    // The owned-resource set: against a complete chain, exactly the missing handles.
+    INFO("reference delta " << d_ref << ", this delta " << (after - before) << ", missing "
+                            << s.handles_missing);
+    CHECK((after - before) + s.handles_missing == d_ref);
+    h.engine.stop();
+}
+
+} // namespace
+
+// W10a to W10f, the ESTABLISHMENT half (the recovery half, a later periodic verification that
+// installs a complete chain, needs the consumer and is A-6's): one case per injection stage. The
+// establishment stands every time, the cause is the injected one, and the owned set is exactly
+// what the stage leaves. Each case begins with a warm-up and a reference establishment (a complete
+// chain) so the handle arithmetic is relative to the same key in the same process.
+// Mutations pinned: M15, a chain failure fails the establishment (every stage: the backend fails
+// and the coverage drops); M31, arm_chain writing `ok = false` (the same assertions).
+TEST_CASE("Registry chain (real mechanism): a refused reservation degrades the chain and never "
+          "the establishment (#7877 R3 A-5, W10a)",
+          "[spark][mechanism][windows][5719][7877]") {
+    run_w10_stage({"chain_w10a", RegistryChainStage::reserve, 0, ERROR_NOT_ENOUGH_MEMORY, false,
+                   registry_chain::ChainCause::exhausted, 0, 1, 6});
+}
+TEST_CASE("Registry chain (real mechanism): a refused chain event degrades the chain and never "
+          "the establishment (#7877 R3 A-5, W10b)",
+          "[spark][mechanism][windows][5719][7877]") {
+    run_w10_stage({"chain_w10b", RegistryChainStage::event, 0, ERROR_NOT_ENOUGH_MEMORY, false,
+                   registry_chain::ChainCause::exhausted, 0, 1, 6});
+}
+// W10c: the chain wait is refused. Every node is still armed and the node count is the full
+// four, but the cause is `no_wait`, never `complete` (a chain with no wait sees nothing).
+// Mutation pinned: M51, the install's cause chosen count-first -> `complete` over the recorded
+// no_wait.
+TEST_CASE("Registry chain (real mechanism): a refused chain wait leaves every node armed and "
+          "names the cause no_wait, never complete (#7877 R3 A-5, W10c)",
+          "[spark][mechanism][windows][5719][7877]") {
+    run_w10_stage({"chain_w10c", RegistryChainStage::wait, 0, ERROR_NOT_ENOUGH_MEMORY, false,
+                   registry_chain::ChainCause::no_wait, ChainRig::kNodes, 1, 1});
+}
+TEST_CASE("Registry chain (real mechanism): a node whose open is refused is a partial chain, "
+          "never a failed establishment (#7877 R3 A-5, W10d)",
+          "[spark][mechanism][windows][5719][7877]") {
+    run_w10_stage({"chain_w10d", RegistryChainStage::open, 2, ERROR_ACCESS_DENIED, false,
+                   registry_chain::ChainCause::denied, ChainRig::kNodes - 1, 1, 1});
+}
+TEST_CASE("Registry chain (real mechanism): a node whose registration is refused is closed again "
+          "and the chain is partial (#7877 R3 A-5, W10e)",
+          "[spark][mechanism][windows][5719][7877]") {
+    run_w10_stage({"chain_w10e", RegistryChainStage::notify, 2, ERROR_INVALID_FUNCTION, false,
+                   registry_chain::ChainCause::notify_failed, ChainRig::kNodes - 1, 1, 1});
+}
+// W10f: the install stage throws at its entry. The result's chain goes to the pass's off-lock
+// disposal (the handles return to what a chainless watch owns), nothing is installed, and the
+// cause is `install_failed`. Section 2 is the keep half: a watch that already HOLDS a chain keeps
+// it when a later re-arm's install throws (its node count unchanged), then a re-arm with the
+// throw lifted replaces it and the cause returns to complete.
+// Mutation pinned: M38, the install stage after the repoint -> the keep half loses its chain.
+TEST_CASE("Registry chain (real mechanism): an install that throws at its entry keeps the watch's "
+          "chain and never fails the commit (#7877 R3 A-5, W10f)",
+          "[spark][mechanism][windows][5719][7877]") {
+    SECTION("establishment: the result's chain is disposed, nothing is installed") {
+        run_w10_stage({"chain_w10f", RegistryChainStage::install, 0, 0, true,
+                       registry_chain::ChainCause::install_failed, 0, 0, 6});
+    }
+    SECTION("a re-arm whose install throws keeps the existing chain") {
+        ChainRig rig("chain_w10f_keep");
+        REQUIRE(rig.ok);
+        auto st = std::make_shared<ChainHookState>();
+        RegVerifyHarness h({rig.path}, chain_controls(60s, st));
+        REQUIRE(quiesced(h));
+        CHECK(h.counters().chain_nodes_live == ChainRig::kNodes);
+        CHECK(h.counters().chain_installed_total == 1);
+        st->throw_at(RegistryChainStage::install);
+        st->clear_calls();
+        REQUIRE(rig.write_target(1)); // the fire consumes the notification; the re-arm commits
+        REQUIRE(eventually([&] { return st->count(RegistryChainStage::install) >= 1; }, kDeafBound));
+        REQUIRE(eventually([&] { return h.all_notification(); }, kDeafBound));
+        REQUIRE(quiesced(h));
+        auto c = h.counters();
+        check_establishment_stands(h);
+        CHECK(c.chain_nodes_live == ChainRig::kNodes); // the watch's chain is KEPT
+        CHECK(c.chain_installed_total == 1);           // the failed install installed nothing
+        CHECK(chain_partial_of(c, registry_chain::ChainCause::install_failed) == 1);
+        CHECK(c.chain_partial_now == 1); // the kept chain is marked install_failed (partial)
+        // The throw lifted: the next re-arm replaces the chain and the watch is complete again.
+        st->clear_injections();
+        REQUIRE(rig.write_target(2));
+        REQUIRE(eventually([&] { return h.counters().chain_installed_total >= 2; }, kDeafBound));
+        REQUIRE(quiesced(h));
+        c = h.counters();
+        CHECK(c.chain_installed_total == 2);
+        CHECK(c.chain_nodes_live == ChainRig::kNodes);
+        CHECK(chain_partial_of(c, registry_chain::ChainCause::complete) == 2);
+        check_establishment_stands(h);
+        h.engine.stop();
+    }
+}
+
+// W10g (the rewritten M16, plan errata E2-5): the chain's budget is its OWN, never the shelter
+// walk's 50 ms. The hook naps 30 ms inside every node open, so four nodes take about 120 ms:
+// longer than the walk's budget, shorter than a generous chain budget. Section 1: a generous
+// chain budget lets the chain complete. Section 2 (the positive control): a 5 ms budget cuts it
+// after the first node and names the cause `budget`, with the probe itself untouched.
+// Mutation pinned: M16, the chain budget shared with the probe's -> section 1's chain is cut.
+TEST_CASE("Registry chain (real mechanism): the chain's traversal budget is independent of the "
+          "shelter walk's (#7877 R3 A-5, W10g)",
+          "[spark][mechanism][windows][5719][7877]") {
+    ChainRig rig("chain_w10g");
+    REQUIRE(rig.ok);
+    SECTION("a generous chain budget completes a chain slower than the walk's own budget") {
+        auto st = std::make_shared<ChainHookState>();
+        st->set_slow_open(30ms);
+        auto ctl = chain_controls(60s, st);
+        ctl.chain_traversal_budget = 5000ms;
+        ctl.health_grace = 30000ms; // the slow chain arm lengthens the establishment: no grace fault
+        RegVerifyHarness h({rig.path}, ctl);
+        const auto c = h.counters();
+        CHECK(c.chain_nodes_live == ChainRig::kNodes);
+        CHECK(chain_partial_of(c, registry_chain::ChainCause::complete) == 1);
+        CHECK(chain_partial_sum(c) == 1);
+        check_establishment_stands(h);
+        h.engine.stop();
+    }
+    SECTION("positive control: a 5 ms chain budget cuts the chain and names budget") {
+        auto st = std::make_shared<ChainHookState>();
+        st->set_slow_open(30ms);
+        auto ctl = chain_controls(60s, st);
+        ctl.chain_traversal_budget = 5ms;
+        ctl.health_grace = 30000ms;
+        RegVerifyHarness h({rig.path}, ctl);
+        const auto c = h.counters();
+        CHECK(c.chain_nodes_live == 1); // the first node, then the budget
+        CHECK(chain_partial_of(c, registry_chain::ChainCause::budget) == 1);
+        CHECK(chain_partial_sum(c) == 1);
+        check_establishment_stands(h); // the probe itself is untouched
+        h.engine.stop();
+    }
+}
+
+// E4-2 (plan round 4): the INSTALLED-partial side versus the NOT-INSTALLED side. A reserve that
+// throws bad_alloc is an Attempted zero-node chain that IS installed (the install returns true):
+// the watch establishes and is healthy, the chain is installed with zero nodes, and the cause
+// `exhausted` is counted once. An install that throws is not installed at all (it returns false):
+// the establishment stands, the cause `install_failed` is counted once, and `chain_installed_total`
+// stays 0. (The debt half of the distinction, owed versus settled, needs the consumer: A-6.)
+TEST_CASE("Registry chain (real mechanism): an exhausted chain is installed with zero nodes and a "
+          "throwing install is not installed (#7877 R3 A-5, E4-2)",
+          "[spark][mechanism][windows][5719][7877]") {
+    ChainRig rig("chain_e42");
+    REQUIRE(rig.ok);
+    SECTION("chain_hook(reserve) throws bad_alloc: installed, zero nodes") {
+        auto st = std::make_shared<ChainHookState>();
+        st->throw_at(RegistryChainStage::reserve);
+        RegVerifyHarness h({rig.path}, chain_controls(60s, st));
+        const auto c = h.counters();
+        check_establishment_stands(h);
+        CHECK(c.chain_installed_total == 1);
+        CHECK(c.chain_installed_partial == 1);
+        CHECK(c.chain_nodes_live == 0);
+        CHECK(c.chain_partial_now == 1);
+        CHECK(chain_partial_of(c, registry_chain::ChainCause::exhausted) == 1);
+        CHECK(chain_partial_sum(c) == 1);
+        h.engine.stop();
+    }
+    SECTION("chain_hook(install) throws: not installed") {
+        auto st = std::make_shared<ChainHookState>();
+        st->throw_at(RegistryChainStage::install);
+        RegVerifyHarness h({rig.path}, chain_controls(60s, st));
+        const auto c = h.counters();
+        check_establishment_stands(h);
+        CHECK(c.chain_installed_total == 0);
+        CHECK(c.chain_nodes_live == 0);
+        CHECK(chain_partial_of(c, registry_chain::ChainCause::install_failed) == 1);
+        CHECK(chain_partial_sum(c) == 1);
+        h.engine.stop();
+    }
+}
+
+// W16: the confirmation-retry case (not a handoff case). The first fresh read after a re-arm
+// parks; `A` is renamed away and `A\B\T` is re-created while it is parked. Released, the
+// confirming open resolves the re-created path, the names differ, the commit is retried (never
+// accepted as it stands), the retry commits onto the re-created path with no fault, and the chain
+// the retry installs is a complete one over the NEW path (the first attempt's chain, armed on the
+// renamed tree, is discarded with its result). Whether the moved key's own signal is observed is
+// NOT asserted (P1 (d)). Positive control: before the park, no retry has happened.
+TEST_CASE("Registry chain (real mechanism): a rename landing in a re-arm's confirmation window is "
+          "retried and the chain follows the re-created path (#7877 R3 A-5, W16)",
+          "[spark][mechanism][windows][5719][7877]") {
+    RegShelterRig rig("chain_w16", 0);
+    REQUIRE(rig.ok);
+    REQUIRE(rig.create_target());
+    NameHookGate gate; // before the harness: the hook outlives nothing the engine joins
+    auto st = std::make_shared<ChainHookState>();
+    auto ctl = [&](std::chrono::milliseconds verify) {
+        auto c = chain_controls(verify, st);
+        c.name_hook = gate.hook();
+        c.health_grace = 30000ms; // the refused-then-retried commit must not trip the grace fault
+        return c;
+    };
+    RegVerifyHarness h({rig.target}, ctl(60s));
+    const auto original = registry_committed_name_for_test(*h.raw, spark_key(h.specs[0]));
+    REQUIRE(original.has_value());
+    REQUIRE(name_names_key(*original, rig.target));
+    CHECK(h.counters().chain_nodes_live == 4);
+    CHECK(h.counters().chain_installed_total == 1);
+    const auto retry0 = h.counters().commit_capture_retry;
+    CHECK(retry0 == 0);
+
+    gate.park_next(false); // the next FRESH read parks: the re-arm's, after its open and arm
+    REQUIRE(rig.write_target(1)); // consumes the notification; the re-arm probe launches
+    REQUIRE(eventually([&] { return gate.parked() >= 1; }, kDeafBound));
+    REQUIRE(rig.rename_a() == ERROR_SUCCESS);
+    REQUIRE(rig.create_target()); // the original path resolves again, to a DIFFERENT key
+    gate.release();
+
+    CHECK(eventually([&] { return h.counters().commit_capture_retry > retry0; }, kDeafBound));
+    bool poisoned = false;
+    const bool healthy = eventually(
+        [&] {
+            if (const auto n = registry_committed_name_for_test(*h.raw, spark_key(h.specs[0])))
+                if (lower_name(*n).find(L"_renamed") != std::wstring::npos)
+                    poisoned = true;
+            return h.all_notification() && h.engine.stats().armed_faulted == 0;
+        },
+        kDeafBound * 2);
+    CHECK(healthy);
+    CHECK_FALSE(poisoned);
+    const auto recorded = registry_committed_name_for_test(*h.raw, spark_key(h.specs[0]));
+    REQUIRE(recorded.has_value());
+    CHECK(name_names_key(*recorded, rig.target));
+    CHECK(lower_name(*recorded).find(L"_renamed") == std::wstring::npos);
+    REQUIRE(quiesced(h));
+    const auto c = h.counters();
+    CHECK(c.chain_nodes_live == 4);                          // a complete chain over the new path
+    CHECK(c.chain_installed_total == 2);                     // the establishment and the retry only
+    CHECK(chain_partial_of(c, registry_chain::ChainCause::complete) == 2);
+    CHECK(chain_partial_sum(c) == 2);
+    CHECK(c.chain_kept_stale == 0);
+    CHECK(faulted_events(h) == 0);
+    CHECK(write_fires(h, rig, 2)); // the watch is on the NEW key, not deaf on the renamed tree
+    h.engine.stop();
+}
+
+// W34 section 1: full-to-empty replacement. A complete chain, then a RE-ARM (a value write on the
+// target) whose chain is injected to zero nodes: the watch's live nodes drop to zero, `exhausted`
+// is counted with zero nodes, there is no crash, and the install performs exactly [disarm,
+// retire] (the wait is disarmed BEFORE the superseded chain is retired). The positive control is
+// the establishment ([repoint, retire]) and the re-arm after the injection is lifted, which
+// restores four nodes and records [repoint, retire] again. Section 2 (the same through an event
+// verification) is A-6's.
+// Mutation pinned (beyond M35's pin 10): the retire recorded ahead of the disarm -> the recorded
+// order is wrong.
+TEST_CASE("Registry chain (real mechanism): a re-arm that arms no node disarms the chain wait and "
+          "then retires the old chain (#7877 R3 A-5, W34 section 1)",
+          "[spark][mechanism][windows][5719][7877]") {
+    ChainRig rig("chain_w34");
+    REQUIRE(rig.ok);
+    auto st = std::make_shared<ChainHookState>();
+    RegVerifyHarness h({rig.path}, chain_controls(60s, st));
+    REQUIRE(quiesced(h));
+    {
+        const auto c = h.counters();
+        CHECK(c.chain_nodes_live == ChainRig::kNodes);
+        CHECK(c.chain_installed_total == 1);
+        CHECK(st->record_sequence() ==
+              std::vector<RegistryChainStage>{RegistryChainStage::repoint,
+                                              RegistryChainStage::retire});
+    }
+    st->clear_calls();
+    st->inject_code(RegistryChainStage::reserve, 0, ERROR_NOT_ENOUGH_MEMORY);
+    REQUIRE(rig.write_target(1));
+    REQUIRE(eventually([&] { return h.counters().chain_installed_total >= 2; }, kDeafBound));
+    REQUIRE(eventually([&] { return h.all_notification(); }, kDeafBound));
+    REQUIRE(quiesced(h));
+    {
+        const auto c = h.counters();
+        CHECK(c.chain_installed_total == 2);
+        CHECK(c.chain_installed_partial == 1);
+        CHECK(c.chain_nodes_live == 0);
+        CHECK(c.chain_partial_now == 1);
+        CHECK(chain_partial_of(c, registry_chain::ChainCause::exhausted) == 1);
+        CHECK(st->record_sequence() ==
+              std::vector<RegistryChainStage>{RegistryChainStage::disarm,
+                                              RegistryChainStage::retire});
+        check_establishment_stands(h);
+    }
+    // The positive control: the injection lifted, the next re-arm restores the chain.
+    st->clear_injections();
+    st->clear_calls();
+    REQUIRE(rig.write_target(2));
+    REQUIRE(eventually([&] { return h.counters().chain_installed_total >= 3; }, kDeafBound));
+    REQUIRE(eventually([&] { return h.all_notification(); }, kDeafBound));
+    REQUIRE(quiesced(h));
+    const auto c = h.counters();
+    CHECK(c.chain_installed_total == 3);
+    CHECK(c.chain_nodes_live == ChainRig::kNodes);
+    CHECK(c.chain_partial_now == 0);
+    CHECK(chain_partial_of(c, registry_chain::ChainCause::complete) == 2);
+    CHECK(st->record_sequence() ==
+          std::vector<RegistryChainStage>{RegistryChainStage::repoint, RegistryChainStage::retire});
+    h.engine.stop();
+}
+
+// W35 (the arm counts and the M44 leg; the install counts need the decided-harvest install and
+// are A-6's): `held_components` on the real mechanism, and the rule of which verifications arm.
+//   leg 1: a Target at five components arms four nodes at establishment, and a periodic
+//          verification of a Target watch with a complete chain arms NONE (the audit-cost rule:
+//          want_chain is false), so the open counts stay put across four intervals;
+//   leg 2: an Ancestor watch whose shelter is at four components arms three nodes, and every
+//          periodic verification arms three more (want_chain is true: the verdict can move the
+//          shelter); then the shelter is moved SILENTLY (a rename of an ancestor fires nothing on
+//          the held key), the periodic verification re-commits onto the shallower shelter, and the
+//          commit REPLACES the chain with one of one node: nothing is stale;
+//   leg 3: a root-sheltered Ancestor watch arms ZERO nodes with cause `root`: no worker stage
+//          runs at establishment or at a periodic verification.
+// Mutations pinned: M39, held_components off by one (legs 1 to 3: the node counts); M44,
+// periodic_wants_chain false for Ancestor mode (leg 2: no node is armed per interval, and the
+// re-commit runs the KEEP tripwire, chain_kept_stale 1); M54, arm_chain reserving held - 1 before
+// the zero guard (leg 3: the cause is `exhausted`, not `root`).
+TEST_CASE("Registry chain (real mechanism): held components decide how many nodes arm, and a "
+          "periodic verification arms only where the verdict can move the shelter "
+          "(#7877 R3 A-5, W35)",
+          "[spark][mechanism][windows][5719][7877]") {
+    SECTION("leg 1: a Target arms four nodes once and a periodic verification arms none") {
+        ChainRig rig("chain_w35t");
+        REQUIRE(rig.ok);
+        auto st = std::make_shared<ChainHookState>();
+        RegVerifyHarness h({rig.path}, chain_controls(60s, st));
+        REQUIRE(quiesced(h));
+        CHECK(h.counters().chain_nodes_live == ChainRig::kNodes);
+        CHECK(st->count(RegistryChainStage::open) == ChainRig::kNodes);
+        h.apply(chain_controls(20ms, st));
+        REQUIRE(eventually([&] { return h.counters().verify_launched >= 4; }, kDeafBound));
+        h.apply(chain_controls(60s, st));
+        REQUIRE(quiesced(h));
+        const auto c = h.counters();
+        CHECK(c.verify_launched >= 4);
+        for (std::size_t level = 1; level <= ChainRig::kNodes; ++level) {
+            INFO("level " << level);
+            CHECK(st->count(RegistryChainStage::open, level) == 1);
+        }
+        CHECK(st->count(RegistryChainStage::open) == ChainRig::kNodes);
+        CHECK(st->count(RegistryChainStage::reserve) == 1); // one arm in all: the establishment
+        CHECK(c.chain_installed_total == 1);
+        CHECK(c.chain_kept_stale == 0);
+        CHECK(c.chain_nodes_live == ChainRig::kNodes);
+        check_establishment_stands(h);
+        h.engine.stop();
+    }
+    SECTION("leg 2: an Ancestor arms three nodes per job and a moved shelter re-commits a chain") {
+        RegShelterRig rig("chain_w35a", 0);
+        REQUIRE(rig.ok);
+        auto st = std::make_shared<ChainHookState>();
+        RegVerifyHarness h({rig.target}, chain_controls(60s, st, true, /*strike=*/true), nullptr,
+                           "HKCU", /*wait_healthy=*/false);
+        REQUIRE(await_shelter(h, 0, rig.b));
+        REQUIRE(quiesced(h));
+        CHECK(h.counters().chain_nodes_live == 3); // Software, <salted>, A under the shelter B
+        CHECK(st->count(RegistryChainStage::open) == 3);
+        CHECK(chain_partial_of(h.counters(), registry_chain::ChainCause::complete) == 1);
+        h.apply(chain_controls(20ms, st, true, true));
+        REQUIRE(eventually([&] { return h.counters().verify_launched >= 4; }, kDeafBound));
+        h.apply(chain_controls(60s, st, true, true));
+        REQUIRE(quiesced(h));
+        {
+            const auto c = h.counters();
+            const std::size_t jobs = 1 + static_cast<std::size_t>(c.verify_launched);
+            INFO("verify_launched " << c.verify_launched << ", chain opens "
+                                    << st->count(RegistryChainStage::open));
+            // Every verification of an Ancestor watch is built with want_chain: three opens each.
+            CHECK(st->count(RegistryChainStage::open) == 3 * jobs);
+            for (std::size_t level = 1; level <= 3; ++level)
+                CHECK(st->count(RegistryChainStage::open, level) == jobs);
+            CHECK(c.chain_nodes_live == 3);
+            CHECK(c.chain_kept_stale == 0);
+        }
+        // The shelter moves silently; the periodic verification re-commits onto `S` (two
+        // components, one node). The commit REPLACES the chain: no stale mark, one live node.
+        REQUIRE(rig.rename_a() == ERROR_SUCCESS);
+        h.apply(chain_controls(20ms, st, true, true));
+        REQUIRE(eventually([&] { return h.counters().verify_ancestor_recommitted >= 1; },
+                           kDeafBound));
+        REQUIRE(eventually([&] { return committed_names(h, 0, rig.s); }, kDeafBound));
+        REQUIRE(decided_result_after(h));
+        h.apply(chain_controls(60s, st, true, true));
+        REQUIRE(quiesced(h));
+        const auto c = h.counters();
+        CHECK(c.chain_nodes_live == 1);
+        CHECK(c.chain_kept_stale == 0);
+        CHECK(chain_partial_of(c, registry_chain::ChainCause::complete) >= 2);
+        CHECK(c.chain_partial_now == 0);
+        CHECK(faulted_events(h, 0) == 0);
+        h.engine.stop();
+    }
+    SECTION("leg 3: a root-sheltered Ancestor arms zero nodes with cause root") {
+        RegRootShelterRig rig("chain_w35r", 1);
+        auto st = std::make_shared<ChainHookState>();
+        auto ctl = [&](std::chrono::milliseconds verify) {
+            auto c = root_shelter_controls();
+            c.path_verify_interval = verify; // above 0: the one-switch rule keeps the chain on
+            c.chain = true;
+            c.chain_hook = ChainHookState::hook(st);
+            return c;
+        };
+        RegVerifyHarness h(rig.targets(), ctl(60s), nullptr, "HKCU", /*wait_healthy=*/false);
+        RootStopGuard stop_on_exit(h);
+        establish_root_sheltered(h, 1);
+        {
+            const auto c = h.counters();
+            CHECK(st->worker_stage_calls() == 0); // the zero guard precedes every reservation
+            CHECK(c.chain_nodes_live == 0);
+            CHECK(c.chain_partial_now == 0); // root is not partial
+            CHECK(c.chain_installed_total == 1);
+            CHECK(chain_partial_of(c, registry_chain::ChainCause::root) == 1);
+            CHECK(chain_partial_sum(c) == 1);
+            CHECK(c.chain_kept_stale == 0);
+        }
+        h.apply(ctl(20ms));
+        REQUIRE(eventually([&] { return h.counters().verify_launched >= 3; }, kDeafBound));
+        h.apply(ctl(60s));
+        REQUIRE(quiesced(h));
+        const auto c = h.counters();
+        CHECK(st->worker_stage_calls() == 0); // a periodic job opens nothing either
+        CHECK(c.chain_nodes_live == 0);
+        CHECK(c.chain_kept_stale == 0);
+        CHECK(chain_partial_of(c, registry_chain::ChainCause::root) == c.chain_installed_total);
+        CHECK(h.engine.stats().armed_faulted == 0);
+    }
+}
+
+// E4-3 (plan round 4, the structural "install every armed node" case): a watch BELOW a registry
+// link. `<salted>\L` is a link to `<salted>\T1` and the watch is on `L\Child`, which exists under
+// T1. The held key's canonical name is `T1\Child` (the discontinuity with the configured
+// spelling `L\Child`, established first), the configured ancestors are Software, <salted> and L,
+// and node 3, opened through the link, holds T1. Every armed node is installed: three nodes live,
+// cause complete. A rule that retired the node whose canonical name is discontinuous would leave
+// two. Section 2: the own-key rename of that node. Only node 3 is registered (the registrations
+// of nodes 1 and 2 are refused by injection, so no parent can see the rename), T1 is renamed, and
+// the chain callback is entered: the node's own handle signalled. (P2 measured this 20 of 20; a
+// failure here refutes it.)
+TEST_CASE("Registry chain (real mechanism): every armed node under a registry link is installed "
+          "(#7877 R3 A-5, E4-3)",
+          "[spark][mechanism][windows][5719][7877]") {
+    RegLinkRig rig("chain_link");
+    if (!rig.ok)
+        skip_or_fail_registry("could not create a registry link under HKCU with this token "
+                              "(Win32 error " +
+                              std::to_string(rig.err) + ")");
+    REQUIRE(rig.make("T1\\Child"));
+    const std::string watched = rig.link + "\\Child";
+    auto st = std::make_shared<ChainHookState>();
+    SECTION("three nodes, the discontinuous one included") {
+        RegVerifyHarness h({watched}, chain_controls(60s, st));
+        REQUIRE(quiesced(h));
+        const auto held = registry_committed_name_for_test(*h.raw, spark_key(h.specs[0]));
+        REQUIRE(held.has_value());
+        CHECK(name_names_key(*held, rig.full("T1\\Child"))); // the canonical name: T1, not L
+        CHECK_FALSE(name_names_key(*held, watched));          // the discontinuity
+        const auto c = h.counters();
+        CHECK(c.chain_nodes_live == 3);
+        CHECK(c.chain_partial_now == 0);
+        CHECK(c.chain_kept_stale == 0);
+        CHECK(chain_partial_of(c, registry_chain::ChainCause::complete) == 1);
+        CHECK(chain_partial_sum(c) == 1);
+        for (std::size_t level = 1; level <= 3; ++level) {
+            INFO("level " << level);
+            CHECK(st->count(RegistryChainStage::open, level) == 1);
+            CHECK(st->count(RegistryChainStage::notify, level) == 1);
+        }
+        CHECK(st->count(RegistryChainStage::open) == 3);
+        check_establishment_stands(h);
+        h.engine.stop();
+    }
+    SECTION("the own-key rename of the node above the link signals the chain") {
+        const RegRenameKeyFn rename_key = resolve_reg_rename_key();
+        if (rename_key == nullptr)
+            skip_or_fail_registry("RegRenameKey is not exported on this host");
+        st->inject_code(RegistryChainStage::notify, 1, ERROR_INVALID_FUNCTION);
+        st->inject_code(RegistryChainStage::notify, 2, ERROR_INVALID_FUNCTION);
+        RegVerifyHarness h({watched}, chain_controls(60s, st));
+        REQUIRE(quiesced(h));
+        REQUIRE(h.counters().chain_nodes_live == 1); // only node 3, the link's target T1
+        const auto before = registry_chain_callbacks_entered_for_test(*h.raw);
+        REQUIRE(before.has_value());
+        const std::wstring from(rig.t1.begin(), rig.t1.end());
+        REQUIRE(rename_key(HKEY_CURRENT_USER, from.c_str(), L"T1_renamed") == ERROR_SUCCESS);
+        CHECK(eventually(
+            [&] { return registry_chain_callbacks_entered_for_test(*h.raw).value_or(0) > *before; },
+            kDeafBound));
+        CHECK(h.counters().chain_signals >= 1);
+        h.engine.stop();
+    }
+}
+
 #endif // _WIN32
