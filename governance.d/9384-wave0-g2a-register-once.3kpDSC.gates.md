@@ -1,4 +1,4 @@
-# Governance run PENDING-wave0-g2a-register-once.3kpDSC
+# Governance run 9384-wave0-g2a-register-once.3kpDSC
 
 Read rule for the .jsonl: field-wise last-write-wins per finding_id, ordered by recorded_at (SKILL.md Gate 8 step 3). Every reviewer is a subagent of the orchestrating session (independence is asserted, not enforced).
 
@@ -86,3 +86,4 @@ Range `2632c5341..2d99780f25`: clean merge of origin/dev `b8f1014dc6` (#7144 lan
 - Gate 8 fix diffs: docs-writer and gateway-erlang re-ran on each fix diff: all closed, no new findings.
 
 Verdict pass 5: PASS. No blocking row raised or open.
+- Post-pass (2026-12-04): fragment and ledger renamed to PR #9384 (run_id in every row). R10 recorded as g8p5-up-r10 and filed as #9385 (owner decision 114). g8p5-arch-1: resolved by an ADR-0073 amendment (owner decision 113); its superseding row is added when that PR's number is known.
