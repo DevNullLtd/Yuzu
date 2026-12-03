@@ -50,8 +50,12 @@
  *   - Whether an attribute-only open of a recall-on-open file recalls it is unmeasured (#8755).
  *   - A file that becomes a placeholder between the data-handle check and the ReadFile is read.
  *   - In the default view a hydrated cloud file reads as a plain file.
- *   - Change detection is by stamp (device, file id, size, mtime): a writer that restores size and time between
- *     the two stamps, or a mapped write whose time has not moved yet, is not seen.
+ *   - Change detection is by stamp (device, file id, size, mtime and the OS's change time: the status-change time
+ *     on POSIX, ChangeTime on Windows). A metadata-only change during a read (mode, owner, link count, a rename;
+ *     attributes or an ACL on Windows) reads `changed`, the safe direction. Not seen: a same-size rewrite inside
+ *     one timestamp tick of the volume; any rewrite on a volume that keeps no change time (FAT, exFAT), where
+ *     size and mtime are all there is; a mapped write whose times have not moved yet; and, on Windows, a writer
+ *     that sets the change time back (fs_read.hpp).
  *   - The refused-mount list is a test of spelling (ASCII-folded on macOS). A mount that no listed spelling and
  *     no fold reaches (a non-ASCII case or normalisation variant, a reverse firmlink spelling, an unlisted
  *     mount) is opened before the descriptor check refuses the read: a hang guard only, and a hang holds this

@@ -701,18 +701,27 @@ struct Stamp {
     return v;
 }
 
-/// The stamp of an open handle (fs_read::stamped_chunk): volume serial, file index, size and last-write time.
-/// nullopt when the query fails.
+/// The stamp of an open handle (fs_read::stamped_chunk): volume serial, file index, size, last-write time and
+/// ChangeTime (FileBasicInfo), the last two converted the same way. ChangeTime is whatever the volume reports,
+/// and equality is all the reader asks of it. What the stamp cannot see is in fs_read.hpp. nullopt when either
+/// query fails: a failed ChangeTime query is never a zero that would silently restore an older stamp.
 [[nodiscard]] inline std::optional<fs_read::FileStamp> content_stamp(HANDLE h) {
     BY_HANDLE_FILE_INFORMATION info{};
     if (!GetFileInformationByHandle(h, &info))
         return std::nullopt;
+    FILE_BASIC_INFO basic{};
+    if (!GetFileInformationByHandleEx(h, FileBasicInfo, &basic, sizeof basic))
+        return std::nullopt;
     const std::uint64_t ticks = (static_cast<std::uint64_t>(info.ftLastWriteTime.dwHighDateTime) << 32) |
                                 info.ftLastWriteTime.dwLowDateTime;
+    const auto change = static_cast<std::uint64_t>(basic.ChangeTime.QuadPart);
     return fs_read::FileStamp{info.dwVolumeSerialNumber,
                               (static_cast<std::uint64_t>(info.nFileIndexHigh) << 32) | info.nFileIndexLow,
                               (static_cast<std::uint64_t>(info.nFileSizeHigh) << 32) | info.nFileSizeLow,
-                              unix_seconds_from_filetime(ticks), static_cast<std::int64_t>(ticks % 10000000u) * 100};
+                              unix_seconds_from_filetime(ticks),
+                              static_cast<std::int64_t>(ticks % 10000000u) * 100,
+                              unix_seconds_from_filetime(change),
+                              static_cast<std::int64_t>(change % 10000000u) * 100};
 }
 
 /// Opens `walk_path` for a content read: an attribute-only probe first, the data handle only after the probe

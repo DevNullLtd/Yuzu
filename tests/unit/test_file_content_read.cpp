@@ -123,7 +123,7 @@ std::shared_future<void> g_gate;
     c.status = fr::ReadStatus::ok;
     c.bytes = "seam";
     c.eof = true;
-    c.stamp = {7, 8, 4, 1, 0};
+    c.stamp = {7, 8, 4, 1, 0, 1, 0};
     return c;
 }
 
@@ -401,6 +401,7 @@ TEST_CASE("file content read: a regular file is read at offsets; a junction and 
     const agent::FileContentRead tail = read_chunk(t.root / "f.bin", 2500, 1000);
     CHECK(tail.chunk.bytes == data.substr(2500));
     CHECK(tail.chunk.eof);
+    CHECK(tail.chunk.stamp == head.chunk.stamp); // two reads of an untouched file, change time included
 
     // The opener folds these causes together: a reparse point at an ancestor and a directory are `refused`.
     const auto status_of = [&](const fs::path& p) {

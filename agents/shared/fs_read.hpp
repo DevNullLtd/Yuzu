@@ -19,9 +19,14 @@
  *
  * ONE CHUNK, STAMPED BEFORE AND AFTER (stamped_chunk). A chunk function stamps the handle it reads from,
  * reads, and stamps the same handle again. Two stamps that differ are `changed` with no bytes, so a file
- * rewritten during a one-chunk read, or during the last chunk, never reads as complete. Detection is by
- * stamp (device, file id, size, mtime), so a writer that restores size and time between the two stamps is not
- * seen, as on the walker's legs (FileView::unchanged) today.
+ * rewritten during a one-chunk read, or during the last chunk, never reads as complete. The stamp is the device,
+ * the file id, the size, the modification time and the change time the OS reports (the status-change time on
+ * POSIX, ChangeTime on Windows), so a writer that restores size and mtime is still seen where the volume keeps
+ * a change time, and a metadata-only change during a read (mode, owner, link count, a rename; attributes or an
+ * ACL on Windows) also reads `changed`: the safe direction. What it cannot see: a same-size rewrite inside one
+ * timestamp tick of the volume; any rewrite the volume's change time does not record (FAT and exFAT keep none,
+ * so size and mtime are all there is); a mapped write whose times have not moved yet; and, on Windows, a writer
+ * that sets the change time back. The walker's legs (FileView::unchanged) stamp size and mtime only.
  *
  * ONE READ (read_bounded). Before EVERY chunk it asks, in this order, the stop hook (stopped), the clock
  * against the deadline (budget_time) and the byte budget (budget_bytes), then asks the chunk function for
@@ -92,13 +97,18 @@ enum class ReadStatus {
     return "invalid"; // unreachable for a valid enumerator
 }
 
-/// What an open file says about itself: the identity and the size and time a rewrite moves.
+/// What an open file says about itself: the identity, and the size and times a rewrite moves. The change time is
+/// whatever the OS reports (POSIX status-change time, Windows ChangeTime); two stamps are equal only when every
+/// field is, so equality is the whole contract. The change time is last, so a positional initialiser written
+/// before it existed keeps its meaning.
 struct FileStamp {
     std::uint64_t dev{0};
     std::uint64_t id{0};
     std::uint64_t size{0};
     std::int64_t mtime_s{0};
     std::int64_t mtime_ns{0};
+    std::int64_t ctime_s{0};
+    std::int64_t ctime_ns{0};
     [[nodiscard]] bool operator==(const FileStamp&) const noexcept = default;
 };
 

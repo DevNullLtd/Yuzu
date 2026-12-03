@@ -67,7 +67,9 @@
  *   invalid            a path that is not absolute, has no leaf, has "." or ".." as its leaf or holds a NUL; also
  *                      any EINVAL the kernel answers
  *   io                 anything else
- * content_stamp(fd) is the stamp of an open descriptor (fs_read::stamped_chunk): device, inode, size, mtime.
+ * content_stamp(fd) is the stamp of an open descriptor (fs_read::stamped_chunk): device, inode, size, mtime and
+ * ctime (the status-change time: a write moves it, and an unprivileged writer cannot restore it). What a stamp
+ * cannot see is stated in fs_read.hpp.
  *
  * REFUSED MOUNTS (open_checked). The mounts the leg was given are judged BEFORE anything is opened, on the path
  * rebuilt from its components (a doubled slash and "." collapse, as the hops are opened), by component boundary,
@@ -365,16 +367,18 @@ struct PosixFsOptions {
     ReadDirFn read_dir;           // test seam; empty = readdir(3)
 };
 
-/// The stamp of an open descriptor: device, inode, size and modification time, for fs_read::stamped_chunk.
-/// nullopt when fstat fails.
+/// The stamp of an open descriptor, for fs_read::stamped_chunk: device, inode, size, modification time and
+/// status-change time (ctime). What the stamp cannot see is in fs_read.hpp. nullopt when fstat fails.
 [[nodiscard]] inline std::optional<fs_read::FileStamp> content_stamp(int fd) {
     struct stat st {};
     if (::fstat(fd, &st) != 0)
         return std::nullopt;
     const struct timespec mt = shared::mtime_of(st);
+    const struct timespec ct = shared::ctime_of(st);
     return fs_read::FileStamp{posix_detail::device_of(st), static_cast<std::uint64_t>(st.st_ino),
                               static_cast<std::uint64_t>(st.st_size), static_cast<std::int64_t>(mt.tv_sec),
-                              static_cast<std::int64_t>(mt.tv_nsec)};
+                              static_cast<std::int64_t>(mt.tv_nsec), static_cast<std::int64_t>(ct.tv_sec),
+                              static_cast<std::int64_t>(ct.tv_nsec)};
 }
 
 class PosixFs {

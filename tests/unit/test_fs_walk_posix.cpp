@@ -1139,6 +1139,17 @@ TEST_CASE("fs_walk_posix: content_stamp under stamped_chunk shows a file that mo
         CHECK(exact.status == ReadStatus::ok);
         CHECK_FALSE(exact.eof);
     }
+    SECTION("the stamp carries the descriptor's status-change time, and two stamps of an untouched file agree") {
+        struct stat st {};
+        REQUIRE(::fstat(fd, &st) == 0);
+        const struct timespec ct = yuzu::shared::ctime_of(st);
+        const auto first = content_stamp(fd);
+        REQUIRE(first.has_value());
+        CHECK(first->ctime_s == static_cast<std::int64_t>(ct.tv_sec));
+        CHECK(first->ctime_ns == static_cast<std::int64_t>(ct.tv_nsec));
+        CHECK(first->ctime_s > 0);
+        CHECK(content_stamp(fd) == first);
+    }
     SECTION("a file appended to inside the read is changed with no bytes, also when the read reached the end") {
         for (const std::size_t asked : {std::size_t{100}, std::size_t{4096}}) {
             const auto append_during_read = [&]() -> std::optional<std::string> {

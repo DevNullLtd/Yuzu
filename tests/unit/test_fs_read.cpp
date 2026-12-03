@@ -11,7 +11,8 @@
  *  - failure: returning the bytes read before a failed or changed chunk fails the no-bytes assertions.
  *  - stamps: comparing no stamp between chunks, or ignoring `expect`, fails the continuity cases; a
  *    stamped_chunk that stamps once, or reads before the first stamp, fails the order case, and one that
- *    does not compare the two stamps fails the changed cases, also on a short read.
+ *    does not compare the two stamps fails the changed cases, also on a short read; a stamp that leaves out the
+ *    change time (ctime_s or ctime_ns) fails the change-time cases in stamped_chunk and read_bounded.
  *  - validation: trusting the chunk function's answer fails the invalid cases (more bytes than asked, no
  *    bytes and no end of file, an offset past UINT64_MAX, a zero chunk size).
  */
@@ -54,7 +55,7 @@ struct Source {
     std::function<std::optional<fr::Chunk>(std::size_t n)> script;
     std::function<void(std::size_t n)> on_call;
 
-    [[nodiscard]] fr::FileStamp stamp() const { return {1, 2, data.size(), 1700000000, 0}; }
+    [[nodiscard]] fr::FileStamp stamp() const { return {1, 2, data.size(), 1700000000, 0, 1700000000, 0}; }
 
     [[nodiscard]] fr::Chunk ok_chunk(std::uint64_t off, std::size_t asked) const {
         fr::Chunk c;
@@ -308,7 +309,7 @@ TEST_CASE("fs_read: a read that ends before its first chunk has no stamp, and it
 }
 
 TEST_CASE("fs_read: stamped_chunk stamps before and after the read, in that order (P1)", "[fs_read]") {
-    const fr::FileStamp a{1, 2, 10, 100, 0};
+    const fr::FileStamp a{1, 2, 10, 100, 0, 100, 0};
     std::string order;
     const auto stamp_a = [&]() -> std::optional<fr::FileStamp> {
         order += 's';
@@ -344,6 +345,23 @@ TEST_CASE("fs_read: stamped_chunk stamps before and after the read, in that orde
             const fr::Chunk c = fr::stamped_chunk(moving, read_ok, asked);
             CHECK(c.status == fr::ReadStatus::changed);
             CHECK(c.bytes.empty());
+        }
+    }
+    SECTION("a change time that moves alone is changed, in the seconds or in the nanoseconds") {
+        for (const auto field : {&fr::FileStamp::ctime_s, &fr::FileStamp::ctime_ns}) {
+            int n = 0;
+            const auto moving = [&]() -> std::optional<fr::FileStamp> {
+                fr::FileStamp s = a;
+                if (++n == 2)
+                    s.*field += 1;
+                return s;
+            };
+            for (const std::size_t asked : {std::size_t{4}, std::size_t{8}}) {
+                n = 0;
+                const fr::Chunk c = fr::stamped_chunk(moving, read_ok, asked);
+                CHECK(c.status == fr::ReadStatus::changed);
+                CHECK(c.bytes.empty());
+            }
         }
     }
     SECTION("a failed first stamp, a failed read or a failed second stamp is io") {
@@ -390,6 +408,22 @@ TEST_CASE("fs_read: a stamp that changes between chunks, or differs from expect,
         CHECK(r.status == fr::ReadStatus::changed);
         CHECK(r.bytes.empty());
     }
+    SECTION("between chunks, in the change time alone") {
+        for (const auto field : {&fr::FileStamp::ctime_s, &fr::FileStamp::ctime_ns}) {
+            Source src{pattern(2 * kMiB), {}, {}, {}};
+            src.script = [&](std::size_t n) -> std::optional<fr::Chunk> {
+                if (n != 2)
+                    return std::nullopt;
+                fr::Chunk c = src.ok_chunk(src.calls[n].first, src.calls[n].second);
+                c.stamp.*field += 1;
+                return c;
+            };
+            const fr::ReadResult r = fr::read_bounded(src.fn(), 0, budget(8 * kMiB, clock), clock.fn());
+            CHECK(r.stop == fr::ReadStop::failed);
+            CHECK(r.status == fr::ReadStatus::changed);
+            CHECK(r.bytes.empty());
+        }
+    }
     SECTION("against expect, on the first chunk") {
         Source src{pattern(kMiB), {}, {}, {}};
         fr::FileStamp other = src.stamp();
@@ -399,6 +433,18 @@ TEST_CASE("fs_read: a stamp that changes between chunks, or differs from expect,
         CHECK(r.status == fr::ReadStatus::changed);
         CHECK(r.bytes.empty());
         CHECK(src.calls.size() == 1);
+    }
+    SECTION("against expect, in the change time alone") {
+        for (const auto field : {&fr::FileStamp::ctime_s, &fr::FileStamp::ctime_ns}) {
+            Source src{pattern(kMiB), {}, {}, {}};
+            fr::FileStamp other = src.stamp();
+            other.*field += 1;
+            const fr::ReadResult r = fr::read_bounded(src.fn(), 0, budget(8 * kMiB, clock), clock.fn(), {}, other);
+            CHECK(r.stop == fr::ReadStop::failed);
+            CHECK(r.status == fr::ReadStatus::changed);
+            CHECK(r.bytes.empty());
+            CHECK(src.calls.size() == 1);
+        }
     }
 }
 

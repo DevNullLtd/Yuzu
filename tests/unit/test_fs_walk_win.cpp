@@ -941,6 +941,14 @@ TEST_CASE("fs_walk_win: open_for_content says why a file did not open, and open_
         REQUIRE(stamp.has_value());
         CHECK(stamp->size == 5);
         CHECK(stamp->mtime_s > 1600000000); // a real, recent last-write time as Unix seconds
+
+        // The change time is FileBasicInfo.ChangeTime of the same handle, converted as the last-write time is.
+        FILE_BASIC_INFO basic{};
+        REQUIRE(GetFileInformationByHandleEx(plain->get(), FileBasicInfo, &basic, sizeof basic));
+        const auto change = static_cast<std::uint64_t>(basic.ChangeTime.QuadPart);
+        CHECK(stamp->ctime_s == unix_seconds_from_filetime(change));
+        CHECK(stamp->ctime_ns == static_cast<std::int64_t>(change % 10000000u) * 100);
+        CHECK(content_stamp(plain->get()) == stamp); // two stamps of an untouched file agree
     }
     CHECK(reason(walk_of(link / "secret.txt")) == ReadStatus::refused); // a junction at an ancestor
     CHECK(reason(walk_of(link)) == ReadStatus::refused);                // a junction as the leaf: a directory to the kernel
