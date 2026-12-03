@@ -244,7 +244,15 @@ class EnsureErlangFromZshTests(EnsureErlangTests):
         out = self._zsh(f'source <(cat "{HELPER}") 96.1; echo "SURVIVED:$?"')
         self.assertIn("SURVIVED:0", out.stdout, out.stderr)
         self.assertIn("cannot re-read", out.stderr)
+        self.assertIn("PATH is unchanged", out.stderr)
         self.assertNotIn("parse error", out.stderr)
+
+    def test_a_callers_emulate_function_does_not_defeat_the_re_entry(self):
+        out = self._zsh(f'emulate() {{ :; }}; source "{HELPER}" 96.1; echo SURVIVED')
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("SURVIVED", out.stdout, out.stderr)
+        self.assertNotIn("job table full", out.stderr)
+        self.assertIn("[ensure-erlang] no Erlang/OTP 96.1 or later 96.x found.", out.stderr)
 
     def test_the_callers_zsh_options_survive(self):
         script = textwrap.dedent(f"""\

@@ -186,8 +186,9 @@ reports it, keeps searching, and if nothing passes the pin it says so and
 leaves PATH unchanged - so `command -v erl` alone can pass with the wrong OTP.
 It **always returns 0**, including under a caller's `set -euo pipefail`, so it
 can't kill the caller; callers verify the version. Source it from bash or zsh
-(from zsh it re-sources itself under `emulate -R sh` and then restores your zsh
-options), not run it as a subprocess. Native `cmd.exe`/PowerShell is out of scope; the
+5.3+ (from zsh it re-sources itself under `emulate -R sh` and then restores your
+zsh options, so it must be a readable regular file, not `source <(...)`; otherwise
+it says so and leaves PATH unchanged), not run it as a subprocess. Native `cmd.exe`/PowerShell is out of scope; the
 documented Windows build path is MSYS2 bash.
 
 Erlang/OTP 28.4 or later 28.x is the only supported toolchain for the gateway test gates:

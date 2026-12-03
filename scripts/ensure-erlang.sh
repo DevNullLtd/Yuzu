@@ -31,7 +31,7 @@
 # "Changing the Erlang/OTP pin" in docs/erlang-gateway-build.md.
 #
 # Supported environments: Linux, macOS, WSL2, MSYS2 bash on Windows; also
-# sourced from zsh (the macOS login shell) on Linux and macOS.
+# sourced from zsh 5.3+ (the macOS login shell) on Linux and macOS.
 # Native cmd.exe / PowerShell are NOT supported — use MSYS2 (CLAUDE.md).
 
 # zsh: the body below is bash/POSIX-sh code (BASH_SOURCE, word-split command
@@ -50,8 +50,9 @@ if [ -n "${ZSH_VERSION:-}" ] && [ -z "${BASH_VERSION:-}" ]; then
     # :P is the real path (symlinks resolved, never `..` stripped as text, which
     # `:a`/`:A` do first): the inner `.` searches only $path, so a bare name
     # would not be found again, and `link/../scripts` would name another file.
-    eval '_yz_zsh_here=${${(%):-%x}:P}'
-    if [ "${_yz_zsh_self:-}" != "$_yz_zsh_here" ] || [ "$(emulate)" != sh ]; then
+    # zsh < 5.3 has no :P; the path is then empty and refused below.
+    eval '_yz_zsh_here=${${(%):-%x}:P}' 2>/dev/null || _yz_zsh_here=
+    if [ "${_yz_zsh_self:-}" != "$_yz_zsh_here" ] || [ "$(builtin emulate)" != sh ]; then
         case " ${zsh_eval_context[*]:-} " in
             *" file "*) ;;
             *)
@@ -60,22 +61,25 @@ if [ -n "${ZSH_VERSION:-}" ] && [ -z "${BASH_VERSION:-}" ]; then
                 ;;
         esac
         # The re-entry re-reads the file, so it must be a readable regular file
-        # (not `source <(...)`): otherwise say so and leave PATH alone.
-        if [ ! -f "$_yz_zsh_here" ] || [ ! -r "$_yz_zsh_here" ]; then
-            echo "[ensure-erlang] cannot re-read ${_yz_zsh_here:-the sourced file} from zsh; source scripts/ensure-erlang.sh from a readable file. PATH is unchanged." >&2
+        # (not `source <(...)`) whose real path zsh can resolve (zsh 5.3+, every
+        # parent directory searchable): otherwise say so and leave PATH alone.
+        if [ -z "$_yz_zsh_here" ] || [ ! -f "$_yz_zsh_here" ] || [ ! -r "$_yz_zsh_here" ]; then
+            printf '[ensure-erlang] cannot re-read %s from zsh (it needs zsh 5.3+ and a readable regular file whose real path resolves); PATH is unchanged.\n' "${_yz_zsh_here:-the sourced file}" >&2
             unset _yz_zsh_here
             return 0
         fi
         unset _yz_zsh_self
         _yz_zsh_self=$_yz_zsh_here
         unset _yz_zsh_here
-        # `command .` so a failed re-read (the file vanished mid-source) cannot
-        # exit the caller under sh's fatal special builtins; +o posix_traps so
-        # the caller's top-level EXIT trap survives; `builtin` skips aliases.
+        # `command .` so a failed re-read (the file vanished mid-source) is not
+        # fatal under sh's special-builtin rules, and `|| true` so it cannot
+        # trip a caller's err_exit/err_return either; +o posix_traps so the
+        # caller's top-level EXIT trap survives; `builtin` skips aliases and
+        # functions named emulate.
         # Known residual: the file is opened twice, so if a checkout swaps in an
         # older copy of this script between the two opens, that copy's own
         # guards run (a pre-zsh-support copy exits the caller).
-        eval 'builtin emulate -R sh +o posix_traps -c "command . \"\$_yz_zsh_self\""'
+        eval 'builtin emulate -R sh +o posix_traps -c "command . \"\$_yz_zsh_self\""' || true
         unset _yz_zsh_self
         return 0
     fi
