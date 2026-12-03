@@ -3932,9 +3932,14 @@ audit-mode soak reading is by the metric label, not the audit row. An
   is counted `outcome="no_proof"` and audited `agent.reregistration_refused` with result `denied`,
   indistinguishable from an impostor, and pages `YuzuAgentReregistrationRefused`; during a Postgres
   brownout on a restart this is fleet-scale, and each refusal adds a full Register, which adds load.
-  ProxyRegister has the same masking today; reattach multiplies it by the fleet. S1 adds a run that
-  injects a revocation-read fault and records the resulting Register wave, and the tri-state hook
-  above is the fix if that wave is not acceptable.
+  ProxyRegister has the same masking today; reattach multiplies it by the fleet. While the fault
+  lasts the agent does not heal: its fallback Register goes through the same revocation read and is
+  refused too, so it loops on its backoff until the fault clears. S1 adds two runs under `enforce`
+  that fail 100% of revocation reads, one for 10 s and one for 120 s, asserting that the Register
+  retry rate stays within the agents' jittered backoff mean, that every agent is adopted within one
+  backoff period after the fault clears, and that `YuzuAgentReregistrationRefused` resolves. Slice 7b
+  sets, from those runs, the threshold beyond which the tri-state hook above becomes required, and
+  slice 10 records it.
 - *Renewal coupling.* Renewal revokes nothing today, so a kept older leaf still proves the id. If a
   future change revokes a superseded leaf on renewal with any reason other than `reenrolled`, the
   kept certificate becomes a `revoked_identity` refusal; that change must handle reattach.
@@ -3985,6 +3990,10 @@ audit-mode soak reading is by the metric label, not the audit row. An
   `enforce`. That is about six operations per reattach rather than four (about eight from ADR-0074
   wave 2), so the combined per-replica figure rises accordingly; it is still unmeasured, and slice
   7b's S1 run measures it.
+- *Tests*, S2 and the S1/S2 rerun with slice 11: "a reattach whose read fails answers `DEGRADED`
+  without closing a stream" and "no session torn down on a degraded revocation read" hold for an
+  `agent_leaf_state` read fault, or in `audit` or `off`. Under `enforce`, a fault on the gate's
+  revocation read answers `UNPROVEN` and disconnects, and S2 records that count.
 - *Tests*, S1: "no agent reconnects except `NO_RECORD`" becomes "except `NO_RECORD` and, under
   `enforce`, `UNPROVEN`", and S1 records the `UNPROVEN` count for each N and asserts that the
   resulting Register wave (each `UNPROVEN` agent pays a TLS handshake and a full Register, not a
@@ -4016,7 +4025,13 @@ per-agent check, on top of the about 45 KiB of remaining live state stated there
 - Tests: a reattach with the kept certificate under `enforce` is adopted; one with no certificate
   against a live leaf answers `UNPROVEN` and the gateway disconnects the stream; a revoked identity
   answers `UNPROVEN`; an `agent_leaf_state` read failure answers `DEGRADED` and keeps the stream; a
-  revocation-read failure answers `UNPROVEN`; an owner-restart test shows the two fields survive in
+  revocation-read failure answers `UNPROVEN`; a kept certificate past its `notAfter` answers
+  `UNPROVEN` when the agent holds another live leaf and is adopted (`no_leaf_on_record`) when it
+  holds none; a `ReattachRequest` with field 4 empty and field 5 false answers `UNPROVEN`
+  (`unattested_gateway`) under `enforce` and, under `audit`, is admitted, counted
+  `path=gateway_reattach` and fires `YuzuAgentReregistrationUnattestedGateway`, and an S1 variant
+  with a gateway that sends no fields, in `audit`, asserts that alert fires, which is how an operator
+  sees version skew before turning on `enforce`; an owner-restart test shows the two fields survive in
   the owner row, and a replay-path test shows the replay worker sends them; a TSan run covers a
   concurrent ProxyReattach and ProxyRegister for one agent id and a shutdown drain with a reattach
   in flight; and
