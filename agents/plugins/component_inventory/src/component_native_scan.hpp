@@ -18,8 +18,8 @@
  *    refused, or gone) is a file that changed under the scan: Stop::archive_changed, no row;
  *  - package-owned trees (WalkPolicy::skip_dir) are counted and reported on the status row by the
  *    informational token `package_tree_skipped`, never a silent skip (ADR-0028 Decision 4).
- * The one deadline does not interrupt a read in flight; the leg's banner (component_fs_posix.cpp)
- * states that residual.
+ * The one deadline does not interrupt a read in flight; the leg's banner (agents/shared/fs_walk_posix.hpp, and
+ * fs_walk_win.hpp on Windows) states that residual.
  *
  * Untrusted bytes (a SONAME, an install name, a path) reach a row only through wire_field, in
  * format_component_row, which maps a NUL, any other control character (C0 and DEL) and a byte outside
