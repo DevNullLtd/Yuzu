@@ -1557,11 +1557,11 @@ Deferred — `yuzu.net_degraded` is retired per the routed-concerns table (gauge
 
 ### 34.2 Live Snapshot ("Get live info") :white_check_mark: `T2` *(verified 2026-09-07)*
 
-Dispatch-and-poll card grid with 20+ live kinds — process tree, services, users, netconfig, ARP/DNS on Windows, listening/connections, capture sources, hardware disks/memory/processors/drivers, battery, thermal, SMART, volumes, adapters, WiFi, disk free and uptime — each with its own `device.live.<kind>` audit verb, gated on `Execution:Execute` (`server/core/src/device_routes.cpp`). Eleven of these kinds (uptime, processes, disk free and the hardware disks, memory, processors, drivers, battery, thermal, SMART and volumes cards) are also served over REST (`POST /api/v1/dex/devices/{id}/live`) and MCP (`get_device_live`), sharing one limit of 2 reads per principal and 4 in all (the dashboard path is not covered by that limit and keeps its own poll semantics until it moves onto the shared read).
+Dispatch-and-poll card grid with 20+ live kinds — process tree, services, users, netconfig, ARP/DNS on Windows, listening/connections, capture sources, hardware disks/memory/processors/drivers, battery, thermal, SMART, volumes, adapters, WiFi, disk free and uptime — each with its own `device.live.<kind>` audit verb, gated on `Execution:Execute` (`server/core/src/device_routes.cpp`). All 22 kinds are also served over REST (`POST /api/v1/dex/devices/{id}/live`) and MCP (`get_device_live`), sharing one limit of 2 reads per principal and 4 in all (the dashboard path is not covered by that limit and keeps its own poll semantics until it moves onto the shared read).
 
 ### 34.3 Agentic REST Parity for Device Surfaces :white_check_mark: `T2` *(verified 2026-09-07)*
 
-REST parity for the live-snapshot surface, though the REST live read (`POST /api/v1/dex/devices/{id}/live`) supports 11 of the dashboard's 22 kinds (`uptime`, `processes`, `disk`, `hw_disks`, `hw_memory`, `hw_processors`, `hw_drivers`, `battery`, `thermal`, `smart`, `volumes`) — funneling behavioural-PII reads through the `emit_behavioral_audit` chokepoint (§21.6), including the REST `device.live.*` route itself — fail-closed 503 + `Sec-Audit-Failed` when the audit row cannot persist, and an MCP twin, `get_device_live`, over the same eleven kinds. *(Evidence: `server/core/src/rest_audit.hpp`.)*
+REST parity for the live-snapshot surface: the REST live read (`POST /api/v1/dex/devices/{id}/live`) supports all 22 of the dashboard's kinds, each under its own grant and `device.live.<kind>` verb — funneling behavioural-PII reads through the `emit_behavioral_audit` chokepoint (§21.6), including the REST `device.live.*` route itself — fail-closed 503 + `Sec-Audit-Failed` when the audit row cannot persist, and an MCP twin, `get_device_live`, over the same 22 kinds. *(Evidence: `server/core/src/rest_audit.hpp`.)*
 
 ---
 
@@ -1804,7 +1804,7 @@ ADR-0070 D5/R1: operators register third-party CRL sources through `/api/v1/cryp
 
 ### 42.2 Exploit-Mitigation and Kernel-Hardening Posture :white_check_mark: `T2` *(new row, v4.1)*
 
-`system_hardening` plugin `posture`: a fixed key allowlist (never an unbounded `/proc/sys` or sysctl walk, never a shell-out), each key reporting a value, `absent` or `unreadable`, on all three OSes (`Security:Read`). *(Evidence: `agents/plugins/system_hardening/README.md`.)*
+`system_hardening` plugin `posture`: a fixed key allowlist (never an unbounded `/proc/sys` or sysctl walk, never a shell-out), each key reporting a value, `absent` or `unreadable`, on all three OSes (`Security:Read`). `trace_sessions` (Windows only): the host's ETW trace sessions through one bounded `QueryAllTracesW` read, a session named only when it is on a closed allowlist and every other session a count, complete only when the agent runs as LocalSystem or an elevated administrator (any other account reads `CONSTRAINED` `trace_sessions:restricted_view`). *(Evidence: `agents/plugins/system_hardening/README.md`.)*
 
 ### 42.3 Management-Plane Posture :white_check_mark: `T2` *(new row, v4.1)*
 

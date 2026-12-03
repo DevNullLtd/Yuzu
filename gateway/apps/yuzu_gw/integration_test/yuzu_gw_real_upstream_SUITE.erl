@@ -518,14 +518,19 @@ replay_adopts_existing_session(_Config) ->
     AgentId = <<"replay-adopt-agent">>,
     Req = make_register_req(AgentId),
     {ok, #{session_id := S}} = yuzu_gw_upstream:proxy_register(Req),
-    ?assertEqual(known, server_session_state(S)),
+    %% #5649: a heartbeat lists a session this replica holds with NO delivery path (no gateway
+    %% node, no stream) back for replay, which this probe reads as `unknown'. The gateway's
+    %% CONNECTED gives the session its placement, as in production; wait for the cast to land.
+    yuzu_gw_upstream:notify_stream_status(AgentId, S, connected, <<"127.0.0.1:1">>, home_id()),
+    ok = wait_until(fun() -> server_session_state(S) =:= known end, 10000),
 
     Agent = start_test_agent(AgentId, S, Req),
     Replayed = attach_replay_events(),
     try
         ok = yuzu_gw_upstream:replay_sessions([S]),
         ?assertEqual(replayed, await_replay(15000)),
-        %% The server still holds exactly the session the agent holds ...
+        %% The server still holds exactly the session the agent holds, and (#5649) the replay of
+        %% a held session kept its placement rather than emptying it ...
         ?assertEqual(known, server_session_state(S)),
         %% ... and the replay did not tear the agent down (a refused replay does).
         ?assert(is_process_alive(Agent)),
