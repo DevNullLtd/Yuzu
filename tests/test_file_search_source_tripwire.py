@@ -51,9 +51,9 @@ a member pointer or a macro naming it is counted too; the name appears in no oth
 once. A second caller is a security decision: see the #1398 row of .claude/routed-concerns-access-control.md.
 
 GREP LIMIT: lexical, and the forbidden list is exact spellings, not the whole class: a write, sync or read
-call spelled any other way is not seen. The match open is `PosixFs::match_facts` in component_fs_posix.cpp,
+call spelled any other way is not seen. The match open is `PosixFs::match_facts` in agents/shared/fs_walk_posix.hpp,
 which opens the leaf through `shared::open_file_no_follow_at` (`kFileFlags` in posix_secure_read.hpp); that
-file also holds the scan leg's `PosixFs::open_file` and `pread_range`, so it is outside the scope above, and the facts
+header also holds the scan leg's `PosixFs::open_file` and `pread_range`, so it is outside the scope above, and the facts
 tests of that file and `tests/unit/test_posix_secure_read.cpp` (the open flags are read-only, checked with
 `O_ACCMODE`) cover it. The gate cannot see a call built at run time, a function pointer to `read`, a
 syscall reached by number (the plugin's own `syscall(SYS_ioprio_set)` is one), an aliased store to
@@ -544,9 +544,9 @@ def selftest() -> int:
         "HANDLE h = CreateFileW(p, FILE_LIST_DIRECTORY, 0, 0, 3, 0, 0); DeleteFileW(p); DWORD d = DELETE;")})) == [],
            "scope: forbidden spellings in confined_fs_win.cpp must not count (it is pinned, not scanned)")
 
-    # A file out of scope is not scanned: the match open and pread_range live in component_fs_posix.cpp.
-    expect(os.path.join("agents", "plugins", "component_inventory", "src", "component_fs_posix.cpp") not in src,
-           "scope: component_fs_posix.cpp must stay outside the lexical scope (it holds pread_range)")
+    # A file out of scope is not scanned: the match open and pread_range live in fs_walk_posix.hpp.
+    expect(os.path.join("agents", "shared", "fs_walk_posix.hpp") not in src,
+           "scope: fs_walk_posix.hpp must stay outside the lexical scope (it holds pread_range)")
 
     # Part 2.
     def srv_ids(texts: dict[str, str]) -> set[str]:
