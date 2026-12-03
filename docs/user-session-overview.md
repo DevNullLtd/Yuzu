@@ -166,8 +166,8 @@ How a form behaves:
 - Signing out closes it.
 - **Do Not Disturb** (`set_dnd`, optionally for a number of minutes) holds back `notify` and `survey`
   on that device. A message box or an input prompt is still shown.
-- Limits: 20 questions per survey; 32 choices per question, each up to 255 characters; a text answer
-  up to 500 characters; an input answer up to 1,024. A form over a limit is refused with the limit
+- Limits: 20 questions per survey; 32 choices per question, each up to 255 characters (counted in
+  UTF-16 units); a text answer up to 500 characters; an input answer up to 1,024. A form over a limit is refused with the limit
   named and nothing is shown.
 
 ## 6. What runs when

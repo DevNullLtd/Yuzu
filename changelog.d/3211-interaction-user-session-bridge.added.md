@@ -24,7 +24,7 @@
   monitor's DPI, with Tab, Enter and Esc as in any dialog, a scroll bar when the form is taller than the
   screen, and a close that is reported as a decline. It closes when its time is up, when the agent
   withdraws it, or when the user signs out. A survey holds up to 20 questions with up to 32 choices each,
-  and an answer is cut at 500 characters (1,024 for an input).
+  and an answer is cut at 500 characters (1,024 for an input; characters are counted in UTF-16 units).
 - **`survey_result` and `survey_cancel` (interaction).** Two new actions, `device.interaction.survey_result` and
   `device.interaction.survey_cancel`, read and withdraw an answer-later survey. A survey is selected by
   `stream_id` (the handle its call returned, one per device) or by `survey_command_id` (the command id of
