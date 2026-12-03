@@ -160,10 +160,12 @@ std::string render_live_result(const std::string& kind, const LiveKind& lk,
         return body;
     }
 
-    // The ten physical-kit panels: each is a flat `<row_prefix>|field1|field2|...` table
-    // with no bespoke parsing, so lk.columns (populated only for these kinds, see the
-    // live_model.cpp kind table) drives one generic parser and one shared renderer instead
-    // of one render_device_live_KIND function per kind.
+    // The generic panels (the ten physical-kit kinds, adapters and wifi): each is a flat
+    // `<row_prefix>|field1|field2|...` table with no bespoke parsing, so lk.columns (see the
+    // live_model.cpp kind table) drives one generic parser and one shared renderer instead of one
+    // render_device_live_KIND function per kind. Six kinds with a typed card above (users, netconfig,
+    // arp, dns_cache, listening, connections) also declare columns, for the REST and MCP builder
+    // only: their kind token is tested before this branch, so the dashboard never reaches it for them.
     if (!lk.columns.empty()) {
         const auto g = live::parse_generic_rows(lk, output);
         std::string body = render_device_live_generic(lk.columns, g.rows, g.raw_rows);
@@ -485,6 +487,44 @@ void DeviceRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn p
                "Waiting for the device to respond&hellip;</div>";
     };
 
+    // The service-token CEILING over every pair a "Get live info" kind dispatches, shared by the run
+    // arm and the result poll. The card dispatches as the system, so the minter's grants never
+    // decide it; a service-scoped session is held to the ITServiceOwner role on the same pairs,
+    // through the same shared helper REST and MCP call. A session that is not service-scoped is
+    // admitted and sees exactly what it saw before. htmx swallows a raw 4xx (the card would stay at
+    // "Loading"), so a refusal is the card's own note; the ceiling writes its audit row itself, and
+    // the JSON body it writes goes to a throwaway. Returns true when admitted (`out` then carries
+    // the secondary-pair verdict the run arm and the result poll read).
+    auto live_ceiling = [this, note](const httplib::Request& req, httplib::Response& res,
+                                     const std::string& kind,
+                                     yuzu::server::live::LiveCeilingDecision& out) -> bool {
+        const auto session = auth_fn_(req, res);
+        if (!session) {
+            // Keep what the authenticator wrote (a 401 body, or a redirect to the login page);
+            // answer 401 only when it wrote no refusal at all, so an unauthenticated caller is
+            // never left with an empty 200.
+            if (res.status < 300) {
+                res.status = 401;
+                res.set_content("auth required", "text/plain");
+            }
+            return false;
+        }
+        httplib::Response ceiling_probe;
+        out = yuzu::server::live::decide_live_service_ceiling(service_ceiling_fn_, *session, kind,
+                                                              req, ceiling_probe);
+        if (out.admitted()) return true;
+        using Result = yuzu::server::live::LiveCeilingDecision::Result;
+        if (out.result == Result::kNoVerdict)
+            note(res, "Live device query unavailable on this server.");
+        else if (out.refusal == ScopedGateOutcome::Denied)
+            note(res, "This service token may not read this: the <b>ITServiceOwner</b> role "
+                      "does not grant it, so nothing was sent.");
+        else
+            note(res, "The service token's authority could not be checked just now, so nothing "
+                      "was sent. Try again shortly.");
+        return false;
+    };
+
     // Shell: a header + one auto-loading panel per live instruction. Probe Execute once
     // here (LOW, review #1585): a read-only operator (Read but not Execute) would
     // otherwise get the full nine-card interactive shell — each card then degrading to a
@@ -506,7 +546,7 @@ void DeviceRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn p
     });
 
     // Run: validate kind (allowlist) -> Execute probe -> dispatch -> audit -> poll.
-    sink.Get("/fragments/device/live/run", [this, note, can_execute, live_pending](
+    sink.Get("/fragments/device/live/run", [this, note, can_execute, live_pending, live_ceiling](
                                                const httplib::Request& req,
                                                httplib::Response& res) {
         const std::string id = req.has_param("id") ? req.get_param_value("id") : "";
@@ -523,6 +563,8 @@ void DeviceRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn p
                       "read-only instruction on the device.");
             return;
         }
+        yuzu::server::live::LiveCeilingDecision ceiling;
+        if (!live_ceiling(req, res, kind, ceiling)) return;
         if (!dispatch_fn_ || !responses_fn_) {
             note(res, "Live device query unavailable on this server.");
             return;
@@ -532,9 +574,10 @@ void DeviceRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn p
         const auto& command_id = dispatch_outcome.command_id;
         const auto sent = dispatch_outcome.sent;
         // Optional SECONDARY dispatch joined at render (process_tree -> connections).
-        // Dispatched to the SAME device; the result route polls it best-effort.
+        // Dispatched to the SAME device; the result route polls it best-effort. A service-scoped
+        // session whose ceiling lacks the second pair gets the tree alone, as REST and MCP serve it.
         std::string command_id2;
-        if (!lk->plugin2.empty() && sent > 0) {
+        if (!lk->plugin2.empty() && sent > 0 && ceiling.secondary_omit.empty()) {
             const auto outcome2 = dispatch_fn_(lk->plugin2, lk->action2, {id}, "", {});
             if (outcome2.sent > 0)
                 command_id2 = outcome2.command_id;
@@ -553,7 +596,10 @@ void DeviceRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn p
             id,
             lk->plugin + "/" + lk->action +
                 (lk->plugin2.empty() ? "" : " + " + lk->plugin2 + "/" + lk->action2) +
-                " -> " + std::to_string(sent) + " agent(s) command_id=" + command_id);
+                " -> " + std::to_string(sent) + " agent(s) command_id=" + command_id +
+                (ceiling.secondary_omit.empty()
+                     ? std::string{}
+                     : " connections_omitted=" + std::string(ceiling.secondary_omit)));
         if (sent == 0) {
             note(res, "Device offline &mdash; live info needs a connected agent.");
             return;
@@ -565,7 +611,7 @@ void DeviceRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn p
     // Result: re-validate kind + Execute + command_id prefix + agent match, then
     // poll the response store and render (data rides RUNNING rows, the
     // response-store contract DexRoutes relies on).
-    sink.Get("/fragments/device/live/result", [this, note, can_execute, live_pending](
+    sink.Get("/fragments/device/live/result", [this, note, can_execute, live_pending, live_ceiling](
                                                   const httplib::Request& req,
                                                   httplib::Response& res) {
         const std::string kind = req.has_param("kind") ? req.get_param_value("kind") : "";
@@ -596,6 +642,17 @@ void DeviceRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn p
             note(res, "Live device info needs the <b>Execute</b> permission.");
             return;
         }
+        // The same ceiling the run arm decided, decided again before any stored row is read: a
+        // service-scoped session whose ceiling lacks the kind's pair gets no output through this
+        // route even with a command id it did not dispatch (#9164 review). Not service-scoped:
+        // admitted unchanged.
+        yuzu::server::live::LiveCeilingDecision ceiling;
+        if (!live_ceiling(req, res, kind, ceiling)) return;
+        // A kind's SECOND pair (process_tree's connections) is held to the ceiling too: a service-
+        // scoped session whose ceiling lacks it was never dispatched it by the run arm, and a
+        // command id it supplies here is not read (the tree renders without it, as the run arm
+        // serves it).
+        const bool secondary_allowed = ceiling.secondary_omit.empty();
         if (!responses_fn_) {
             note(res, "Live device query unavailable on this server.");
             return;
@@ -617,6 +674,11 @@ void DeviceRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn p
         const DexAgentResponse* terminal = nullptr; // SUCCESS or any failure terminal
         for (const auto& r : rows) {
             if (r.agent_id != id) continue; // another agent's rows are never rendered here
+            // #9164: the row's SERVER-recorded plugin must be this kind's plugin. The command-id
+            // prefix above is a string the caller supplied; this is what the server recorded when
+            // it dispatched the id, so a service-scoped session cannot read another plugin's
+            // output through a kind its ceiling holds.
+            if (r.plugin != lk->plugin) continue;
             if (!r.output.empty()) with_output = &r;
             if (r.status >= 1) terminal = &r; // 1=SUCCESS, 2+=FAILURE/TIMEOUT/REJECTED
         }
@@ -625,10 +687,11 @@ void DeviceRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn p
         // without it (own local outlives the loop below, like `rows`).
         std::string output2;
         std::vector<DexAgentResponse> rows2;
-        if (!command_id2.empty()) {
+        if (!command_id2.empty() && secondary_allowed) {
             rows2 = responses_fn_(command_id2, id);
             for (const auto& r : rows2)
-                if (r.agent_id == id && !r.output.empty() && !r.output.starts_with("error|"))
+                if (r.agent_id == id && r.plugin == lk->plugin2 && !r.output.empty() &&
+                    !r.output.starts_with("error|"))
                     output2 = r.output;
         }
         // Authoritative agent OS for row-shape disambiguation (K-4), resolved

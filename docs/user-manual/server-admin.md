@@ -7049,9 +7049,9 @@ command-line override. See [SparkEngine](guaranteed-state.md#sparkengine--the-ne
 for the specific rollback-lever case, and `docs/spark-flip-gate.md` §6 for the drill
 procedure and recovery from a malformed value (it shares the crash-loop backstop above).
 
-The same file can carry `YUZU_AGENT_SPARK_FILE_PATH_VERIFY_INTERVAL` (seconds; default `5` = on, `0` = off, an empty value counts as unset;
-`1` to `4` is raised to `5`), the boot-time setting for the Windows File spark mechanism's directory-identity check. At `0` a renamed,
-moved or replaced watched directory is not detected and an unverifiable one is not faulted. A malformed or out-of-range value stops the
+The same file can carry `YUZU_AGENT_SPARK_FILE_PATH_VERIFY_INTERVAL` (seconds; default `5` = on, `0` = the periodic check off, which leaves rename detection to the File spark's watch on each watched directory's parent where that watch can be armed and to nothing where it cannot (a held ancestor shelter has only a re-confirmation about every 300 seconds, at any interval), see `guaranteed-state.md`; an empty value counts as unset;
+`1` to `4` is raised to `5`), the boot-time setting for the Windows File spark mechanism's directory-identity check. `0` switches off the
+periodic check only: where the parent watch is armed, a rename, move or replacement is still noticed; where it is not armed, nothing notices it, and a directory that cannot be verified is not faulted by the periodic check (which no longer runs). The parent watch has no setting, opens each watched directory's parent at any interval including `0` (Security-log audit cost of those opens is not measured), and only `--spark-disable` removes it. This is the Windows File mechanism, which is not enabled in production. A malformed or out-of-range value stops the
 agent at start on every OS, as for the Registry variable below (`--spark-disable` does not bypass the check, and a trailing `#` comment on the line is a parse error that stops the agent too); rollback is to set it back or unset it and restart. See
 [the File setting](guaranteed-state.md#sparkengine--the-next-generation-detection-engine-observe-only).
 
