@@ -3811,10 +3811,10 @@ make a new choice.
 
 ## Update (2026-12-03): a reattach still meets the enrolled-id proof; the owner row keeps the witnessed certificate
 
-Decided by the owner (Nathan Dornbrook) on 2026-12-03, as decision 113 of the mTLS/topology
-decision record (decision 98 is the G2a/G2b stopgap decision that slice 7b later removes). Recorded
-as a dated section; the text above is not rewritten. Where this section and the text above disagree, this section governs, and the
-sentences it supersedes are named below.
+Decided by the owner (Nathan Dornbrook) on 2026-12-03, as decision 113 of the mTLS/topology decision
+record (decision 98 is the G2a/G2b stopgap decision that slice 7b later removes). Recorded as a
+dated section; the text above is not rewritten. Where this section and the text above disagree, this
+section governs, and the sentences it supersedes are named below.
 
 **Why this update.** D14 and slice 7b were written before PR #8356 ("refuse agent re-registration
 without proof of identity", WP01) merged. Since #8356, re-admitting an already-enrolled agent id
@@ -3838,10 +3838,11 @@ recorded in `governance.d/adr0073-7b-keep-attested-cert.yGdbj8.jsonl`.
   (whether the listener could witness). They are the values `register_checked/2` set, not anything
   the agent sent. The pending row carries them from Register to the owner row, so D14's list of
   what the pending row keeps grows by these two fields.
-- The registry row keeps the owner-row key, as G2a (PR #9384, ADR-0074 wave 0) links it with `{owner, Key}`, and the replay
-  worker (`yuzu_gw_upstream`, which walks the registry rows) reads the two fields from the owner row
-  through it. Removing G2a removes the stored request body, never that link. The value is the one
-  `register_checked/2` built (a fresh off-heap binary), never a sub-binary of a decoded message.
+- The registry row keeps the owner-row key, as G2a (PR #9384, ADR-0074 wave 0) links it with
+  `{owner, Key}`, and the replay worker (`yuzu_gw_upstream`, which walks the registry rows) reads
+  the two fields from the owner row through it. Removing G2a removes the stored request body, never
+  that link. The value is the one `register_checked/2` built (a fresh off-heap binary), never a
+  sub-binary of a decoded message.
 - A reattach re-presents them: `ReattachRequest` gains the two fields (an addition, never a
   subtraction, per D15), filled from the owner row, with the types `RegisterRequest` gives them:
 
@@ -3894,34 +3895,39 @@ because the agent heals by re-registering, and the wave is the one S1 measures. 
 `DEGRADED` there, the shared hook becomes tri-state for all three callers, never a reattach-local
 variant.
 
-Today's replay (and G2a's) re-presents the stored request, and the gateway handles the WP01 refusal by
-keeping the stream and leaving the breaker untouched (the WP01 clause of
+Today's replay (and G2a's) re-presents the stored request, and the gateway handles the WP01
+refusal by keeping the stream (the catch-all error arm of `yuzu_gw_upstream:replay_send/4` does not
+disconnect) and leaving the breaker untouched (the WP01 clause of
 `yuzu_gw_upstream:record_result/2`). Reattach deliberately disconnects instead, as `NOT_ENROLLED`
 does; that WP01 clause stays for ProxyRegister.
 
 `UNPROVEN` disconnects, as `NOT_ENROLLED` does, because the fallback is the same: the agent
 reconnects with its jittered backoff and sends a fresh Register over a new TLS handshake, presenting
-whatever leaf it now holds. The kept certificate cannot help any session whose connection
-presented no certificate that proves the id but which holds a live leaf by the time it reattaches.
-That includes the commonest gateway case, a first enrolment over a certless bootstrap connection
+whatever leaf it now holds. The kept certificate cannot help any session whose connection presented
+no certificate that proves the id but which holds a live leaf by the time it reattaches. That
+includes the commonest gateway case, a first enrolment over a certless bootstrap connection
 (ProxyRegister issues the leaf in its response, after the handshake), as well as a token
 re-enrolment over such a connection and a presented leaf that expired since Register. Under
 `enforce`, a server restart therefore disconnects every such agent once; it heals on the agent's
 next connection, which presents its leaf, so on a witnessing listener there is no lockout and no
-bypass, but those agents send a full Register during the restart storm. In `audit` (the default) they are admitted and
-counted. The outcome is counted on the existing `yuzu_register_reregistration_total` family with a
-third `path` value, `gateway_reattach`, seeded to 0 like the other two, and its audit rows are the
-ones the shared apply helper writes (`agent.reregistration_refused`,
-`agent.reregistration_unproven`); reattach adds no second audit verb. Per-id rows carry
-`path=gateway_reattach` in their detail; the budgeted aggregate summary rows carry no path, so the
-audit-mode soak reading is by the metric label, not the audit row. The per-id row budget
-(`reregistration_audit_budget()` in `agent_reregistration_apply.hpp`) is one process-wide budget
-shared by every path, so a reattach storm can use up the per-id rows that direct and ProxyRegister
-re-registrations would otherwise get in that window. Slice 7b either gives the aggregate summary
-rows per-path counts or keeps that budget shared and says, in the audit-log doc, that evidence
-for dropped rows is the metric alone. An
+bypass, but those agents send a full Register during the restart storm. In `audit` (the default)
+they are admitted and counted. The outcome is counted on the existing
+`yuzu_register_reregistration_total` family with a third `path` value, `gateway_reattach`, seeded to
+0 like the other two, and its audit rows are the ones the shared apply helper writes
+(`agent.reregistration_refused`, `agent.reregistration_unproven`); reattach adds no second audit
+verb. Per-id rows carry `path=gateway_reattach` in their detail; the budgeted aggregate summary rows
+carry no path, so the audit-mode soak reading is by the metric label, not the audit row. Both per-id
+row budgets in `agent_reregistration_apply.hpp` are process-wide and keyed without a path:
+`reregistration_unproven_budget()` for the `audit`-mode `agent.reregistration_unproven` rows (the
+one whose dropped ids the aggregate summary rows name) and `reregistration_audit_budget()` for the
+`enforce`-mode `agent.reregistration_refused` rows. A reattach storm can therefore use up the per-id
+rows that direct and ProxyRegister re-registrations would otherwise get in that window. Slice 7b
+either gives the unproven aggregate summary rows per-path counts or keeps the budgets shared and
+says, in the audit-log doc, that a dropped row's path is recoverable only from the metric. An
 `UNPROVEN` answer also writes the `agent.reattach` audit row with `result=refused`, as
-`NOT_ENROLLED` does; a `DEGRADED` answer is counted only, as D14 counts it.
+`NOT_ENROLLED` does. A `DEGRADED` answer writes no `agent.reattach` row, as D14 counts it only, but
+the shared helper still writes `agent.reregistration_refused` with result `failure` for the
+`lookup_failed` behind it, although the stream is kept.
 
 **Failure outcomes the implementation must keep.**
 - *A missing field reads as no witness.* An owner row restored without the fields, or a gateway
@@ -3945,10 +3951,10 @@ for dropped rows is the metric alone. An
   refused too, so it loops on its backoff until the fault clears. S1 adds two runs under `enforce`
   that fail 100% of revocation reads, one for 10 s and one for 120 s, asserting that the Register
   retry rate stays within the agents' jittered backoff mean, that every agent is adopted within one
-  backoff period after the fault clears, and that `YuzuAgentReregistrationRefused` resolves. Slice 7b
-  sets, from those runs, the threshold beyond which the tri-state hook above becomes required, and
-  slice 10 records it. Absent a measured threshold, the tri-state hook is required before reattach
-  under `enforce` is documented as supported.
+  backoff period after the fault clears, and that `YuzuAgentReregistrationRefused` resolves. Slice
+  7b sets, from those runs, the threshold beyond which the tri-state hook above becomes required,
+  and slice 10 records it. Absent a measured threshold, the tri-state hook is required before
+  reattach under `enforce` is documented as supported.
 - *Renewal coupling.* Renewal revokes nothing today, so a kept older leaf still proves the id. If a
   future change revokes a superseded leaf on renewal with any reason other than `reenrolled`, the
   kept certificate becomes a `revoked_identity` refusal; that change must handle reattach.
@@ -3961,8 +3967,9 @@ for dropped rows is the metric alone. An
   everything else, including the agent-supplied `machine_certificate`, `attestation_signature` and
   `attestation_provider`, the enrollment token and the CSR.
 - D14, step 3: "revocation ... does not gate reattach, just as it does not gate the ProxyRegister
-  fast path today" is no longer true of any of the three paths (Register, ProxyRegister, reattach). Since #8356 a revoked, unexpired agent identity
-  is refused by the gate (`revoked_identity`), on Register, ProxyRegister and now reattach.
+  fast path today" is no longer true of any of the three paths (Register, ProxyRegister, reattach).
+  Since #8356 a revoked, unexpired agent identity is refused by the gate (`revoked_identity`), on
+  Register, ProxyRegister and now reattach.
 - D14, "Authority is unchanged": replay and reattach authority rests on three things, not two: the
   gateway's peer authorization, the agent's durable enrolled status, and the WP01 proof of identity.
 - Slice 7b: "replay sends ids" becomes ids plus the two witnessed fields, and "all three Register
@@ -4017,18 +4024,20 @@ nothing by itself, and the server remains the only verifier (`attested_leaf_prov
 chains to this install's CA, is inside its validity window, names the claimed id, and is not
 revoked). Because it belongs to the connection, it can only age: a certificate that expired or was
 revoked since Register no longer proves the id, and the gate then decides exactly as it would for a
-fresh Register on that connection (refused if the agent holds another live leaf, `no_leaf_on_record`
-and admitted if it holds none). The trust
+fresh Register on that connection: an expired one is refused if the agent holds another live leaf
+and is admitted (`no_leaf_on_record`) if it holds none; a revoked, unexpired one is
+`revoked_identity`, refused under `enforce` whatever else the agent holds. The trust
 placed in the gateway is unchanged from #8356: a compromised, pin-authorized gateway can assert any
 certificate (`docs/pki-architecture.md`, residual R-6), so this closes the unauthenticated-caller
 hole for reattach, not a malicious gateway.
 
 **Accepted memory cost.** About 1–2 KB per agent while a client certificate is presented (PR
 #9384's governance review estimated about 0.9 KiB of PEM for a P-256 agent leaf; an RSA-2048 leaf is
-larger), and close to nothing for a session that presented none (an empty binary and a boolean).
-The PEM is an off-heap reference-counted binary shared by the pending and owner rows, so it falls in
-the binary term of *Gateway memory* above and counts in full toward ADR-0074 D14's all-in 64 KiB
-per-agent check, on top of the about 45 KiB of remaining live state stated there. The owner accepted the cost on 2026-12-03.
+larger), and close to nothing for a session that presented none (an empty binary and a boolean). The
+PEM is an off-heap reference-counted binary shared by the pending and owner rows, so it falls in the
+binary term of *Gateway memory* above and counts in full toward ADR-0074 D14's all-in 64 KiB
+per-agent check, on top of the about 45 KiB of remaining live state stated there. The owner accepted
+the cost on 2026-12-03.
 
 **Tests and docs that slice 7b adds because of this update.**
 - Tests: a reattach with the kept certificate under `enforce` is adopted; one with no certificate
@@ -4039,18 +4048,17 @@ per-agent check, on top of the about 45 KiB of remaining live state stated there
   holds none; a `ReattachRequest` with field 4 empty and field 5 false answers `UNPROVEN`
   (`unattested_gateway`) under `enforce` and, under `audit`, is admitted, counted
   `path=gateway_reattach` and fires `YuzuAgentReregistrationUnattestedGateway`, and an S1 variant
-  with a gateway that sends no fields, in `audit`, asserts that alert fires, which is how an operator
-  sees version skew before turning on `enforce`; an owner-restart test shows the two fields survive in
-  the owner row, and a replay-path test shows the replay worker sends them; a TSan run covers a
-  concurrent ProxyReattach and ProxyRegister for one agent id and a shutdown drain with a reattach
-  in flight; and
-  `tests/test_reregistration_gate_wiring_lexical.py` is extended so that `ProxyReattach` must call
-  the shared gate.
+  with a gateway that sends no fields, in `audit`, asserts that alert fires, which is how an
+  operator sees version skew before turning on `enforce`; an owner-restart test shows the two fields
+  survive in the owner row, and a replay-path test shows the replay worker sends them; a TSan run
+  covers a concurrent ProxyReattach and ProxyRegister for one agent id and a shutdown drain with a
+  reattach in flight; and `tests/test_reregistration_gate_wiring_lexical.py` is extended so that
+  `ProxyReattach` must call the shared gate.
 - Docs: `docs/pki-architecture.md` "Re-registration proof (WP01)" and the PKI routed-concern row
   name `ProxyReattach` as the third caller of the ONE decision, in the change that ships it, not
   before, and they state that reattach answers the refusals as `ReattachRefusal` values (`UNPROVEN`,
-`DEGRADED`), not gRPC statuses, because the gateway, not the agent, consumes them;
-`docs/user-manual/metrics.md` lists `gateway_reattach` and `unproven`.
+  `DEGRADED`), not gRPC statuses, because the gateway, not the agent, consumes them;
+  `docs/user-manual/metrics.md` lists `gateway_reattach` and `unproven`.
 - Metrics and alerts: the `yuzu_register_reregistration_total` HELP text and its seeding loop in
   `server.cpp` gain `gateway_reattach`; `YuzuAgentReregistrationUnattestedGateway` widens to
   `path=~"gateway_proxy|gateway_reattach"`; `YuzuAgentReregistrationWouldRefuse` (audit) and
@@ -4058,18 +4066,22 @@ per-agent check, on top of the about 45 KiB of remaining live state stated there
   wave above, an expected self-healing event. Slice 7b edits `YuzuAgentReregistrationRefused` (an
   existing rule, so the observability routed row applies) to a restart-aware condition, for example
   holding it for a window after the server start time or alerting on `revoked_identity` and a
-  sustained rate only, because a one-shot wave at restart must not page;
-  `tests/prometheus/yuzu-alerts.test.yml` gains cases for the new path and the restart hold. `YuzuAgentReregistrationLookupFailed` has no path filter either and
-  fires on `gateway_reattach`; its summary and runbook say a reattach keeps the stream (`DEGRADED`)
-  rather than being refused `UNAVAILABLE`.
+  sustained rate only, because a one-shot wave at restart must not page, and gives
+  `YuzuAgentReregistrationWouldRefuse` (`audit` mode, whose description says not to switch to
+  `enforce` while it fires) the same restart-aware treatment, or its runbook says `no_proof` on
+  `gateway_reattach` after a restart is expected; `tests/prometheus/yuzu-alerts.test.yml` gains
+  cases for the new path and the restart hold. `YuzuAgentReregistrationLookupFailed` has no path
+  filter either and fires on `gateway_reattach`; its summary and runbook say a reattach keeps the
+  stream (`DEGRADED`) rather than being refused `UNAVAILABLE`.
 - Runbook, one checklist in `docs/user-manual/security-hardening.md`: a restart wave of `no_proof`
   on `gateway_reattach` under `enforce` is expected and self-heals; a revocation-read fault reads as
   `no_proof` and loops until the store recovers; `lookup_failed` on reattach means `DEGRADED`, the
-  stream kept. The audit-mode soak reading before turning on `enforce`: `unattested_gateway` and
-  `revoked_identity` on `gateway_reattach` are blockers; `no_proof` there is the expected restart
-  wave (sessions that connected without a certificate, including first enrolments over a certless
-  bootstrap), and reattach counts the same session again on each restart, so it never reaches zero
-  and is read per path, not as "must be 0".
+  stream kept, even though it writes an `agent.reregistration_refused` row. The audit-mode soak
+  reading before turning on `enforce`: `unattested_gateway` and `revoked_identity` on
+  `gateway_reattach` are blockers; `no_proof` there is the expected restart wave (sessions that
+  connected without a certificate, including first enrolments over a certless bootstrap), and
+  reattach counts the same session again on each restart, so it never reaches zero and is read per
+  path, not as "must be 0".
 - Upgrade notes, `docs/user-manual/upgrading.md` and `docs/user-manual/gateway.md`: before
   `enforce`, set `witness_client_cert` on every gateway's agent listener and restart each gateway;
   upgrade gateways to the release that ships `ProxyReattach` with both fields (an older gateway, or
