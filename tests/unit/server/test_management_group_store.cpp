@@ -2511,3 +2511,109 @@ TEST_CASE("ManagementGroupStore: update_group failures inside the transaction ro
         CHECK(store.get_group(g)->parent_id == old_parent);
     }
 }
+
+// ── Follow-ups to the unconfirmed-COMMIT resolution: one bounded retry of a failed status
+//    lookup, a counter of every resolution, and a count read that tells failure from empty ──
+
+TEST_CASE("ManagementGroupStore: a failed status lookup is retried once, and every resolution is "
+          "counted",
+          "[pg][management_group][delete_grants]") {
+    using Fault = ManagementGroupStore::CommitFaultForTest;
+    using XactStatus = ManagementGroupStore::XactStatusFaultForTest;
+    using Outcome = ManagementGroupStore::DeleteOutcome;
+    YUZU_REQUIRE_PG_DB_TPL(db, mgmt_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    yuzu::MetricsRegistry metrics; // before the store, which holds a pointer to it
+    ManagementGroupStore store{pool};
+    REQUIRE(store.is_open());
+    store.set_metrics(&metrics);
+    const auto count = [&](const char* outcome) {
+        return metrics
+            .counter("yuzu_server_mgmt_group_delete_unconfirmed_total", {{"outcome", outcome}})
+            .value();
+    };
+
+    SECTION("the first lookup fails, the second answers committed: the delete is confirmed") {
+        const auto gid = dg_group(store, "dg-retry-ok");
+        store.set_commit_fault_for_test(Fault::kReportUnconfirmedAfterCommit, {},
+                                        XactStatus::kBreakOnce);
+        yuzu::test::LogCapture cap(spdlog::level::warn);
+        auto res = store.delete_group_recording_grants(gid, 10);
+        cap.stop();
+        REQUIRE(res.has_value());
+        CHECK(res->outcome == Outcome::kCommitted);
+        CHECK(cap.text().find("failed or answered NULL") != std::string::npos); // attempt 1 logged
+        CHECK(count("committed") == 1.0);
+        CHECK(count("unknown") == 0.0);
+    }
+    SECTION("both lookups fail: still unknown, after exactly two attempts") {
+        const auto gid = dg_group(store, "dg-retry-twice");
+        store.set_commit_fault_for_test(Fault::kReportUnconfirmedAfterCommit, {},
+                                        XactStatus::kBreak);
+        yuzu::test::LogCapture cap(spdlog::level::warn);
+        auto res = store.delete_group_recording_grants(gid, 10);
+        cap.stop();
+        REQUIRE(res.has_value());
+        CHECK(res->outcome == Outcome::kUnknown);
+        std::size_t lines = 0;
+        for (std::size_t at = cap.text().find("failed or answered NULL"); at != std::string::npos;
+             at = cap.text().find("failed or answered NULL", at + 1))
+            ++lines;
+        CHECK(lines == 2);
+        CHECK(count("unknown") == 1.0);
+    }
+    SECTION("a throw while resolving is still counted as unknown") {
+        const auto gid = dg_group(store, "dg-count-throw");
+        store.set_commit_fault_for_test(Fault::kReportUnconfirmedAfterCommit,
+                                        [] { throw std::runtime_error("test fault in the hook"); });
+        auto res = store.delete_group_recording_grants(gid, 10);
+        REQUIRE(res.has_value());
+        CHECK(res->outcome == Outcome::kUnknown);
+        CHECK(count("unknown") == 1.0);
+    }
+    SECTION("an aborted status is counted as rolled_back and is not retried") {
+        const auto gid = dg_group(store, "dg-count-rb");
+        store.set_commit_fault_for_test(Fault::kRollBackAfterDelete);
+        auto res = store.delete_group_recording_grants(gid, 10);
+        REQUIRE(res.has_value());
+        CHECK(res->outcome == Outcome::kRolledBack);
+        CHECK(count("rolled_back") == 1.0);
+    }
+    SECTION("an acknowledged delete counts nothing") {
+        const auto gid = dg_group(store, "dg-count-none");
+        auto res = store.delete_group_recording_grants(gid, 10);
+        REQUIRE(res.has_value());
+        CHECK(res->outcome == Outcome::kCommitted);
+        CHECK(count("committed") == 0.0);
+    }
+}
+
+TEST_CASE("ManagementGroupStore: count_members_checked counts in SQL and reports a failed read",
+          "[pg][management_group][degrade]") {
+    SECTION("a closed store is a failed read, counted, never zero") {
+        yuzu::MetricsRegistry metrics; // before the store, which holds a pointer to it
+        PgPool pool{{.conninfo = "yuzu_invalid_keyword=1", .size = 1}};
+        ManagementGroupStore store{pool};
+        REQUIRE(!store.is_open());
+        store.set_metrics(&metrics);
+        CHECK(!store.count_members_checked("any").has_value());
+        CHECK(metrics
+                  .counter("yuzu_server_mgmt_group_read_degrade_total",
+                           {{"reason", "store_not_open"}})
+                  .value() == 1.0);
+    }
+    SECTION("an open store answers the real count, zero included") {
+        YUZU_REQUIRE_PG_DB_TPL(db, mgmt_tpl);
+        PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+        REQUIRE(pool.valid());
+        ManagementGroupStore store{pool};
+        REQUIRE(store.is_open());
+        const auto gid = dg_group(store, "dg-count-members");
+        REQUIRE(store.count_members_checked(gid).has_value());
+        CHECK(*store.count_members_checked(gid) == 0);
+        REQUIRE(store.add_member(gid, "agent-a").has_value());
+        REQUIRE(store.add_member(gid, "agent-b").has_value());
+        CHECK(*store.count_members_checked(gid) == 2);
+    }
+}

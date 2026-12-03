@@ -2719,6 +2719,16 @@ public:
                           "counter");
         for (const auto reason : {"store_not_open", "pool_acquire_timeout", "query_error"})
             metrics_.counter("yuzu_server_mgmt_group_read_degrade_total", {{"reason", reason}});
+        // A management-group delete whose COMMIT the database did not acknowledge, by how it was
+        // settled (pg_xact_status): `unknown` is the one that needs an operator. Pre-seeded so the
+        // family and its HELP/TYPE exist before the first event and absent()/increase() work.
+        metrics_.describe("yuzu_server_mgmt_group_delete_unconfirmed_total",
+                          "Management-group deletes whose COMMIT was not acknowledged, by how the "
+                          "outcome was settled (committed/rolled_back/unknown)",
+                          "counter");
+        for (const auto outcome : {"committed", "rolled_back", "unknown"})
+            metrics_.counter("yuzu_server_mgmt_group_delete_unconfirmed_total",
+                             {{"outcome", outcome}});
         // DiscoveryStore observability (ADR-0044). The read-degrade counter is
         // the fail-closed signal: a non-zero rate means list_devices could not
         // answer (store_not_open/pool_acquire_timeout/query_error) — /readyz

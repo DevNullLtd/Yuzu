@@ -7417,7 +7417,9 @@ void SettingsRoutes::register_routes(
                 store_fault();
                 return;
             }
-            if (deleted && deleted->outcome == ManagementGroupStore::DeleteOutcome::kUnknown) {
+            // Anything that is not an acknowledged or confirmed delete is unknown, so an outcome
+            // added later falls into the cautious branch, never the success path below.
+            if (deleted && deleted->outcome != ManagementGroupStore::DeleteOutcome::kCommitted) {
                 // The COMMIT was not acknowledged and nothing settles whether the delete landed
                 // (or will): the group may be gone. No success row, no cascade rows (the grants
                 // are not confirmed removed), so the grants go to the log, and the answer says to

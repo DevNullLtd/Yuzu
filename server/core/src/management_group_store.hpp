@@ -227,9 +227,10 @@ public:
 
     /// How the test hook treats the `pg_xact_status` lookup that resolves an unacknowledged
     /// COMMIT. `kSkip`: do not call it (stands in for "unavailable"). `kBreak`: call it with an
-    /// argument the database refuses, so the real failed-call branch runs. `kEmptyXid`: behave
-    /// as if no transaction id had been captured.
-    enum class XactStatusFaultForTest { kNone, kSkip, kBreak, kEmptyXid };
+    /// argument the database refuses, so the real failed-call branch runs. `kBreakOnce`: the same,
+    /// but for the first attempt only, so the retry that follows a failed attempt runs and
+    /// succeeds. `kEmptyXid`: behave as if no transaction id had been captured.
+    enum class XactStatusFaultForTest { kNone, kSkip, kBreak, kBreakOnce, kEmptyXid };
 
     /// TEST-ONLY fault injection into `delete_group_recording_grants` and `update_group`, off by
     /// default (`kNone`), so a test can reach outcomes the pool gives no way to produce on
@@ -442,6 +443,10 @@ public:
     size_t count_groups() const;
     size_t count_all_members() const;
     size_t count_members(const std::string& group_id) const;
+    /// `count_members` that tells a failed read from an empty group: `nullopt` on store-not-open
+    /// / pool timeout / query error (counted on the read-degrade metric), a value is
+    /// authoritative. One `COUNT(*)`, so it never materialises the member list.
+    [[nodiscard]] std::optional<std::size_t> count_members_checked(const std::string& group_id) const;
     /// Member count per group in ONE `GROUP BY` read (replaces N `count_members` round trips).
     /// `nullopt` on store-not-open / pool timeout / query error (counted on the read-degrade
     /// metric); a value is authoritative and a group absent from the map has zero members.
@@ -467,6 +472,9 @@ private:
 
     /// How an unacknowledged COMMIT of the delete transaction `xact_id` for group `id` ended.
     DeleteOutcome resolve_unconfirmed_delete(const std::string& id, const std::string& xact_id);
+    /// The resolution itself; `resolve_unconfirmed_delete` counts its result.
+    DeleteOutcome resolve_unconfirmed_delete_uncounted(const std::string& id,
+                                                       const std::string& xact_id);
 
     std::string generate_id() const;
     // Full enrolled set: every agent that is a member of any management group.

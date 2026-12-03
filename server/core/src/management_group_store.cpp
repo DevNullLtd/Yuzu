@@ -669,6 +669,22 @@ std::expected<void, std::string> ManagementGroupStore::delete_group(const std::s
 ManagementGroupStore::DeleteOutcome
 ManagementGroupStore::resolve_unconfirmed_delete(const std::string& id,
                                                  const std::string& xact_id) {
+    const DeleteOutcome outcome = resolve_unconfirmed_delete_uncounted(id, xact_id);
+    // Every unacknowledged delete COMMIT is counted by how it was settled, so an operator can
+    // alert on `unknown` (the one that needs a human) without reading the log.
+    if (metrics_) {
+        const char* label = outcome == DeleteOutcome::kCommitted    ? "committed"
+                            : outcome == DeleteOutcome::kRolledBack ? "rolled_back"
+                                                                    : "unknown";
+        metrics_->counter("yuzu_server_mgmt_group_delete_unconfirmed_total", {{"outcome", label}})
+            .increment();
+    }
+    return outcome;
+}
+
+ManagementGroupStore::DeleteOutcome
+ManagementGroupStore::resolve_unconfirmed_delete_uncounted(const std::string& id,
+                                                           const std::string& xact_id) {
     // Ask the database how OUR transaction ended, on a fresh lease: a read of the group alone
     // cannot say (an aborted transaction and one that has not landed yet look alike, pg_pool.hpp,
     // with_txn_on, CHAOS-1b, and a group that is gone may have been deleted by a DIFFERENT
@@ -689,23 +705,37 @@ ManagementGroupStore::resolve_unconfirmed_delete(const std::string& id,
                      "stays unknown",
                      ::yuzu::log_id_token(id));
     } else if (fault != XactStatusFaultForTest::kSkip) {
-        if (auto lease = pool_.try_acquire_for(kReadTimeout)) {
-            // kBreak: an argument the database refuses, so the failed-call branch really runs.
-            pg::PgResult res = pg::exec_params(
-                lease.get(), "SELECT pg_xact_status($1::xid8)",
-                std::vector<std::string>{fault == XactStatusFaultForTest::kBreak ? "not-an-xid"
-                                                                                 : xid});
-            if (res.status() == PGRES_TUPLES_OK && PQntuples(res.get()) == 1 &&
-                !PQgetisnull(res.get(), 0, 0))
-                status = text_col(res.get(), 0, 0);
-            else
-                spdlog::warn("ManagementGroupStore: the transaction status lookup for group {} "
-                             "failed or answered NULL; the unconfirmed delete stays unknown",
+        // One retry when the lookup could not be made or the call failed (no connection, a
+        // refused call): the fault that cost the COMMIT its acknowledgement is often transient.
+        // A NULL answer or a status text is an answer and is never retried.
+        constexpr int kXactStatusAttempts = 2;
+        for (int attempt = 1; attempt <= kXactStatusAttempts && status.empty(); ++attempt) {
+            // kBreak / kBreakOnce: an argument the database refuses, so the failed-call branch
+            // really runs (every attempt, or the first only).
+            const bool break_call = fault == XactStatusFaultForTest::kBreak ||
+                                    (fault == XactStatusFaultForTest::kBreakOnce && attempt == 1);
+            bool retry = false;
+            if (auto lease = pool_.try_acquire_for(kReadTimeout)) {
+                pg::PgResult res = pg::exec_params(
+                    lease.get(), "SELECT pg_xact_status($1::xid8)",
+                    std::vector<std::string>{break_call ? "not-an-xid" : xid});
+                if (res.status() == PGRES_TUPLES_OK && PQntuples(res.get()) == 1 &&
+                    !PQgetisnull(res.get(), 0, 0)) {
+                    status = text_col(res.get(), 0, 0);
+                } else {
+                    retry = res.status() != PGRES_TUPLES_OK;
+                    spdlog::warn("ManagementGroupStore: the transaction status lookup for group {} "
+                                 "failed or answered NULL; the unconfirmed delete stays unknown",
+                                 ::yuzu::log_id_token(id));
+                }
+            } else {
+                retry = true;
+                spdlog::warn("ManagementGroupStore: no connection for the transaction status "
+                             "lookup for group {}; the unconfirmed delete stays unknown",
                              ::yuzu::log_id_token(id));
-        } else {
-            spdlog::warn("ManagementGroupStore: no connection for the transaction status lookup "
-                         "for group {}; the unconfirmed delete stays unknown",
-                         ::yuzu::log_id_token(id));
+            }
+            if (!retry)
+                break;
         }
     }
     if (status == "aborted")
@@ -878,8 +908,17 @@ ManagementGroupStore::delete_group_recording_grants(const std::string& id, std::
                 hook();
             out.outcome = resolve_unconfirmed_delete(id, xact_id);
         } catch (...) {
-            // Never escapes: the caller must always get an outcome to write a row for.
+            // Never escapes: the caller must always get an outcome to write a row for. The
+            // resolver counts only what it returns, so a throw is counted here, as unknown.
             out.outcome = DeleteOutcome::kUnknown;
+            try {
+                if (metrics_)
+                    metrics_
+                        ->counter("yuzu_server_mgmt_group_delete_unconfirmed_total",
+                                  {{"outcome", "unknown"}})
+                        .increment();
+            } catch (...) { // a metrics fault must not lose the outcome
+            }
         }
         const char* resolved = out.outcome == DeleteOutcome::kCommitted    ? "committed"
                                : out.outcome == DeleteOutcome::kRolledBack ? "rolled back"
@@ -1533,6 +1572,35 @@ size_t ManagementGroupStore::count_members(const std::string& group_id) const {
     if (r.status() != PGRES_TUPLES_OK || PQntuples(r.get()) == 0)
         return 0;
     return static_cast<size_t>(to_i64(PQgetvalue(r.get(), 0, 0)));
+}
+
+std::optional<std::size_t>
+ManagementGroupStore::count_members_checked(const std::string& group_id) const {
+    if (!open_) {
+        static DegradeSampler sampler;
+        if (note_read_degrade(metrics_, kReasonStoreClosed, sampler))
+            spdlog::warn("ManagementGroupStore::count_members_checked: store not open");
+        return std::nullopt;
+    }
+    auto lease = pool_.try_acquire_for(kReadTimeout);
+    if (!lease) {
+        static DegradeSampler sampler;
+        if (note_read_degrade(metrics_, kReasonPoolTimeout, sampler))
+            spdlog::warn("ManagementGroupStore::count_members_checked: pool acquire timed out");
+        return std::nullopt;
+    }
+    pg::PgResult r = pg::exec_params(
+        lease.get(),
+        "SELECT COUNT(*) FROM management_group_store.management_group_members WHERE group_id = $1",
+        std::vector<std::string>{group_id});
+    if (r.status() != PGRES_TUPLES_OK || PQntuples(r.get()) != 1) {
+        static DegradeSampler sampler;
+        if (note_read_degrade(metrics_, kReasonQueryError, sampler))
+            spdlog::warn("ManagementGroupStore::count_members_checked: query failed: {}",
+                         PQerrorMessage(lease.get()));
+        return std::nullopt;
+    }
+    return static_cast<std::size_t>(to_i64(PQgetvalue(r.get(), 0, 0)));
 }
 
 std::optional<std::unordered_map<std::string, std::size_t>>

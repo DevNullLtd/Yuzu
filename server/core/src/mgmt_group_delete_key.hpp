@@ -48,9 +48,11 @@ namespace yuzu::server {
     const auto count_text = [](const auto& list) -> std::string {
         return list ? std::to_string(list->size()) : std::string("unreadable");
     };
-    const auto members = store.get_members_checked(group.id);
+    // A COUNT(*), not the member list: a very large group must not be materialised to be counted.
+    const auto members = store.count_members_checked(group.id);
     const auto descendants = store.get_descendant_ids(group.id);
-    return "members=" + count_text(members) + " descendants=" + count_text(descendants) +
+    return "members=" + (members ? std::to_string(*members) : std::string("unreadable")) +
+           " descendants=" + count_text(descendants) +
            " name=" +
            (mgmt_group_name_ok(group.name) ? ::yuzu::log_key_token(group.name)
                                            : std::string("(not recordable)"));
