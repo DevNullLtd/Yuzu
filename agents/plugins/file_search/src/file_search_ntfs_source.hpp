@@ -202,6 +202,7 @@ public:
         }
         std::tie(page_start_, last_) = *at;
         serial_ = resume.root_dev;
+        // an empty body with serial 0 is a slice that read nothing: there is no earlier serial to hold it to
         have_serial_ = !resume.after.empty() || resume.root_dev != 0; // a resumed read already bound a serial, even a zero one
         pages();
         if (moved_)

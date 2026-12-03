@@ -218,6 +218,9 @@ inline constexpr const char* kMacosDataVolume = "/System/Volumes/Data";
 /// The hash a plan would have had under the OTHER source for every unit: the same mounts, the choice between
 /// the walk and the NTFS file records flipped. A cursor whose hash equals it was issued for these mounts and
 /// is refused only because that choice differs now (`source_changed`, retryable), not because a mount changed.
+/// Exact for a one-unit plan, which is the only Windows plan (a root is one volume); a plan with several units
+/// where only some flip matches neither hash and stays terminal `mount_table_changed`. Two sources only: a third
+/// would need this swap rewritten.
 [[nodiscard]] inline std::string other_source_hash(std::vector<Unit> units) {
     for (auto& u : units)
         u.source = u.source == UnitSource::ntfs_enum ? UnitSource::walk : UnitSource::ntfs_enum;
