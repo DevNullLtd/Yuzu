@@ -4912,7 +4912,7 @@ LostRule drive_rule_to_lost(Rig& r, HungSibling& hs, const fs::path& path, const
     // line reads "full_sync rebuilt 1 rule(s)" with first_attach=1 and every dead/faulted key
     // counter 0), so `wait_armed(1)` passes at once and every recovery assertion still holds (the
     // difference is only an extra lifecycle `disarmed` entry). Which arm decides that rebuild was
-    // not traced. Among the three #5676 layer B cases, mutant RB-1 is killed only here.
+    // not traced. Among the four #5676 layer B cases, mutant RB-1 is killed only here.
     REQUIRE(yuzu::test::spin_until([&] { return r.engine->spark_armed_rule_count() == 0; }, 10s));
     REQUIRE(r.settle());
     REQUIRE(r.fm->unwatch_calls(file_key(path)) == 1);
@@ -5151,8 +5151,8 @@ TEST_CASE("#5676 layer B: a lost rule recovered by an operator census resync pus
     // is a first attach, not an Armed skip, so no verdict is "marked" (the census line says
     // marked=0) and the verdict it emits is the rebuilt rule's own first evaluation, the same edge
     // the unflagged recovery in `[5676b]` produces. What the flag adds is that the push is never
-    // Suppressed (the decide_retry bypass), which is why this uses the SAME generation as the
-    // push that armed the rule and needs no drained-ledger precondition.
+    // Suppressed (the decide_retry bypass); this case does NOT pin that bypass (the ledger is
+    // drained here, so an unflagged identical push also recovers), it uses the SAME generation.
     //
     // What this does NOT prove: that a census push is ISSUED after a local Lost. The server gate
     // does not push after a Lost, so recovery by this trigger needs an operator to ask for it;
