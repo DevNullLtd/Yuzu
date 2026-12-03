@@ -154,6 +154,20 @@ In this entry's `icacls` commands, write a local account as `<computer name>\<ac
 
 When a database write is reported failed but had committed, the live execution streams (`GET /api/v1/events` and the dashboard stream) now also send, a little later, a run's `execution-completed` event, without its run counts, and a device's own final result, only while it still stands and the run is unfinished. The message for an unconfirmed execution cancel or rerun (the REST v1 `503` and the MCP error) now reads "could not be confirmed", so a client matching the old text needs updating. A late `execution-completed` carries no run counts, so the MCP streamed final result of such a run has no `agents_success` or `agents_failure`. A client that follows the stream should treat an event as a notice, tolerate repeats and late arrivals, and confirm state with `GET /api/v1/executions/{id}`; see "Delivery guarantees" in [rest-api.md](rest-api.md#get-apiv1events). No new setting or database migration.
 
+## Behaviour change: `process_introspect.inspect` now answers on Windows (#8071)
+
+**In short:** the Windows agent used to answer this action as planned. It now reads one facet,
+`sched` (the priority class and the CPU list of the process's primary processor group). The other
+five facets answer one `unsupported` status row.
+
+**Who is affected:** the action is off by default. A deployment that has already turned the plugin
+on for all platforms gains Windows dispatch with the upgrade. On the one host measured, an agent
+running as LocalSystem could read every process tried, protected processes included; under a
+virtual service account, another account's process answered `permission_denied`.
+
+**What to do:** nothing if the plugin is off. If it is on, check that Windows dispatch is wanted;
+the `Forensics` securable and the approval gate control who can use it.
+
 ## ⚠️ Breaking: the packaged Linux agent reads other accounts' processes, and what it starts cannot use `ptrace`, `process_vm_writev` or `pidfd_getfd` (#8072)
 
 **What changed.** The `.deb` and `.rpm` agent's systemd unit now grants the agent two Linux capabilities, `CAP_DAC_READ_SEARCH` and `CAP_SYS_PTRACE`, as ambient capabilities, and the capability bounding set is those two. The unit also blocks three system calls, `ptrace`, `process_vm_writev` and `pidfd_getfd`, for the agent and for every process it starts: each answers `EPERM`. `NoNewPrivileges=true` is kept and the agent still clears its inheritable and ambient sets at start. Both are on by default. The security review record is [ADR-3009](../adr/3009-cap-sys-ptrace-on-the-packaged-linux-agent.md).
@@ -5797,8 +5811,10 @@ codegen step that fetched the spec before logging in now gets `401` instead
 of the document:
 
 ```json
-{"error":{"code":401,"message":"unauthorized"},"meta":{"api_version":"v1"}}
+{"error":{"code":401,"message":"unauthorized","correlation_id":"req-<id>","retry_after_ms":null},"meta":{"api_version":"v1"}}
 ```
+
+with `WWW-Authenticate: Bearer` and an `X-Correlation-Id` header carrying the same id.
 
 **What to do.** Fetch the spec with a session cookie or an API token, same as
 any other `/api/v1/*` route:
