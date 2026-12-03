@@ -20,10 +20,9 @@
 ///
 /// `native` is the same shape for shared libraries (ELF, Mach-O, PE): bounded, link-free, in-process
 /// reads of fixed machine roots, no subprocess, no parameter, nothing written. It is ReadOnly/None
-/// and `ExecuteGate::None` like `scan`; what makes it ship off is NOT a gate but an action-level
-/// kill-switch row seeded at boot (server.cpp, `seed_action_kill_switch_default_off`), which the
-/// dispatch gate already honours and an operator lifts with PUT
-/// /api/v1/plugin-config/component_inventory/kill-switch.
+/// and `ExecuteGate::None` like `scan`; it is on by default, and an operator switches it off with
+/// PUT /api/v1/plugin-config/component_inventory/kill-switch with action=native, which the dispatch
+/// gate honours.
 ///
 /// `python` and `node` are the same shape again, for interpreter installs and package trees
 /// (header and package.json reads, bounded and link-free, fixed machine roots, no subprocess, no

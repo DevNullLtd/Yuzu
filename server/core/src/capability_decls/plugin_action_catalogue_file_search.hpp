@@ -14,11 +14,12 @@
 /// `search` is ReadOnly/None -- the plugin never writes, signals or changes a file. It walks the
 /// local disks of one device from a caller-named root, compares leaf names against one pattern,
 /// and reports for each match the name, type, size, times and the extents of the file. A matched
-/// file is opened and never read, and no file content is read or hashed. One call is one slice of the
+/// file is opened, and a bounded read of its executable header happens only when a version or
+/// product filter is present; no file content is returned or hashed. One call is one slice of the
 /// search; the caller loops on the cursor.
 ///
-/// ONE row covers the action at the top tier: data above this contract (file contents, hashes)
-/// is a NEW action with its own row here, never a new mode of this one.
+/// ONE row covers the action at the top tier: data above this contract (file contents returned,
+/// hashes) is a NEW action with its own row here, never a new mode of this one.
 ///
 /// DISPATCH securable: `FileRetrieval`, the securable the filesystem plugin's file operations
 /// already use (`rbac_store.cpp`'s seeded `types[]` entry; the string below MUST equal that seed
