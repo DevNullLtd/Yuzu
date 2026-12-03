@@ -3046,6 +3046,25 @@ TEST_CASE("file_search driver: a cursor is bound to its source, and stands when 
     }
 }
 
+TEST_CASE("file_search driver: a source flip together with a changed mount set is mount_table_changed, not source_changed",
+          "[file_search][file_search_driver][ntfs]") {
+    NtfsRig n;
+    n.controls();
+    n.rig.b.limits.max_rows = 1;
+    const SliceResult first = checked_slice(make_request(kCtl, "/C:"), n.rig.b);
+    REQUIRE_FALSE(first.cursor.empty());
+    n.use("volume-guid"); // the source flips ...
+    n.rig.b.read_mounts = [inner = n.rig.b.read_mounts](const std::string& root) {
+        auto table = inner(root);
+        if (table && !table->entries.empty())
+            table->entries.front().dev_minor += 1; // ... and the volume's identity (its label) changes too
+        return table;
+    };
+    const SliceResult both = checked_slice(make_request(kCtl, "/C:", "files", first.cursor), n.rig.b);
+    CHECK(both.status == Status::failed);
+    CHECK(both.reason == "mount_table_changed");
+}
+
 TEST_CASE("file_search driver: a read that gave no answer three times ends stalled, with no volume recorded as blocked",
           "[file_search][file_search_driver][ntfs]") {
     NtfsRig n;
