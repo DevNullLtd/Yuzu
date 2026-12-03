@@ -74,11 +74,12 @@
  * cannot see is stated in fs_read.hpp.
  *
  * REFUSED MOUNTS (open_checked). The mounts the leg was given are judged BEFORE anything is opened, on the path
- * rebuilt from its components (a doubled slash and "." collapse, as the hops are opened), by component boundary,
+ * rebuilt from its components (a doubled slash and "." collapse in the judged spelling), by component boundary,
  * with a "/" entry matching every path, and ASCII-case-insensitively on macOS; the entries are collapsed the
- * same way (a trailing slash goes); a ".." in any component is refused as invalid before that, so no spelling of the
- * path reaches a refused mount through a parent step. That is the one judgement for the leaf and every hop, however the caller
- * spelled the path. It is a test of SPELLING. The filesystem of the OPENED file is not judged here: the bounded
+ * same way (a trailing slash goes). A ".." in any component is refused as invalid before that, so the judged
+ * spelling and the spelling that is opened cannot differ through a parent step and no hop is opened for such a
+ * path (the hop opener refuses a "." or ".." hop on its own, after the hops before it, so this is a second,
+ * earlier refusal). That is the one judgement for the leaf and every hop, however the caller spelled the path. It is a test of SPELLING. The filesystem of the OPENED file is not judged here: the bounded
  * content read does that on the descriptor (local_path::posix_fd_refusal), so a network, FUSE or pseudo
  * filesystem is refused whatever spelling reached it. RESIDUAL, stated plainly: a spelling the judgement does not
  * fold (a non-ASCII case or normalisation variant, a reverse firmlink spelling) or a mount nobody listed is
@@ -436,11 +437,11 @@ public:
     // in the banner). The one open both open_file and the bounded content reader go through.
     //
     // The refused mounts are judged BEFORE anything is opened, on the path rebuilt from its components (`//` and
-    // `.` collapse, as the hops are opened), by component boundary, with a "/" entry matching every path, and
+    // `.` collapse in the judged spelling), by component boundary, with a "/" entry matching every path, and
     // ASCII-case-insensitively on macOS: one judgement for the leaf and every hop, however the caller spelled it.
     // The leaf is then typed with fstatat(AT_SYMLINK_NOFOLLOW) and a link or a non-regular leaf (a device node,
-    // FIFO or socket) is refused without being opened; a leaf swapped in between the typing and the open is opened non-blocking and refused
-    // on its descriptor, with no read.
+    // FIFO or socket) is refused without being opened; a leaf swapped in between the typing and the open is opened
+    // non-blocking and refused on its descriptor, with no read (a socket cannot be opened: it reads as `io`).
     [[nodiscard]] std::expected<shared::FileOpen, fs_read::ReadStatus> open_checked(const std::string& path) const {
         using fs_read::ReadStatus;
         const std::size_t slash = path.rfind('/');
@@ -452,8 +453,9 @@ public:
         const std::string spelled = local_path::posix_spelling(path, {}, /*resolve_dotdot=*/false);
         if (spelled.empty()) // not absolute
             return std::unexpected(ReadStatus::invalid);
-        // A ".." anywhere is refused: acquire() opens each component in turn, so "/tmp/../mnt/dead/f" would walk into
-        // /mnt/dead before a test of the kept spelling (which still reads "/tmp/../mnt/dead/f") could see it.
+        // A ".." anywhere is refused before any hop is opened. The hop opener would stop at it anyway (it refuses a
+        // "." or ".." hop with EINVAL), but only after opening the hops before it, and the mount judgement below
+        // sees only the kept spelling; refusing here makes the answer deterministic and the access log empty.
         const auto parts = components_of(path);
         if (!parts || std::ranges::find(*parts, "..") != parts->end())
             return std::unexpected(ReadStatus::invalid);

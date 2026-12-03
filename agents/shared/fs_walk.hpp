@@ -516,7 +516,7 @@ private:
 
             if (!first && identity_changed(dev0, id0, lr.dev, lr.file_id)) {
                 // Replaced between two pages: this page is another directory's. Start the directory again
-                // (duplicates are possible; no omission by replacement).
+                // (duplicates are possible; replacement never causes an omission).
                 restart();
                 if (depth == 0) {
                     resume_ = fsr::Position{};
@@ -803,7 +803,7 @@ private:
  * more follows but reports NO file id is never paged: it is the dir_truncated gap above, none of its entries
  * visited and no further page fetched (a replacement could not be told, and the resume would silently skip or
  * repeat). When a later page reports another identity than the first, `restarted` is set and the directory
- * starts again from its first entry (duplicates are possible; an omission by replacement is not, but one by creation is, above); the same holds when the
+ * starts again from its first entry (duplicates are possible; a replacement omits nothing, though an entry created below the floor can be missed: see above); the same holds when the
  * first page was cut from a stale resume position of a directory that turns out to be replaced, which is
  * discarded and listed from the start. Paging costs one full enumeration of the directory per page (a
  * million-entry directory is twenty passes): bounded, never silent. A run of more than max_dir_entries consecutive
