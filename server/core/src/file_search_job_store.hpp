@@ -119,20 +119,9 @@ public:
 
     /// Why an authoritative read could not answer. It is a distinct type from "no
     /// rows" so a caller that skips on an empty result cannot skip on a failure
-    /// (ADR-0036, playbook "Decisions before code" item 4). The token is the
-    /// `reason` label of `yuzu_server_file_search_job_store_read_degrade_total`.
+    /// (ADR-0036, playbook "Decisions before code" item 4). The enumerators are the
+    /// `reason` labels of `yuzu_server_file_search_job_store_read_degrade_total`.
     enum class StoreReadError { store_not_open, pool_acquire_timeout, query_error };
-    [[nodiscard]] static constexpr const char* reason_token(StoreReadError e) noexcept {
-        switch (e) {
-        case StoreReadError::store_not_open:
-            return "store_not_open";
-        case StoreReadError::pool_acquire_timeout:
-            return "pool_acquire_timeout";
-        case StoreReadError::query_error:
-            return "query_error";
-        }
-        return "query_error";
-    }
 
     explicit FileSearchJobStore(pg::PgPool& pool);
 
