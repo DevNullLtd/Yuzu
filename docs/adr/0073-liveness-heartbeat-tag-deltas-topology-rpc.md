@@ -3925,7 +3925,7 @@ rows that direct and ProxyRegister re-registrations would otherwise get in that 
 either gives the unproven aggregate summary rows per-path counts or keeps the budgets shared and
 says, in the audit-log doc, that a dropped row's path is recoverable only from the metric. An
 `UNPROVEN` answer also writes the `agent.reattach` audit row with `result=refused`, as
-`NOT_ENROLLED` does. A `DEGRADED` answer writes no `agent.reattach` row, as D14 counts it only, but
+`NOT_ENROLLED` does. A `DEGRADED` answer writes no `agent.reattach` row (D14 counts it only), but
 the shared helper still writes `agent.reregistration_refused` with result `failure` for the
 `lookup_failed` behind it, although the stream is kept.
 
@@ -4024,12 +4024,13 @@ nothing by itself, and the server remains the only verifier (`attested_leaf_prov
 chains to this install's CA, is inside its validity window, names the claimed id, and is not
 revoked). Because it belongs to the connection, it can only age: a certificate that expired or was
 revoked since Register no longer proves the id, and the gate then decides exactly as it would for a
-fresh Register on that connection: an expired one is refused if the agent holds another live leaf
-and is admitted (`no_leaf_on_record`) if it holds none; a revoked, unexpired one is
-`revoked_identity`, refused under `enforce` whatever else the agent holds. The trust
-placed in the gateway is unchanged from #8356: a compromised, pin-authorized gateway can assert any
-certificate (`docs/pki-architecture.md`, residual R-6), so this closes the unauthenticated-caller
-hole for reattach, not a malicious gateway.
+fresh Register on that connection: an expired one is refused under `enforce` if the agent holds
+another live leaf and is admitted (`no_leaf_on_record`) if it holds none; a revoked, unexpired one
+(revoked for any reason other than `reenrolled`) is `revoked_identity`, refused under `enforce`
+whatever else the agent holds; one revoked as `reenrolled` beside the agent's newer live leaf is
+`no_proof`, the restart wave above. The trust placed in the gateway is unchanged from #8356: a
+compromised, pin-authorized gateway can assert any certificate (`docs/pki-architecture.md`, residual
+R-6), so this closes the unauthenticated-caller hole for reattach, not a malicious gateway.
 
 **Accepted memory cost.** About 1–2 KB per agent while a client certificate is presented (PR
 #9384's governance review estimated about 0.9 KiB of PEM for a P-256 agent leaf; an RSA-2048 leaf is
