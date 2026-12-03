@@ -9,6 +9,11 @@
  * WALK AND EXTENTS ONLY. No NTFS metadata enumeration. A Windows walk never crosses a volume: a mount point
  * is a reparse entry and is skipped, so the plan holds ONE unit, the volume of the root.
  *
+ * ONE OF TWO WINDOWS LEGS. The WinFs of this file is file_search's own leg of the walker seam: it binds
+ * agent-core confined_fs, which a shared leaf in agents/shared may not include, and it carries the cloud rules
+ * below. The component_inventory plugin walks through the shared no-reparse leg (agents/shared/fs_walk_win.hpp),
+ * which reads file content and is not used here. Converging the two is #9311.
+ *
  * THE PLUGIN OPENS NOTHING BY PATH. The volume root is opened by its GUID path with confined_fs::open_root
  * (so a drive letter re-pointed between slices cannot move it) and every directory below it, every hop of the
  * root path included, with confined_fs::open_dir_at: parent-handle-relative, no reparse followed, long paths
