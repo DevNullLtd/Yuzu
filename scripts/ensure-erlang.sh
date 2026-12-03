@@ -52,7 +52,8 @@ if [ -n "${ZSH_VERSION:-}" ] && [ -z "${BASH_VERSION:-}" ]; then
     # would not be found again, and `link/../scripts` would name another file.
     # zsh < 5.3 has no :P; the path is then empty and refused below.
     eval '_yz_zsh_here=${${(%):-%x}:P}' 2>/dev/null || _yz_zsh_here=
-    if [ "${_yz_zsh_self:-}" != "$_yz_zsh_here" ] || [ "$(builtin emulate)" != sh ]; then
+    if [ -z "$_yz_zsh_here" ] || [ "${_yz_zsh_self:-}" != "$_yz_zsh_here" ] ||
+       [ "$(builtin emulate)" != sh ]; then
         case " ${zsh_eval_context[*]:-} " in
             *" file "*) ;;
             *)
