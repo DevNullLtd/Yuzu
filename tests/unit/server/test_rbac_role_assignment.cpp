@@ -3894,17 +3894,19 @@ TEST_CASE("MCP: an id with malformed UTF-8 never reaches a tool, because the JSO
     CHECK_FALSE(any_success_row(h));
 }
 
-TEST_CASE("last-Administrator guard, pinned residual: a provisioned ACTIVE SSO administrator whose "
-          "credentials were revoked by SCIM deprovisioning is still counted as a survivor",
+TEST_CASE("last-Administrator guard, pinned residual: a provisioned ACTIVE SSO administrator row "
+          "holding the grant is counted as a survivor, whatever happened to the person in the IdP",
           "[pg][rbac][a2][sso][guard_residual]") {
-    // This pins CURRENT behaviour, the documented residual in docs/user-manual/rbac.md. SCIM
+    // This pins the guard's COUNTING RULE as it stands, the documented residual in
+    // docs/user-manual/rbac.md. It does not run the deprovision flow, so a change confined to
+    // deprovision_revoke.cpp would not flip it; a change to the rule (the guard reading credentials,
+    // or a deactivation hook on the row) does. SCIM
     // deprovisioning revokes sessions, API tokens and the login (deprovision_revoke.cpp) but does
     // not deactivate an SSO `auth.users` row, and the guard counts "an Administrator grant on a
     // principal with an ACTIVE auth.users row". The guard reads only the row and the grant, never
     // credentials, so the state a deprovisioned SSO administrator leaves behind is exactly a
     // provisioned, active row holding the grant; no credential helper needs to run to build it.
-    // When a structural fix makes deprovisioning deactivate the row (or the guard read
-    // credentials), the FIRST check below flips: change it deliberately, with the doc.
+    // When the rule changes, the FIRST check below flips: change it deliberately, with the doc.
     RbacRoleHarness h;
     h.use_real_sessions(); // a user Administrator unassign clears durable elevations
     REQUIRE(h.rbac->set_rbac_enabled(true).has_value());
