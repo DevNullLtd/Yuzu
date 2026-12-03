@@ -4025,12 +4025,13 @@ chains to this install's CA, is inside its validity window, names the claimed id
 revoked). Because it belongs to the connection, it can only age: a certificate that expired or was
 revoked since Register no longer proves the id, and the gate then decides exactly as it would for a
 fresh Register on that connection: an expired one is refused under `enforce` if the agent holds
-another live leaf and is admitted (`no_leaf_on_record`) if it holds none; a revoked, unexpired one
-(revoked for any reason other than `reenrolled`) is `revoked_identity`, refused under `enforce`
-whatever else the agent holds; one revoked as `reenrolled` beside the agent's newer live leaf is
-`no_proof`, the restart wave above. The trust placed in the gateway is unchanged from #8356: a
-compromised, pin-authorized gateway can assert any certificate (`docs/pki-architecture.md`, residual
-R-6), so this closes the unauthenticated-caller hole for reattach, not a malicious gateway.
+another live leaf and is admitted (`no_leaf_on_record`) if it holds neither a live leaf nor a
+revoked, unexpired one; a revoked, unexpired one (revoked for any reason other than `reenrolled`) is
+`revoked_identity`, refused under `enforce` whatever else the agent holds; one revoked as
+`reenrolled` beside the agent's newer live leaf is `no_proof`, the restart wave above. The trust
+placed in the gateway is unchanged from #8356: a compromised, pin-authorized gateway can assert any
+certificate (`docs/pki-architecture.md`, residual R-6), so this closes the unauthenticated-caller
+hole for reattach, not a malicious gateway.
 
 **Accepted memory cost.** About 1–2 KB per agent while a client certificate is presented (PR
 #9384's governance review estimated about 0.9 KiB of PEM for a P-256 agent leaf; an RSA-2048 leaf is
@@ -4079,10 +4080,11 @@ the cost on 2026-12-03.
   `no_proof` and loops until the store recovers; `lookup_failed` on reattach means `DEGRADED`, the
   stream kept, even though it writes an `agent.reregistration_refused` row. The audit-mode soak
   reading before turning on `enforce`: `unattested_gateway` and `revoked_identity` on
-  `gateway_reattach` are blockers; `no_proof` there is the expected restart wave (sessions that
-  connected without a certificate, including first enrolments over a certless bootstrap), and
-  reattach counts the same session again on each restart, so it never reaches zero and is read per
-  path, not as "must be 0".
+  `gateway_reattach` are blockers; `no_proof` there is the expected restart wave (sessions whose
+  connection presented no certificate that still proves the id: certless connections, including
+  first enrolments over a certless bootstrap, and certificates since expired or superseded by
+  re-enrolment), and reattach counts the same session again on each restart, so it never reaches
+  zero and is read per path, not as "must be 0".
 - Upgrade notes, `docs/user-manual/upgrading.md` and `docs/user-manual/gateway.md`: before
   `enforce`, set `witness_client_cert` on every gateway's agent listener and restart each gateway;
   upgrade gateways to the release that ships `ProxyReattach` with both fields (an older gateway, or
