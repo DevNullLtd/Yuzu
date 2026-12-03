@@ -5137,3 +5137,50 @@ TEST_CASE("#5676 layer B: an identical same-generation push is Suppressed while 
     REQUIRE(r.settle());
     CHECK(r.fm->watch_calls(file_key(path)) == 2);
 }
+
+TEST_CASE("#5676 layer B: a lost rule recovered by an operator census resync push emits its first "
+          "compliant edge again",
+          "[spark][guardian][reconcile][5676][5676census]") {
+    // The third #5676 re-arm trigger (#8955, #5718): the operator census resync push, a full_sync
+    // carrying emit_verdicts. The Lost left the rule ERASED (drive_rule_to_lost asserts
+    // `spark_armed_rule_count() == 0`), so the flagged push's reconcile attaches it afresh: this
+    // is a first attach, not an Armed skip, so no verdict is "marked" (the census line says
+    // marked=0) and the verdict it emits is the rebuilt rule's own first evaluation, the same edge
+    // the unflagged recovery in `[5676b]` produces. What the flag adds is that the push is never
+    // Suppressed (the decide_retry bypass), which is why this uses the SAME generation as the
+    // push that armed the rule and needs no drained-ledger precondition.
+    //
+    // What this does NOT prove: that a census push is ISSUED after a local Lost. The server gate
+    // does not push after a Lost, so recovery by this trigger needs an operator to ask for it;
+    // this pins what happens when one arrives, not that one does.
+    Rig r;
+    r.open();
+    const auto path = r.make_file("g3pr2_5676census");
+    HungSibling hs{r};
+    const std::string rid = "g3pr2-5676census";
+    const auto lost = drive_rule_to_lost(r, hs, path, rid);
+
+    const auto resync_lines_before = r.engine->census_resync_line_count_for_test();
+    r.dispatch(push_bytes({file_rule(rid, path)}, kGen, /*full_sync=*/true, /*emit_verdicts=*/true));
+    REQUIRE(r.wait_armed(1));
+    REQUIRE(r.wait_generation(kGen));
+    REQUIRE(yuzu::test::spin_until([&] { return r.compliant_events(rid) == lost.pre_count + 1; }, 20s));
+    REQUIRE(r.settle());
+
+    // The flagged push really went through the flagged path, and marked nothing (a rebuilt rule).
+    CHECK(r.engine->census_resync_line_count_for_test() == resync_lines_before + 1);
+    CHECK(r.engine->last_census_resync_line_for_test() == resync_line_5718(0, true, "spark"));
+
+    const auto rec = recovery_since(r, rid, lost);
+    // Exactly one new edge in the OBSERVED completed recovery (settle() is a stable-signature
+    // poll, not quiescence), and it is NEW: neither the pre-Lost entry nor a re-send of it.
+    REQUIRE(rec.all_compliant == lost.pre_count + 1);
+    REQUIRE(rec.compliance.size() == 1);
+    const auto& edge = rec.compliance.front();
+    CHECK(edge.drift.compliant);
+    CHECK(edge.event_id != lost.pre_lost.event_id);
+    CHECK(edge.seq > lost.pre_lost.seq);
+    CHECK(edge.generation != lost.pre_lost.generation);
+    // errored < armed < verdict by seq and by sink arrival order, and a second watch on the key.
+    check_rearm_ordering(r, path, lost, rec, edge);
+}
