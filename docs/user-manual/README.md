@@ -205,8 +205,8 @@ the people asked, and their answers). Those records stay until the data director
 the 30-day purge of them runs only inside the agent, so it does not run after an uninstall.
 The purge also covers only the live store. With the agent change that protects this file, the
 agent can move a store aside (`kv_store.db.planted-*`): its survey answers go with that copy,
-which does not expire by age and is pruned only at a later move, by a name-based keep rule that
-can leave more than three copies (section 9 of the bridge guide, linked below).
+which does not expire by age and is never removed by the agent: each move adds a copy that stays
+until an administrator deletes it (section 9 of the bridge guide, linked below).
 The server's `Forensics:Read` right does not govern this file; who can read it on the device, and
 the limits of that protection, are in section 9 of the
 [user-session bridge guide](../user-session-bridge.md#9-storage-capacity-and-retention).

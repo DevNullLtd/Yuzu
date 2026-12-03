@@ -488,15 +488,14 @@ other OS has a bridge backend):
 - A store the agent moves aside (`kv_store.db.planted-<epoch>[-n]`) can hold survey records. The main
   aside file keeps the owner and ACL it had; a moved sidecar that passes the owner and link checks is
   given the protected DACL where the agent can set it. The agent never reads aside files, so the
-  survey purge does not reach them. Of the aside sets named no later than the one just made, the
-  newest three are kept (later-named ones are neither counted nor removed); delete them when they are
-  no longer needed. The new store starts empty, without the surveys the old one held.
+  survey purge does not reach them. The agent never removes an aside set, so each move adds one: delete
+  a set (as an administrator) once it is no longer needed. The new store starts empty, without the
+  surveys the old one held.
 
 **A moved-aside copy keeps its survey answers (accepted limit).** Moving a store aside arrives with
 the agent change that adds this protection. Survey answers in the store go with the copy; the 30-day
-purge covers only the live store. As read from the code, copies do not expire by age: they are pruned
-only when a store is moved aside, by the keep rule in the last bullet above, and a file whose removal
-fails stays and is tried again at the next move. So more than three can remain.
+purge covers only the live store. As read from the code, copies do not expire by age and the agent
+never removes them: each move adds one, and it stays until an administrator deletes it.
 
 **Running a script on the device reaches the store (accepted limit).** `script_exec.exec` and
 `script_exec.powershell` (`script_exec.bash` is refused on Windows) start their program as a child of
