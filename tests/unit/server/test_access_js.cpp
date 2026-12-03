@@ -92,6 +92,26 @@ TEST_CASE("access glue: assignments, derived cells and Your account call the exi
     CHECK_THAT(js, ContainsSubstring("full ? String(byRole.get(td.dataset.assignedFor) || 0) : 'Not shown'"));
 }
 
+TEST_CASE("access glue: Remove routes a dot-only name to the query form, and the toasts say what "
+          "happened",
+          "[access][js]") {
+    const std::string& js = yuzu::server::kYuzuAccessJs;
+    for (const char* token :
+         {// A dot-only name is NAME-valid but not a path segment (`seg` refuses it): query form.
+          "var plain = !!id && NAME.test(id) && !!seg(id);",
+          "'/assignments?principal_id=' + encodeURIComponent(id)",
+          // The idempotent no-op is reported as such, not as a removal.
+          "r.data.data.removed === false", "was not held by ' + id + ', so nothing was removed.",
+          // Assign: an inert grant (enforcement known to be Off) says so; an unknown state is
+          // silent.
+          "function enforcementOff()", "document.querySelector('#acc-enforcement input.sw')",
+          "return !!sw && !sw.checked;",
+          "Enforcement is off, so the grant has no effect until it is enabled."}) {
+        INFO(token);
+        CHECK_THAT(js, ContainsSubstring(token));
+    }
+}
+
 TEST_CASE("access glue: enforcement, elevation and the permission check keep their guards",
           "[access][js]") {
     const std::string& js = yuzu::server::kYuzuAccessJs;

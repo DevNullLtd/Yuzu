@@ -208,6 +208,106 @@ MutualRace race_mutual_removal(RbacRoleHarness& h) {
     return m;
 }
 
+/// Number of other sessions in THIS database blocked on a heavyweight lock. -1 on a query failure.
+/// Runs on `conn`, which must not be one of the waiting sessions. The only lock the test holds is
+/// the Administrator grant row's, and the only statements that wait on it are the guard's lock
+/// queries (the second one queues on the first's tuple lock), so two waiters means both removals
+/// are inside the guard. The sessions' query text and state are NOT used: pg_stat_activity reads a
+/// backend's fields non-atomically, so a waiter can briefly show its previous statement.
+int guard_waiters(PGconn* conn) {
+    auto r = pg::exec_params(conn,
+                             "SELECT count(*) FROM pg_stat_activity "
+                             "WHERE datname = current_database() AND pid <> pg_backend_pid() "
+                             "AND wait_event_type = 'Lock'",
+                             std::vector<std::string>{});
+    if (!r.ok() || PQntuples(r.get()) != 1)
+        return -1;
+    return std::atoi(PQgetvalue(r.get(), 0, 0));
+}
+
+/// The deterministic mutual-removal race. The test connection takes the row lock on `kLocalA`'s
+/// Administrator grant, which is the first row the guard's ordered lock query reaches, so BOTH
+/// removals pass the caller gate (a plain read, never blocked by a row lock) and then park inside
+/// the guard. Only when `parked` reports both waiting is the lock released, so the loser is decided
+/// by the guard and never by the caller gate. A guard that took no such lock would never park, and
+/// `parked` would stay false: the test fails instead of passing by luck. Every wait is bounded
+/// (the guard's own lock_timeout is 2000 ms, so the park window stays well inside it).
+struct ParkedRace {
+    MutualRace m;
+    bool locked = false; ///< the test connection took the row lock
+    bool parked = false; ///< both removals were seen waiting inside the guard
+};
+
+ParkedRace race_mutual_removal_parked(RbacRoleHarness& h) {
+    ParkedRace out;
+    // Warm the request path with both callers at once (an unassign of a role nobody holds removes
+    // nothing). A cold pool opens its second connection slowly enough to eat the bounded park
+    // window below on the first race of a test.
+    race([&] { (void)unassign_as(h, kLocalA, kLocalA, "Viewer"); },
+         [&] { (void)unassign_as(h, kLocalB, kLocalA, "Viewer"); });
+    // A DEDICATED connection, not a pool lease: the harness pool holds four connections and the
+    // two removals need theirs, so a leased holder starves the second request until the bounded
+    // wait runs out.
+    pg::PgConn holder{PQconnectdb(h.auth_db.dsn().c_str())};
+    if (!holder || PQstatus(holder.get()) != CONNECTION_OK)
+        return out;
+    PGconn* c = holder.get();
+    const auto begin = pg::exec_params(c, "BEGIN", std::vector<std::string>{});
+    if (!begin.ok())
+        return out;
+    const auto lock = pg::exec_params(
+        c,
+        "SELECT 1 FROM rbac_store.principal_roles WHERE principal_type = 'user' AND "
+        "principal_id = $1 AND role_name = 'Administrator' FOR UPDATE",
+        std::vector<std::string>{kLocalA});
+    out.locked = lock.ok() && PQntuples(lock.get()) == 1;
+    // Workers store their responses only (no assertions off the main thread).
+    ScopedJoin t0{std::thread([&] { out.m.a_removes_b = unassign_as(h, kLocalA, kLocalB); })};
+    ScopedJoin t1{[&] {
+        try {
+            return std::thread([&] { out.m.b_removes_a = unassign_as(h, kLocalB, kLocalA); });
+        } catch (...) {
+            // Release the lock so the first worker can finish and be joined, then rethrow.
+            (void)pg::exec_params(c, "ROLLBACK", std::vector<std::string>{});
+            throw;
+        }
+    }()};
+    if (out.locked) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds{1500};
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (guard_waiters(c) == 2) {
+                out.parked = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds{5});
+        }
+    }
+    (void)pg::exec_params(c, "ROLLBACK", std::vector<std::string>{});
+    t0.join();
+    t1.join();
+    return out;
+}
+
+/// What the deterministic race must show, asserted on the main thread: both removals were inside
+/// the guard together, exactly one committed, and the other was refused BY THE GUARD (409), never
+/// by the caller gate (403) or a fault.
+void check_guard_decided_the_race(RbacRoleHarness& h, const ParkedRace& pr) {
+    REQUIRE(pr.locked);
+    CHECK(pr.parked);
+    REQUIRE(pr.m.a_removes_b);
+    REQUIRE(pr.m.b_removes_a);
+    const int sa = pr.m.a_removes_b->status;
+    const int sb = pr.m.b_removes_a->status;
+    CHECK(((sa == 200) + (sb == 200)) == 1);
+    const auto& loser = sa == 200 ? *pr.m.b_removes_a : *pr.m.a_removes_b;
+    CHECK(loser.status == 409);
+    CHECK(loser.body.find("zero administrators") != std::string::npos);
+    CHECK(holds_admin(h, kLocalA) != holds_admin(h, kLocalB));
+    CHECK(counted_admins(h) == 1);
+    CHECK(removal_rows(h) == 1);
+    CHECK(find_audit(h, "rbac.role.unassigned", "denied") != nullptr);
+}
+
 } // namespace
 
 // CH-1(a): two local administrators remove each other at the same instant and no SSO
@@ -242,6 +342,26 @@ TEST_CASE("rbac assignment chaos CH-1a: two local administrators removing each o
         CHECK(holds_admin(h, kLocalA) != holds_admin(h, kLocalB));
         CHECK(counted_admins(h) == 1);
         CHECK(removal_rows(h) == 1);
+    }
+}
+
+// CH-1(a), deterministic form. The race above can be decided by the caller gate (the loser's own
+// grant is already gone, 403), so which interleaving ran is left to timing. Here both removals are
+// held inside the guard until both are waiting, so the only thing that can refuse the loser is the
+// last-Administrator guard (409), and a guard without its row lock never parks them at all.
+TEST_CASE("rbac assignment chaos CH-1a (parked): both mutual removals wait inside the guard "
+          "together, then "
+          "exactly one commits and the other is refused by the guard with 409",
+          "[pg][rest][rbac][a2][chaos]") {
+    RbacRoleHarness h;
+    h.use_real_sessions();
+    REQUIRE(h.rbac->set_rbac_enabled(true).has_value());
+    for (int i = 0; i < kIterations; ++i) {
+        INFO("iteration " << i);
+        h.audit_log.clear();
+        seed_local_admin(h, kLocalA);
+        seed_local_admin(h, kLocalB);
+        check_guard_decided_the_race(h, race_mutual_removal_parked(h));
     }
 }
 
@@ -338,6 +458,29 @@ TEST_CASE("rbac assignment chaos CH-1c: with the SSO administrator's row inactiv
         CHECK(holds_admin(h, kDOidc)); // the inactive grant is neither removed nor counted
         CHECK(counted_admins(h) == 1);
         CHECK(removal_rows(h) == 1);
+    }
+}
+
+// CH-1(c), deterministic form: as CH-1(a) (parked), with an inactive third SSO administrator row
+// present. The inactive grant is not counted and is not locked, so the guard decides exactly as it
+// does with no SSO administrator.
+TEST_CASE(
+    "rbac assignment chaos CH-1c (parked): with the SSO administrator's row inactive both mutual "
+    "removals wait inside the guard together and the guard refuses exactly one",
+    "[pg][rest][rbac][a2][chaos]") {
+    RbacRoleHarness h;
+    h.use_real_sessions();
+    REQUIRE(h.rbac->set_rbac_enabled(true).has_value());
+    REQUIRE(h.seed_sso_row(kDOidc));
+    grant_admin(h, kDOidc);
+    REQUIRE(raw_set_active(h, kDOidc, false));
+    for (int i = 0; i < kIterations; ++i) {
+        INFO("iteration " << i);
+        h.audit_log.clear();
+        seed_local_admin(h, kLocalA);
+        seed_local_admin(h, kLocalB);
+        check_guard_decided_the_race(h, race_mutual_removal_parked(h));
+        CHECK(holds_admin(h, kDOidc)); // the inactive grant is neither removed nor counted
     }
 }
 

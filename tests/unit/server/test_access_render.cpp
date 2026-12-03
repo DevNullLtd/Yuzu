@@ -588,6 +588,40 @@ TEST_CASE("access assignments: an SSO row is removable, its id is html-escaped, 
     CHECK_THAT(nth_row(html, 2), ContainsSubstring("Group grants are not removable"));
 }
 
+TEST_CASE(
+    "access assignments: a dot-only local username is removable, and the row carries the raw id "
+    "the script routes to the query form",
+    "[access][render]") {
+    // `.`, `..` and `...` are valid local usernames (`[A-Za-z0-9._-]`) but cannot be a URL path
+    // segment (a browser resolves the dots away), so the row must still draw Remove and hand the
+    // script the raw id in `data-principal-id`; the script then addresses it by query string.
+    // The ROLE stays a plain segment, so a dot-only role name is the one that is not removable.
+    const auto html =
+        assign_html(view_of({grant("user", "..", "Viewer"), grant("user", "...", "Viewer"),
+                             grant("user", ".", "Viewer"), grant("user", "..", "Op/erator")},
+                            "alice"));
+    for (const std::size_t i : {0u, 1u, 2u}) {
+        INFO("row " << i);
+        const auto row = nth_row(html, i);
+        CHECK_THAT(row, ContainsSubstring("data-act=\"unassign\""));
+        CHECK_THAT(row, !ContainsSubstring("Not removable here"));
+        CHECK_THAT(row, !ContainsSubstring("disabled"));
+    }
+    CHECK_THAT(nth_row(html, 0),
+               ContainsSubstring("data-principal-id=\"..\" data-role=\"Viewer\""));
+    CHECK_THAT(nth_row(html, 1),
+               ContainsSubstring("data-principal-id=\"...\" data-role=\"Viewer\""));
+    CHECK_THAT(nth_row(html, 2), ContainsSubstring("data-principal-id=\".\" data-role=\"Viewer\""));
+    // The button itself names no URL: addressing is the script's decision (pinned in
+    // test_access_js).
+    CHECK_THAT(nth_row(html, 0), !ContainsSubstring("/api/v1/"));
+    CHECK_THAT(nth_row(html, 0), !ContainsSubstring("principal_id="));
+    // A role that is not a segment stays refused whatever the principal.
+    CHECK_THAT(nth_row(html, 3), !ContainsSubstring("data-act="));
+    CHECK_THAT(nth_row(html, 3), ContainsSubstring("Not removable here"));
+    CHECK(count_of(html, "data-act=\"unassign\"") == 3);
+}
+
 TEST_CASE("access assignments: a viewer who cannot administer sees the table and no controls",
           "[access][render]") {
     const auto html = assign_html(view_of({grant("user", "bob", "Viewer")}, "carol", /*can_assign=*/false));
@@ -729,6 +763,25 @@ TEST_CASE("access enforcement: the switch reflects the state and is live only fo
         CHECK_THAT(ro, ContainsSubstring(enabled ? "On. Only a durable Administrator can change this."
                                                  : "Off. Only a durable Administrator can change this."));
     }
+}
+
+TEST_CASE("access enforcement: the Assign toast reads the switch, so it is drawn for a known state "
+          "only and `checked` means On",
+          "[access][render]") {
+    // yuzu-access.js `enforcementOff()` is `#acc-enforcement input.sw` present and not checked.
+    for (const bool may_toggle : {true, false}) {
+        for (const bool enabled : {true, false}) {
+            INFO("enabled=" << enabled << " may_toggle=" << may_toggle);
+            const auto html = render_enforcement(
+                EnforcementView{.enabled = enabled, .degraded = false, .may_toggle = may_toggle});
+            CHECK(count_of(html, "<input class=\"sw\" type=\"checkbox\"") == 1u);
+            CHECK(count_of(html, " checked") == (enabled ? 1u : 0u));
+        }
+    }
+    // An unreadable or unconfirmed setting draws no switch: the script then says nothing about Off.
+    CHECK_THAT(render_enforcement(Unavailable{}), !ContainsSubstring("<input"));
+    CHECK_THAT(render_enforcement(EnforcementView{.enabled = false, .degraded = true}),
+               !ContainsSubstring("<input"));
 }
 
 TEST_CASE("access enforcement: an unconfirmed authority check disables the switch with the reason",

@@ -57,6 +57,7 @@
 #include "mcp_input_schema.hpp"     // compile_input_schema: the served-schema differential test
 #include "mcp_server_testonly.hpp" // input_schemas_for_test — SHOULD #3's schema<->header sync test
 #include "mfa_step_up.hpp"          // StepUpFn, the step-up seam the REST routes call
+#include "openapi_spec_access.hpp" // openapi_spec_json: the served spec the DELETE schema is pinned to
 #include "pg/pg_raii.hpp"           // PgConn/PgResult — the list-route query-failure test
 #include "rbac_admin_predicate.hpp" // kRbacAdminGateUnavailableAuditReason
 #include "rbac_assignable_principal.hpp" // the ONE principal_id validator under test
@@ -3640,6 +3641,111 @@ TEST_CASE("REST DELETE ?principal_id=: a malformed-UTF-8 id is 400 (a caller mis
         CHECK(row->detail == "invalid principal_id format");
     }
     CHECK(holds_role(h, kOidcId, "Operator"));
+}
+
+TEST_CASE("REST assign and both DELETE forms: a plain id over 64 bytes is the same 400 on every "
+          "form, audited neutralised, while a 64-byte plain id is still accepted",
+          "[pg][rest][rbac][a2][sso][validation]") {
+    RbacRoleHarness h;
+    h.make_caller_admin(/*rbac_on=*/false);
+    const std::string at_limit(64, 'a');
+    REQUIRE(h.rbac->assign_role({"user", at_limit, "Operator"}).has_value());
+
+    // The path form's URL pattern fixes only the character class, so the 64-byte username limit
+    // has to be enforced by the shared helper on that form too (65 and 255 bytes both reach it).
+    for (const size_t len : {size_t{65}, size_t{255}}) {
+        const std::string id(len, 'a');
+        INFO("plain id of " << len << " bytes");
+
+        for (const bool path_form : {true, false}) {
+            INFO((path_form ? "path form" : "query form"));
+            h.audit_log.clear();
+            auto res = path_form ? h.unassign_rest("Operator", id)
+                                 : h.unassign_rest_by_query("Operator", id);
+            REQUIRE(res);
+            CHECK(res->status == 400);
+            CHECK(res->body.find("invalid principal_id format") != std::string::npos);
+            CHECK_FALSE(any_success_row(h));
+            const auto* row = audit_find(h, "rbac.role.unassigned", "denied", audit_token(id));
+            REQUIRE(row != nullptr);
+            CHECK(row->detail == "invalid principal_id format");
+        }
+
+        h.audit_log.clear();
+        auto post = h.assign_rest(
+            "Operator", nlohmann::json{{"principal_type", "user"}, {"principal_id", id}}.dump());
+        REQUIRE(post);
+        CHECK(post->status == 400);
+        CHECK(h.rbac->get_principal_roles("user", id).empty());
+        const auto* prow = audit_find(h, "rbac.role.assigned", "denied", audit_token(id));
+        REQUIRE(prow != nullptr);
+        CHECK(prow->detail == "invalid principal_id format");
+    }
+    // The grant at the limit is untouched by the refusals above.
+    CHECK(holds_role(h, at_limit, "Operator"));
+
+    // A 64-byte plain id is accepted on both forms (path form first, then re-granted for query).
+    auto p = h.unassign_rest("Operator", at_limit);
+    REQUIRE(p);
+    CHECK(p->status == 200);
+    CHECK(unassign_data(*p) == nlohmann::json({{"unassigned", true}, {"removed", true}}));
+    REQUIRE(h.rbac->assign_role({"user", at_limit, "Operator"}).has_value());
+    auto q = h.unassign_rest_by_query("Operator", at_limit);
+    REQUIRE(q);
+    CHECK(q->status == 200);
+    CHECK(unassign_data(*q) == nlohmann::json({{"unassigned", true}, {"removed", true}}));
+}
+
+TEST_CASE("OpenAPI: both REST unassign operations document `removed` as a required boolean, and "
+          "the handler's answer carries exactly the documented keys",
+          "[pg][rest][rbac][a2][sso][openapi]") {
+    const auto spec = nlohmann::json::parse(yuzu::server::openapi_spec_json(), nullptr, false);
+    REQUIRE_FALSE(spec.is_discarded());
+
+    RbacRoleHarness h;
+    h.make_caller_admin(/*rbac_on=*/false);
+
+    for (const bool path_form : {true, false}) {
+        INFO((path_form ? "path form" : "query form"));
+        const std::string spec_path = path_form ? "/rbac/roles/{name}/assignments/{principal_id}"
+                                                : "/rbac/roles/{name}/assignments";
+        REQUIRE(spec["paths"].contains(spec_path));
+        REQUIRE(spec["paths"][spec_path].contains("delete"));
+        const auto& ok = spec["paths"][spec_path]["delete"]["responses"]["200"];
+        const auto& data = ok["content"]["application/json"]["schema"]["properties"]["data"];
+        REQUIRE(data.contains("properties"));
+        REQUIRE(data["properties"].contains("removed"));
+        CHECK(data["properties"]["removed"]["type"] == "boolean");
+        REQUIRE(data.contains("required"));
+        const auto& req = data["required"];
+        CHECK(std::find(req.begin(), req.end(), "removed") != req.end());
+        CHECK(std::find(req.begin(), req.end(), "unassigned") != req.end());
+
+        // The real answer (a removal and then a no-op) carries a boolean `removed` and no key
+        // the schema does not list, and every listed key is present: a handler/schema drift
+        // in either direction fails here.
+        for (const bool expect_removed : {true, false}) {
+            INFO((expect_removed ? "removal" : "idempotent repeat"));
+            if (expect_removed)
+                REQUIRE(h.rbac->assign_role({"user", "jane", "Operator"}).has_value());
+            auto res = path_form ? h.unassign_rest("Operator", "jane")
+                                 : h.unassign_rest_by_query("Operator", "jane");
+            REQUIRE(res);
+            REQUIRE(res->status == 200);
+            const auto body = unassign_data(*res);
+            REQUIRE(body.contains("removed"));
+            CHECK(body["removed"].is_boolean());
+            CHECK(body["removed"].get<bool>() == expect_removed);
+            for (const auto& [key, value] : body.items()) {
+                INFO("response key " << key);
+                CHECK(data["properties"].contains(key));
+            }
+            for (const auto& key : req) {
+                INFO("required key " << key);
+                CHECK(body.contains(key.get<std::string>()));
+            }
+        }
+    }
 }
 
 TEST_CASE("REST assign and DELETE ?principal_id=: a well-formed multibyte SSO id round-trips",

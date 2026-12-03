@@ -202,6 +202,13 @@
   // server's own validator is the authority; this only decides which address form to use.
   var SSO = /^(oidc|saml):./;
 
+  // True only when the enforcement panel is drawn with a known Off state. The renderer draws no
+  // switch for an unconfirmed or unreadable setting, so an unknown state never reads as Off.
+  function enforcementOff() {
+    var sw = document.querySelector('#acc-enforcement input.sw');
+    return !!sw && !sw.checked;
+  }
+
   ACTS.assign = function (btn) {
     var roles = (btn.dataset.roles || '').split(',').filter(Boolean);
     if (!roles.length) return;
@@ -239,8 +246,9 @@
       var prov = d && d.target_provisioned === 'false'
         ? (saml ? ' A SAML id has no account record to check.' : ' The account has not signed in yet.')
         : d && d.target_provisioned === 'unknown' ? ' The server could not check that the account exists.' : '';
-      say('ok', 'Role assigned.' + prov +
-                ' It may take a moment to appear on other servers.');
+      say('ok', 'Role assigned.' +
+                (enforcementOff() ? ' Enforcement is off, so the grant has no effect until it is enabled.' : '') +
+                prov + ' It may take a moment to appear on other servers.');
       reload('acc-assignments');
     });
   };
