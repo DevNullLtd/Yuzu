@@ -838,7 +838,7 @@ Shipped. `interaction` plugin `survey` action — multi-question form via `zenit
 
 ### 14.5 Do-Not-Disturb Mode :white_check_mark: `T3` *(verified 2026-09-07)*
 
-Shipped. `interaction` plugin `set_dnd` action — enables/disables DND with an optional expiry, suppresses `notify` calls while active (`is_dnd_active()` gate in `do_notify()`), and persists state across restarts via the agent's local KV store (`local_kv_store`) on all three platforms. *(Evidence: `agents/plugins/interaction/src/interaction_plugin.cpp`, `"set_dnd"` action ~line 1290, state restore in `init()`; verified 2026-09-07 — previously mis-graded Not Started.)*
+Shipped. `interaction` plugin `set_dnd` action — enables/disables DND with an optional expiry, suppresses `notify` calls while active (`is_dnd_active()` gate in `do_notify()`), and persists state across restarts via the agent's local KV store (`local_kv_store`) on all three platforms. *(Evidence: `agents/plugins/interaction/src/interaction_plugin.cpp`, `"set_dnd"` action; the setting is read from the agent's store on every call; verified 2026-09-07 — previously mis-graded Not Started.)*
 
 ### 14.6 Active Response Tracking :x: `T3`
 
