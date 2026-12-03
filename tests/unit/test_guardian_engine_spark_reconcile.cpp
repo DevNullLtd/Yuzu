@@ -3645,8 +3645,9 @@ namespace {
 /// The production send-stall threshold, restated locally so the CHECKs below compare against a
 /// plain constant instead of odr-using `GuardianOutboxSendExecutor::kGuardianSendStallThreshold`
 /// (a static constexpr member of an exported class: under dllimport an odr-use is a possible
-/// LNK2001 on MSVC). The static_assert reads it as a constant expression, which is not an odr-use,
-/// and fails the build if the production default ever moves.
+/// LNK2001 on MSVC). The static_assert only compares the two values at compile time, so no
+/// runtime reference to the exported member is emitted or linked, and it fails the build if the
+/// production default ever moves.
 constexpr std::chrono::milliseconds kProductionStallThreshold{5000};
 static_assert(yuzu::agent::GuardianOutboxSendExecutor::kGuardianSendStallThreshold == kProductionStallThreshold,
               "the F-case bounds assume the production send-stall threshold is 5 s; update both together");

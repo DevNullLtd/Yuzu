@@ -712,7 +712,7 @@ namespace {
 /// lanes and `drain_lifecycle` keeps only lifecycle, and each discards the other lane's entries
 /// (it acks them as Sent), so a test that must see the lifecycle `armed` / `errored` entries AND
 /// the compliance edges, and compare their `seq` across the two lanes, uses this drain. Defined
-/// here, ahead of its first user (the #5676 layer A case), and shared by the #3972 C1 cases below.
+/// here, ahead of its first user (the #5676 layer A case), and also used by the later #3972 cases in this file.
 std::vector<OutboxEntry> drain_everything(GuardianSparkRuntime& rt) {
     std::vector<OutboxEntry> got;
     rt.drain([&](const OutboxEntry& e) {

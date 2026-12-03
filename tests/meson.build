@@ -1197,7 +1197,8 @@ endif
 # keeps it out; that Windows leak was reasoned from the tags, NOT observed. The
 # `~[.]` on the complement is explicit because the exclusion-only hidden-case rule
 # was not reliably observed on real Windows hardware (comment below).
-# The #5766 S1 case, tagged [drain], is the second [tsan-heavy] case and takes the same path.
+# The #5766 S1 case, tagged [drain], is now a second [tsan-heavy] case (the sentence above
+# describes the one case that existed on 2026-10-01) and takes the same path.
 #
 # EXACTNESS IS PROVEN, BALANCE IS NOT: 'agent shard partition invariant' (below)
 # lists every shard with `--list-tests` against the real binary and fails on a
@@ -1435,9 +1436,9 @@ if get_option('b_sanitize') != 'none'
   # THE WHOLE PROCESS on a hang, so a hang in either case loses the other's result for that run
   # (one blast radius, not two). S1's whole-iteration bound is 60s x kSpinScale (360s under a
   # sanitizer), below this 600s, so a hang is reported by name rather than by this timeout.
-  # Measured under TSan, uncontended: both cases together 4.9s wall; only S1's 2.1s plain-debug
-  # figure is recorded on its own, so no per-case TSan split is stated. 4.9s is far below half
-  # of this 600s budget (300s). #3848's own 30s watchdogs still bound its own worst case.
+  # Measured under TSan, uncontended: both cases together 4.9s wall; the retained S1 timings are
+  # its TSan iterations of 0.207 to 0.213s each (about 2.1s for ten), so no per-case split of
+  # the 4.9s is stated. 4.9s is far below half of this 600s budget (300s). #3848's own 30s watchdogs still bound its own worst case.
   # Not the fast shards' budget above; nightly's own --timeout-multiplier 2
   # (Linux legs) / the windows-asan job's now-added multiplier scale 600s to 1200s under
   # sanitizer instrumentation plus contention. Do NOT replace this with a wall-clock cap inside
