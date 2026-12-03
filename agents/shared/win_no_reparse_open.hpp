@@ -1,5 +1,5 @@
-// win_no_reparse_open.hpp -- open ONE local-drive file with no reparse point followed anywhere
-// below the drive root, in a single kernel name resolution.
+// win_no_reparse_open.hpp -- open ONE local-drive file or directory with no reparse point
+// followed anywhere below the drive root, in a single kernel name resolution.
 //
 // WHY. A path-resolving open (CreateFileW on `X:\a\b\file`) follows a reparse point in any
 // ancestor directory, and a separate attribute check of each ancestor first leaves a window in
@@ -33,6 +33,16 @@
 //
 // The header never logs (agents/shared headers do not pull spdlog into consumers); a consumer
 // that wants the `unsupported` cause in its log reads the status.
+//
+// THREE OPENS, ONE MECHANISM. `open_file_no_reparse` opens a regular file for reading (the read
+// primitive behind the runtimes plugin's JVM `release` read); `open_dir_no_reparse` opens a
+// directory for listing (the component_inventory Windows leg); `open_file_for_delete_no_reparse`
+// opens a file asking DELETE and nothing else (the agent's KvStore, to move a store aside that the
+// agent account has no entry on). All three are one call to `no_reparse_detail::open_below_root`,
+// which holds the `drive_relative_name` filter, the root handle, the OBJ_DONT_REPARSE NtCreateFile
+// call and the status mapping; each open chooses only the access mask, the share mask and the
+// create options (FILE_OPEN_REPARSE_POINT in all three). The directory open adds one by-handle
+// check of its own (below) because a leaf reparse point is opened as itself, not followed.
 //
 // The Windows body is `#ifdef _WIN32`; `drive_relative_name` is pure and above the guard so every
 // OS tests it.
@@ -126,6 +136,11 @@ enum class NoReparseOpen { ok, absent, refused, unsupported };
 struct NoReparseOpenResult {
     NoReparseOpen status{NoReparseOpen::refused};
     NoReparseHandle file; ///< valid only when status == ok
+    /// NtCreateFile's return value; stays 0 when the call was not made. 0 is also STATUS_SUCCESS:
+    /// the directory open's by-handle refusal leaves `status == refused` with a success value
+    /// here. Among the failures that `status` folds into `refused`, it tells STATUS_ACCESS_DENIED
+    /// apart from STATUS_REPARSE_POINT_ENCOUNTERED.
+    NTSTATUS nt_status{0};
 };
 
 namespace no_reparse_detail {
@@ -152,6 +167,7 @@ constexpr ULONG kObjDontReparse = 0x00001000UL;
 constexpr ULONG kFileOpen = 0x00000001UL;
 constexpr ULONG kFileNonDirectoryFile = 0x00000040UL;
 constexpr ULONG kFileOpenReparsePoint = 0x00200000UL;
+constexpr ULONG kFileDirectoryFile = 0x00000001UL;
 constexpr ULONG kFileSynchronousIoNonalert = 0x00000020UL;
 constexpr DWORD kFileTraverse = 0x00000020UL;
 constexpr NTSTATUS kStatusObjectNameNotFound = static_cast<NTSTATUS>(0xC0000034L);
@@ -184,17 +200,14 @@ inline NoReparseHandle open_volume_root(wchar_t drive_letter) {
     return owned;
 }
 
-} // namespace no_reparse_detail
-
-/// Open `path` (`X:\...` or `X:/...`) for reading with no reparse point followed below the drive
-/// root. See the file banner for the mechanism and the status mapping. `share_access` is the
-/// NtCreateFile ShareAccess mask (FILE_SHARE_*); the default lets other writers, renamers and
-/// deleters proceed while the handle is held, and a caller that holds the handle to pin the file
-/// passes FILE_SHARE_READ so a rename, delete or rewrite of it fails while the handle is open.
-[[nodiscard]] inline NoReparseOpenResult
-open_file_no_reparse(const std::wstring& path,
-                     ULONG share_access = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE) {
-    using namespace no_reparse_detail;
+/// The one NtCreateFile open behind the three below: `path` (`X:\...` or `X:/...`) is resolved
+/// relative to the verified volume-root handle with OBJ_DONT_REPARSE. `access`, `share_access` and
+/// `create_options` are NtCreateFile's DesiredAccess, ShareAccess and CreateOptions; the
+/// disposition is always FILE_OPEN, so nothing is ever created. The status mapping is the file
+/// banner's.
+[[nodiscard]] inline NoReparseOpenResult open_below_root(const std::wstring& path,
+                                                         ACCESS_MASK access, ULONG share_access,
+                                                         ULONG create_options) {
     NoReparseOpenResult result;
 
     const auto relative = drive_relative_name(path);
@@ -232,11 +245,10 @@ open_file_no_reparse(const std::wstring& path,
 
     HANDLE raw = INVALID_HANDLE_VALUE;
     IO_STATUS_BLOCK iosb{};
-    const NTSTATUS status = nt_create_file(
-        &raw, FILE_GENERIC_READ, &attrs, &iosb, /*AllocationSize=*/nullptr, /*FileAttributes=*/0,
-        share_access, kFileOpen,
-        kFileNonDirectoryFile | kFileSynchronousIoNonalert | kFileOpenReparsePoint,
-        /*EaBuffer=*/nullptr, /*EaLength=*/0);
+    const NTSTATUS status = nt_create_file(&raw, access, &attrs, &iosb, /*AllocationSize=*/nullptr,
+                                           /*FileAttributes=*/0, share_access, kFileOpen,
+                                           create_options, /*EaBuffer=*/nullptr, /*EaLength=*/0);
+    result.nt_status = status;
     if (status >= 0) {
         result.file = NoReparseHandle(raw); // owned at the statement it is produced
         result.status = NoReparseOpen::ok;
@@ -246,6 +258,68 @@ open_file_no_reparse(const std::wstring& path,
         result.status = NoReparseOpen::unsupported;
     } // else refused (STATUS_REPARSE_POINT_ENCOUNTERED, access denied, ...)
     return result;
+}
+
+} // namespace no_reparse_detail
+
+/// Open `path` (`X:\...` or `X:/...`) for reading with no reparse point followed below the drive
+/// root. See the file banner for the mechanism and the status mapping. `share_access` is the
+/// NtCreateFile ShareAccess mask (FILE_SHARE_*); the default lets other writers, renamers and
+/// deleters proceed while the handle is held, and a caller that holds the handle to pin the file
+/// passes FILE_SHARE_READ so a rename, delete or rewrite of it fails while the handle is open.
+[[nodiscard]] inline NoReparseOpenResult
+open_file_no_reparse(const std::wstring& path,
+                     ULONG share_access = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE) {
+    using namespace no_reparse_detail;
+    return open_below_root(path, FILE_GENERIC_READ, share_access,
+                           kFileNonDirectoryFile | kFileSynchronousIoNonalert |
+                               kFileOpenReparsePoint);
+}
+
+/// Open the directory `path` (`X:\...` or `X:/...`, never the bare drive root) for listing with no
+/// reparse point followed below the drive root: the file open's mechanism with FILE_DIRECTORY_FILE
+/// and list access. The status mapping is the file open's. One more refusal: a leaf that is a
+/// reparse point is opened as itself (FILE_OPEN_REPARSE_POINT, never its target), so the handle's own
+/// attributes are read before it is returned and a reparse point, or anything that is not a
+/// directory, is `refused` with the handle closed. The returned handle is synchronous: list it with
+/// GetFileInformationByHandleEx(FileIdBothDirectoryInfo).
+[[nodiscard]] inline NoReparseOpenResult open_dir_no_reparse(const std::wstring& path) {
+    using namespace no_reparse_detail;
+    NoReparseOpenResult result =
+        open_below_root(path, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                        kFileDirectoryFile | kFileSynchronousIoNonalert | kFileOpenReparsePoint);
+    if (result.status != NoReparseOpen::ok)
+        return result;
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!GetFileInformationByHandle(result.file.get(), &info) ||
+        !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+        (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        // A leaf reparse point opened as itself, or not a directory.
+        result.file = NoReparseHandle{}; // closed here
+        result.status = NoReparseOpen::refused;
+    }
+    return result;
+}
+
+/// Open the file `path` (`X:\...` or `X:/...`) asking DELETE and nothing else, with no reparse
+/// point followed below the drive root: the file open's mechanism with a DELETE-only access mask.
+/// It is for renaming or deleting a file whose DACL has no entry for the caller. Of the rights an
+/// open can ask, only DELETE and FILE_READ_ATTRIBUTES can come from the parent directory
+/// (delete-child), and CreateFileW adds SYNCHRONIZE to every request, which the directory cannot
+/// grant. Measured on a Windows host: on such a file an ordinary CreateFileW(DELETE) and
+/// MoveFileExW answered error 5, while this open succeeded and SetFileInformationByHandle
+/// (FileRenameInfo) then renamed the file.
+/// The handle is NOT synchronous and carries no right but DELETE: it is good for
+/// SetFileInformationByHandle rename or disposition calls and nothing else. A leaf reparse point is
+/// opened as itself and this handle cannot be used to tell, so the caller checks the name first; a
+/// rename or delete through it acts on the link, never its target. ShareAccess is all three
+/// FILE_SHARE_* bits. The status mapping is the file open's.
+[[nodiscard]] inline NoReparseOpenResult open_file_for_delete_no_reparse(const std::wstring& path) {
+    using namespace no_reparse_detail;
+    // No SYNCHRONIZE, and so no kFileSynchronousIoNonalert (which would need it).
+    return open_below_root(path, DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           kFileNonDirectoryFile | kFileOpenReparsePoint);
 }
 
 } // namespace yuzu::win

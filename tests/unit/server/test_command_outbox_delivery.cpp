@@ -20,6 +20,7 @@
 #include "pg/pg_exec.hpp"
 #include "pg/pg_pool.hpp"
 #include "pg/pg_raii.hpp"
+#include "schedule_arming_check.hpp"
 
 #include <yuzu/metrics.hpp>
 
@@ -31,12 +32,14 @@
 
 #include <cstdint>
 #include <cstdlib>
+#include <expected>
 #include <functional>
 #include <limits>
 #include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 using namespace yuzu::server;
@@ -278,6 +281,89 @@ TEST_CASE("CommandOutboxDelivery[pg]: arming denied at delivery fails the occurr
 
     CHECK(probe.calls == 0); // re-authorization denied before any send
     CHECK(fx.raw_state("occ-deny") == "failed");
+}
+
+TEST_CASE("CommandOutboxDelivery[pg]: an unavailable arming answer reschedules, never fails the "
+          "occurrence and never dispatches",
+          "[command_outbox][pg][delivery]") {
+    DeliveryPg fx;
+    REQUIRE(fx.store().claim_and_enqueue(fx.req("occ-arm-unavail", "cmd-au"), fx.lock(),
+                                         fx.epoch()) == OutboxEnqueueOutcome::Enqueued);
+
+    yuzu::MetricsRegistry metrics;
+    const auto unavailable = [&] {
+        return metrics.counter("yuzu_server_command_outbox_deliver_arming_unavailable_total").value();
+    };
+    const auto denied = [&] {
+        return metrics.counter("yuzu_server_command_outbox_deliver_denied_total").value();
+    };
+
+    int asked = 0;
+    DispatchProbe probe;
+    auto loop = fx.make_delivery(
+        probe, /*arming_allow=*/true, &metrics, yuzu::kMaxOutboxRedeliveryHorizonCommands, nullptr,
+        [&asked](const std::string&, const std::string&, const std::string&,
+                 const std::unordered_map<std::string, std::string>&)
+            -> std::expected<bool, std::string> {
+            ++asked;
+            return std::unexpected(std::string("auth store unreadable"));
+        });
+    loop.tick();
+
+    CHECK(asked == 1);
+    CHECK(probe.calls == 0);                              // nothing sent on an unknown answer
+    CHECK(fx.raw_state("occ-arm-unavail") == "pending");   // owed, NOT failed as authority_denied
+    CHECK(unavailable() == 1.0);
+    CHECK(denied() == 0.0);                               // an unknown answer is not a denial
+
+    // Backed off: a same-second re-tick does not ask again.
+    loop.tick();
+    CHECK(asked == 1);
+}
+
+TEST_CASE("CommandOutboxDelivery[pg]: repeated unavailable arming answers hold the rest of the "
+          "tick at kMaxArmingUnavailablePerTick, and the next tick asks afresh",
+          "[command_outbox][pg][delivery]") {
+    DeliveryPg fx;
+    constexpr int kRows = yuzu::server::kMaxArmingUnavailablePerTick + 2;
+    for (int i = 0; i < kRows; ++i) {
+        const std::string occ = "occ-cap-" + std::to_string(i);
+        REQUIRE(fx.store().claim_and_enqueue(fx.req(occ, "cmd-cap-" + std::to_string(i)),
+                                             fx.lock(), fx.epoch()) ==
+                OutboxEnqueueOutcome::Enqueued);
+    }
+
+    int asked = 0;
+    bool available = false;
+    DispatchProbe probe;
+    probe.next.sent = 1;
+    auto loop = fx.make_delivery(
+        probe, /*arming_allow=*/true, nullptr, yuzu::kMaxOutboxRedeliveryHorizonCommands, nullptr,
+        [&asked, &available](const std::string&, const std::string&, const std::string&,
+                             const std::unordered_map<std::string, std::string>&)
+            -> std::expected<bool, std::string> {
+            ++asked;
+            if (!available)
+                return std::unexpected(std::string("auth store unreadable"));
+            return true;
+        });
+    loop.tick();
+
+    // The read is asked exactly the cap number of times; the remaining rows are not asked at all.
+    CHECK(asked == yuzu::server::kMaxArmingUnavailablePerTick);
+    CHECK(probe.calls == 0);
+    for (int i = 0; i < kRows; ++i)
+        CHECK(fx.raw_state("occ-cap-" + std::to_string(i)) == "pending");
+
+    // The hold is per tick: once the read recovers and the back-off has passed, every row is
+    // asked again and delivered.
+    available = true;
+    for (int i = 0; i < kRows; ++i)
+        fx.make_due("occ-cap-" + std::to_string(i));
+    asked = 0;
+    loop.tick();
+    CHECK(asked == kRows);
+    CHECK(probe.calls == kRows);
 }
 
 TEST_CASE("CommandOutboxDelivery[pg]: containment_unreadable reschedules, never marks sent",
@@ -568,7 +654,10 @@ TEST_CASE("CommandOutboxDelivery[pg]: mark_cancelled failing after an "
                 .status() == PGRES_COMMAND_OK);
 
     yuzu::MetricsRegistry metrics;
+    yuzu::server::AuditStore audit{fx.pool()};
+    REQUIRE(audit.is_open());
     CommandOutboxDelivery::Deps d;
+    d.audit_store = &audit;
     d.outbox = &fx.store();
     d.dispatch_seq_fn = fx.seq_fn(); // #3678 R4: required, fail-closed
     d.leader = &fx.elector();
@@ -599,6 +688,14 @@ TEST_CASE("CommandOutboxDelivery[pg]: mark_cancelled failing after an "
               .counter("yuzu_exec_tracker_bookkeeping_failed_total",
                        {{"op", "mark_cancelled"}, {"surface", "outbox"}})
               .value() == 1.0);
+
+    // The documented audit token for a cancel that was not confirmed (audit-log.md, #3844).
+    yuzu::server::AuditQuery q;
+    q.action = "command.outbox_delivered";
+    const auto rows = audit.query(q);
+    REQUIRE(rows.has_value());
+    REQUIRE(rows->size() == 1);
+    CHECK((*rows)[0].detail.find("exec_not_cancelled=mark_cancelled_failed") != std::string::npos);
 
     // The execution row is still 'running' — mark_cancelled genuinely failed.
     auto after = tracker.get_execution(*exec_id);
@@ -804,6 +901,96 @@ TEST_CASE("CommandOutboxDelivery[pg]: a genuine successful dispatch (sent>0) com
     auto still = tracker.get_execution(*exec_id);
     REQUIRE(still.has_value());
     CHECK(still->agents_targeted == 4);
+}
+
+// #2673: attempt one saved a complete list but did not finish the occurrence; the re-drive
+// could neither announce itself nor save its own list. The run must not read `succeeded`.
+TEST_CASE("CommandOutboxDelivery[pg]: a re-drive whose device list was not saved cannot let the "
+          "run read succeeded",
+          "[command_outbox][pg][delivery][coverage]") {
+    DeliveryPg fx;
+    yuzu::server::pg::PgPool tracker_pool{{.conninfo = fx.dsn(), .size = 2}};
+    REQUIRE(tracker_pool.valid());
+    ExecutionTracker tracker{tracker_pool};
+    REQUIRE(tracker.is_open());
+    const auto sql = [&](const std::string& statement) {
+        yuzu::server::pg::PgConn conn{PQconnectdb(fx.dsn().c_str())};
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        yuzu::server::pg::PgResult r =
+            yuzu::server::pg::exec_params(conn.get(), statement.c_str(), std::vector<std::string>{});
+        INFO(PQresultErrorMessage(r.get()));
+        REQUIRE(r.status() == PGRES_COMMAND_OK);
+    };
+
+    Execution exec;
+    exec.definition_id = "power_health.report";
+    exec.status = "running";
+    exec.dispatched_by = "svc-scheduler";
+    exec.expects_targets = true;
+    auto exec_id = tracker.create_execution(exec);
+    REQUIRE(exec_id.has_value());
+    // Attempt one: announced and saved.
+    REQUIRE(tracker.mark_targets_expected(*exec_id));
+    REQUIRE(tracker.record_dispatch_targets(
+        *exec_id, {{"a", yuzu::server::TargetDisposition::Contacted}}, true));
+
+    auto req = fx.req("occ-unsaved", "cmd-unsaved");
+    req.execution_id = *exec_id;
+    REQUIRE(fx.store().claim_and_enqueue(req, fx.lock(), fx.epoch()) ==
+            OutboxEnqueueOutcome::Enqueued);
+
+    DispatchProbe probe;
+    probe.next.sent = 1;
+    probe.next.targets_record_failed = true;
+
+    CommandOutboxDelivery::Deps d;
+    d.outbox = &fx.store();
+    d.dispatch_seq_fn = fx.seq_fn();
+    d.leader = &fx.elector();
+    d.execution_tracker = &tracker;
+    d.dispatch_fn = [&probe](const std::string&, const std::string&,
+                             const std::vector<std::string>&, const std::string&,
+                             const std::unordered_map<std::string, std::string>&,
+                             const std::string&, const DispatchCaller&,
+                             const std::string& command_id) {
+        probe.calls++;
+        auto out = probe.next;
+        out.command_id = command_id;
+        return out;
+    };
+    d.resolve_caller = [](const std::string& principal) {
+        DispatchCaller c;
+        c.principal = principal;
+        return c;
+    };
+    d.arming_check = [](const std::string&, const std::string&, const std::string&,
+                        const std::unordered_map<std::string, std::string>&) { return true; };
+    CommandOutboxDelivery loop{std::move(d)};
+
+    // While the fact cannot be stored, the occurrence stays pending and the run unfinishable.
+    sql("CREATE FUNCTION public.yuzu_test_refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "
+        "RAISE EXCEPTION 'refused'; END $$");
+    sql("CREATE TRIGGER yuzu_test_refuse BEFORE UPDATE ON execution_tracker.executions "
+        "FOR EACH ROW WHEN (NEW.targets_incomplete AND NOT OLD.targets_incomplete) "
+        "EXECUTE FUNCTION public.yuzu_test_refuse()");
+    loop.tick();
+    CHECK(probe.calls == 1);
+    CHECK(fx.raw_state("occ-unsaved") == "pending");
+    CHECK(tracker.get_execution(*exec_id)->agents_targeted == 0);
+
+    sql("DROP TRIGGER yuzu_test_refuse ON execution_tracker.executions");
+    loop.tick();
+    CHECK(probe.calls == 2);
+    CHECK(fx.raw_state("occ-unsaved") == "sent");
+
+    yuzu::server::AgentExecStatus reply;
+    reply.agent_id = "a";
+    reply.status = "success";
+    reply.completed_at = 1;
+    REQUIRE(tracker.update_agent_status(*exec_id, reply));
+    const auto done = tracker.get_execution(*exec_id);
+    REQUIRE(done.has_value());
+    CHECK(done->status == "completed");
 }
 
 // #4982 round 6 (Kimi K1/Codex C2, round-6 adversarial review): the real

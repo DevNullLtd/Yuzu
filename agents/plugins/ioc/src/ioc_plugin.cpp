@@ -575,12 +575,35 @@ Examined examine_path_impl(const yuzu::shared::local_path::LocalPathGuard& guard
     }
     return ex;
 #else
+    // The caller's spelling first, before the judge resolves anything: a /proc link (exe, cwd, root,
+    // fd/<n>) answers as its target once resolved, and the resolved-path test below cannot see it.
+    // Both absolute spellings are judged (`..` kept and `..` folded).
+    if (!path.empty()) {
+        std::error_code cec;
+        const std::string cwd =
+            path.front() == '/' ? std::string{} : std::filesystem::current_path(cec).string();
+        const auto spells_pseudo = lp::posix_spelling_matches(path, cwd, lp::posix_pseudo_fs_path);
+        if (!spells_pseudo) { // relative, and no working directory to read it against
+            ex.cause = "unresolvable";
+            return ex;
+        }
+        if (*spells_pseudo) {
+            ex.cause = "pseudo_filesystem";
+            return ex;
+        }
+    }
     const auto j = guard.judge(path);
     if (lp::refused(j.refusal)) {
         // A permission or I/O error while walking the path is "could not read it", not a verdict
         // on where the path points.
         ex.cause = j.refusal == lp::Refusal::unresolvable && j.err != 0 ? "unreadable"
                                                                           : refusal_cause(j.refusal);
+        return ex;
+    }
+    // A route that spells no /proc name (a symlink elsewhere to /proc/<pid>/fd/<n>) still crosses the
+    // link. The judge has passed the path, so the probe's open is one the walk below would make anyway.
+    if (lp::crosses_procfs_magic_link(path)) {
+        ex.cause = "pseudo_filesystem";
         return ex;
     }
     const std::string resolved = j.resolved.empty() ? path : j.resolved;

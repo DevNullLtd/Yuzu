@@ -30,8 +30,15 @@
 ##                    resource_limits, sigmasks and oom answer `unsupported`
 ##                    (not_exposed_by_libproc) and caps and seccomp answer `unsupported`
 ##                    (no_os_equivalent). The nice_only and unsupported answers are PERMANENT,
-##                    not a degraded read: do not retry or alert on them. torn_read is Linux only.
-##   Windows:         PLANNED, not read yet; one `unsupported` status row, windows:planned.
+##                    not a degraded read: do not retry or alert on them. macOS never answers
+##                    torn_read.
+##   Windows:         one process handle with PROCESS_QUERY_LIMITED_INFORMATION and SYNCHRONIZE
+##                    only. sched answers the priority class and the primary processor group's CPU
+##                    list (CONSTRAINED, windows:process_introspect:sched:class_and_affinity, or
+##                    sched:unreadable, sched:malformed or sched:affinity_outside_primary_group);
+##                    resource_limits answers `unsupported` (not_exposed_for_another_process) and
+##                    sigmasks, caps, seccomp and oom answer `unsupported` (no_os_equivalent).
+##                    The class_and_affinity and unsupported answers are PERMANENT.
 ##
 ## NEVER emitted, on any facet: file or memory contents, environment values, socket payloads,
 ## command-line arguments or the process name. Data above this contract is a NEW action, never
@@ -51,13 +58,21 @@ metadata:
     request and is off until enabled. A pid that has been reused since an earlier inspect, or a
     process that changed during the read, is refused rather than guessed. The first row is a
     status row stating whether the read was complete. On Linux the read is made through
-    /proc, so on a host that mounts /proc with hidepid 2 or above another account's process
-    reads as no_such_process_or_hidden. On macOS only sched is read, and of it only the nice
+    /proc, and on a host that mounts /proc with hidepid 2 or above a pid that is not found reads
+    as no_such_process_or_hidden, because a missing process and a hidden one cannot be told apart
+    there. The packaged agent holds CAP_SYS_PTRACE and reads other accounts' processes on such a
+    host; an agent without it (a container, a dev launch or an opted-out unit) gets that answer
+    for another account's live process. On macOS only sched is read, and of it only the nice
     value through libproc (a completed read answers CONSTRAINED: sched:nice_only, or
     sched:malformed for a nice value outside -20 to 20); the other five facets always answer
     unsupported (not_exposed_by_libproc or no_os_equivalent). The nice_only and unsupported
-    answers are permanent, not a degraded read: do not retry or alert on them. torn_read is
-    Linux only. Windows is planned and not yet read.
+    answers are permanent, not a degraded read: do not retry or alert on them. macOS never
+    answers torn_read. On Windows only sched is read: the priority class and the CPU list of
+    the process's primary processor group (a completed read answers CONSTRAINED:
+    sched:class_and_affinity, or sched:unreadable, sched:malformed or
+    sched:affinity_outside_primary_group); the other five facets always answer unsupported
+    (not_exposed_for_another_process or no_os_equivalent), permanently, and torn_read means
+    the process exited during the read.
     Take the pid from crossplatform.process.list; a degraded read is returned as CONSTRAINED,
     never as an empty OK, and no_such_process, no_such_process_or_hidden and pid_reused are
     terminal while torn_read can be retried. Needs Forensics:Read, and a non-administrator
@@ -101,8 +116,8 @@ spec:
           inspect of the same pid; no other plugin or action emits it, so the first inspect of
           a pid is always unguarded and the guard only links one inspect to the next. If the
           pid now belongs to a different process the request is refused as pid_reused (on macOS
-          for sched only; the other five facets answer unsupported without checking it). Leave
-          empty for no guard.
+          and Windows for sched only; the other five facets answer unsupported without checking
+          it). Leave empty for no guard.
         validation:
           pattern: "^([0-9a-f]{8}\\.[0-9]{1,20})?$"
 
@@ -116,24 +131,24 @@ spec:
         platforms: [windows, linux, darwin]
       - name: field_1
         type: string
-        description: 'status: the literal "inspect". target: the pid inspected. limit: the limit name (cpu_time, file_size, data_size, stack_size, core_file_size, resident_set, processes, open_files, locked_memory, address_space, file_locks, pending_signals, msgqueue_size, nice_priority, realtime_priority, realtime_timeout). sigmask: pending, shared_pending, blocked, ignored or caught. cap: inheritable, permitted, effective, bounding or ambient. seccomp: the mode (disabled, strict, filter) or "-". oom: the OOM score, or "-". sched: the scheduling policy (other, fifo, rr, batch, idle, deadline, ext, unknown), or "-" on macOS.'
+        description: 'status: the literal "inspect". target: the pid inspected. limit: the limit name (cpu_time, file_size, data_size, stack_size, core_file_size, resident_set, processes, open_files, locked_memory, address_space, file_locks, pending_signals, msgqueue_size, nice_priority, realtime_priority, realtime_timeout). sigmask: pending, shared_pending, blocked, ignored or caught. cap: inheritable, permitted, effective, bounding or ambient. seccomp: the mode (disabled, strict, filter) or "-". oom: the OOM score, or "-". sched: the scheduling policy (Linux: other, fifo, rr, batch, idle, deadline, ext, unknown; Windows, the priority class: win_idle, win_below_normal, win_normal, win_above_normal, win_high, win_realtime), or "-" on macOS.'
         example: blocked
         platforms: [windows, linux, darwin]
       - name: field_2
         type: string
-        description: 'status: supported, constrained, permission_denied, unavailable or unsupported (the Windows planned leg, the permanent macOS facet answers, and a leg that threw). target: the start-time token, <8 hex of the boot id>.<process start time>, to pass back as start_time. limit: the soft limit, a number or unlimited. sigmask and cap: the 16-digit hex mask. seccomp: the number of installed filters, or "-". oom: the OOM score adjustment, or "-". sched: the nice value (on macOS the only value read).'
+        description: 'status: supported, constrained, permission_denied, unavailable or unsupported (the permanent macOS and Windows facet answers, and a leg that threw). target: the start-time token, <8 hex of the boot id>.<process start time> (on Windows 00000000.<process creation time>), to pass back as start_time. limit: the soft limit, a number or unlimited. sigmask and cap: the 16-digit hex mask. seccomp: the number of installed filters, or "-". oom: the OOM score adjustment, or "-". sched: the nice value (on macOS the only value read), or "-" on Windows.'
         example: '0000000000000000'
         platforms: [windows, linux, darwin]
       - name: field_3
         type: string
-        description: 'status: reason token(s) for a non-supported read, "-" when complete; tokens look like linux:process_introspect:pid_reused or macos:process_introspect:sched:nice_only. target: the facet inspected. limit: the hard limit, a number or unlimited. seccomp: NoNewPrivs, 0 or 1, or "-". sched: the realtime priority, 0 to 99, or "-" on macOS.'
+        description: 'status: reason token(s) for a non-supported read, "-" when complete; tokens look like linux:process_introspect:pid_reused, macos:process_introspect:sched:nice_only or windows:process_introspect:sched:class_and_affinity. target: the facet inspected. limit: the hard limit, a number or unlimited. seccomp: NoNewPrivs, 0 or 1, or "-". sched: the realtime priority, 0 to 99, or "-" on macOS and Windows.'
         example: unlimited
         platforms: [windows, linux, darwin]
       - name: field_4
         type: string
-        description: 'limit: the unit (seconds, bytes, count, microseconds, none). sched: the allowed-CPU list such as 0-7 or 0,2,4, or "-" when it could not be read. On macOS always "-". Not used by the other kinds.'
+        description: 'limit: the unit (seconds, bytes, count, microseconds, none). sched: the allowed-CPU list such as 0-7 or 0,2,4, or "-" when it could not be read. On macOS always "-". On Windows the list covers the primary processor group, and is "-" when the threads run outside it. Not used by the other kinds.'
         example: bytes
-        platforms: [linux, darwin]
+        platforms: [windows, linux, darwin]
     aggregation:
       groupBy:
         - row_kind

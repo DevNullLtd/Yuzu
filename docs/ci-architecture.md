@@ -1226,22 +1226,36 @@ that could not mean anything:
   is listed, in force, in `scripts/ci/image-vuln-gate-not-covered.txt` (exact name match). Each
   listing carries the reason, `approved_by`, `approved_on`, `approval_ref` (the approving pull
   request) and an expiry at most 92 days out; an expired listing is not in force, and one whose
-  `approval_ref` is `pending` is not in force in a release (`--release`). A listed image is
-  printed as `NOT COVERED` (and a step warning) on every run. Today four images are listed: the
-  three chisel images and the agent bundle. They are assembled FROM scratch from chisel slices
-  (all four Dockerfiles cut `base-files_{base,etc,var,tmp,release-info}` and no
-  `base-files_chisel`, then `COPY --from=chisel /rootfs /`). The scanners read a dpkg package
-  database, including `/var/lib/dpkg/status.d` (the distroless format), and these images ship
-  none, so Trivy 0.70.0 reports "No OS package is detected". Cutting `base-files_chisel` would not
-  change that: it writes a chisel manifest, and a string check of the Trivy 0.70.0, grype 0.122.0
-  and syft 1.57.2 binaries found `dpkg/status.d` in all three and neither `manifest.wall` nor
-  `var/lib/chisel` in any (string evidence, not a scan, and on grype 0.122.0 rather than the
-  pinned 0.121.3). **Their libc6, libssl3t64, zlib1g and other slices ship unscanned by Trivy**
-  (grype identifies only a few packages, best effort: "What it does not see" below). These four
-  listings expire 2027-02-15 and are not to be renewed; the planned fix, not a shipped one, is a
-  scanner-readable package manifest (dpkg `status.d` stanzas emitted in the chisel stage, #8415).
-  Consequence: from 2027-02-15 the release gate refuses these four images unless #8415 has shipped
-  or a renewal is deliberately approved by the owner.
+  `approval_ref` is `pending` is not in force in a release (`--release`). A listing applies only
+  while Trivy sees no OS package in the image: it is then printed as `NOT COVERED` (and a step
+  warning) on every run. When Trivy sees OS packages in a listed image, the gate treats the image
+  as covered (`verdict=covered`), prints a `warning:` that the listing is stale, runs the OS-family,
+  end-of-life and advisory-canary checks, and refuses on a fixable CRITICAL from Trivy or grype like
+  any other image; the listing's expiry is not consulted in that case (the release skill's
+  `pending` pre-flight does report an expired listing). No image is listed. The three chisel
+  images and the agent bundle are assembled FROM scratch from chisel slices: all four
+  Dockerfiles cut `base-files_{base,etc,var,tmp,release-info,chisel}`, run
+  `deploy/docker/chisel-emit-status.py` on the same slice list, then `COPY --from=chisel /rootfs /`.
+  The scanners read a dpkg package database, including `/var/lib/dpkg/status.d` (the distroless
+  format). Chisel writes none; it writes a manifest (`base-files_chisel`), and a string check of
+  the Trivy 0.70.0, grype 0.122.0 and syft 1.57.2 binaries found `dpkg/status.d` in all three and
+  neither `manifest.wall` nor `var/lib/chisel` in any (string evidence, not a scan, and on grype
+  0.122.0 rather than the pinned 0.121.3). The script converts the manifest into one `status.d`
+  stanza per package (`Package`, `Status`, `Architecture`, `Version`, and the archive's `Source`,
+  which the Ubuntu advisories are keyed on: a stanza without it makes Trivy and grype report
+  nothing for a package built from a differently named source) and fails the build if a slice's
+  package is missing from the manifest, a package has no archive record at its version, the
+  manifest or an archive record is malformed, or the written set differs from the manifest. The
+  cut, the index refresh and the script run in one retried step, so a transient archive failure
+  retries all three. The records are per package: a slice is recorded as its whole package, so a
+  finding in a file the slice does not ship can be reported; no finding is hidden by that.
+  Reading these records with Trivy was checked by hand on one image (not reproducible from the
+  repository, and not a CI check); the gate behaviour above is covered by
+  `tests/test_image_vuln_gate.py` and the script's behaviour and call sites by
+  `tests/test_chisel_emit_status.py`. None of the four is listed, so if the records regress to
+  zero OS packages the gate refuses the image as unscanned (`tests/test_image_vuln_gate.py`
+  pins that for each of the four names). The gate does not compare the packages Trivy reads
+  with the Dockerfile's `SLICES`: it refuses zero packages, not a missing one.
   The gate learns an image's name from
   `NAME=IMAGE` (release.yml) or the tag (pre-release.yml); a bare image ID can never match the list.
 - an ignore file that `scripts/ci/image-vuln-gate-checks.py` does not accept (below).
@@ -1278,7 +1292,7 @@ after Trivy:
   fixable CRITICAL no acceptance covers (`grype's record and gate scans disagree`), so a pass is
   never published beside a report that contradicts it. grype's `.gate.txt` records the grype
   version, the DB (below), the image ID (as the gate resolved it and as grype read it), the distro
-  grype detected, the matches not accepted and the accepted ones (`ignoredMatches`, as the record
+  grype detected, the OS packages grype catalogued (a count), the matches not accepted and the accepted ones (`ignoredMatches`, as the record
   scan applies the acceptances) with the fixable CRITICALs among each, the required components
   (below), the provider waivers it used (or `provider waiver: none used`), the acceptance file's
   hash and what was in force, and the result. The two IDs are recorded, not
@@ -1288,15 +1302,23 @@ after Trivy:
   multi-platform image succeeds, and grype reads it).
 - **OS cross-check.** When Trivy scanned the image's OS packages (`coverage: covered`), grype must
   have detected the same OS family; otherwise it matched none of those packages and the image
-  fails (`grype did not detect the OS (<family>)`). An image listed as not covered has no OS
-  packages Trivy could see, so there is nothing to cross-check. This check can only refuse an
+  fails (`grype did not detect the OS (<family>)`). An image listed as not covered (no image is listed)
+  has no OS packages Trivy could see, so there is nothing to cross-check. This check can only refuse an
   image; Trivy's report stays the only coverage reader.
+- **OS packages catalogued.** A distro match alone does not show grype read any package. For an
+  image whose OS packages Trivy scanned, the image fails when grype's CycloneDX holds no component
+  that grype read from an OS package database (`syft:package:foundBy` of `dpkg-db-cataloger`,
+  `apk-db-cataloger` or `rpm-db-cataloger`), or cannot be read. Packages found another way, such as
+  the `pkg:deb/` components syft builds from ELF `.note.package` sections, are not counted. The count is reported as
+  `os packages catalogued (grype)`. The check is for at least one; it does not compare the count
+  with Trivy's, because the two scanners count packages differently and no ratio has been measured.
 - **Required components.** grype's JSON lists matches only, so a runtime grype did not recognise
   would read as clean. For `yuzu-gateway` and `yuzu-gateway-chisel`, whose Erlang/OTP runtime is
   the reason grype runs, the image fails unless grype itself identified `erlang` (purl
   `pkg:generic/erlang@<version>`, not an OS package of that name) at exactly the OTP version the
   image's Dockerfile pins (`grype did not catalogue erlang`, or `erlang <version> (expected ...)`
-  for a version grype misread). Both images were checked to show `erlang 28.5.0.8` on 2026-11-20.
+  for a version grype misread, or any other catalogued copy of `erlang` at a different version).
+  On 2026-11-20 the only distinct `erlang` version catalogued in each image was `28.5.0.8`.
   The table is `GRYPE_REQUIRED_COMPONENTS` in the script; `tests/test_image_vuln_gate.py` fails when
   its versions differ from the OTP that `Dockerfile.gateway` and `Dockerfile.gateway.chisel` pin, so
   a builder bump updates the table in the same change (and runs the real gate, "grype" below).
@@ -1311,7 +1333,9 @@ after Trivy:
   source in it is; NVD supplies the OTP runtime's matches). Each image whose OS packages Trivy scanned
   also needs that OS family's provider (`alpine`, `debian` or `ubuntu`) captured within 72 hours, or
   that image fails (`grype DB provider <family> is stale`); a lagging provider refuses only the images
-  on its OS. A missing provider, or a capture time that is unreadable or more than an hour in the
+  on its OS. The four chisel images are covered on Ubuntu (their `status.d` records give Trivy OS
+  packages), so a stale `ubuntu` provider refuses them; `tests/test_image_vuln_gate.py` pins that for
+  each name. A missing provider, or a capture time that is unreadable or more than an hour in the
   future, always fails; a capture that is only older than 72 hours fails unless a reviewed provider
   waiver for that provider is in force ("Provider waivers" below), and then the image passes
   DEGRADED. Every scan runs with DB updates and the update check off and grype's own 72-hour age
@@ -1708,9 +1732,8 @@ journal stays at `push-started`, and the release job does not run.
 **Current packages.** The Debian and Alpine images upgrade their packages in the final stage
 (`apt-get upgrade`, `apk upgrade`; `yuzu-postgres` holds the PGDG server packages so the
 PostgreSQL minor stays the pinned one), and the chisel images cut their slices from the live
-Ubuntu archive (a fact about build time, not a scan: it is no vulnerability coverage for the
-chisel images, whose OS packages are not scanned; see "What it does not see" in "Release image
-vulnerability gate"). A package index that cannot be fetched fails the build: the Debian runtime
+Ubuntu archive (a fact about build time, not a scan; the chisel images' OS packages reach the
+scanners as `status.d` records, see "Release image vulnerability gate"). A package index that cannot be fetched fails the build: the Debian runtime
 stages run `apt-get update --error-on=any` (plain `apt-get update` exits 0 when, say, the
 security pocket is unreachable, and the upgrade then ships without it; checked 2026-11-18 on
 bookworm's apt 2.6 and trixie's apt 3.0, both exit 100 with the option), and Alpine's
@@ -1770,7 +1793,7 @@ decoy line cannot satisfy it), the gate refuses a file that breaks any rule, and
 the checker's canonical copy of the entries in force. It warns 21 days before an entry expires. An
 expired entry is not in force, so the next release fails on that finding again. Today there is one
 entry: the Go standard library CVE-2025-68121 in the upstream postgres image's `gosu` (gosu does not
-link `crypto/tls`); it and the four not-covered listings record their approval as `"#8315"`. An
+link `crypto/tls`); it records its approval as `"#8315"`. An
 entry is a commit, so it is in the tag a release builds: it can only help a release cut after it.
 
 A grype finding is accepted in `.grypeignore.yaml`, which the same checker parses with the same
@@ -1778,8 +1801,8 @@ shape, statement, expiry and approval rules; only the scope differs, because gry
 package rather than a path or a purl: `package_name` and `package_version` are both required
 (exactly as grype reports them, the NAME and INSTALLED columns of its table), `package_type` is
 optional, and none may hold whitespace or a glob character, so an entry never hides a
-vulnerability in every package or in every version of one. grype reads the package NAME as an
-anchored regular expression (checked with grype 0.121.3: `er+lang`, `erl[a]ng` and `erlang|zzz`
+vulnerability in every package or in every version of one. grype compares the package NAME by equality, and as an
+anchored regular expression when it holds regular-expression syntax (checked with grype 0.121.3: `er+lang`, `erl[a]ng` and `erlang|zzz`
 each suppressed package `erlang`), so a name may also hold no regular-expression character: no
 `+`, brackets, `|`, `\`, `^`, `$`, `*`, `?`, parentheses or braces (`.` is read literally). A
 package whose name needs one, such as `libstdc++`, cannot be accepted: its finding fails the gate
@@ -1936,9 +1959,11 @@ except the agent bundle:
   the mirror normally lags by under a day, so wait and "Re-run failed jobs"; if it stays stale,
   check whether the mirror or Trivy's DB publishing is broken before anything else.
 - **OS packages not scanned** (an image newly showing 0 OS packages): something removed the
-  package database from an image that used to have one. Fix the image; listing it in
-  `image-vuln-gate-not-covered.txt` is a reviewed decision that its OS packages ship unscanned by
-  Trivy.
+  package database from an image that used to have one. For a chisel image, check that
+  `deploy/docker/chisel-emit-status.py` ran in its Dockerfile and that `/var/lib/dpkg/status.d`
+  holds records; after a Trivy version bump, scan one chisel image and confirm it reports more than
+  zero OS packages. Fix the image; listing it in `image-vuln-gate-not-covered.txt` is a reviewed
+  decision that its OS packages ship unscanned by Trivy, and it needs its own reviewed pull request.
   Either is a commit, so re-tag. On a listed image the log says why the listing is not in force:
   it expired (re-review it), or its `approval_ref` is `pending` (record the approval, above).
 - **An acceptance `NOT IN FORCE`**: its `approval_ref` is `pending`. Record the approval as
@@ -1977,13 +2002,26 @@ except the agent bundle:
 - **The image could not be exported for grype** (`could not export ... for grype`, `not an image in
   the local Docker daemon`): `docker save` failed, usually a full disk under `RUNNER_TEMP` or a
   daemon fault. "Re-run failed jobs"; if it recurs, check the runner's free disk.
+- **grype catalogued no OS package** (`grype catalogued no OS package`): grype's CycloneDX holds no
+  package-database component for an image whose OS packages Trivy scanned, so grype matched none.
+  The report directory keeps `grype-<image>.attempt-<N>.json` and `.txt`, which list matches only and
+  cannot show what was catalogued. Reproduce with the pinned grype
+  (`grype <image> -o cyclonedx-json`) and read each component's `syft:package:foundBy`: ELF-note
+  entries only means the package database was not read. Find the grype or package-database change
+  that did it; a fix is a commit, so re-tag.
+- **grype OS packages unreadable** (`FAIL: grype OS packages unreadable`): grype's CycloneDX output
+  was missing, malformed or had a components entry that was not a list. The log shows the reason. Re-run the failed
+  jobs once; a repeat is a grype or export fault to find before re-tagging.
 - **grype did not detect the OS** (`grype did not detect the OS`): the image's OS release is one
   the pinned grype does not recognise; a newer grype or a supported OS release is a commit, so re-tag.
 - **grype did not catalogue erlang** (`grype did not catalogue erlang`, or `erlang <version>
   (expected ...)`): grype no longer recognises the gateway's bundled OTP runtime, or reads another
-  version than the table pins (a grype bump, a builder change that moved or stripped `beam.smp`, or
-  a builder bump without the table). Find which change did it; a fix is a commit, so re-tag. Do not drop the requirement
+  version than the table pins (a grype bump, a builder change that moved or stripped `beam.smp`,
+  a builder bump without the table, or a second copy of the runtime at another version in the image). Find which change did it; a fix is a commit, so re-tag. Do not drop the requirement
   to pass: without it the runtime ships unscanned.
+- **grype is not the pinned version** (`<grype> is not grype <version> (exit N; <cause>)`): the
+  binary the gate runs is not the pinned grype, or could not run. `exit N` is the probe's status and
+  the cause is its first 300 bytes of stderr; fix the install or the pin, so re-tag.
 - **grype's record and gate scans disagree** (`grype's record and gate scans disagree`): the gate
   scan passed while the record lists a fixable CRITICAL no acceptance covers. Treat it as a
   finding: read the record (`grype-<image>.attempt-<N>.txt`), and fix or accept it.
@@ -2052,19 +2090,14 @@ published images (a tracked gap).
 
 **What it does not see.**
 
-- **The chisel images' and the agent bundle's OS packages, to Trivy** (above): listed as not
-  covered, so Trivy matches none of their CVEs in libc6, libssl3t64, zlib1g and the other slices.
-  grype identifies only the few packages whose binaries name their own package: the committed
-  `yuzu-server-chisel` image SBOM (syft 1.57.2) has exactly two `pkg:deb` components, busybox and
-  openssl, both from `elf-binary-package-cataloger`; libc6, libstdc++6, libpq5 (and its
-  krb5/ldap closure), zlib1g and ca-certificates are not catalogued. On `yuzu-gateway-chisel` grype
-  matched Ubuntu 26.04 advisories to busybox and openssl (checked 2026-11-20), and a fixable
-  CRITICAL it reports there fails the image like any other; but the gate proves nothing about even
-  that coverage (no canary, no OS cross-check, and the `ubuntu` provider's freshness is checked
-  only for images Trivy covers: `want_family` in `image-vuln-gate.sh` is set only when the
-  coverage is `covered`, so a stale `ubuntu` provider is not detected for chisel images). **A
-  passing scan of a chisel image is not evidence about its OS packages.** Use the non-chisel image
-  if you need them covered.
+- **The chisel images' and the agent bundle's OS packages, at package granularity.** The scanners
+  read one `status.d` record per cut package (above), not a file list: a slice is recorded as its
+  whole package, so a finding in a file the slice does not ship can be reported, and no finding is
+  hidden by that. Unfixed MEDIUM and lower findings in these Ubuntu packages are reported and not
+  gated, as everywhere else. The records exist only if the build ran the script. The gate
+  refuses an image with no OS package at all, but not one that lost some of them. The gate
+  does not check what grype matched in these images beyond the gateway images' `erlang`
+  component.
 - **PostgreSQL itself.** In `yuzu-postgres` Trivy lists `postgresql-18`, `libpq5` and
   `postgresql-common` as packages but matches no vulnerability to them: they come from the PGDG
   repository, and Trivy's Debian advisories cover Debian's own packages only. And the image holds
@@ -2225,7 +2258,7 @@ of reading as NOT TESTED.
   crypto NIF needs OpenSSL SM4 symbols that Red Hat's OpenSSL lacks. The
   same defect is waiting behind #5143 on rockylinux:9.
 
-**Known nondeterministic test.** `tests/unit/test_echo_local_dispatcher.cpp`'s byte-budget rollup case (the `[budget]` test, `budget_evicted_raw_rows_total`) fails on one Linux workstation while CI passes; it is tracked as #7039 and is not a regression of the change under test. It is not in `tests/known-flaky.json`, so a red on it is not retried.
+**Known environment-dependent test.** In `tests/unit/test_echo_local_dispatcher.cpp`, the case "echo plugin: a rollup pass on an over-budget legacy database evicts to the byte target, converts it to incremental auto_vacuum and publishes the result" (one of the `[budget]`-tagged cases) fails intermittently on one Linux workstation, not always on the same check, while the Linux and macOS CI legs pass it. Its cause is unknown and it is tracked as #7039. It is not in `tests/known-flaky.json`, so a red on it is not retried.
 
 **Gateway-upstream peer authorization and the rigs.** The server refuses to start with
 `--gateway-upstream` unless gateway peer authorization is configured or acknowledged as disabled
@@ -2347,6 +2380,19 @@ gateway redial is required. (4) The rigs
 above, which carry the acknowledgement. The decision record,
 [Gateway peer authorization (minimal), 2026-10-07](security-reviews/gateway-peer-authz-minimal-2026-10-07.md),
 states what none of these cover.
+
+**`/metrics` pre-routing live test.** The `linux` job's step "/metrics pre-routing live test"
+(`tests/shell/test_metrics_preauth_live.sh`) boots the built server three times against the job's
+Postgres and requests `/metrics` through the real pre-routing handler, the only place the
+decision is made. Default configuration: no credential, a wrong bearer token and a peer at
+`127.0.0.2` all get 401 with the JSON error body, and a signed-in cookie session and a valid
+API bearer token (minted with that session) both get 200.
+`--metrics-trust-loopback`: a direct `127.0.0.1` peer gets 200, any of the six forwarding-evidence
+headers gets 401, and a peer at `127.0.0.2` gets 401. `--metrics-no-auth`: `127.0.0.1` and
+`127.0.0.2` both get 200, the former also with a forwarding header. The `127.0.0.2` peer is
+sourced with `curl --interface`, so the server stays bound to `127.0.0.1`. Like the gateway peer
+test, it needs `psql` (`YUZU_REQUIRE_PSQL=1` makes a missing one a failure) and skips on a
+developer box that lacks a prerequisite.
 
 ### Local coverage gate: fast harness subset (#5803, #6116)
 
@@ -2673,12 +2719,15 @@ label still fails loud.
 
 `Test (non-pg suites)` also carries the registry plugin's real-registry cases (#6488). It sets
 `YUZU_REQUIRE_WINDOWS_REGISTRY_TESTS=1`, so a case that would skip (no `registry.dll`, or a process that
-cannot write `HKLM`) fails instead. The one exception is the Echo bam live case (#6898): a runner account can be refused
+cannot write `HKLM`) fails instead. The flag is honoured by `test_registry_win_internals.cpp` and, for the Spark
+Registry `[7877]` cases (the HKCR pair, the link case, the deny-ACE cases, the deep-name case, the log-capture cases and the
+root-key case), by `test_spark_mechanism.cpp` through its `skip_or_fail_registry` helper; a leg whose token cannot write
+`HKLM\SOFTWARE\Classes`, create a registry link or set a DACL therefore FAILS those cases rather than skipping them. There are three exceptions. The first is the Echo bam live case (#6898): a runner account can be refused
 (error 5) creating its scratch keys under `HKLM\SYSTEM\CurrentControlSet\Services\bam` (measured on one test host as an elevated non-SYSTEM
 user: a key directly under `bam` was allowed, `bam\State\UserSettings` was refused; LOCAL SYSTEM could write both on that host; the Windows CI leg's own account is not LOCAL SYSTEM and was refused at `bam\State\UserSettings` in CI run 43294719354, #7637), and then
 the case SKIPs even with the flag set. The exclusion is proven live only where the account may write (e.g. a LOCAL SYSTEM
 host), so while the Windows runner's account stays refused CI does not run it (#7637; the missing test of the skip
-decision is #7638). Any other failure of that case still fails the job, including a refusal to open `bam\State` for reading, which has not been measured (#7637). The job-level
+decision is #7638). Any other failure of that case still fails the job, including a refusal to open `bam\State` for reading, which has not been measured (#7637). The other two are deliberate bare SKIPs in the Spark Registry `[7877]` cases (`test_spark_mechanism.cpp`, header of the `[7877]` helpers): `skip_hkcr_case_under_local_system` (a LocalSystem token has no per-user class view) and `skip_unless_root_serial_host`, which skips cases N15 and N15m unless `YUZU_REGISTRY_ROOT_SERIAL=1` is set. No workflow sets that variable (it is a property of a host that runs one job at a time), so N15 and N15m never run in CI, and N14's exact-count half is gated by `root_serial_host()` (a query, not a skip: the rest of N14 runs in CI): the exact-count proof of the predefined-root guards is rig-only, and CI covers the guards through N15c (a bounded count) and `tests/test_registry_root_guard_lexical.py`. The job-level
 `YUZU_TEST_REGISTRY_SCOPE` (`<run id>-<attempt>-<build type>`) puts every scratch key under
 `YuzuTest-<scope>-`, so two test phases sharing a box through the 2-slot gate judge only their own keys. The script
 scans only the direct children named `YuzuTest-*` of `HKLM\SOFTWARE`, its `Wow6432Node`, `HKCU\Software` and (for the
@@ -3828,13 +3877,16 @@ triggers. A `priority:` on `gateway eunit` is a separate, later axis (Push 2b be
   half" table.
 - Per-entry times: `gh run view --repo DevNullLtd/Yuzu --job <id> --log`, then
   take the lines matching `[0-9]+/[0-9]+ .* - yuzu:` up to the first `Ok:` line
-  (that is the first invocation, 105 entries today; the second prints `N/8`).
+  (that is the first invocation, 105 entries when this was measured, before agent shard D
+  (#8852) and the Registry guard lexical gate (#7877 R2, suite `agent`) added two, and agent
+  shard E and the File parent-watch floor lexical gate (#7877 F2, suite `agent`) two more; the second
+  prints `N/8`).
   Do not filter by step name (some logs show `UNKNOWN STEP`). The time is the
   last column, except on SKIP lines, which end in `exit status 77`. The counts are
   the `Ok:`, `Fail:` and `Skipped:` lines: Ok 100, Fail 0, Skipped 5 for the first
   invocation and Ok 8 for the second.
 - Timeouts are not in the log: read `timeout:` in `tests/meson.build`. The ones
-  that matter: agent shard C 480 s (shards A and B 240 s), `blocked log sink
+  that matter: agent shard C 480 s (shards A, B, D and E 240 s), `blocked log sink
   SIGTERM harness` 300 s, echo 180 s (`echo unit tests`; `echo fold sizing` and `echo v10 migration` are 300 s), `gateway eunit` and `gateway ct` 600 s. (Shard
   C was 240 s until #7135, a deliberate, temporary raise: see the sizing comment in
   `tests/meson.build`, and #7177 for the split that brings C back down. Echo was 90 s
@@ -3843,7 +3895,7 @@ triggers. A `priority:` on `gateway eunit` is a separate, later axis (Push 2b be
   192 s and 72 s 80% thresholds for them in the decision rule are against those old
   values; the current marks are 384 s for shard C and 144 s for echo, so while the
   raise stands neither warns as early as it did. Shards A and B are unchanged at
-  240 s and a 192 s mark.)
+  240 s and a 192 s mark, and shards D (#8852) and E (#7877 F2) have the same 240 s and 192 s mark.)
 - Not usable: the step summaries are not exposed by the jobs API, the meson-logs
   artifact uploads only on failure, and the runner telemetry database does not
   carry these entries (the junit import runs once at job end and reads the last
@@ -3860,9 +3912,10 @@ applied to this step (now the non-pg half, timed as above): (a) the `Test (non-p
 more (about 40 s); (b) no entry of 5 s or more at np=2 takes more than 1.5x the
 mean of its two np=2 times (shorter entries have no stable ratio); (c) no entry
 reaches 80% of its own meson timeout (480 s for `gateway eunit` and `gateway ct`,
-240 s for the harness, 192 s for agent shards A and B, 192 s for shard C before #7135
+240 s for the harness, 192 s for agent shards A, B, D and E, 192 s for shard C before #7135
 and 384 s now, 72 s for echo before #7135 and 144 s now); and the entry
-count (105) and skip count (5) are unchanged. Revert at once on any of: a spark or
+count (105 when this rule was written; agent shard D, #8852, and the Registry guard lexical gate, #7877 R2, add two to the first invocation, and agent shard E and the File parent-watch floor lexical gate, #7877 F2, two more, so
+compare with a contemporaneous baseline, not the literal) and skip count (5) are unchanged. Revert at once on any of: a spark or
 guardian case failing (a `spin_until` that never resolves, an
 `ArmOutcomeKind`/`ReceiptStatus` mismatch), even if a manual re-run is green
 (`tests/known-flaky.json` is empty, so flake-retry retries nothing); the
@@ -4633,10 +4686,10 @@ agent-only (the `server` option is off for a non-Linux target), so a `build_serv
 
 Linux selects `--suite docs … --suite platform`; Windows selects `--suite agent
 --suite platform --suite proto --suite echo --suite gateway` (not `docs`) with `--exclude-suite docs` on its coverage guard; macOS runs
-everything but `--no-suite docs`. The five dual-labelled node tests
+everything but `--no-suite docs`. The six dual-labelled node tests
 (`shell bell script behaviour`, `tokens page rotate behaviour`,
-`echo timeline script behaviour`, `mcp http adapter behaviour` and
-`swagger page behaviour`; `['server', 'docs']`)
+`echo timeline script behaviour`, `mcp http adapter behaviour`,
+`swagger page behaviour` and `executions drawer script behaviour`; `['server', 'docs']`)
 therefore no longer run on Windows or macOS, by intent. Like its siblings, the
 `mcp http adapter behaviour` test skips (exit 77) wherever `node` is absent.
 Before moving an entry, grep the docs-suite tests, Python and shell, for a
@@ -4703,10 +4756,12 @@ Resolution order inside the script:
    `::warning` — no flag day. Runners without a `-<n>` suffix use the DSN
    as-is. **The DSN must not set `options=`, and `PGOPTIONS` must be unset
    in the job environment** (checked unconditionally, before path
-   selection) — either silently disables PgPool's `statement_timeout`/
-   `lock_timeout` safety-bound GUCs (`pg_pool.cpp`'s `conninfo_has_options_`
-   gate), caught by the `[pg][hardening]` test "PgPool injects
-   statement_timeout and lock_timeout GUCs". Put durability tuning in
+   selection): either could name `statement_timeout` or `lock_timeout` and so replace
+   PgPool's safety-bound value for that setting (the pool puts its own
+   timeouts before the operator's `options` text, so a timeout the options name
+   wins; `pg_pool.cpp`), so the rule is kept as a simple guard that the CI database runs under the pool's bounds. The `[pg][hardening]` test "PgPool injects
+   statement_timeout and lock_timeout GUCs" and `[options-merge]` cover the
+   injection. Put durability tuning in
    `postgresql.conf` via `ALTER SYSTEM` instead (#2167).
 2. **Docker** (self-hosted Linux) — idempotent persistent container
    (`docker start` || `docker run --restart unless-stopped`, image pinned
@@ -4719,6 +4774,68 @@ Resolution order inside the script:
    15432 avoid colliding with native clusters (5432), the dev pg-canary
    (5433), and the UAT sidecar (15433). Lifecycle is `flock`-serialized
    per container name.
+
+   **Restart per job (2026-11-30).** A per-agent container that is already
+   running is restarted (`docker restart -t 30`) at every job's `Ensure
+   Postgres (server tests)` step, while the script holds the per-container
+   lock; without `flock` it is not restarted. `DROP DATABASE ... WITH (FORCE)`
+   waits on `IPC:ProcSignalBarrier`, and that wait grows with the
+   postmaster's age and churn. Big Tam's host maintenance timer (outside this
+   repo; it restarts each container at 01:00 and 13:00 UTC) logged 185
+   restarts in November 2026. Median DROP time was 30 ms at 6-14 h of uptime,
+   58 ms at 14-30 h and 85 ms at 30-60 h, against 3.4 ms right after a
+   restart. The timer skips a container that is busy for its whole window (34
+   skipped windows that month), so a busy agent could age past the measured
+   60 h range. Three back-to-back CI-sized server-pg runs on one container,
+   with no restart between them, took 486 s, 537 s and 528 s: the later runs
+   were about 9% slower than the first. That sample is small, so it is a
+   pointer rather than proof. A restart takes about a second (0.4 s locally).
+   It runs under `timeout --foreground -k 5 90`, because the docker CLI
+   itself waits without a limit (`-t 30` only bounds the daemon's
+   SIGTERM-to-SIGKILL), and with the lock fd closed, so a docker child that
+   outlives the script cannot hold the lock. The step itself has
+   `timeout-minutes: 15` in all four callers (the worst legitimate case, a
+   first container on an agent with a slow image pull behind a 120 s lock
+   wait and a 120 s readiness wait, is about 8 minutes).
+
+   *Why it is safe.* An agent runs one job at a time, so no other job's tests
+   use its container, and any connection still open was left by an earlier
+   job. Nothing in the job connects before the Ensure step. Two things do
+   exec into every container: the weekly `sweep-test-databases.sh` and the
+   footprint probe below. A restart that races either one fails that one
+   read, and the sweep reports it by exiting 1 at the end. A restart that
+   fails is a `::warning`: the start/run step that follows brings the
+   container up either way, and fails the job with a named `::error` if it
+   cannot. A restart that TIMES OUT fails the job with a named `::error`,
+   because the daemon may still complete it later and drop the database
+   under the tests after the DSN was emitted. Every `::error` on the Docker
+   path prints the tail of the container's log, indented so that no replayed
+   line can act as a workflow command. Single-agent boxes (the shared
+   `yuzu-ci-postgres`) are not restarted. Known residuals (the weekly sweep
+   race, orphan database directories after a SIGKILLed stop, a port taken in
+   the restart gap) are tracked in #9123.
+
+   *Kill switch.* Set the repository variable `YUZU_CI_PG_RESTART_PER_JOB` to
+   `0`; no code change or runner login is needed. The four Ensure steps pass
+   it in as `YUZU_CI_PG_RESTART_PER_JOB_VAR`; the runner environment's
+   `YUZU_CI_PG_RESTART_PER_JOB` is read too. `0` in either source turns the
+   restart off; the other source cannot override it. Only the exact value `0`
+   turns it off; `1` or empty leaves it on, and any other value warns and is
+   ignored. Before turning it off after a restart timed
+   out, confirm with `docker ps` that no restart of that container is still
+   pending, or the next job can lose its database mid-test the same way.
+   Flipping it changes CI behaviour without a commit, so record the reason in
+   the PR or issue that prompted it. Revert by removing the block in
+   `ensure-postgres.sh`; no container needs recreating.
+
+   The step log line `restarted yuzu-ci-postgres-<n> (up since ..., N
+   leftover client connection(s))` gives the uptime the job would otherwise
+   have inherited and how many connections an earlier job left open. Neither
+   it nor the failure lines are persisted outside the job log, so after a
+   change here, check a few days of Linux job logs per agent for `restarted
+   yuzu-ci-postgres-` against `restart of ... failed` and `timed out after
+   90 s`. The host timer reads the same lock path
+   (`/tmp/yuzu-ci-postgres-<n>.lock`), so renaming it ends the timer's skip.
 
    **Footprint probe and the tmpfs PGDATA experiment (2026-10-21).** The
    Linux full-pg job ends with a `Postgres container footprint (tmpfs sizing
@@ -4736,7 +4853,10 @@ Resolution order inside the script:
    otherwise tmpfs is not applied and the result is recorded here instead. A
    tmpfs cluster is empty after any container restart; the entrypoint then runs
    initdb and creates the database, the same path a brand-new container takes,
-   and the script's 120 s `pg_isready` wait covers it. The change is kept only
+   and the script's 120 s `pg_isready` wait covers it. Since restart per job
+   (above), a per-agent container restarts at every job's Ensure step, so a
+   tmpfs cluster would also run initdb on every job. That cost belongs in the
+   tmpfs push's measurement. The change is kept only
    if the pg step's two samples show a gain; reverting is dropping the flag and
    bumping the label again. Docker Linux path only. Probe output and the
    decision: pending — filled by the push that applies or declines it.
@@ -4924,10 +5044,14 @@ Big Tam cutover the legacy shared `yuzu-ci-postgres` container on
 with run-lifetime shared clones (one clone and persistent pool for each
 instantiated eligible high-volume test file) and per-process **template** databases
 (`yuzu_test_tpl_<epoch>_<salt>_<key>`, built once by `PgTestTemplate` and
-dropped at `testRunEnded`). At run end the listener invokes one ordered shared
-cleanup primitive: it drains every persistent pool first, drops those clones,
-then drops the templates, all before libpq/OpenSSL teardown. The active footprint
-is therefore the per-case databases currently in flight, one clone per
+dropped at `testRunEnded`). Per-case drops are deferred to one background thread
+per test process (`PgDeferredDropper`, at most 16 databases waiting or being
+dropped; `docs/testing/unit-test-conventions.md`, "Deferred drops"). At run end
+the listener invokes one ordered shared cleanup primitive: it drains every
+persistent pool first, drops those clones, then drops the templates, and finally
+drains the deferred per-case drops, all before libpq/OpenSSL teardown. The active
+footprint is therefore the per-case databases currently in flight plus up to 16
+more per test process awaiting their drop, one clone per
 instantiated shared-fixture file, and up to ~a dozen templates for each of the
 box's 4 runner agents. A pile-up is NOT
 automatically "teardown is failing": names embed their creation epoch, and
@@ -5111,9 +5235,9 @@ one file is one PG-instance event, not a test bug.
 ## Agent unit-test shards (#5073)
 
 The agent suite's single `agent unit tests` entry (one serial Catch2 process,
-240 s budget) is three entries over the same `yuzu_agent_tests` binary:
-`agent unit tests shard A`, `shard B`, `shard C`, each `suite: ['agent',
-'agent-shard']`, one positional tag spec, a per-shard `timeout:` (A and B 240 s;
+240 s budget) is five entries over the same `yuzu_agent_tests` binary:
+`agent unit tests shard A`, `shard B`, `shard C`, `shard D`, `shard E`, each `suite: ['agent',
+'agent-shard']`, one positional tag spec, a per-shard `timeout:` (A, B, D and E 240 s;
 C 480 s, raised from the old single entry's 240 s by #7135 as a deliberate,
 temporary exception to the 50% budget rule in `docs/testing/unit-test-conventions.md`,
 to come back down with the split tracked as #7177). #7135 measured shard C at
@@ -5127,21 +5251,52 @@ also take
 `--allow-running-no-tests`. That flag is what stops the zero-match shard C from
 failing when `meson test --suite agent --test-args '[tag]'` appends a second
 positional spec. It does not make that a targeted run: Catch2 binds the extra
-spec to the LAST comma-separated OR term only, so it is exact only for shard C,
-it widens shards A and B, and a mistyped tag is no longer loud. Run the binary
+spec to the LAST comma-separated OR term only, so it is exact only for the
+comma-free shards C, D and E, it widens shards A and B, and a mistyped tag is no longer loud. Run the binary
 directly for a targeted run (`build-*/tests/yuzu_agent_tests '[tag]'`, see
 `docs/build-guide.md` "Direct binary invocation"). Repro (2026-10-01, Linux
 `build-linux/tests/yuzu_agent_tests`, `<shard spec> '[nonexistent_zzz]'
 --list-tests --allow-running-no-tests`): shard A lists 319 cases, B 437, C 0 (B's count changed in
-the 2026-10-04 re-balance; A's did not).
+the 2026-10-04 re-balance; A's did not; D did not exist yet).
+Shard D (#8852) is the dedicated `[7877]` shard: the Spark Registry verification cases
+(#7877 items 31 to 33: rename-plus-recreate, the undecided-check strike gate and the
+walk-level cases), 84 of them at the last rig run (91 once the File cases merged from dev joined, not yet measured), mostly Windows-only but compiled on every
+platform, so D is non-empty on Linux and macOS and the checker's `matched ZERO cases` guard
+holds there. They took about 105 s of case time on the Windows rig, 44% of D's 240 s, against 189 s
+for shard A with them in (140 s standalone before R2's cases; 80% of A's limit, past
+`flake-retry.py`'s 192 s mark in one of five standalone samples). With `[7877]` out, A is
+about 98 s over 987 cases. All figures are one rig, standalone or 3-wide, author-reported, not a CI
+run; the CI figure is the #8852 acceptance criterion and is not yet measured.
+Shard E (#7877 F2) is the dedicated `[f2sentinel]` shard for the File parent-directory watch,
+created together with the Windows cases that fill it: the Windows parent-watch cases have
+floors of 300 ms to 2 s each and would take shard D past the 50% budget rule, so they carry
+`[f2sentinel]` and not `[7877]`. E holds the cross-platform pure cases of
+`tests/unit/test_spark_file_sentinel.cpp`, which compile on every platform, so E is non-empty
+on Linux and macOS and the checker's `matched ZERO cases` guard holds, and on Windows the
+parent-watch mechanism cases of `test_spark_mechanism.cpp`. The Windows figure is the whole
+`[f2sentinel]` selection, cross-platform pure cases included (38 of the 84 cases; the 38 are the
+whole of E on Linux): 84 cases in 66 s standalone on
+the Windows rig (`yuzu_agent_tests.exe "[f2sentinel]"`, one box, author-reported, 2026-11-30,
+measured at commit 05790d14ab (65 s at 7314cb4898 and 66 s at 40fd941ddd, with one case fewer), not a CI run; 28% of E's 240 s). Re-measure it whenever a case
+is added to E. The budget is at most 100 s standalone on the rig; past that E is split, never
+given a longer timeout. No contention figure was measured for any agent shard: the only
+contention factor in this document, about 2.1x, is the server `~[pg]` suite's (above), so
+E under four overlapping test phases is an ESTIMATE, about 139 s (58% of 240 s), that assumes
+the agent shards degrade like the server suite, not a measurement.
 Every CI leg selects the shards by `--suite agent` (ci.yml Linux step and Windows step,
 nightly.yml windows-asan) or runs `meson test` unfiltered (macOS, nightly and
 sanitizer legs); none selects the old entry name. `agent tsan-heavy checkpoints`
-is unsharded and unchanged.
+is unsharded and unchanged. `component_inventory windows host walk` (Windows only, suite `agent`,
+300 s) is a separate entry too: it runs the one hidden `[.][component_inventory_host_walk]` case, which
+walks the host's real Program Files three times (`scan`, `native` and `sweep`, 45 s each at most) and has no room in a shard.
 
 Partition rule and measured balance live in the comment above the entries in
 `tests/meson.build`: a case runs in the lowest-numbered shard holding any of its
-tags, shard C is the AND-NOT complement so new tests land there, and every
+tags (except the dedicated shards D and E, which are carved first, E before D: every
+other shard carries `~[f2sentinel]`, so an `[f2sentinel]` case runs in E whatever other
+tags it has, and shards A, B and C carry `~[7877]`, so a `[7877]` case without
+`[f2sentinel]` runs in D whatever other tags it has), shard C is the AND-NOT
+complement so new tests land there, and every
 inclusion term ends `~[.]~[tsan-heavy]~[flaky-4086]` because an inclusion term
 does not drop hidden cases by itself. `'agent shard partition invariant'`
 (`suite: ['agent', 'agent-checks']`, defined outside `if build_server`) runs
@@ -5288,6 +5443,12 @@ compilation, so no self-hosted dependency — builds the image without pushing,
 runs the release image vulnerability gate on it, pushes it, and cosign-signs +
 SBOMs + attests the pushed `yuzu-agent-bundle-chisel` image like the other
 publish jobs.
+
+Each chiselled rootfs is cut with `base-files_chisel` and then given a dpkg `status.d` record per
+package by `deploy/docker/chisel-emit-status.py` (see "Release image vulnerability gate"), so the
+scanners and the published SBOMs list the cut OS packages at package granularity. The script and
+the cut run in one retried step, and the bundle's build context carries the script
+(`scripts/build-agent-bundle.sh` stages it).
 
 ## vcpkg state corruption — recovery path
 

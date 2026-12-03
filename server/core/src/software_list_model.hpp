@@ -25,7 +25,8 @@
 ///    `totals_omitted` = "scope" | "filters" | "building". Null means "not shown", never zero.
 ///    `installs` always means INSTALL ROWS (a device with two architectures counts twice),
 ///    `instances` the same for components, `devices` DISTINCT devices.
-///  * STATUS: one derivation (`derive_status`) pinned to the SQL's kRowStatusCaseSql.
+///  * STATUS: one derivation (`derive_status`; `derive_component_status` for the component
+///    facet) pinned to the SQL's kRowStatusCaseSql.
 
 #include "software_catalogue_model.hpp"
 #include "vers_range.hpp"
@@ -84,8 +85,16 @@ inline constexpr std::string_view kOmittedBuilding = "building";
 // ── Status ───────────────────────────────────────────────────────────────────
 
 /// "current" | "unconfirmed" | "disabled" from a facet state (`facet_status` '' = no state row).
-/// The C++ twin of software_inventory_store.hpp kRowStatusCaseSql; a [pg] case pins the two.
+/// The C++ twin of software_inventory_store.hpp kRowStatusCaseSql for every facet except
+/// component_inventory (whose twin is derive_component_status); a [pg] case pins the two.
 [[nodiscard]] std::string_view derive_status(std::string_view facet_status, bool facet_enabled) noexcept;
+
+/// derive_status for the component_inventory facet: a `current` whose stored token carries a
+/// partial marker (`=part`, `cut=`) reads `unconfirmed`, as the walk stopped at a bound.
+/// The C++ twin of kRowStatusCaseSql's component clause; `=off`, `=na` and `lim=1` are not partial.
+[[nodiscard]] std::string_view derive_component_status(std::string_view facet_status,
+                                                       bool facet_enabled,
+                                                       std::string_view facet_token) noexcept;
 
 // ── Parameters ───────────────────────────────────────────────────────────────
 

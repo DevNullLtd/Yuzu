@@ -37,6 +37,7 @@ struct PeLimits {
     std::size_t max_strings_per_table{128};
     std::size_t max_key_units{128};
     std::size_t max_value_units{4096};
+    std::size_t max_translations{64}; // over every VarFileInfo Translation value, in all
 };
 
 struct PeStringTable {
@@ -192,7 +193,7 @@ private:
     struct Node {
         std::size_t end{0};
         std::size_t value_off{0};
-        std::size_t value_len{0}; // raw wValueLength; only the fixed-info and Var readers use it
+        std::size_t value_len{0}; // raw wValueLength; a String's text ignores it, bar the empty form
         std::u16string key;
     };
 
@@ -277,11 +278,17 @@ private:
     }
 
     // The value is the NUL-terminated UTF-16LE text after the padded key, bounded by the node's
-    // wLength. wValueLength is not consulted: toolchains disagree on bytes versus units. The
-    // terminating NUL must lie inside the node: a node with no value bytes at all, or text running
-    // to the node end, is malformed (an empty string is a lone NUL). head() guarantees
-    // value_off <= end.
+    // wLength. wValueLength is not consulted for the text: toolchains disagree on bytes versus
+    // units. The terminating NUL must lie inside the node: text running to the node end is
+    // malformed. An empty string is a lone NUL, or the form Microsoft's resource compiler writes:
+    // wValueLength 0 and no value bytes. That form is accepted only when the node ends exactly
+    // where its value would begin, so one stray byte is malformed. A node that claims a value
+    // length with no bytes is malformed too. head() guarantees value_off <= end.
     [[nodiscard]] Result string_value(const Node& s, PeStringTable& table) {
+        if (s.value_len == 0 && s.end == s.value_off) {
+            table.strings.emplace_back(utf16_to_utf8(s.key), std::string{});
+            return {};
+        }
         std::u16string value;
         std::size_t pos = s.value_off;
         for (std::size_t i = 0;; ++i) {
@@ -305,8 +312,11 @@ private:
                 return {};
             if (var.value_len > var.end - var.value_off)
                 return std::unexpected(ParseError::malformed);
-            for (std::size_t at = var.value_off; var.value_len - (at - var.value_off) >= 4; at += 4)
+            for (std::size_t at = var.value_off; var.value_len - (at - var.value_off) >= 4; at += 4) {
+                if (out_.translations.size() >= lim_.max_translations)
+                    return std::unexpected(ParseError::limit_exceeded);
                 out_.translations.emplace_back(u16(at), u16(at + 2));
+            }
             return {};
         });
     }
@@ -319,14 +329,22 @@ private:
 
 } // namespace pe_detail
 
+inline constexpr std::uint16_t kImageFileDll{0x2000}; // COFF Characteristics: IMAGE_FILE_DLL
+
+// `coff_characteristics`, when given, is cleared on entry and set as soon as the COFF header is
+// read, so a caller can still classify an image whose later headers do not parse; it stays empty
+// when that header cannot be read.
 // not_this_format: no MZ header or no PE signature. truncated: an MZ file that ends before
 // e_lfanew or before the PE header it names. A PE with no resource directory or no
 // RT_VERSION entry is a VALUE with has_version == false. The version resource is the first
 // language of the first RT_VERSION entry.
 [[nodiscard]] inline std::expected<PeVersionInfo, ParseError>
-read_pe_version(const Source& src, const PeLimits& lim = {}, ReadBudget budget = {}) {
+read_pe_version(const Source& src, const PeLimits& lim = {}, ReadBudget budget = {},
+                std::optional<std::uint16_t>* coff_characteristics = nullptr) {
     using namespace pe_detail;
     const auto fail = [](ParseError e) { return std::unexpected(e); };
+    if (coff_characteristics)
+        coff_characteristics->reset();
     Reader rd(src, budget);
 
     // DOS header: "MZ" and e_lfanew at 0x3C.
@@ -350,6 +368,8 @@ read_pe_version(const Source& src, const PeLimits& lim = {}, ReadBudget budget =
         return fail(ParseError::not_this_format);
     PeVersionInfo info;
     info.machine = *load<std::uint16_t>(*coff, 4, kLE);
+    if (coff_characteristics)
+        *coff_characteristics = *load<std::uint16_t>(*coff, 22, kLE);
     const std::size_t num_sections = *load<std::uint16_t>(*coff, 6, kLE);
     const std::size_t opt_size = *load<std::uint16_t>(*coff, 20, kLE);
     if (num_sections > lim.max_sections)

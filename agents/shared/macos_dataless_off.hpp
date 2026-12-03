@@ -33,6 +33,9 @@ public:
     DatalessMaterializationOff(const DatalessMaterializationOff&) = delete;
     DatalessMaterializationOff& operator=(const DatalessMaterializationOff&) = delete;
 
+    /// true when the policy was switched off; false when setiopolicy_np failed (a dataless open may then download).
+    [[nodiscard]] bool ok() const noexcept { return changed_; }
+
 private:
     int previous_ = IOPOL_MATERIALIZE_DATALESS_FILES_DEFAULT;
     bool changed_ = false;

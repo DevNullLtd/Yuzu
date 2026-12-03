@@ -43,6 +43,9 @@ build_target fuzz_binary_header_elf \
 build_target fuzz_binary_header_macho \
   "$SRC_DIR/tests/fuzz/fuzz_binary_header_macho.cpp"
 
+build_target fuzz_binary_version \
+  "$SRC_DIR/tests/fuzz/fuzz_binary_version.cpp"
+
 build_target fuzz_component_native \
   "$SRC_DIR/tests/fuzz/fuzz_component_native.cpp"
 
@@ -75,3 +78,6 @@ build_target fuzz_file_search_volume_cursor \
   "-I$SRC_DIR/agents/plugins/file_search/src" \
   "-I$SRC_DIR/agents/plugins/component_inventory/src" \
   "$SRC_DIR/tests/fuzz/fuzz_file_search_volume_cursor.cpp"
+
+build_target fuzz_ntfs_usn \
+  "$SRC_DIR/tests/fuzz/fuzz_ntfs_usn.cpp"

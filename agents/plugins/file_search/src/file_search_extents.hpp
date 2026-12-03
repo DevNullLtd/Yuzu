@@ -8,7 +8,8 @@
  * where the system cannot count without listing). Offsets are the numbers the filesystem reports; what
  * they are offsets INTO depends on the filesystem (a block device, a btrfs logical address space, an APFS
  * container) and the `btrfs_logical` flag marks the one case the leg can name. Nothing here reads a byte
- * of the file and none is hashed: the file is opened and never read.
+ * of the file and none is hashed: the extents are asked of the opened file, which is never read for them.
+ * (With a version or product filter a header is read, elsewhere: read_binary_version in agent core.)
  *
  * The request carries flags 0 on purpose. The sync flag of the Linux interface writes the file's dirty
  * pages back before it answers; a search must never cause a write.
@@ -21,6 +22,7 @@
 #include <cstdint>
 #include <iterator>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace yuzu::file_search {
@@ -128,6 +130,11 @@ struct FileExtents {
     std::vector<Extent> extents; // at most kMaxExtents
     std::uint64_t total{0};      // extents seen, listed or not
     bool total_exact{true};      // false: `total` is a lower bound
+    /// A closed token (a string literal, never built at run time) that qualifies the state: the reason a
+    /// file was not opened or read, or the tag family of an entry that is not an ordinary file. Printed as
+    /// `<state>:<note>`; empty prints the state alone, so every existing row is unchanged. No flag bit and
+    /// no column is added for it.
+    std::string_view note{};
 
     /// Counts one extent seen and keeps it while there is room.
     void add(const Extent& e) {
@@ -154,11 +161,16 @@ struct FiemapRequest {
     return r;
 }
 
-/// `extents|<dev:id>|<state>|<total>|<list>`: <total> is the count or `>=<count>` for a lower bound; <list>
-/// is up to kMaxExtents of `<logical>:<physical>:<length>:<flags>` joined by ',', or `-` for none. The
+/// `extents|<dev:id>|<state>[:<note>]|<total>|<list>`: <total> is the count or `>=<count>` for a lower bound;
+/// <list> is up to kMaxExtents of `<logical>:<physical>:<length>:<flags>` joined by ',', or `-` for none. The
 /// identity is the key of the file's match row.
 [[nodiscard]] inline std::string format_extents_row(fsr::FileIdentity id, const FileExtents& x) {
-    std::string row = "extents|" + fsr::format_file_identity(id) + "|" + to_token(x.state) + "|";
+    std::string row = "extents|" + fsr::format_file_identity(id) + "|" + to_token(x.state);
+    if (!x.note.empty()) {
+        row += ':';
+        row += x.note;
+    }
+    row += '|';
     if (!x.total_exact)
         row += ">=";
     row += std::to_string(x.total);

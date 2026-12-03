@@ -1986,9 +1986,11 @@ replay_send(AgentId, Pid, SessionId, RegisterReq) ->
                                       maps:get(<<"session_id">>, Response, SessionId)),
             logger:debug("Registration replay: re-proxied ~s (adopted session ~s)",
                          [yuzu_gw_env:log_text(AgentId), yuzu_gw_env:log_text(AdoptedSession)]),
-            %% The agent re-sends its own CONNECTED: this converges the server's
-            %% freshly installed AgentSession (ProxyRegister always wipes its
-            %% gateway_node / wire_capabilities / stream_home_id).
+            %% The agent re-sends its own CONNECTED: this converges the
+            %% server's session: a ProxyRegister that installed a fresh
+            %% AgentSession wiped its gateway_node / wire_capabilities /
+            %% stream_home_id (a replay of a session the replica already holds
+            %% keeps them, and the re-announce is then harmless).
             yuzu_gw_agent:reannounce(Pid, AdoptedSession),
             {sent, adopted, {ok, Response}};
         {ok, _NotAMap} ->

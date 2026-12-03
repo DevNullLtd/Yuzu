@@ -184,9 +184,9 @@ Reference: [plugin README](../../agents/plugins/app_usage/README.md).
 
 ## Plugins a DEX drill dispatches
 
-On the REST route, "Get live info" sends a read-only instruction through the
-normal dispatch path and waits for the answer. The route supports the two kinds
-below; the device page offers more, described in
+On the REST route and the MCP tool `get_device_live`, "Get live info" sends a read-only instruction through the
+normal dispatch path and waits for the answer. The route supports all 22 kinds of the device page's grid, listed
+below and described in
 [device management](../user-manual/device-management.md#get-live-info). DEX
 keeps no copy of its own, but the device's reply is held in the response store
 like any instruction result, for the server's `--response-retention-days` (90 days by default).
@@ -197,13 +197,35 @@ same way, so their replies are held there too.
 |---|---|---|---|
 | Uptime | `os_info`, `uptime` (definition `device.os_info.uptime`) | `Inventory:Read` | Windows, macOS, Linux |
 | Running processes | `processes`, `list_hashed` | `Inventory:Read` | Windows, macOS, Linux |
+| Root volume capacity (`disk`) | `disk_space`, `free` | `Inventory:Read` | Windows, macOS, Linux |
+| Disks (`hw_disks`) | `hardware`, `disks` | `Inventory:Read` | Windows, macOS, Linux |
+| Memory modules (`hw_memory`) | `hardware`, `memory` | `Inventory:Read` | Windows, macOS, Linux (macOS and an agent without dmidecode access report the total only) |
+| Processors (`hw_processors`) | `hardware`, `processors` | `Inventory:Read` | Windows, macOS, Linux |
+| Drivers (`hw_drivers`) | `hardware`, `drivers` | `Inventory:Read` | Windows, Linux |
+| Battery (`battery`) | `power_health`, `battery` | `Inventory:Read` | Windows, macOS, Linux |
+| Thermal (`thermal`) | `power_health`, `thermal` | `Inventory:Read` | Windows, macOS, Linux |
+| Disk health (`smart`) | `disk_actions`, `smart` | `Inventory:Read` | Windows, macOS |
+| Volumes (`volumes`) | `disk_actions`, `volumes` | `Inventory:Read` | Windows, macOS |
+| Process tree (`process_tree`) | `processes`, `list_tree`, then `network_diag`, `connections` | `Inventory:Read`; `Infrastructure:Read` for the second command | Windows, macOS, Linux (connections joined on Windows and macOS only) |
+| Services (`services`) | `services`, `list` | `Infrastructure:Read` | Windows, macOS, Linux (columns differ per OS) |
+| Logged-in users (`users`) | `users`, `logged_on` | `UserManagement:Read` | Windows, macOS, Linux |
+| Adapters and IP (`netconfig`) | `network_config`, `ip_addresses` | `Infrastructure:Read` | Windows, macOS, Linux |
+| ARP (`arp`) | `network_config`, `arp` | `Infrastructure:Read` | Windows, macOS, Linux (IPv4 only on Linux; no interface or type on macOS) |
+| DNS cache (`dns_cache`) | `network_config`, `dns_cache` | `Infrastructure:Read` | Windows (macOS returns no names, and neither did the one Linux host observed, systemd 259) |
+| Listening ports (`listening`) | `network_diag`, `listening` | `Infrastructure:Read` | Windows, macOS, Linux |
+| Active connections (`connections`) | `network_diag`, `connections` | `Infrastructure:Read` | Windows, macOS, Linux (the last column is a socket inode on Linux) |
+| Capture sources (`capture_sources`) | `echo`, `status` | `Infrastructure:Read` | Windows, macOS, Linux |
+| Network adapters (`adapters`) | `network_config`, `adapters` | `Infrastructure:Read` | Windows, macOS, Linux |
+| Wi-Fi (`wifi`) | `wifi`, `connected` | `Infrastructure:Read` | Windows, macOS, Linux |
 
 Operators also need `Execution:Execute` and `GuaranteedState:Read` on the target
-device to use the DEX live route; see [signals](signals.md).
+device, plus the kind's own global grant for the dispatched pair (`Inventory:Read`, `Infrastructure:Read` or `UserManagement:Read`), to use the DEX live route; see
+[signals](signals.md) and the `POST /api/v1/dex/devices/{id}/live` entry in the
+[REST reference](../user-manual/rest-api.md).
 
 Plugin READMEs: [os_info](../../agents/plugins/os_info/README.md) and
-[processes](../../agents/plugins/processes/README.md). Other plugins, including
-`power_health`, do not feed a DEX view.
+[processes](../../agents/plugins/processes/README.md). The other plugins in the table
+are read only by the live route and the device page; they do not feed a DEX view.
 
 ## What is kept and for how long
 

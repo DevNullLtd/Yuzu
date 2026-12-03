@@ -316,6 +316,21 @@
       ]
     },
     {
+      "id": "daily-sync",
+      "why": "the agent daily sync: sources, schedule, sections, collection settings and their delivery",
+      "code": [
+        "agents/core/src/sync_*.{hpp,cpp}",
+        "agents/core/src/installed_software_v3.{hpp,cpp}",
+        "agents/core/src/collection_settings_agent.hpp",
+        "server/core/src/collection_settings_*.hpp",
+        "server/core/src/collection_settings_push.cpp",
+        "server/core/src/software_collection_settings_api.cpp"
+      ],
+      "docs": [
+        "docs/user-manual/daily-sync.md"
+      ]
+    },
+    {
       "id": "release-process",
       "why": "how a release is tagged, published and QA'd, and how changelog fragments are folded (#119)",
       "code": [

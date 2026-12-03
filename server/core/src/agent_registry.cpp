@@ -1064,25 +1064,34 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
         {"process_introspect.inspect",
          "Per-process introspection of one pid, one facet per request (resource_limits, "
          "sigmasks, caps, seccomp, oom, sched): numbers, masks and fixed tokens only, never "
-         "file or memory contents, environment values or command-line arguments; Linux and macOS, "
-         "Windows is planned; on macOS sched reads only the nice value and a completed read "
+         "file or memory contents, environment values or command-line arguments; Linux, macOS "
+         "and Windows; on macOS sched reads only the nice value and a completed read "
          "answers CONSTRAINED (sched:nice_only; sched:malformed for a nice value outside -20 to "
-         "20) while the other facets answer unsupported; the nice_only and unsupported answers "
+         "20) while the other facets answer unsupported; on Windows sched reads only the "
+         "priority class and the primary processor group's CPU list and a completed read "
+         "answers CONSTRAINED (sched:class_and_affinity) while the other facets answer "
+         "unsupported; the nice_only, class_and_affinity and unsupported answers "
          "are permanent, not a degraded read: do not retry or alert on them; read-only, "
          "default-off, Forensics:Read single-target (a non-admin also needs approval); pid from "
          "crossplatform.process.list; a degraded read is CONSTRAINED, never an empty OK; "
-         "no_such_process* and pid_reused terminal, torn_read (Linux) retryable; on macOS "
-         "permission_denied means a process of another account, a retry does not help unless "
-         "the agent runs as root"},
+         "no_such_process* and pid_reused terminal, torn_read (Linux, Windows) retryable; "
+         "permission_denied on macOS means a process of another account (a retry does not help "
+         "unless the agent runs as root) and on Windows that the kernel refused the open"},
         {"file_search.search",
          "On-demand, resumable search of the local disks of one device under an absolute root, by "
          "leaf-name pattern: names, types, sizes, times and the extents of every matched file; "
-         "matched files are opened and never read and no file content is read or hashed. One call is one slice: "
+         "matched files are opened, and a bounded header read happens only when a version or product "
+         "filter is present; no file content is returned or hashed. One call is one slice: "
          "repeat with the cursor row until a slice answers without one, and read the coverage row "
-         "(an empty result is never confusable with a partial or failed one). Linux and macOS, "
-         "Windows is planned; read-only, default-off, AdminOrApproval; stored results are "
-         "readable only with Forensics:Read; busy, timed_out, rejected, no_progress retryable "
-         "on the same cursor; bad_cursor, max_slices, mount_table_changed terminal; each slice "
+         "(an empty result is never confusable with a partial or failed one); a busy answer has "
+         "neither and does not end the search. Linux, macOS and "
+         "Windows (fixed volumes; the product filter is Windows only); read-only, on by default, "
+         "AdminOrApproval; stored results are "
+         "readable only with Forensics:Read; busy, device_busy (the device is under load: retry "
+         "after a pause with the same cursor, or with the new one when the answer carries one), "
+         "timed_out, rejected, no_progress retryable "
+         "on the same cursor; bad_cursor, max_slices, mount_table_changed, bad_version, "
+         "bad_product, filter_kinds, product_unsupported terminal; each slice "
          "is its own dispatch, and a non-admin on the supervised MCP tier needs ONE approval "
          "for the whole search (the first slice spends it, later slices that carry the cursor "
          "ride it for 24 hours, or until the approval's 7-day lifetime ends, whichever comes "
@@ -1285,6 +1294,7 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
         {"privacy_permissions.permissions", "Report per-app sensitive-permission grants: camera, microphone, location, full-disk-access equivalents (read-only)"},
         // system_hardening
         {"system_hardening.posture", "Report exploit-mitigation and kernel-hardening posture per allowlisted key (value, absent or unreadable)"},
+        {"system_hardening.trace_sessions", "List Windows ETW trace sessions: allowlisted session names with logger mode and loss counters, plus counts of all other sessions (Windows only, read-only)"},
         // sccm
         // peripherals
         {"peripherals.usb", "List attached USB devices (vendor/product ids, class, names, serial, hub flag)"},
@@ -1311,14 +1321,14 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
         {"component_inventory.scan",
          "List Java archives (.jar/.war/.ear) and the libraries nested one level inside them "
          "under the machine-wide application roots, with name, version, version source, path, "
-         "size and anchor application (Linux and macOS; Windows planned; read-only, no "
+         "size and anchor application (Linux, macOS and Windows; read-only, no "
          "subprocess, machine roots only)"},
         {"component_inventory.native",
-         "List versioned shared libraries (ELF .so on Linux, Mach-O .dylib on macOS) shipped "
-         "inside applications under the machine-wide application roots, with name, version, "
-         "version source, path, size and anchor application, at most 5,000 rows (Linux and "
-         "macOS; Windows planned; read-only, no subprocess; package-owned trees are not read; "
-         "switched off until an operator enables it)"},
+         "List versioned shared libraries (ELF .so on Linux, Mach-O .dylib on macOS, PE .dll "
+         "on Windows) shipped inside applications under the machine-wide application roots, "
+         "with name, version, version source, path, size and anchor application, at most "
+         "5,000 rows (Linux, macOS and Windows; read-only, no subprocess; package-owned trees "
+         "are not read; on by default; the kill switch with action=native switches it off)"},
         {"component_inventory.python",
          "List installed Python distributions (the METADATA, PKG-INFO or .egg-info file of each) "
          "under the machine-wide Python roots, with name, version, version source, path, size "
@@ -1331,6 +1341,10 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
          "path, size and anchor application, at most 20,000 rows (Linux and macOS; Windows "
          "planned; read-only, no subprocess, nothing is run; per-user installs are not read; "
          "enabled by default)"},
+        {"component_inventory.sweep",
+         "One bounded walk for all component kinds (Java archives, Python distributions, Node "
+         "packages, native libraries), for the agent's daily software sync; the server refuses "
+         "an operator dispatch (read-only, no subprocess, machine roots only)"},
         // runtimes
         {"runtimes.dotnet",
          "List installed .NET (Core/5+) shared frameworks and SDKs by flavour, version and "
@@ -1347,7 +1361,8 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
         // middleware
         {"middleware.ibm_mq",
          "List installed IBM MQ installations by version and install path from installer metadata "
-         "(Linux: mqinst.ini + swidtag names; no subprocess; Windows and macOS planned)"},
+         "(Linux: mqinst.ini + swidtag names; Windows: registry Installation subkeys; no "
+         "subprocess; macOS planned)"},
         // storage
         {"storage.set", "Store a key-value pair in persistent storage"},
         {"storage.get", "Retrieve a value by key from persistent storage"},
@@ -1857,7 +1872,7 @@ std::string AgentRegistry::palette_html(std::string_view query) const {
     return html;
 }
 
-std::vector<std::string> AgentRegistry::all_ids() const {
+std::vector<std::string> AgentRegistry::all_ids(bool* degraded) const {
     // HA WS-5: live_presence() is cached (kPresenceCacheTtl) and runs OFF
     // mu_ — the same rule the evaluate_scope preloads follow, never holding
     // the registry lock across Postgres I/O. An empty presence_reader_
@@ -1877,7 +1892,13 @@ std::vector<std::string> AgentRegistry::all_ids() const {
     // (confined_broadcast's sink, an empty-scope Guardian push) are already
     // tracked separately for the same weakness (#5007) and are not widened
     // here.
-    std::vector<PresenceIdentity> presence = live_presence().value_or(std::vector<PresenceIdentity>{});
+    // #2673: `degraded` reports THIS read, the one the list is built from, so a caller can
+    // never pair a narrowed list with a later successful read.
+    auto read = live_presence();
+    if (degraded)
+        *degraded = !read.has_value();
+    std::vector<PresenceIdentity> presence =
+        std::move(read).value_or(std::vector<PresenceIdentity>{});
 
     std::lock_guard lock(mu_);
     std::vector<std::string> ids;
@@ -3206,9 +3227,10 @@ void AgentHealthStore::recompute_metrics(yuzu::MetricsRegistry& metrics,
         metrics.clear_gauge_family(m.gauge);
     for (const auto& m : kGuardianIoCeilingMetrics)
         metrics.clear_gauge_family(m.gauge);
-    // #5605: the baseline-persistence trio. Same absent-not-zero rule: row 0 is dormant until
-    // prefer_spark, and rows 1 and 2 are sparse (0 omits the tag), so a sweep nobody reported
-    // must leave all three ABSENT, never a fabricated 0 that reads as "baselines are persisting".
+    // #5605, #8019, #5718: the five baseline-persistence rows. Same absent-not-zero rule: row 0
+    // is dormant until prefer_spark, and rows 1 to 4 are sparse (0 omits the tag), so a sweep
+    // nobody reported must leave all five ABSENT, never a fabricated 0 that reads as
+    // "baselines are persisting".
     for (const auto& m : kGuardianBaselineMetrics)
         metrics.clear_gauge_family(m.gauge);
     // #3663: the dedup-store capacity MAX is the one dedup gauge that is ABSENT-not-zero (a
@@ -3387,8 +3409,8 @@ void AgentHealthStore::recompute_metrics(yuzu::MetricsRegistry& metrics,
             keys[i] = kGuardianIoCeilingMetrics[i].tag;
         return keys;
     }();
-    // #5605: the baseline-persistence trio (see guardian_baseline_fleet_tags.hpp for the three
-    // shapes). gbp_ (not gb_) because gb_reporting/gb_tag_rejected below already belong to the
+    // #5605, #8019, #5718: the five baseline-persistence rows (see guardian_baseline_fleet_tags.hpp for
+    // the shapes). gbp_ (not gb_) because gb_reporting/gb_tag_rejected below already belong to the
     // yuzu.guardian_backend family. `gbp_reporting` counts an agent only when row 0 parsed.
     std::array<double, kNGuardianBaselineMetrics> gbp_sum{};
     std::array<bool, kNGuardianBaselineMetrics> gbp_reported{};
@@ -3761,8 +3783,9 @@ void AgentHealthStore::recompute_metrics(yuzu::MetricsRegistry& metrics,
         if (spark_state == SparkRunState::Running) {
             ++spark_reporting_os[net_os];
             // Capability: split the mechs CSV, bucket each recognised token so the
-            // fleet sees which mechanisms this OS supports (and, by absence of a
-            // {os,mechanism} series, which it does not).
+            // fleet sees how many agents of this OS list each mechanism. An absent
+            // {os,mechanism} series means no reporting agent lists it (unsupported,
+            // failed to register, or inert), not necessarily that the OS lacks it.
             for (const auto& tok : spark_mechs_from_csv(get_view(kKeySparkMechs)))
                 ++spark_mech_os[net_os][tok];
             // Engine-level cumulative counters (absent == 0).
@@ -3973,8 +3996,9 @@ void AgentHealthStore::recompute_metrics(yuzu::MetricsRegistry& metrics,
         if (io_ceiling_reported_any)
             ++gioc_reporting;
 
-        // #5605: baseline-persistence trio. An empty view is "this agent did not report"
-        // (dormant, or a sparse tag at 0), never a rejection. Reporting keys on row 0 ONLY.
+        // #5605, #8019, #5718: the five baseline-persistence rows. An empty view is "this agent did not
+        // report" (dormant, or a sparse tag at 0), never a rejection. Reporting keys on row 0
+        // ONLY.
         for (std::size_t i = 0; i < kNGuardianBaselineMetrics; ++i) {
             const auto raw = get_view(gbp_keys[i]);
             if (raw.empty())
@@ -4199,8 +4223,8 @@ void AgentHealthStore::recompute_metrics(yuzu::MetricsRegistry& metrics,
     metrics.gauge(kGuardianIoCeilingReportingGauge).set(static_cast<double>(gioc_reporting));
     metrics.gauge(kGuardianIoCeilingTagRejectedGauge)
         .set(static_cast<double>(gioc_tag_rejected));
-    // #5605: baseline-persistence trio. The three SUM gauges are absent-when-unreported; the two
-    // meta gauges publish every sweep including 0.
+    // #5605, #8019, #5718: the five baseline-persistence rows. The five SUM gauges
+    // are absent-when-unreported; the two meta gauges publish every sweep including 0.
     for (std::size_t i = 0; i < kNGuardianBaselineMetrics; ++i)
         if (gbp_reported[i])
             metrics.gauge(kGuardianBaselineMetrics[i].gauge).set(gbp_sum[i]);

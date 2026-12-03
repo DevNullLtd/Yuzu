@@ -724,7 +724,8 @@ void InventoryRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                 o.version_source = r.version_source;
                 o.path = r.path;
                 o.anchor_app = r.anchor_app;
-                o.status = std::string(swl::derive_status(r.facet_status, r.facet_enabled));
+                o.status = std::string(
+                    swl::derive_component_status(r.facet_status, r.facet_enabled, r.facet_token));
                 return o;
             },
             &swl::read_component_totals);

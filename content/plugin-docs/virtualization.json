@@ -470,7 +470,7 @@
     {
       "grant": "None for the default read: `stat` of the sockets, config files and data roots and a bounded read of `/etc/docker/daemon.json`. Opt-in only: an operator-provided read-only unix socket (root-owned, the agent's group, `0660`) set through `YUZU_AGENT_CONTAINER_RUNTIME_ENDPOINT`; `connect(2)` needs that socket's write bit, which the packaged unit's `CAP_DAC_READ_SEARCH` does not grant",
       "if_refused": "A refused `stat` or `daemon.json` read is `CONSTRAINED` / partial with `linux:virtualization:runtime_posture:<source>:<cause>`; a refused connect is the endpoint row `permission_denied` plus the token `version:permission_denied` (`CONSTRAINED`) and changes no runtime row",
-      "measured": "Pending the Linux capture: `connect(2)` to a default runtime socket as an account holding only `CAP_DAC_READ_SEARCH` (expected `EACCES`), and `connect(2)` through `/proc/self/fd/<N>` of an `O_PATH` socket descriptor, are measured on a Linux host before release",
+      "measured": "Pending the Linux capture: `connect(2)` to a default runtime socket as an account holding what the packaged unit holds (`CAP_DAC_READ_SEARCH` and `CAP_SYS_PTRACE`, with the system call block; expected `EACCES`), and `connect(2)` through `/proc/self/fd/<N>` of an `O_PATH` socket descriptor, are measured on a Linux host before release",
       "os": "Linux (`runtime_posture`)",
       "runs_as": "agent daemon, dedicated unprivileged account, never root and never in the `docker` group (`docs/agent-privilege-model.md`)"
     }
@@ -843,11 +843,7 @@
     "capability_rows": [
       "server/core/src/capability_decls/plugin_action_catalogue_virtualization.hpp"
     ],
-    "changelog": [
-      "changelog.d/2026-11-08-virtualization-wsl.added.md",
-      "changelog.d/pr12-1a-virtualization-host.added.md",
-      "changelog.d/pr12-1b-virtualization-runtime-posture.added.md"
-    ],
+    "changelog": [],
     "definitions": [
       "content/definitions/virtualization.yaml"
     ],

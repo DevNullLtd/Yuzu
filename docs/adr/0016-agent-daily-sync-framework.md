@@ -2034,8 +2034,9 @@ change, migration or parser change.
 status text (and the `status.d` directory minimal images use), and the rpm database in whichever format the
 host keeps, sqlite (Fedora, RHEL 9 and later), ndb (SUSE) or Berkeley DB hash (RHEL 7 and 8). All three rpm
 formats store the same rpm header blob, so one header parser serves them. `pacman` and `apk` keep their
-subprocess legs. The readers live in `agents/shared` (`dpkg_status_parsers.hpp`, `rpmdb_parsers.hpp`,
-`pkgdb_budget.hpp`) and the plugin's POSIX shell is `installed_apps_pkgdb_read.hpp`.
+subprocess legs. The readers live in `agents/shared` (`dpkg_status_parsers.hpp`, `dpkg_list_parsers.hpp`,
+`rpmdb_parsers.hpp`, `pkgdb_budget.hpp`) and the POSIX shell is `agents/core/include/yuzu/agent/pkgdb_read.hpp` (the plugin's
+`installed_apps_pkgdb_read.hpp` keeps only the bounded wrapper).
 
 **What did not change.** The rows, the wire and the section hash. Every `inv|` and `app|` row the readers
 produce equals, as a set, the row the subprocess path produced for the same database on every capture taken
@@ -2144,8 +2145,68 @@ degrades the whole read instead of returning a shorter roster (except a Berkeley
 states onto the wire (slot 14 of the v3 record, which the server consumes without keeping) is NOT part of this
 change; it needs a server change and is tracked as SAM-45b (#8361).
 
+### 2026-11-29 — the component producer: one facet from one sweep dispatch
+
+**Decision.** The component facet (`component_inventory`) now has a producer. The installed-software
+source builds it as one more section of the v3 report, from ONE dispatch of the `component_inventory`
+plugin's `sweep` action per collection (a hard stop of 60 seconds for a walk whose own budget is 45
+seconds), never from the four on-demand actions: the time and entry bounds hold per collection cycle,
+not per kind. It is not a table row (its answer is a set of component rows, not software rows), so it
+has its own state beside the table's (`component_inventory.acked`, `.need_full` and `.token`). The
+`kinds` parameter of the dispatch lists the kinds whose switch is on.
+
+- **The allowlist is applied once, and the planner is the one normalisation point.**
+  `v3_component_wire_form` applies the machine-root allowlist of slot 13 to the component `path` (for a
+  nested `<archive>!<member>` path, to the archive half alone) and empties an `anchor_app` that is not
+  one folder name; a row whose path is outside a machine root is dropped and counted. The record the
+  section hash and the row hashes are taken over is the record on the wire, because
+  `plan_component_section` is the one normaliser of the facet and the writer copies its rows byte for
+  byte. The first row of each (kind, path) is kept, as the server answers a repeated pair `mismatch` for
+  ever, and a kind that lost a row this way is marked `<kind>=part`.
+- **The partial rule.** A kind whose walk did not finish sends what it reached and is marked
+  `<kind>=part` in the section token, whatever its row count. The rows of a partial kind that the walk
+  no longer reaches are deleted (the agent holds acknowledged hashes only and cannot vouch for a row it
+  did not read), all of the kind's rows when it reached none, and the server reads the device's
+  components as `unconfirmed`, never `current`. `=off`, `=na` and `lim=1` are not partial markers. A
+  status-only section (timeout, a non-zero exit, a truncated or malformed answer, an unreadable mount
+  table, an answer that declares no completeness) deletes nothing, and the next row-bearing section is
+  a full one. Clause (4) of the ADR-3008 routed invariant (a read that did not complete is never
+  diffed or stored as a complete list) does not govern the sweep walk, which uses no agent-core bounded
+  primitive: a partial kind is diffed here and is never read as complete. Moving the walk onto those
+  primitives would need this carve-out ruled again against that clause.
+- **The cut rule.** The section is cut at `kV3MaxComponents` rows and then until its full form fits
+  the section byte budget, with `cut=rows` or `cut=bytes` appended to the token, which marks it
+  partial. The component facet never answers `oversize`: a section that cannot ship whole is cut, not
+  refused.
+- **The kill-carried lines.** The collection-settings document keeps its six required collector
+  lines. `plugin.component_inventory` (the plugin-wide switch, or the switch of the `sweep` action) and
+  `plugin.component_inventory_<scan|python|node|native>` (one kind each) are optional lines, carried
+  only while the switch is set, so with no switch set the effective settings and their version are
+  unchanged. Only all-OS switches are read; a per-OS or a per-group switch is not carried. A set switch
+  makes the effective settings differ from the fleet default, so they are pushed even to a device that
+  never applied a document.
+- **The first-cycle hold.** A newly enrolled agent holds no settings document, so an absent switch
+  reads as on and its first collection could walk a kind that is switched off fleet-wide. The facet
+  therefore dispatches nothing until some installed-software section of the agent has been
+  acknowledged: it sends `not_collected` with the token `awaiting_settings`, and the device's
+  components arrive at its second collection. An agent that restarts is not held when its
+  acknowledged sets are stored. The hold covers the window only when one heartbeat reaches a healthy
+  server between the first acknowledgement and the second collection; delivering the switches at
+  registration is a protocol change that is not built.
+
+**The two writer limits of the 2026-11-09 entry.** Of the two limits recorded there, this change
+closes the first: component records are no longer normalised inside `serialise_section`, which is now
+a byte copy of what the planners produced. The second stays open: the agent tests' server oracle is a
+test-local copy of the server recipe, because the agent tests cannot link the store, so the server's
+golden vectors stay the cross-pin and both change together.
+
+**Not built.** The count of devices with incomplete coverage on the component search, the MCP and UI
+legs of the coverage filter, and a per-group switch. No measurement of a cycle on a real host is
+claimed: how long a cycle takes, how many entries it examines and how often each bound is reached are
+not measured. The reference is [The Daily Sync](../user-manual/daily-sync.md).
+
 ## Routed-concern invariants
 
 Moved verbatim from the `Agent daily-sync framework` row of `.claude/routed-concerns.md` on 2026-11-12, when that always-loaded row was compressed to its catastrophic clauses plus a pointer here. This text is the authoritative long form of that row.
 
-Agent daily-sync framework + installed-software inventory (ADR-0016) — agent pushes per-source state daily over `ReportInventory` (hash-skip); sources: #1 `installed_software` (blob v3, a section per source: `installed_apps.list_inventory` — `list` rows are never hashed; `pkg_inventory.*`, `windows_optional_features.list`, `msi_packages.list_inventory`, `runtimes.*`, `middleware.ibm_mq`, `hardware.drivers_inventory`), #2 `app_perf`, #3 `device_ci` (serial/UUID/MAC = GDPR personal data → behavioural-PII tier). CRITICAL: (1) `inventory_state.last_seen`/`first_seen` = SERVER receipt time, never agent `collected_at` (#1685); (2) a new sync source is a new `plugin_data` map KEY, NOT a proto field (no `agent_pb`/`gateway_pb` regen); (3) Windows registry STRING reads use `Reg*W` via `win_str.hpp`, never `Reg*A` (#1662/#1682); (4) the v3 section hash is hashed byte-for-byte on agent (`agents/core/src/installed_software_v3.cpp`, the only writer) + server (`software_inventory_store.cpp`): 16 slots, slot 14 the attribute field (the ONE key table and canonical form of `common/include/yuzu/install_row_attributes.hpp`, included by both ends; the `uninstall_string` reservation of #5186 is withdrawn), slot 13 (install_location) an agent-side allowlist (§8: kept under a machine root, else blanked), source = facet, publisher never empty — a one-sided change breaks hash agreement for good; the writer follows the `v3:` held-facet rule and commits on ack (a status-only ack ERASES the facet's acked set); a degraded answer is a status-only section, never rows; collector workers drain before plugin shutdown.
+Agent daily-sync framework + installed-software inventory (ADR-0016) — agent pushes per-source state daily over `ReportInventory` (hash-skip); sources: #1 `installed_software` (blob v3, a section per source: `installed_apps.list_inventory` — `list` rows are never hashed; `pkg_inventory.*`, `windows_optional_features.list`, `msi_packages.list_inventory`, `runtimes.*`, `middleware.ibm_mq`, `hardware.drivers_inventory`), #2 `app_perf`, #3 `device_ci` (serial/UUID/MAC = GDPR personal data → behavioural-PII tier). CRITICAL: (1) `inventory_state.last_seen`/`first_seen` = SERVER receipt time, never agent `collected_at` (#1685); (2) a new sync source is a new `plugin_data` map KEY, NOT a proto field (no `agent_pb`/`gateway_pb` regen); (3) Windows registry STRING reads use `Reg*W` via `win_str.hpp`, never `Reg*A` (#1662/#1682); (4) the v3 section hash is hashed byte-for-byte on agent (`agents/core/src/installed_software_v3.cpp`, the only writer) + server (`software_inventory_store.cpp`): 16 slots, slot 14 the attribute field (the ONE key table and canonical form of `common/include/yuzu/install_row_attributes.hpp`, included by both ends; the `uninstall_string` reservation of #5186 is withdrawn), slot 13 (install_location) an agent-side allowlist (§8: kept under a machine root, else blanked), source = facet, publisher never empty — a one-sided change breaks hash agreement for good; the writer follows the `v3:` held-facet rule and commits on ack (a status-only ack ERASES the facet's acked set); a degraded answer is a status-only section, never rows, except in a sweep answer that passed every check: a `component_inventory` kind whose walk did not finish (a bound reached, an unreadable directory or a changed file) or that had a row dropped (by the parser, or one of two rows sharing a path) sends the rows it kept marked `<kind>=part`, and rows the walk no longer reaches are deleted; a section cut at its row or byte cap is marked `cut=`; either way the device's components read `unconfirmed`; a path the component path rule refuses (outside a machine root, or a member name that is not plain) is a policy refusal and marks nothing; every other degraded component answer (non-zero return, truncated capture, malformed or contradictory answer, unknown completeness, unreadable mount table, the first-collection hold) stays status-only; collector workers drain before plugin shutdown.

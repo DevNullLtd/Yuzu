@@ -117,6 +117,8 @@ inline constexpr TwinRow kExpectedTwins[] = {
     // header comment above was originally pinned against).
     {"get_dex_device_score", "GuaranteedState", "Read", true},
     {"get_dex_device_app_perf", "GuaranteedState", "Read", true},
+    // #2146 PR B: the per-device live read twin (POST /api/v1/dex/devices/{id}/live).
+    {"get_device_live", "GuaranteedState", "Read", true},
     // #4035: the 8 genuinely-new REST+MCP twins from the same issue.
     {"get_dex_app", "GuaranteedState", "Read", true},
     {"list_dex_apps", "GuaranteedState", "Read", true},
@@ -256,6 +258,9 @@ inline constexpr TwinRow kExpectedTwins[] = {
     // The bulk CI page, pinned against GET /api/v1/hardware-ci (hardware_routes.cpp): the same
     // Inventory:Read gate through fleet_read_fn.
     {"list_hardware_ci_records", "Inventory", "Read", true},
+    // The device removals feed, pinned against GET /api/v1/inventory/removals (hardware_routes.cpp):
+    // the same Inventory:Read gate through fleet_read_fn, global read only.
+    {"list_device_removals", "Inventory", "Read", true},
     // Seam PR2: list_quarantined_devices, pinned against GET /api/v1/quarantine
     // (rest_api_v1.cpp): the same Security:Read gate through require_fleet_read.
     {"list_quarantined_devices", "Security", "Read", true},

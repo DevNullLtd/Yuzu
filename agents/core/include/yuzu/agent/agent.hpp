@@ -108,14 +108,44 @@ struct Config {
                                // start. Emitting nothing at all is what made a fleet-wide
                                // boot failure invisible. The enforcing legacy Guardian path
                                // is unaffected.
+    // File spark periodic path verification (#5719 item 5, #7877 item 48):
+    // --spark-file-path-verify-interval SECONDS /
+    // YUZU_AGENT_SPARK_FILE_PATH_VERIFY_INTERVAL, boot-time. The DEFAULT is 5 (verification
+    // ON, every 5 s) and an unset setting changes nothing. Windows only; the File spark is
+    // not enabled in production. 0 switches off the periodic check only; the parent-directory
+    // watch (#7877 F2) has no setting, opens each watched directory's parent at any interval
+    // including 0 (Security-log audit cost unmeasured), and only --spark-disable removes it;
+    // where the parent watch is not armed (more causes than a network share or a parent the
+    // agent may not list) nothing but the periodic check (which needs a directory file id) applies, and a shelter
+    // has only a 300 s re-confirmation. The setting is per agent and covers every File watch on it. Each
+    // check re-opens every idle watched directory by path, and on a directory with an auditing
+    // SACL an open can write a Security-log event. A value of 1..4 is raised to 5 s; the CLI
+    // refuses a negative or a value above 86400 on every OS (also under --spark-disable).
+    // Rollback: set it back or unset it and restart the agent, nothing persists. Windows
+    // only: accepted and ignored on Linux and macOS, where there is no File mechanism.
+    // Operator text: docs/user-manual/guaranteed-state.md.
+    int spark_file_path_verify_interval_s{5};
+
     // Registry spark periodic path verification (#5719 item 5, #7836, REG-15-I2):
     // --spark-registry-path-verify-interval SECONDS /
     // YUZU_AGENT_SPARK_REGISTRY_PATH_VERIFY_INTERVAL, boot-time. 0 (the default) = OFF:
-    // the Registry mechanism opens no key for verification, because an open per key per
-    // interval on a key with an auditing SACL writes Security-log events and can evict
-    // older ones. A value of 1..4 is raised to 5 s; the CLI refuses a negative or a
-    // value above 86400. Windows only: accepted and ignored on Linux and macOS, where
+    // the Registry mechanism runs no verification, because each check re-opens the key by
+    // path, duplicates the held handle and reads canonical names (a watch whose target key
+    // does not exist yet holds its nearest existing ancestor and re-walks the path instead,
+    // one open per level; the Security-log cost of that walk is not measured), and on a key
+    // with an auditing SACL that writes Security-log events (measured once on one key,
+    // per check: 1 with Registry auditing alone, 6 with Handle Manipulation also
+    // on) and can evict older ones. With the check ON, three
+    // checks in a row that cannot decide fault the watch ("registry watch unverifiable"),
+    // and each establishment, re-arm and retry of a non-root Target
+    // watch whose first name read succeeds also opens the key a second time to confirm its
+    // name (derived: one more event, four with Handle Manipulation on). With it OFF there
+    // is no second open: only one name read per establishment, on the handle already held.
+    // Leave it at 0 where SACLs audit object access. Rollback: unset or 0 and restart the
+    // agent, nothing persists. A value of 1..4 is raised to 5 s; the CLI refuses a negative
+    // or a value above 86400. Windows only: accepted and ignored on Linux and macOS, where
     // there is no Registry mechanism.
+    // Operator text: docs/user-manual/guaranteed-state.md.
     int spark_registry_path_verify_interval_s{0};
 
     // Software Licensing & Entitlements (SLE, ADR-0024) — the per-user `user_ref`

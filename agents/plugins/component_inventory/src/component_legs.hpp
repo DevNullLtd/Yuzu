@@ -2,7 +2,10 @@
  * component_legs.hpp -- what the POSIX leg of the component_inventory plugin walks, and the
  * filesystem it walks it through (component_fs_posix.cpp).
  *
- * POSIX only: the whole body is compiled out on Windows, where the shell answers `planned`.
+ * Everything below `struct Targets` is POSIX only: it is compiled out on Windows, whose leg is
+ * component_legs_win.hpp / component_fs_win.cpp. `struct Targets` sits above the guard because it is
+ * the one shape both legs fill and the portable answer reads (answer_scan / answer_native take any type
+ * with these members); the Windows leg fills roots and roots_network_skipped and leaves the rest alone.
  *
  * The flow the shell runs is  scan_targets()  ->  make_fs_ops(targets)  ->  walk(targets.roots, ...).
  * plan_targets() is the pure part of scan_targets() (no I/O), so the mount-table decisions are unit
@@ -24,32 +27,51 @@
  */
 #pragma once
 
+#include <array>
+#include <cstddef>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace yuzu::component_inventory {
+
+/// What an OS leg offers the portable answer: the roots to walk and what was kept out. Shared by the
+/// POSIX leg (below) and the Windows leg (component_legs_win.hpp).
+struct Targets {
+    std::vector<std::string> roots;          // absolute, no trailing '/', safe to hand to walk()
+    std::vector<std::string> network_mounts; // mount points strictly below a kept root
+    std::size_t roots_link_skipped{0};       // roots dropped for a link at any component
+    std::size_t roots_network_skipped{0};    // roots dropped for sitting on or under a network mount
+    // The table could not be read, so roots is empty. On Windows, where there is no table, it means the
+    // root list could not be established (a Program Files lookup failed): same answer, nothing walked.
+    bool mount_table_unreadable{false};
+};
+
+/// What an OS leg offers the sweep (component_sweep.hpp). `kinds` is one Targets per component kind in
+/// the sweep's wire order (java, python, node, native), empty for a kind that was not requested or has
+/// no leg on this OS; `all` is the union the one filesystem is built over.
+struct SweepTargets {
+    std::array<std::optional<Targets>, 4> kinds;
+    Targets all;
+};
+
+} // namespace yuzu::component_inventory
+
 #if !defined(_WIN32)
 
 #include "component_walk.hpp"
 
 #include <network_fstype.hpp>
 
-#include <cstddef>
 #include <functional>
 #include <optional>
-#include <string>
 #include <unordered_set>
-#include <vector>
 
 #include <dirent.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 
 namespace yuzu::component_inventory {
-
-struct Targets {
-    std::vector<std::string> roots;          // absolute, no trailing '/', safe to hand to walk()
-    std::vector<std::string> network_mounts; // mount points strictly below a kept root
-    std::size_t roots_link_skipped{0};       // roots dropped for a link at any component
-    std::size_t roots_network_skipped{0};    // roots dropped for sitting on or under a network mount
-    bool mount_table_unreadable{false};      // the table could not be read: roots is empty
-};
 
 /// The machine roots worth walking on this OS, all inside the machine allowlist of
 /// installed_software_v3.cpp (kMachineRoots), in walk order: cheap roots first, because the walk has
@@ -178,6 +200,25 @@ using MountTableReader = std::function<std::optional<std::vector<std::string>>()
 
 /// scan_targets for the `node` action: node_candidate_roots() against the live mount table.
 [[nodiscard]] Targets scan_node_targets();
+
+/// Test seam: the sweep's targets over injected candidate root lists (SweepTargets' slot order; empty
+/// = kind not requested) and mount-table source. The table is read ONCE; each kind's candidates are
+/// then planned and vetted exactly as scan_targets does them alone, and `all` holds the distinct kept
+/// roots and every network mount below one of them.
+[[nodiscard]] SweepTargets
+sweep_targets(const std::array<std::optional<std::vector<std::string>>, 4>& candidates,
+              const MountTableReader& read_mounts, AccessLog on_access = {});
+
+/// The live sweep targets: one read of the mount table, then the candidate roots of each requested kind
+/// (SweepTargets' slot order) planned against it. The python parent listing goes through the leg with
+/// that table's mounts, as in scan_python_targets; an unreadable table lists nothing.
+[[nodiscard]] SweepTargets sweep_targets(const std::array<bool, 4>& requested);
+
+/// The order the sweep walks the top-level roots of all kinds in, cheapest first:
+/// Linux /usr/lib/jvm, /usr/share/java, /usr/share/maven, /usr/lib/node_modules, /usr/local/lib,
+/// /usr/local/share, /opt; macOS /Library/Java, /Library/Frameworks/Python.framework/Versions,
+/// /usr/local, /opt/homebrew, /Applications.
+[[nodiscard]] std::vector<std::string> sweep_root_order();
 
 /// Types one entry of the directory `dir` (open as `dir_fd`). A path in `network_mounts` is
 /// network_mount decided from the path alone, whatever d_type says: it is never passed to stat. DT_UNKNOWN

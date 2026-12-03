@@ -61,6 +61,19 @@ inline constexpr const char* kDeviceInventoryStoreSchema = "device_inventory_sto
 /// migration carries (the transaction-local settings of v4) without a second copy of it.
 [[nodiscard]] const std::vector<pg::PgMigration>& device_inventory_migrations();
 
+/// Safety margin, in seconds, subtracted from the database clock to form the `changed_since`
+/// watermark a client keeps (`DeviceInventoryStore::device_ci_watermark`). It absorbs a row whose
+/// `changed_at` was authored (`clock_timestamp()`) inside an ingest transaction that committed
+/// later than a page that missed it, and small skew between database nodes. An ESTIMATE of how late
+/// a commit can land, not a proof: a transaction held open longer than this is missed by a delta
+/// pull, and the periodic full walk is the backstop.
+inline constexpr std::int64_t kChangedSinceMarginSecs = 300;
+
+/// Execution cap of the watermark statement (`SET LOCAL statement_timeout` inside its transaction,
+/// like the keyset read's), so a stalled backend frees the pooled connection at this bound rather
+/// than at the pool's 30 s default. A first bulk page takes this lease after its keyset read.
+inline constexpr const char* kDeviceCiWatermarkStatementTimeout = "5s";
+
 /// The statement `DeviceInventoryStore::list_device_ci_after` runs for `q` and its bound
 /// parameters, in placeholder order. Exposed so a test can EXPLAIN the REAL statement (a copy of
 /// the text in a test would stay green with the store's spelling changed). Does not check the
@@ -127,6 +140,12 @@ public:
     /// threads, like `set_metrics`.
     void set_digest_provider_for_test(DigestFn digest) noexcept { digest_fn_ = digest; }
 
+    /// TEST SEAM: replace the `SET LOCAL statement_timeout` value `list_device_ci_after` runs its
+    /// SELECT under (production: 5 s), so a test can make a real timeout without waiting for it.
+    /// `value` is a PostgreSQL time literal such as "300ms". Set before the store is used from
+    /// other threads, like `set_metrics`; production never calls this.
+    void set_keyset_statement_timeout_for_test(std::string_view value) { keyset_statement_timeout_ = std::string(value); }
+
     /// Canonical content hash over a device-CI record — the SAME bytes the agent
     /// hashes. PER VERSION: v1 (`blob_version` 1) = positional 22-field join + SHA-256
     /// (`device_ci_canonical_blob`, unchanged so old agents never loop on need_full); v2 =
@@ -180,11 +199,24 @@ public:
     /// transaction under `SET LOCAL statement_timeout = '5s'`: a SELECT that runs past 5 s is
     /// cancelled and that is a `std::nullopt` (the cap is per statement, not a bound on the whole
     /// call). Reads the CI table directly, so a device is returned for as long as its row exists,
-    /// whatever its last contact. Authoritative: `std::nullopt` on a closed store, a lease timeout
-    /// or a query error, NEVER an empty page. Reads serial / UUID / MAC: any caller must sit behind
+    /// whatever its last contact. Authoritative: `std::unexpected` on a closed store, a lease timeout
+    /// or a query error, NEVER an empty page. The error is `kStatementTimeout` when the page's SELECT
+    /// failed with SQLSTATE 57014 (cancelled by its `statement_timeout`) and `kDegraded` for every
+    /// other failure, including a failed BEGIN or `SET LOCAL`. Reads serial / UUID / MAC: any caller must sit behind
     /// the fail-closed `inventory.devices.ci` audit and the Inventory:Read scope gate.
-    [[nodiscard]] std::optional<std::vector<DeviceCiRecord>>
+    /// `changed_since` narrows to rows whose `changed_at >= changed_since` (migration v5's btree
+    /// index serves a sparse delta; the planner picks it or the agent_id index per page).
+    /// `changed_at` is the CONTENT-change marker, NOT a membership marker: a device entering or
+    /// leaving a caller's scope does not move it, so a scope-confined caller cannot use the filter
+    /// correctly (the route layer refuses that combination).
+    [[nodiscard]] std::expected<std::vector<DeviceCiRecord>, CiReadError>
     list_device_ci_after(const DeviceCiKeysetQuery& q);
+
+    /// The value a delta client keeps as its next `changed_since`: the PostgreSQL clock in epoch
+    /// seconds (`EXTRACT(EPOCH FROM clock_timestamp())::bigint`, the SAME expression that authors
+    /// `changed_at`, so one primary's stamps and watermark share a clock) MINUS `kChangedSinceMarginSecs`. `std::nullopt` on a closed store, a lease
+    /// timeout or a query error, NEVER a guess from the replica's own clock.
+    [[nodiscard]] std::optional<std::int64_t> device_ci_watermark();
 
     /// One agent's v2 per-section statuses + list rows (cpu, dimm, disk, swap, volume,
     /// partition, topology; chassis/baseboard/machine_id carry a status only), in the
@@ -218,11 +250,118 @@ public:
     [[nodiscard]] std::expected<DeviceCiWithSections, CiReadError>
     get_device_ci_with_sections(std::string_view agent_id);
 
-    /// Drop an agent's CI record (e.g. on agent removal). Returns true iff the
-    /// DELETE executed (COMMAND_OK); false on a closed store, a lease timeout, or
-    /// a SQL failure, or while `writes_deferred()` (nothing attempted), so the
-    /// decommission cascade records Failed, not a false "erased".
+    /// Drop an agent's CI record (e.g. on agent removal) AND append one removal tombstone
+    /// (`agent_id`, `removed_at` only) in the SAME statement, so the two commit or fail together.
+    /// The tombstone is appended whether or not a CI row existed: a device that has installed
+    /// software but never synced CI must still produce a removal signal. A retry of a failed
+    /// decommission cascade appends another tombstone for the same agent_id (harmless: the feed's
+    /// consumers erase idempotently). A tombstone does NOT block a later re-ingest: a device whose
+    /// agent is still running repopulates its rows, and a consumer decides by comparing `removed_at`
+    /// with the device's later `changed_at` / `last_seen`. Returns true iff the statement executed
+    /// (COMMAND_OK); false on a closed store, a lease timeout, or a SQL failure, or while
+    /// `writes_deferred()` (nothing attempted, no tombstone), so the decommission cascade records
+    /// Failed, not a false "erased".
     [[nodiscard]] bool delete_agent(std::string_view agent_id);
+
+    /// One KEYSET page of the removal feed, ordered by `seq` ascending (append order: no text key,
+    /// so no collation dependence and no collation gate): `removed_at >= q.removed_since AND seq >
+    /// q.after_seq`, up to `q.limit` rows (a `limit` `<= 0` or above the 100000-row ceiling reads the
+    /// ceiling). Runs under `SET LOCAL statement_timeout = '5s'` like the CI keyset read. Reads only
+    /// agent_id and a timestamp, but a caller must still sit behind the fail-closed audit and the
+    /// fleet-read gate: the ids name devices. Authoritative: `std::nullopt` on a closed store, a
+    /// lease timeout or a query error, NEVER an empty page. `seq` is assigned at INSERT, not at
+    /// commit, so two concurrent removals can become visible out of `seq` order; a consumer's
+    /// `removed_since` watermark (`removals_watermark`, which carries the same margin as the CI
+    /// delta) re-covers any such row on its next pull.
+    [[nodiscard]] std::optional<std::vector<DeviceRemovalRow>>
+    list_device_removals(const DeviceRemovalQuery& q);
+
+    /// The STORED epoch second from which the removal feed is complete, returned as is: the seed
+    /// (the store's creation time minus `kChangedSinceMarginSecs`, so a first page's watermark is never
+    /// below it) moved forward, never back, by each prune pass that deleted, to the cutoff that pass's
+    /// delete used. A consumer whose `removed_since` is older than this has missed removals the feed
+    /// may no longer hold. `std::nullopt` on a closed store, a lease timeout, a query error or a
+    /// missing or garbled row (not 10 to 18 decimal digits, no leading zero), NEVER a guess: the prune's
+    /// every-pass repair restores such a row to the database clock within one pass, so the reads
+    /// degrade only until the next hourly pass, and first pages wait until the repaired claim is 300 s
+    /// old (`device_removals_page::ReadError::kClaimWarming`).
+    [[nodiscard]] std::optional<std::int64_t> removals_complete_since();
+
+    /// The text of the guard's every-pass statement that repairs a missing or damaged claim
+    /// (`$1` = the pass's own reading of the database clock, epoch seconds). Exposed so a test can run
+    /// the PRODUCTION text with a chosen `$1` and prove it writes the clock at the moment of the
+    /// statement, floored at `$1` (decision 15(g) of the review record); nothing else uses it.
+    [[nodiscard]] static const char* removals_repair_claim_sql() noexcept;
+
+    /// The text of the operator epoch bump's upsert (no parameters). Exposed so a test can run the
+    /// PRODUCTION text; nothing else uses it.
+    [[nodiscard]] static const char* removals_epoch_bump_sql() noexcept;
+
+    /// The database epoch: `e1:` and 16 lowercase hex digits, a digest over the cluster's
+    /// `system_identifier`, the current WAL timeline (the first 8 hex digits of the current WAL file
+    /// name, as the leader elector reads it) and the identity (oid) of the `device_removal` table. It
+    /// changes after a point-in-time or base-backup restore that is promoted (new timeline), a dump
+    /// restored into a new cluster (new system identifier) or into the same cluster (new table), a
+    /// failover (new timeline: a lossless failover is a false positive, which costs the consumer one
+    /// re-baseline) or a logical replica (a different system identifier, not the timeline). It CANNOT
+    /// see (1) a filesystem or VM snapshot reverted under a stopped primary, (2) a base backup
+    /// restored without recovery (crash recovery keeps the timeline), (3) `pg_restore --data-only`
+    /// into the same table, (4) two promotions that land on the SAME timeline number from the same
+    /// base backup (a restore re-run from the same backup, an archive that lacks the earlier history
+    /// file, diverged clones or a split-brain promotion: the system identifier, timeline and table
+    /// OID are equal, so the epoch repeats while the data differs), or (5) `TRUNCATE ... RESTART
+    /// IDENTITY` on the removal table (the epoch is unchanged and `seq` rewinds). Those five are NOT
+    /// detected automatically: they are closed only when an administrator bumps the epoch after the
+    /// restore (`bump_removals_epoch`, reached by `POST /api/v1/inventory/removals/epoch-bump` and the
+    /// MCP tool `bump_device_removals_epoch`), which stores a fresh random nonce under `retention_meta`
+    /// key `removals_epoch_nonce` (a fourth input to the digest; an absent row reads as the empty
+    /// string). Until it is bumped they are covered only by the consumers' generic "full walk after
+    /// any restore" backstop. Computed on every call and stored nowhere. `std::nullopt` on a closed
+    /// store, a lease timeout, a query error, a standby (the WAL function raises there) or a missing
+    /// table, NEVER a guess.
+    [[nodiscard]] std::optional<std::string> database_epoch();
+
+    /// The operator epoch bump: stores a fresh random nonce under `retention_meta` key
+    /// `removals_epoch_nonce` and returns the NEW epoch, read in the same transaction (statement
+    /// timeout 5 s, which also bounds a lock wait because the 10 s lock timeout would fire later; one
+    /// bounded acquire). A bump never repeats an earlier one, even
+    /// when a restore reverted an earlier bump. Every consumer holding the old epoch or a cursor
+    /// issued under it is refused and re-baselines. A NULL or mis-shaped new token (a missing removal
+    /// table, a standby) rolls the nonce back: a bump that cannot name its new epoch changes nothing.
+    /// `kNotOpen` on a closed store, `kPoolTimeout` when no connection was obtained or BEGIN failed
+    /// (nothing written), `kRolledBack` when a statement failed inside the transaction (nothing written),
+    /// `kFailed` when the COMMIT did not confirm (the outcome is unknown: read `database_epoch()` to find
+    /// out). Does NOT consult the collation write-pause gate: it touches
+    /// `retention_meta` only, and a restore is exactly when collation may be paused.
+    [[nodiscard]] std::expected<RemovalsEpochBump, EpochBumpError> bump_removals_epoch();
+
+    /// The value a removals consumer keeps as its next `removed_since`: exactly `device_ci_watermark`
+    /// (database clock minus `kChangedSinceMarginSecs`, one implementation), because `removed_at` is
+    /// authored from the same clock as `changed_at`. `std::nullopt` on a closed store, a lease timeout
+    /// or a query error.
+    [[nodiscard]] std::optional<std::int64_t> removals_watermark();
+
+    /// Clock-guarded, capped prune of `device_removal` rows older than `kRemovalsRetentionSeconds`
+    /// (docs/clock-guarded-retention.md, all seven parts through `pg::run_clock_guarded_prune`; a
+    /// missing anchor DECLINES the first pass). The guard's `after_delete_sql` hook raises
+    /// `retention_meta.removals_complete_since` to GREATEST(existing, cutoff) INSIDE the guard's own
+    /// transaction, right after the capped delete and from the same cutoff, so the claim only ever
+    /// equals a cutoff whose delete committed with it (or the seed), a garbled stored value counting
+    /// as 0; a declined, lock-skipped, nothing-due or failed pass raises nothing, and a failing raise
+    /// rolls the delete back. The guard's `every_pass_sql` statement runs first on every pass that
+    /// holds the lock and was not declined (also a pass with nothing expired) and repairs a missing,
+    /// garbled or sub-floor claim to the database clock, leaving a valid row untouched.
+    /// Returns rows deleted, 0 on a decline, a lost lock race or nothing due, -1 when the store is not
+    /// open or the pass failed. A pass that hit the cap may have more: the caller re-arms.
+    int run_retention_prune_removals();
+
+    static constexpr std::int64_t kRemovalsRetentionSeconds = 90LL * 24 * 60 * 60;
+    static constexpr int kRemovalsPruneCapPerPass = 50'000;
+    /// Bound on each row lock wait of a removals prune pass (the smaller of this and the
+    /// connection's own lock_timeout applies). It equals the pool's default of 10 s on purpose, so
+    /// a DSN whose options name `lock_timeout=0` still has a bound. A wait over it
+    /// fails the whole pass and the delete is undone.
+    static constexpr std::int64_t kRemovalsPruneLockTimeoutMs = 10'000;
 
 private:
     /// Count one refused write (`op` is "ingest" or "delete") and log once per entry into the
@@ -230,6 +369,18 @@ private:
     void note_write_deferred(const char* op) noexcept;
     /// Called when a write finds the gate open: re-arms the once-per-pause log line.
     void clear_write_pause_flag() noexcept;
+    /// One single-bigint SELECT in a transaction under `SET LOCAL statement_timeout`, with the
+    /// store's degrade accounting. `what` names the read in log lines. `std::nullopt` on a closed
+    /// store, a lease timeout, a query error or a result that is not exactly one non-null row.
+    [[nodiscard]] std::optional<std::int64_t> read_scalar_i64(const std::string& sql,
+                                                              std::vector<std::string> params,
+                                                              const char* what);
+
+    /// `read_scalar_i64` for a text column: the same bounded read, the same degrade accounting, the
+    /// raw text of the single non-null row.
+    [[nodiscard]] std::optional<std::string> read_scalar_text(const std::string& sql,
+                                                              std::vector<std::string> params,
+                                                              const char* what);
 
     pg::PgPool& pool_;
     bool open_{false};
@@ -237,6 +388,8 @@ private:
     const std::atomic<pg::CollationGate>* write_gate_{nullptr}; // borrowed; see set_write_gate
     std::atomic<bool> write_pause_logged_{false}; // true while the pause has already been logged
     DigestFn digest_fn_{nullptr}; // nullptr = sha256_hex; see set_digest_provider_for_test
+    /// The keyset read's `SET LOCAL statement_timeout` literal; see set_keyset_statement_timeout_for_test.
+    std::string keyset_statement_timeout_{"5s"};
 };
 
 } // namespace yuzu::server

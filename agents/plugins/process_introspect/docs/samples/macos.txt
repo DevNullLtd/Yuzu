@@ -1,4 +1,4 @@
-captured: macos macOS 26.6.2 arm64 · bare-metal · 2026-11-24 · euid 501 · leg-hash f46b598757de
+captured: macos macOS 26.6.2 arm64 · bare-metal · 2026-11-24 · euid 501 · leg-hash 0e9f0cc0885d
 == action=inspect pid=2743 facet=sched
 status|inspect|constrained|macos:process_introspect:sched:nice_only
 target|2743|ef25df78.17348789716386304698|sched

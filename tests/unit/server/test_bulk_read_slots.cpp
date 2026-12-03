@@ -277,14 +277,14 @@ TEST_CASE("read_page: a point read and a null cap hand back no slot",
 TEST_CASE("read_page: a store failure and a throwing reader both release the slot",
           "[bulk_read_slots][hardware_ci_page]") {
     BulkReadSlots slots{1, kShortWait};
-    const hcp::Reader failing = [](const DeviceCiKeysetQuery&) { return std::nullopt; };
+    const hcp::Reader failing = [](const DeviceCiKeysetQuery&) -> std::expected<std::vector<DeviceCiRecord>, CiReadError> { return std::unexpected(CiReadError::kDegraded); };
     const auto degraded = hcp::read_page(failing, {}, std::nullopt, nullptr, &slots, hcp::kRestRowBudgetBytes);
     REQUIRE_FALSE(degraded.has_value());
     CHECK(degraded.error() == hcp::ReadError::kDegraded);
     CHECK(slots.in_use() == 0);
 
     const hcp::Reader throwing =
-        [](const DeviceCiKeysetQuery&) -> std::optional<std::vector<DeviceCiRecord>> {
+        [](const DeviceCiKeysetQuery&) -> std::expected<std::vector<DeviceCiRecord>, CiReadError> {
         throw std::runtime_error("store threw");
     };
     CHECK_THROWS_AS(hcp::read_page(throwing, {}, std::nullopt, nullptr, &slots, hcp::kRestRowBudgetBytes), std::runtime_error);

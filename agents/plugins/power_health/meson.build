@@ -10,8 +10,8 @@ if host_machine.system() == 'windows'
 elif host_machine.system() == 'darwin'
   # Second Objective-C++ (.mm) plugin TU in the tree, following wifi's
   # template (docs/native-objcpp-conventions.md) -- Foundation
-  # (NSProcessInfo) and IOKit (IOPSCopyPowerSourcesInfo/IOPSCopyPower-
-  # SourcesList, IOPMGetThermalWarningLevel) are both public frameworks in
+  # (NSProcessInfo) and IOKit (IOPMGetThermalWarningLevel; the battery read
+  # is in agent core, battery_read.cpp) are both public frameworks in
   # the base macOS SDK, present with the Command Line Tools SDK, so
   # required: true is correct here (a configure-time failure to find either
   # is a real toolchain problem). add_languages('objcpp', ...) and
@@ -40,3 +40,5 @@ power_health_plugin_lib = shared_library(
   install: true,
   install_dir: get_option('libdir') / 'yuzu' / 'plugins',
 )
+# deploy_dlls (root meson.build) waits for every library in this list (#8926).
+yuzu_plugin_libs += power_health_plugin_lib

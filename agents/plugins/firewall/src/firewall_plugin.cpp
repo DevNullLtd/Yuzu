@@ -42,7 +42,7 @@
  *               root snapshot broker: rung 1, an AF_UNIX connection to the
  *                 root-owned systemd socket yuzu-fw-snapshot.socket (the
  *                 agent spawns nothing and sends nothing; ADR-3007). The
- *                 packaged unit (NoNewPrivileges, one capability) can read
+ *                 packaged unit (NoNewPrivileges, no CAP_NET_ADMIN) can read
  *                 neither nftables nor iptables itself, so the broker's
  *                 fixed read-only script does, and the pure parsers frame
  *                 and decide its reply (parse_fw_snapshot,
@@ -2171,6 +2171,19 @@ public:
     [[nodiscard]] fq::StepResult apply(const fq::AllowSet& next, std::uint32_t gen, std::uint32_t,
                                        fq::OsPayload& os, fq::Deadline& dl,
                                        const fq::PersistOs&) override {
+        // One line marks every failure that left apply_steps with `wrote` unset, an exit
+        // added later included.
+        bool wrote = false;
+        auto r = apply_steps(next, gen, os, dl, wrote);
+        r.untouched = !r.ok && !wrote;
+        return r;
+    }
+
+private:
+    /// The apply. `wrote` is set before the first write attempt, to the plugin's storage or
+    /// to the firewall, never after it: a failed write is no proof that nothing was written.
+    [[nodiscard]] fq::StepResult apply_steps(const fq::AllowSet& next, std::uint32_t gen,
+                                             fq::OsPayload& os, fq::Deadline& dl, bool& wrote) {
         ComInit com;
         if (!com.ok())
             return fq::StepResult::fail("com_init");
@@ -2241,6 +2254,7 @@ public:
         case fq::PriorStore::refuse_unrestorable:
             return fq::StepResult::fail("prior_policy_unrestorable");
         case fq::PriorStore::store:
+            wrote = true;
             if (!pc.storage_set(prior_key, fq::serialize_prior_policy(prior)))
                 return fq::StepResult::fail("prior_policy_not_persisted");
             break;
@@ -2273,6 +2287,9 @@ public:
         const auto merged = fq::win_merge_disabled_list(std::move(stored), to_disable, list_exists);
         if (merged.over_cap)
             return fq::StepResult::fail("too_many_rules");
+        // Outside the `if` on purpose: with a stored image and a list that did not grow,
+        // nothing is stored here and the first write is steps 4 to 6, to the firewall.
+        wrote = true;
         if (merged.grew && !pc.storage_set(list_key, fq::serialize_disabled_rules(merged.list)))
             return fq::StepResult::fail("disabled_list_not_persisted");
 
@@ -2365,6 +2382,7 @@ public:
         return ok;
     }
 
+public:
     [[nodiscard]] fq::StepResult remove(fq::OsPayload& os, fq::Deadline& dl) override {
         ComInit com;
         if (!com.ok())

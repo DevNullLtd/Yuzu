@@ -1577,6 +1577,17 @@ std::string ar_fmt_epoch_ms(int64_t epoch_ms) {
     return enrolment::utc_stamp_epoch_secs(epoch_ms / 1000);
 }
 
+/// The Scope cell of a frozen grant (#6969): "Fleet-wide", "Group: <name>" with the id as the
+/// tooltip, or "Group: name unavailable (<id>)". Built from the attestation row alone (the name is
+/// read from the frozen snapshot); nothing here dereferences a live management group.
+std::string ar_scope_cell(const AccessReviewAttestationRow& a) {
+    const auto cell = scope_cell(a.scope_group_id, snapshot_scope_group_name(a.grant_snapshot));
+    std::string out = "<td";
+    if (!cell.title.empty())
+        out += " title=\"" + html_escape(cell.title) + "\"";
+    return out + ">" + html_escape(cell.text) + "</td>";
+}
+
 /// The self-contained JS helper block for the Access Reviews fragment's
 /// write actions. Emitted ONCE, inside the top-level fragment
 /// (render_access_review_fragment) — the campaign sub-fragment is always
@@ -1649,9 +1660,12 @@ function arOpenCampaign(form) {
 }
 function arAttest(btn) {
   var d = btn.dataset;
+  var scopeText = d.scope === 'management_group' ? 'on management group "' + d.scopeGroupId + '"'
+                                                 : 'fleet-wide';
   if (d.decision === 'flagged_revoke' &&
       !window.confirm('Flag ' + d.principalType + ' "' + d.principalId + '" role "' + d.roleName +
-                       '" for revocation? This records evidence only — it does NOT revoke the grant.')) {
+                       '" (' + scopeText + ') for revocation? ' +
+                       'This records evidence only. It does NOT revoke the grant.')) {
     return;
   }
   var row = btn.closest('tr');
@@ -1666,6 +1680,8 @@ function arAttest(btn) {
     principal_type: d.principalType,
     principal_id: d.principalId,
     role_name: d.roleName,
+    scope: d.scope,
+    scope_group_id: d.scopeGroupId,
     decision: d.decision,
     justification: justEl ? justEl.value : ''
   }, function (data) {
@@ -1690,7 +1706,8 @@ function arCloseCampaign(btn) {
 
 } // namespace
 
-std::string SettingsRoutes::render_access_review_fragment(const httplib::Request& req) {
+std::string SettingsRoutes::render_access_review_fragment(const httplib::Request& req,
+                                                           AccessReviewReadAudit* audit) {
     // Periodic Access Reviews (SOC 2 CC6.2). This dashboard fragment is a
     // CONVENIENCE surface only — GET /api/v1/access-reviews/export and the
     // full /api/v1/access-reviews* campaign lifecycle (rest_api_v1.cpp) plus
@@ -1713,10 +1730,11 @@ std::string SettingsRoutes::render_access_review_fragment(const httplib::Request
 
     auto* auth_db = auth_mgr_ ? auth_mgr_->auth_db_ptr() : nullptr;
     auto rows_res = build_access_review(auth_db, rbac_store_, engine_principal_store_,
-                                        api_token_store_, directory_sync_);
+                                        api_token_store_, directory_sync_,
+                                        access_review_grant_owner_);
 
     html += "<table class=\"user-table\">"
-            "<thead><tr><th>Principal</th><th>Roles</th><th>Perms</th>"
+            "<thead><tr><th>Principal</th><th>Scope</th><th>Roles</th><th>Perms</th>"
             "<th>Last activity</th><th>Classification</th><th>Lifecycle</th><th>Source</th>"
             "</tr></thead><tbody>";
 
@@ -1725,14 +1743,25 @@ std::string SettingsRoutes::render_access_review_fragment(const httplib::Request
         // §1): surface the failure rather than render an empty table that
         // could be misread as "zero grants exist" — a false negative in
         // exactly the evidence this feature exists to produce.
-        html += "<tr><td colspan=\"7\" class=\"feedback-error\">Access review data unavailable (" +
+        html += "<tr><td colspan=\"8\" class=\"feedback-error\">Access review data unavailable (" +
                 html_escape(rows_res.error()) + ") — please retry.</td></tr></tbody></table>";
         return html;
     }
 
     const auto& rows = *rows_res;
+    // The table is a read of the same population as the grant export, so it owes the same row
+    // (the route writes it, after the response is composed). Same `detail` shape as the Access
+    // page's current-grants panel (`format=view`), plus ` surface=settings` so the two panels can
+    // be told apart (the Settings panel loads with the Settings page; the Access panel on a click).
+    if (audit) {
+        audit->exported_detail =
+            "format=view rows=" + std::to_string(rows.size()) +
+            " rbac_enforcement=" + access_review_rbac_enforcement(rbac_store_) +
+            " group_scoped_rows=" + std::to_string(count_group_scoped_rows(rows)) +
+            " surface=settings";
+    }
     if (rows.empty()) {
-        html += "<tr><td colspan=\"7\" class=\"muted\">No principals found</td></tr>";
+        html += "<tr><td colspan=\"8\" class=\"muted\">No grants found</td></tr>";
     } else {
         // Render-capped so a large RBAC population can't emit an unbounded
         // HTML fragment (mirrors inventory_ui.cpp's kDeviceRenderCap
@@ -1762,7 +1791,12 @@ std::string SettingsRoutes::render_access_review_fragment(const httplib::Request
                 html += "<br><span class=\"hint\">" +
                         html_escape(r.owner_or_email) + "</span>";
             }
-            html += "</td>"
+            const auto scope = scope_cell(r.scope_group_id, r.scope_group_name);
+            html += "</td><td";
+            if (!scope.title.empty())
+                html += " title=\"" + html_escape(scope.title) + "\"";
+            html += ">" + html_escape(scope.text) +
+                    "</td>"
                     "<td>" +
                     html_escape(roles_joined) +
                     "</td>"
@@ -1786,7 +1820,7 @@ std::string SettingsRoutes::render_access_review_fragment(const httplib::Request
         if (total > kAccessReviewRenderCap) {
             html += "<div class=\"hint\" style=\"margin-top:0.3rem\">Showing " +
                     std::to_string(shown) + " of " + std::to_string(total) +
-                    " principals — the CSV export above has the complete evidence set.</div>";
+                    " grant rows — the CSV export above has the complete evidence set.</div>";
         }
     }
     if (rows.empty())
@@ -1813,14 +1847,15 @@ std::string SettingsRoutes::render_access_review_fragment(const httplib::Request
     }
 
     std::string campaign_id = req.has_param("campaign_id") ? req.get_param_value("campaign_id") : "";
-    html += render_access_review_campaign_fragment(req, campaign_id);
+    html += render_access_review_campaign_fragment(req, campaign_id, audit);
 
     return html;
 }
 
 std::string
 SettingsRoutes::render_access_review_campaign_fragment(const httplib::Request& req,
-                                                        const std::string& campaign_id) {
+                                                        const std::string& campaign_id,
+                                                        AccessReviewReadAudit* audit) {
     std::string html = "<div id=\"ar-campaign\">";
     if (campaign_id.empty()) {
         html += "</div>";
@@ -1856,6 +1891,10 @@ SettingsRoutes::render_access_review_campaign_fragment(const httplib::Request& r
         return html;
     }
     const auto& view = *view_res;
+    // The campaign's frozen population and every decision are about to be served: owed a row.
+    // The id passed `valid_campaign_id`, so it is safe as an audit target.
+    if (audit)
+        audit->served_campaign_id = campaign_id;
 
     httplib::Response probe;
     bool can_attest = perm_fn_(req, probe, "AccessReview", "Attest");
@@ -1889,13 +1928,13 @@ SettingsRoutes::render_access_review_campaign_fragment(const httplib::Request& r
     }
 
     html += "<table class=\"user-table\"><thead><tr><th>Principal</th><th>Role</th>"
-            "<th>Decision</th><th>Reviewer</th><th>Decided</th>";
+            "<th>Scope</th><th>Decision</th><th>Reviewer</th><th>Decided</th>";
     if (can_attest)
         html += "<th>Justification</th><th></th>";
     html += "</tr></thead><tbody>";
 
     if (view.attestations.empty()) {
-        html += "<tr><td colspan=\"" + std::to_string(can_attest ? 7 : 5) +
+        html += "<tr><td colspan=\"" + std::to_string(can_attest ? 8 : 6) +
                 "\" class=\"muted\">No frozen grants in this campaign</td></tr>";
     } else {
         for (const auto& a : view.attestations) {
@@ -1910,8 +1949,7 @@ SettingsRoutes::render_access_review_campaign_fragment(const httplib::Request& r
                     "</span> " + html_escape(a.principal_id) +
                     "</td>"
                     "<td>" +
-                    html_escape(a.role_name) +
-                    "</td>"
+                    html_escape(a.role_name) + "</td>" + ar_scope_cell(a) +
                     "<td><span class=\"role-badge " +
                     decision_cls + "\">" + html_escape(a.decision) +
                     "</span></td>"
@@ -1937,7 +1975,9 @@ SettingsRoutes::render_access_review_campaign_fragment(const httplib::Request& r
                             html_escape(campaign_id) + "\" data-principal-type=\"" +
                             html_escape(a.principal_type) + "\" data-principal-id=\"" +
                             html_escape(a.principal_id) + "\" data-role-name=\"" +
-                            html_escape(a.role_name) +
+                            html_escape(a.role_name) + "\" data-scope=\"" +
+                            html_escape(std::string(scope_kind(a.scope_group_id))) +
+                            "\" data-scope-group-id=\"" + html_escape(a.scope_group_id) +
                             "\" data-decision=\"attested\" "
                             "onclick=\"arAttest(this)\">Attest</button> "
                             "<button class=\"btn btn-danger\" "
@@ -1945,7 +1985,9 @@ SettingsRoutes::render_access_review_campaign_fragment(const httplib::Request& r
                             html_escape(campaign_id) + "\" data-principal-type=\"" +
                             html_escape(a.principal_type) + "\" data-principal-id=\"" +
                             html_escape(a.principal_id) + "\" data-role-name=\"" +
-                            html_escape(a.role_name) +
+                            html_escape(a.role_name) + "\" data-scope=\"" +
+                            html_escape(std::string(scope_kind(a.scope_group_id))) +
+                            "\" data-scope-group-id=\"" + html_escape(a.scope_group_id) +
                             "\" data-decision=\"flagged_revoke\" "
                             "onclick=\"arAttest(this)\">Flag for revocation (records evidence; "
                             "does not revoke)</button>";
@@ -3750,7 +3792,20 @@ void SettingsRoutes::register_routes(
                                            "AccessReview"))
                      return;
                  no_store_private(res);
-                 res.set_content(render_access_review_fragment(req), "text/html; charset=utf-8");
+                 AccessReviewReadAudit owed;
+                 res.set_content(render_access_review_fragment(req, &owed),
+                                 "text/html; charset=utf-8");
+                 // Set-and-proceed, as the Access page: a refused or failed read leaves each
+                 // owed field empty and writes no row.
+                 if (!owed.exported_detail.empty())
+                     (void)detail::emit_behavioral_audit(audit_read_fn_, req, res,
+                                                         "access_review.exported", "success",
+                                                         "AccessReview", "", owed.exported_detail);
+                 // The `?campaign_id=` deep link serves a campaign too.
+                 if (!owed.served_campaign_id.empty())
+                     (void)detail::emit_behavioral_audit(audit_read_fn_, req, res,
+                                                         "access_review.get", "success",
+                                                         "AccessReview", owed.served_campaign_id, "");
              });
 
     // Campaign-view sub-fragment — used both for the `?campaign_id=` deep
@@ -3772,8 +3827,15 @@ void SettingsRoutes::register_routes(
                                            "AccessReview"))
                      return;
                  no_store_private(res);
-                 res.set_content(render_access_review_campaign_fragment(req, id),
+                 AccessReviewReadAudit owed;
+                 res.set_content(render_access_review_campaign_fragment(req, id, &owed),
                                  "text/html; charset=utf-8");
+                 // As the Access page and the REST twin: one `access_review.get` row, target the
+                 // campaign, for a campaign that was read; none for an unknown or malformed id.
+                 if (!owed.served_campaign_id.empty())
+                     (void)detail::emit_behavioral_audit(audit_read_fn_, req, res,
+                                                         "access_review.get", "success",
+                                                         "AccessReview", owed.served_campaign_id, "");
              });
 
     sink.Get("/fragments/settings/management-groups",

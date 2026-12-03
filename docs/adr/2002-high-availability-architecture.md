@@ -356,6 +356,22 @@ the server's own record, and a response with no record is labelled `~unverified`
 was re-decided to 50,000 for the new inflow. The decision recorded above (a PG-backed correlation
 shared across replicas) is unchanged.
 
+**Update (2026-11-28, #3844 first slice): what the live delivery poll does today.** It differs from the
+target above and the target stands. The live bus `id` is still a per-channel counter, not the durable
+`event_id`. Cross-replica delivery is a ~2s poll over a Postgres commit-settle horizon
+(`w_xid < pg_snapshot_xmin(...)`); there is no `LISTEN`. A bare `event_id` resume is **not** safe: a
+lower id can commit after a higher one. The poll also publishes some of a process's own events from a
+transaction whose COMMIT was reported failed (remembered in memory only): the **completion** event, without
+run counts, and a device's own final result while it still stands and the run is unfinished. When `xmin`
+goes below the cursor (a lossy promotion or restore) the cursor moves down to it and the poll does not go
+back for earlier rows. After a change of database history (a restore into a new server, #9106; logically
+copied rows; polls moving between two histories) rows at or above the cursor can still be delivered again
+or late. Not covered: that transaction's other events, more than 1024 outstanding such transactions,
+other processes' rows below the moved cursor or under reused ids that `xmin` has already passed (left to
+the durable replay), a restart (remembered transactions are lost), a failover to a standby that lost
+transactions (#9106), rows that settled before the first pass when the boot cursor read failed, events past
+the 24 h retention, and loss-free reconnect to a different replica. Detail: `docs/executions-history-ladder.md`.
+
 ### 6. Background workers — fenced leader + transactional outbox (Q6)
 A single **core** instance holds the **fenced** leader lock and runs the singleton loops. The correctness
 model, corrected per review — a claim alone does **not** give exactly-once, because a crash between
@@ -536,9 +552,9 @@ cluster unit; intra-zone scale is more nodes.
   item); a deployment with several gateway nodes keeps the failover items.
 - **Decided 2026-11-04 (#6920, the project lead).** The 13.0 spike record (`docs/ha-spikes/ws13-0-gateway-failover.md`) was input. Its figures are single-host and caveated; the follow-up measurements are tracked in #7051.
   (1) **Slice 13.6** (a gateway node that is up but has lost its server) stays OUTSIDE the gate, because its harm is untested. In the six spike runs that cut a node off from the server while leaving its agents connected (faults F3 and F3x), `/readyz` never changed and the agents stayed on the node (every route went non-routable after about 60 to 90 s); in the five with a gateway log the breaker never opened in 400 s, on a quiet single-host fleet; and dispatch kept working on the single-replica server. What happens on two replicas, where the route directory is used, is not measured: by code reading, agents may be undispatchable there, protective actions included (whether a quarantine issued in that state reaches the endpoint is unmeasured). Spike finding 10 (a command accepted and then lost after a fault on the agent port only) is unexplained and is not reproduced by the 13.6 probe; its repeat is in #7051. Slice 13.6 moves INTO the gate if the two-replica probe owned by #7082 finds an agent still attached to such a node undispatchable, or if the one-replica loaded-fleet run in #7051 finds one (that run cannot show a lease-driven failure, because one replica does not consult the route directory, so such a finding is recorded as a separate defect and the project lead decides whether 13.6 moves in). The #7082 probe is a read-only dispatch sent through any replica, including one that does not hold the agent's session, at +120 s, +300 s and +420 s after the fault, in a two-replica WS-9 or lab run (never in production enablement); "delivered" means a terminal response produced by the agent (a result or an agent-reported failure) within a deadline the harness states, and a failure synthesised by the server (for example `gateway_unavailable`) is not delivered; the same probe is run before the fault as a control, and a failed control makes the run inconclusive, not a pass; results are recorded per replica; and a pass is evidence for that rig only and does not remove the known gap. #7082 records the outcome either way. Moving 13.6 in edits every hand-stated copy of the gate together: the matrix gate sentence, decision note, WS-13 row, gate column, Phase B and stamp; the ADR decision and gate-wording bullets; the `/ha` skill section 1b, both "Remaining gate items" lines, the WS-13 row and Phase B; and roadmap 14.2.
-  (2) **#5649 and #5648 are INSIDE the gate**, whatever the gateway count. ADR-2002 section 7c's convergence claim holds for one replica only until #5649 is decided and run on two replicas (section 7g), and by code reading a hung or failing server out of two can feed the gateway's only circuit breaker (on a channel with two endpoints a cleanly dead one drops out of the channel's pick, though its lost connection may still count as a failure). Done means: for #5649, the decision (sticky to one upstream endpoint, or safe on any replica) is recorded in this ADR, a WS-9 two-replica scenario (not yet written) is run repeatedly, with the number of runs recorded, and converges, with `increase(yuzu_server_gateway_route_desync_total{op="renew_leases",outcome="unknown_session"}[10m]) == 0` on every replica from a settle time after both are up, in consecutive runs (the count and the settle time are set when the scenario is written), and the one-connection guidance in `docs/user-manual/gateway.md` and the boot warning are rewritten to match the decision; for #5648, the breaker is per upstream endpoint with failover and `/readyz` stays ready while one endpoint is usable, and a rig run with one hung (not killed) server out of two, while the fleet registers and syncs so that `yuzu_gw_upstream_rpc_errors_total` rises for an `rpc_name` other than `batch_heartbeat` with a transport, timeout or server-fault code (not an encode error, a stream-limit refusal or a request-fault status), leaves the other endpoint's breaker closed (read from its `yuzu_gw_upstream_circuit_transitions_total` and `/readyz`; a heartbeat-only run proves nothing, because heartbeat flushes do not feed the breaker). #5648 is not built and #5649 is undecided, so this moves the gate further from lifted, not nearer.
+  (2) **#5649 and #5648 are INSIDE the gate**, whatever the gateway count. ADR-2002 section 7c's convergence claim holds for one replica only until #5649 is decided and run on two replicas (section 7g), and by code reading a hung or failing server out of two can feed the gateway's only circuit breaker (on a channel with two endpoints a cleanly dead one drops out of the channel's pick, though its lost connection may still count as a failure). Done means: for #5649, the decision (sticky to one upstream endpoint, or safe on any replica) is recorded in this ADR, a WS-9 two-replica scenario (not yet written) is run repeatedly, with the number of runs recorded, and converges, with `increase(yuzu_server_gateway_route_desync_total{op="renew_leases",outcome="unknown_session"}[10m]) == 0` AND `increase(yuzu_server_gateway_route_desync_total{op="batch_heartbeat",outcome="replay_no_delivery_path"}[10m]) == 0` on every replica from a settle time after both are up (the second signal, #5649: a session a replica holds with no delivery path is listed for replay but is not counted as `unknown_session`, so the first alone can read zero while placement is missing), in consecutive runs (the count and the settle time are set when the scenario is written), and the one-connection guidance in `docs/user-manual/gateway.md` and the boot warning are rewritten to match the decision; for #5648, the breaker is per upstream endpoint with failover and `/readyz` stays ready while one endpoint is usable, and a rig run with one hung (not killed) server out of two, while the fleet registers and syncs so that `yuzu_gw_upstream_rpc_errors_total` rises for an `rpc_name` other than `batch_heartbeat` with a transport, timeout or server-fault code (not an encode error, a stream-limit refusal or a request-fault status), leaves the other endpoint's breaker closed (read from its `yuzu_gw_upstream_circuit_transitions_total` and `/readyz`; a heartbeat-only run proves nothing, because heartbeat flushes do not feed the breaker). #5648 is not built; #5649's decision is recorded in section 7g (Update 2026-12-02) but its two-replica run is not done, so the gate is not lifted.
   (3) A **one-gateway** deployment is deliberately not gated on WS-13's failover items: there is no second node to fail over to. The gateway is then a single point of failure for its fleet. This gate applies only when enabling a second server replica and does not address that, and this is not a statement that one gateway is acceptable for HA. Only (2) gates it, plus the rollout item while it still has direct-connect agents. The gate is checked per deployment: a fleet with no gateway first needs the rollout item and then the row for the shape it becomes; one gateway needs #5648 and #5649; several gateways need #5648, #5649, the failover items and slice 13.7; and a second server replica stays unsupported until the row for its shape holds and every other gate clause is closed. This keeps the 2026-11-02 relaxation of the original "for gateway-fronted fleets" clause.
-  (4) **Slice 13.7 (#7062)**, for a deployment with more than one gateway node, is INSIDE the gate: the server's `--gateway-command-addr` names one node, and killing it left the fleet undispatchable although every agent had re-attached. It is inside by this decision, not on measured evidence: four spike runs (H7) used the single-node address, two of them kill runs with valid probes, and none of the six probes in those two was delivered (spike finding 5: four refused as gateway-unavailable, two accepted with no result); there is no control run (#7051). By code reading, a protective command (quarantine included) sent in that state is queued as sent and then, about six seconds later, recorded as `gateway_unavailable` on its execution row only; it is not delivered, and a missed scheduled occurrence is not retried. A release sent in that state is equally undelivered. On the device page only "Confirmed on device at the last status read" is evidence that a quarantine applied. The signal is `yuzu_server_gateway_forward_total{status="unavailable"}` rising; no shipped alert covers it. The effect on the endpoint is unmeasured.
+  (4) **Slice 13.7 (#7062)**, for a deployment with more than one gateway node, is INSIDE the gate: the server's `--gateway-command-addr` names one node, and killing it left the fleet undispatchable although every agent had re-attached. It is inside by this decision, not on measured evidence: four spike runs (H7) used the single-node address, two of them kill runs with valid probes, and none of the six probes in those two was delivered (spike finding 5: four refused as gateway-unavailable, two accepted with no result); there is no control run (#7051). By code reading, a protective command (quarantine included) sent in that state is queued as sent and then, about six seconds later for a refused connection (up to about two minutes for a silent node), recorded as `gateway_unavailable` on its execution row only; it is not confirmed delivered (the outcome is recorded as undetermined), and a missed scheduled occurrence is not retried. A release sent in that state is equally unconfirmed. On the device page only "Confirmed on device at the last status read" is evidence that a quarantine applied. The signal is `yuzu_server_gateway_forward_total{status="unavailable"}` rising; `YuzuGatewayForwardUnavailable` (added with this slice's alert, 2026-11-30) fires on it. The effect on the endpoint is unmeasured.
   Risk acceptance (the project lead, 2026-11-04; recorded on #6920, https://github.com/DevNullLtd/Yuzu/issues/6920#issuecomment-6636272238). Accepted for now: (a) slice 13.6 stays outside the gate while its harm is unmeasured, including whether a quarantine reaches an agent in that state; (b) a one-gateway deployment is a single point of failure for its fleet, which this gate does not address. Not decided: spike finding 10 (its repeat in #7051 is its review trigger). Known open defect on the supported shape, not accepted and not mitigated: behind a dead `--gateway-command-addr` node a quarantine is not delivered (slice 13.7, #7062). Not accepted: lifting the gate. One server replica is the only supported shape (`docs/user-manual/server-admin.md`, "Leader election: metrics and alerts"), and nothing in the product prevents a second replica until the cluster-capability admission gate (#6528) is built. On that supported shape with several gateways, a dead `--gateway-command-addr` node left the fleet undispatchable in the two spike kill runs (control owed, #7051; fix tracked in #7062). Owner: the project lead. Review at the first recorded outcome of #7082 or of the #7051 dispatch probe, or when every other gate clause is closed, whichever is first.
   The gate is **not lifted**.
 
@@ -663,7 +679,7 @@ alert-rule halves** (#4 RE-SCOPED, not closed — see its bullet):**
   untrappable process/node kill or a dropped notification only shrinks that count); the only reorder is
   item #5, which IS closed. **Retired by 4.4 (`#4246` #6), narrowly, not reopened:** a replay-ADOPTED
   `ProxyRegister` (the server's `register_agent` unconditionally installs a brand-new `AgentSession`,
-  wiping `gateway_node`/`wire_capabilities`/`stream_home_id` even on an adopt — see 4.4's status
+  wiping `gateway_node`/`wire_capabilities`/`stream_home_id` even on an adopt (as built in 4.4; #5649 later made a replay of a held live session a no-op) — see 4.4's status
   paragraph below) is followed by the gateway's OWN still-live `yuzu_gw_agent` process re-sending its
   OWN, ALREADY-STAMPED `CONNECTED(S, home)` — the SAME `home` that session's process minted at its own
   `init/1`, never a new one, and only when that process still holds session `S` (a superseded/dead
@@ -1129,7 +1145,7 @@ tombstone — either way no higher than anything `register_fresh`'s `nextval` mi
 concurrent or later `register_fresh` always still wins regardless of commit order); REFUSE
 (`FAILED_PRECONDITION`, nothing installed, no `register_agent` call)
 when the row is LIVE under a DIFFERENT session — a genuine stale/zombie replay. `register_agent` still
-runs after an ADOPT and still wipes the placement trio (fixing that in place was rejected too — see
+ran after every ADOPT and wiped the placement trio (until #5649: a replay of a held live session no longer reaches it, §7g Update 2026-12-02) (fixing that in place was rejected too — see
 below) — convergence instead comes from the gateway: on a successful ADOPT, `yuzu_gw_upstream.erl`'s
 replay handler tells the still-verified-live `yuzu_gw_agent` process (`reannounce/2`) to re-send its OWN
 already-known CONNECTED (same session, same `stream_home_id`, same node/cluster/capabilities) through
@@ -1377,8 +1393,8 @@ correct action in both cases is today's behaviour (no replay).
   or a load-balancer idle timeout can move the stream to another replica). Behind a multi-endpoint node
   list (the channel then picks an endpoint per RPC, round-robin) or a layer-7 per-RPC balancer it would
   converge only probabilistically: the replica that lacks the session keeps listing it, an arbitrary
-  replica receives each replay, and a replica that ALREADY holds the session re-installs it through
-  `register_agent` and wipes its placement until its own reannounce lands on it. A per-session replay
+  replica receives each replay, and a replica that ALREADY holds the session re-installed it through
+  `register_agent` and wiped its placement until its own reannounce landed on it (that was true until #5649 made a replay of a held live session a no-op; see §7g Update 2026-12-02). A per-session replay
   guard planned for the gateway-side change bounds the replay RATE, not the NUMBER of rounds. Expected
   signature: `renew_leases`/`unknown_session` desync not decaying on some replica after both sides are
   upgraded. The durable cross-replica session lookup (WS-5, `#4246` #3) is the real multi-replica fix (it landed as §7f and is not sufficient on its own: see §7g item 3 and #5649);
@@ -1562,7 +1578,7 @@ one core replica a server-only restart now recovers through the replay described
   `/readyz` answer 503 (its `circuit_breaker` check is false), which can take the node out of rotation for a
   load balancer that probes `/readyz` (INFERRED from `yuzu_gw_health.erl`).
 - **Replaying a session the server already knows is not free (INFERRED from the code).** The server's
-  ADOPT calls `register_agent` for every replayed session, so a session it already holds is re-installed as
+  ADOPT called `register_agent` for every replayed session (since #5649 a replay of a held live session is a no-op: §7g Update 2026-12-02), so a session it already held was re-installed as
   a fresh `AgentSession`: the agent loses its dispatch placement until its re-sent CONNECTED lands (the
   `BatchHeartbeatResponse` comment in `gateway.proto` says the same), and the agent's device tokens are
   revoked when a prior session exists and a device-token store is wired. No device-token store is wired in
@@ -2169,7 +2185,7 @@ op `session_lookup`.
 - **BatchHeartbeat** ingests and renews leases for every resolvable entry. `unknown_session_ids` lists a
   session id when the directory does not know it OR when the directory knows it but this replica holds
   no local gateway-session entry for it (a *store-only* resolution — see "Local hydration" below).
-  The `renew_leases/unknown_session` desync counter moves for directory-unknown ids only. A session
+  The `renew_leases/unknown_session` desync counter moves for directory-unknown ids only; a session this replica holds with no delivery path is also listed (#5649) and is counted as `batch_heartbeat`/`replay_no_delivery_path`, not as `unknown_session`. A session
   whose read FAILED and that this replica holds no local hint for, and a session matching more than
   one row, is neither acked nor listed (the gateway does not re-register in a storm). Heartbeat
   resolution is **fail-soft**: on a degraded read, pairs the local `gateway_sessions_` map hints at
@@ -2356,8 +2372,9 @@ dispatch-tag capability check), and it applies the per-OS kill switch (#5294) to
 delivery-path read only TRY-locks `stream_mu`, so a stalled stream write cannot stall the dispatch gate. Follow-up, deliberately not done here (touching Erlang triggers the gateway rows): the header comment of `gateway/apps/yuzu_gw/src/yuzu_gw_upstream.erl` (about lines 169-173) still quotes the old log text and describes `connected_unverified` as conditional on a local session; update it with the next gateway-touching change.
 (b) *hp-2, snapshot half.* The fleet snapshot's `os` on a replica with no session comes from the presence row
 (a primary-key read, only when this heartbeat's presence write succeeded; local wins; blank stays blank). The
-guardian heartbeat reconcile on a non-owning replica is NOT done: its push needs a local session, so it still
-reports `no_session`, and #5685 stays open for it. (c) *#6339.* `resolve_sessions` refuses a session id whose
+guardian heartbeat reconcile on a non-owning replica is done in part, below (Update, HA WS-5 PR A): a local session that cannot deliver is
+routed through the directory; an agent with no local session at all still reports `no_session` until the gateway's replay lands, an
+accepted residual awaiting the project lead, so #5685 stays open until then. (c) *#6339.* `resolve_sessions` refuses a session id whose
 local map and directory row name different agents (`session_lookup/agent_mismatch`) and lists it for replay (not
 counted as an unknown session), so the gateway replays `ProxyRegister` and the register path decides who holds it (the agent that is not the
 row's holder is refused `held_by_other_agent`); the no-row `announce_connected` probe is not added. This
@@ -2423,7 +2440,32 @@ every session lacks a delivery path (after a directory outage) an unfiltered bro
 one batched directory read per dispatch, and a no-path session whose directory row is stale can be reported
 queued although it never reaches the agent (the same shape as spike finding 10). Not measured: the query cost at
 fleet scale, and the one extra write per session.
-(e) *Slice 13.7 (#7062).* The server's gateway management channel sends a keepalive ping every 30 s with a 10 s
+(e) *Update (HA WS-5, #5685): the Guardian reconcile's send through the route directory.* The reconcile flow
+only reaches its send for an agent this replica holds a session for. After a server-only restart (or when the
+gateway replays a registration to this replica) that session is adopted from the replay and has no delivery path
+(empty `gateway_node`, no stream) until its re-announced CONNECTED reaches this replica; `AgentRegistry::send_to`
+returns false for it, so the push counted only `yuzu_server_system_reserved_push_total{result="undelivered"}`.
+`ServerImpl::send_guardian_push` now asks `resolve_guardian_directory_route`
+(`guardian_directory_route.hpp`) when `needs_directory_consult` holds: one `lookup_routes` read, then `routed`
+only if the row is `routable` (DB clock), names a cluster, and its `session_id` equals the session this replica
+holds; `send_via_directory` queues the push for that cluster (`result="sent_remote"`, audit detail ` via the
+route directory`). A degraded read is `unreadable`: nothing is sent and the reconcile aborts as `degraded` with an
+`ABORTED` audit row. A row for another session, an expired lease, an unplaced row, a tombstone or no row is
+`no_route`: counted `undelivered`, because a push built for one registration must never reach another's cluster.
+`GuardianDirectoryRoute` reads no OS or attribute from the directory, so no scope or identity is derived from it:
+the flow's scope evaluation and OS filter still use this replica's own session, and a replica with no session at
+all still reports `no_session` (the residual below). *Accepted, documented:* (1) two replicas can each push one
+agent (the claim and the budget are per replica and the reconcile is not fenced by the leader epoch, so the pushes carry the same generation and
+converge, but each has its own command id, which the agent's replay dedup does not collapse, and its own
+`guaranteed_state.reconcile` row); (2) an agent with no local session on this replica reports `no_session`
+until the gateway's replay lands. The replay guard (`registration_replay_session_guard_ms`, 10 s per
+session) limits how often one session is re-queued, not the number of rounds, so this is bounded (about 1,200 s for 10,000 agents, the earlier estimate above) only while one replica serves the agent or the gateway's upstream channel is sticky; across replicas convergence is probabilistic (7c) and is pending #5649; (3) gateway-fronted agents only, since a
+direct-connected agent never has a route row; (4) the session-held, no-delivery-path arm of `send_via_directory` (the arm this reconcile
+uses, since it always holds a session) does not apply `send_to`'s gateway-capability check, as for operator dispatch; it also applies the per-OS kill switch, which withholds nothing here because `__guard__.push_rules` is a protective action (`is_protective_action`) and so exempt, so do not count on a kill switch to stop this push (if a CONNECTED lands between the route read and the send, `send_via_directory` hands the push to `send_to`, which does check, and the outcome is still labelled `sent_remote`). The session id is read before the directory read and re-checked after it, so a re-registration during the read is `no_route`, not a match against the new session; the flow withholds the push if the session changed since it started, immediately before the send. A re-registration after that, between the read and the send, can still queue the push for the superseded registration's cluster: the rules were built for the old session and carry the same generation, so no later heartbeat repairs it until the generation moves (accepted, documented). An undelivered push, by contrast, is retried by the next heartbeat. The match is deliberately STRICTER than the other `send_via_directory` callers (`GatewayRouteFallback`), which take any routable row, because this push is built from this replica's own session state; do not harmonise them. Whether the re-announced
+CONNECTED reaches the adopting replica depends on the gateway's upstream channel staying connection-sticky (7c,
+#5649); this change does not decide that. #5685 stays open until the residual in (2) is accepted by the project
+lead, and it also still holds the stale-placement republish (see the Updates above); the safe-to-scale gate is NOT lifted.
+(f) *Slice 13.7 (#7062).* The server's gateway management channel sends a keepalive ping every 30 s with a 10 s
 timeout, also while idle, so a node that stops answering without closing the connection is found in about 40 s
 (from the code, the cowboy listener having no minimum ping interval, and a unit test through the `channel_via`
 seam; the final call into `grpc::CreateCustomChannel` is by inspection and detection is not measured against a
@@ -2432,7 +2474,7 @@ drop after the gateway accepted a command can send it again; the agent's dedup s
 The decision recorded with it (the manual and #7062): one name in front of every gateway node (TCP pass-through,
 a certificate SAN for that name, the same management peer settings on each node) is the shape the spike
 exercised; a multi-address DNS name was not tried; an address-list syntax is deferred; the server has no second
-address or failover of its own. 13.7 is not claimed closed for the gate.
+address or failover of its own. `YuzuGatewayForwardUnavailable` alerts on `yuzu_server_gateway_forward_total{status="unavailable"}` rising. Still owed before 13.7 is claimed closed for the gate: the H7 control run (#7051), a silent-drop run, and a quarantine and release delivery check behind a dead management node, including that the reconciler's re-drive (it runs only on the current leader server, so it also depends on that server's management address) after a `gateway_unavailable` frame (a failure frame with no `status|` line read as unknown state, then a status read) works as the code reads. Not covered by the alert: the dispatch audit row says sent and the failure is recorded on the execution row only.
 The safe-to-scale gate is NOT lifted.
 
 **Update (2026-10-22, #5683): UNIQUE partial index on `agent_routes(session_id)`.** Migration v5 of
@@ -2549,7 +2591,7 @@ and the boot warning for a channel with more than one connection (`docs/user-man
    channel lists. One dead server out of two must not stop the gateway using the other.
 3. **The reconcile decision (#5649).** Either the verdict/replay/re-announce reconcile (7c) is made sticky
    to one upstream endpoint on the gateway side, or it is made safe on any replica on the server side
-   (adoption that does not wipe placement; see #5244). Until that is decided and run on two replicas, 7c's
+   (adoption that does not wipe placement; see #5244). Decided 2026-12-02 (see the Update below); until it is run on two replicas, 7c's
    convergence claim holds for one replica only.
 4. **Herd sizing (#5650).** The breaker's open interval is deterministic (10 s doubling to 30 s by default since #5695; 300 s before) and the
    reconnect jitter is narrow; with hundreds of gateways, probes and reconnects must be spread.
@@ -2564,6 +2606,12 @@ and the boot warning for a channel with more than one connection (`docs/user-man
 **SRE implications.** Alerts keyed on the single breaker (`YuzuGatewayUpstreamCircuitOpened`) become
 per-endpoint signals once item 2 lands; a fleet-wide simultaneous breaker open is the signature of a shared
 cause (the database pair), not of one bad server, and the runbook should say so.
+
+**Update (2026-12-02, #5649): the reconcile is made safe on any replica, in two parts; convergence is probabilistic and not yet run on two replicas.**
+Decision (option (b) of item 3, recorded here for the project lead to ratify): the server side is made safe on any replica; the gateway is not made sticky.
+- **A replay of a session this replica already holds is a no-op.** `ProxyRegister` answers it (accepted, the same session id) without calling `register_agent`, so `gateway_node`, `wire_capabilities` and `stream_home_id` are kept. It applies only when the adopt rests on a live row this replica just renewed (`renew_leases` >= 1), or, with no directory configured, on this replica's own `gateway_sessions_` entry, and the registry holds that exact session. It does NOT apply to a reclaim of a tombstoned or absent row, a re-enrolment with a single-use token, a stale or different session (still refused `FAILED_PRECONDITION`), or a replica that does not hold the session; those take the full install as before (tests: `[ha5649]` in `test_gateway_route_wiring.cpp`).
+- **A replica that holds a session with no delivery path asks for the replay itself.** `BatchHeartbeat` lists for replay a directory-matched session that the local registry holds (`session_is`) but that has no local delivery path (`lacks_local_delivery_path`), unless the directory read is degraded, the id is over-length or the session lost its epoch race. These are not counted as `unknown_session`.
+- **What is NOT closed.** (1) Convergence is probabilistic, not bounded: with several upstream servers the channel picks a replica per call, so the replay, the re-announce CONNECTED and the verdict can each land on a different replica; a per-session replay guard (10 s) bounds the rate, not the number of rounds. (2) The no-op skips the device-token revoke sweep (#823), the root-group add, the agent-online publish and the client-leaf signer, because the identity did not change. The skip does not mean the sweep already ran: a first-ever registration skips it too, so a device token minted since is kept (#9199). A first root-group add that failed is no longer repaired by a replay. (3) The self-heal cannot be told apart from an unknown id in the gateway's replay count, and on a small fleet it inflates that count. (4) The gate metric `renew_leases`/`unknown_session` is necessary but no longer sufficient: the second signal is `batch_heartbeat`/`replay_no_delivery_path`, and `proxy_register`/`replay_noop` counts the no-ops (`yuzu_server_gateway_route_desync_total`; neither is a rejection). (5) The TOCTOU between the session check and the install (#5685) and ghost sessions are unchanged. (6) No WS-9 two-replica scenario exists yet; the run required by the gate (section 4 "Decided 2026-11-04", item (2)) is not done. A second server replica remains unsupported.
 
 ### 8. PKI / CA high availability (Q8)
 Collapse CA HA into the KEK problem, with the versioning/rollout gaps review surfaced *(the

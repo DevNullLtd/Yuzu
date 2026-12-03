@@ -51,7 +51,9 @@ enum class Reason {
     // the set of searchable mounts changed between two slices of one search
     mount_table_changed,
     // a macOS data volume, searched only through the firmlinks of the system volume
-    firmlinks_only
+    firmlinks_only,
+    // the device was busy: nothing was started, the slice ended early, or a busy slice made no progress
+    device_busy
 };
 
 // Whether a volume's matches carry extents; `unsupported` says a volume cannot report them.
@@ -109,6 +111,8 @@ enum class Extents { not_collected, collected, unsupported };
         return "mount_table_changed";
     case Reason::firmlinks_only:
         return "firmlinks_only";
+    case Reason::device_busy:
+        return "device_busy";
     }
     return "unknown";
 }
@@ -151,6 +155,10 @@ struct CoverageEnvelope {
     std::uint32_t slices{1};
     std::uint32_t prior_gaps{0}; // running count carried by the cursor (Cursor::prior_gaps)
     bool has_cursor{false};      // a continuation cursor remains: the search is not finished
+    // The slice's device load check, as closed signal-set tokens (file_search_load.hpp load_signals_token):
+    // what read busy and what could not be read. Printed on the coverage row when load_unchecked is non-empty.
+    std::string load_busy;
+    std::string load_unchecked;
 
     void add_gap(Gap g) {
         if (gaps.size() < kMaxGaps)
@@ -204,6 +212,8 @@ struct CoverageEnvelope {
                    "|slices=" + std::to_string(e.slices) +
                    "|prior_gaps=" + std::to_string(e.prior_gaps) + "|consistency=" +
                    (e.slices > 1 || e.has_cursor ? "not_a_snapshot" : "single_pass"));
+    if (!e.load_unchecked.empty())
+        rows.back() += "|load_busy=" + e.load_busy + "|load_unchecked=" + e.load_unchecked;
     return rows;
 }
 

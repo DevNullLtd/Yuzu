@@ -54,6 +54,7 @@
 #include "approval_continuation.hpp"
 #include "command_capability.hpp"
 #include "forensics_plugin_set.hpp"
+#include "live_model.hpp" // the live kind table the pairs below are read from
 #include "sensitive_instruction_params.hpp"
 
 #include <catch2/catch_test_macros.hpp>
@@ -313,12 +314,12 @@ TEST_CASE("capability catalogue: every Destructive row is Irreversible unless ex
     }
 }
 
-/// Exact-row pin for `system_hardening.posture` (Wave 8), the only row of its fragment.
+/// Exact-row pin for `system_hardening.posture` (Wave 8), the first of its fragment's two rows.
 /// `Security`, the antivirus/bitlocker/firewall/autoruns class: a security-control posture read, not an inventory one.
 TEST_CASE("capability catalogue: system_hardening.posture pins its exact classification",
           "[server][dispatch][capability]") {
     const auto rows = capdecls::plugin_action_catalogue_system_hardening();
-    REQUIRE(rows.size() == 1);
+    REQUIRE(rows.size() == 2);
     const auto& row = rows[0];
     CHECK(row.plugin == "system_hardening");
     CHECK(row.action == "posture");
@@ -428,6 +429,81 @@ TEST_CASE("capability catalogue: app_control.wdac_policy and app_control.applock
         CHECK_FALSE(it->system_reserved);
         CHECK(it->execute_gate == ExecuteGate::None);
     }
+}
+
+/// The premise of serving a live kind over REST and MCP: the chokepoint decides the caller's
+/// grant on the pair's OWN securable, and "no behaviour change for a role that can already run
+/// commands" holds only while every served pair is a read with no mutation and no execute gate.
+/// Every row of the live kind table (all 22 kinds, plus the process_tree secondary dispatch) is
+/// pinned to ReadOnly / Mutability::None / ExecuteGate::None / low risk, on an expected securable.
+TEST_CASE("capability catalogue: every live-read pair is ReadOnly, Mutability::None, ExecuteGate::None and "
+          "on its recorded securable",
+          "[server][dispatch][capability][live]") {
+    // The pairs the SERVICE-TOKEN CEILING reads come from `live::kind_grant_pairs` (live_model.cpp),
+    // not from this catalogue. This test is what keeps the two one fact: every table kind's pair is
+    // the catalogue row of the (plugin, action) the kind dispatches, on the same securable and
+    // operation, and process_tree's second pair is the connections kind's. A hand-kept securable
+    // that drifted would check the ceiling against the wrong pair and fail open without a sound.
+    const auto tokens = yuzu::server::live::dashboard_kind_tokens();
+    CHECK(tokens.size() == 22);
+    auto registry = build_registry(all_labeled_sources());
+    const auto check_pair = [&](std::string_view plugin, std::string_view action,
+                                const yuzu::server::live::LiveGrantPair& pair) {
+        INFO(plugin << "/" << action);
+        const auto row = registry.classify(plugin, action);
+        REQUIRE(row.has_value());
+        CHECK(row->dispatch_class == DispatchClass::ReadOnly);
+        CHECK(row->mutability == Mutability::None);
+        CHECK(row->execute_gate == ExecuteGate::None);
+        CHECK(row->operation == authz::Operation::Read);
+        CHECK(pair.operation == "Read");
+        CHECK(row->risk_tier == authz::RiskTier::Low);
+        CHECK_FALSE(row->system_reserved);
+        CHECK(row->securable == pair.securable);
+    };
+    for (const auto& token : tokens) {
+        const auto lk = yuzu::server::live::resolve_dashboard_kind(token);
+        REQUIRE(lk);
+        INFO(token);
+        const auto pairs = yuzu::server::live::kind_grant_pairs(token);
+        REQUIRE_FALSE(pairs.empty());
+        check_pair(lk->plugin, lk->action, pairs[0]);
+        if (!lk->plugin2.empty()) {
+            // process_tree's secondary dispatch is a pair of its own.
+            REQUIRE(pairs.size() == 2);
+            check_pair(lk->plugin2, lk->action2, pairs[1]);
+        } else {
+            CHECK(pairs.size() == 1);
+        }
+    }
+    // The securables themselves, spelled out: a change here is a security decision (the ceiling and
+    // the grant the dispatch chokepoint decides both move with it).
+    const std::vector<std::pair<std::string, std::string>> expected_securable{
+        {"uptime", "Inventory"},          {"processes", "Inventory"},
+        {"process_tree", "Inventory"},    {"services", "Infrastructure"},
+        {"users", "UserManagement"},      {"netconfig", "Infrastructure"},
+        {"arp", "Infrastructure"},        {"dns_cache", "Infrastructure"},
+        {"listening", "Infrastructure"},  {"connections", "Infrastructure"},
+        {"capture_sources", "Infrastructure"}, {"disk", "Inventory"},
+        {"hw_disks", "Inventory"},        {"hw_memory", "Inventory"},
+        {"hw_processors", "Inventory"},   {"hw_drivers", "Inventory"},
+        {"battery", "Inventory"},         {"thermal", "Inventory"},
+        {"smart", "Inventory"},           {"volumes", "Inventory"},
+        {"adapters", "Infrastructure"},   {"wifi", "Infrastructure"}};
+    CHECK(expected_securable.size() == tokens.size());
+    for (const auto& [token, securable] : expected_securable) {
+        INFO(token);
+        const auto pairs = yuzu::server::live::kind_grant_pairs(token);
+        REQUIRE_FALSE(pairs.empty());
+        CHECK(pairs[0].securable == securable);
+    }
+    // process_tree's second pair is the connections kind's own pair, which is its catalogue row.
+    const auto conns = yuzu::server::live::kind_grant_pairs("connections");
+    const auto tree = yuzu::server::live::kind_grant_pairs("process_tree");
+    REQUIRE(conns.size() == 1);
+    REQUIRE(tree.size() == 2);
+    CHECK(tree[1] == conns[0]);
+    check_pair("network_diag", "connections", conns[0]);
 }
 
 TEST_CASE("capability catalogue: system_reserved is true only for core_dispatch_capabilities.hpp "
@@ -552,6 +628,32 @@ TEST_CASE("capability catalogue: virtualization.wsl pins its exact classificatio
     REQUIRE(classified.has_value());
     CHECK(classified->securable == "Inventory");
     CHECK(classified->execute_gate == ExecuteGate::AdminOrApproval);
+}
+
+/// Exact-row pin for `system_hardening.trace_sessions`: a Windows-only read of the host's ETW
+/// session state (allowlisted names, counts for the rest) under `Security`:Read with no execute
+/// gate (owner decision 2026-11-28), checked on the fragment AND as the composed registry
+/// classifies it so neither a fragment edit nor a composition change can move it silently.
+TEST_CASE("capability catalogue: system_hardening.trace_sessions pins its exact classification",
+          "[server][dispatch][capability]") {
+    const auto rows = capdecls::plugin_action_catalogue_system_hardening();
+    REQUIRE(rows.size() == 2);
+    const auto& row = rows[1];
+    CHECK(row.plugin == "system_hardening");
+    CHECK(row.action == "trace_sessions");
+    CHECK(row.dispatch_class == DispatchClass::ReadOnly);
+    CHECK(row.mutability == Mutability::None);
+    CHECK(row.securable == "Security");
+    CHECK(row.operation == authz::Operation::Read);
+    CHECK(row.risk_tier == authz::RiskTier::Low);
+    CHECK(row.system_reserved == false);
+    CHECK(row.execute_gate == ExecuteGate::None);
+
+    const auto registry = build_registry(all_labeled_sources());
+    const auto classified = registry.classify("system_hardening", "trace_sessions");
+    REQUIRE(classified.has_value());
+    CHECK(classified->securable == "Security");
+    CHECK(classified->execute_gate == ExecuteGate::None);
 }
 
 /// Exact-row pin for `virtualization.runtime_posture`. Linux-only container-runtime posture read
@@ -859,8 +961,8 @@ TEST_CASE("capability catalogue: runtimes.dotnet, runtimes.jvm and runtimes.pyth
 /// Exact-row pin for `component_inventory.scan`, `.native`, `.python` and `.node`, the four rows of
 /// its fragment. `Inventory` (a software-inventory fact), not `Infrastructure`: all four are seeded
 /// securables, so the generic invariants accept either and only this pin catches a silent
-/// re-typing. `native` ships off through an action-level kill-switch seed, so its gate stays None:
-/// a gate here would be a second, different off-switch. `python` and `node` ship enabled, gate None.
+/// re-typing. `native` is on by default and switched off by the action-level kill switch, so its gate
+/// stays None: a gate here would be a second, different off-switch. `python` and `node` ship enabled, gate None.
 TEST_CASE("capability catalogue: component_inventory's four rows pin their exact classification",
           "[server][dispatch][capability]") {
     const auto rows = capdecls::plugin_action_catalogue_component_inventory();

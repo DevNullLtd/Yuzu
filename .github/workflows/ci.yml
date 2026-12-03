@@ -1440,9 +1440,18 @@ jobs:
       # (`yuzu-ci-postgres-<n>` on 127.0.0.1:15440+<n>, #2094; the shared
       # `yuzu-ci-postgres` on :15432 remains for single-agent boxes) — and
       # exports YUZU_TEST_POSTGRES_DSN via GITHUB_ENV — one-time cost per
-      # runner, no per-run install. Required since #1320 PR 1 (SOFT_EXIT=1):
-      # a missing Postgres fails the job here, before the test step.
+      # runner, no per-run install (plus a ~1 s restart per job on the
+      # per-agent containers, to reset DROP DATABASE aging). Required since
+      # #1320 PR 1 (SOFT_EXIT=1): a missing Postgres fails the job here,
+      # before the test step.
       - name: Ensure Postgres (server tests)
+        # The script bounds its per-job container restart itself; this bounds
+        # the rest (docker inspect/start/run and the image pull have no limit).
+        timeout-minutes: 15
+        env:
+          # Kill switch for the per-job restart: repository variable
+          # YUZU_CI_PG_RESTART_PER_JOB=0 (docs/ci-architecture.md).
+          YUZU_CI_PG_RESTART_PER_JOB_VAR: ${{ vars.YUZU_CI_PG_RESTART_PER_JOB }}
         run: bash scripts/ci/ensure-postgres.sh
 
       # #3443 Phase 2: fail fast on a broken DSN or an unrecognized pg_mode
@@ -2008,6 +2017,12 @@ jobs:
             export GITHUB_STEP_SUMMARY="$LOGS/ci-half-nonpg.summary.md"
             export YUZU_TEST_PROGRESS=1
             export YUZU_TEST_PROGRESS_FILE="$GITHUB_WORKSPACE/$LOGS/progress.log"
+            # Print a backtrace, the running case and MALLOC_PERTURB_ when
+            # yuzu_agent_tests (the only binary that links the listener) dies on a
+            # fatal signal (#7872). Observe-only: the process still dies from the
+            # same signal. Linux glibc, non-sanitizer. Exit-42 failures are not signals
+            # and are not captured. Remove once #7872 is root-caused.
+            export YUZU_TEST_CRASH_BACKTRACE=1
             rm -f "$YUZU_TEST_PROGRESS_FILE"
             # docs suite is OS-independent and runs on the Linux leg only; OS-contract
             # entries carry suite platform (tests/meson.build) and run on every leg.
@@ -2187,6 +2202,15 @@ jobs:
             exit 1
           fi
 
+      # Resolve the `<path>(+0xOFFSET)` frames the crash handler prints (the test
+      # binary hides its symbols). failure() leads the guard: an `if:` with no status
+      # function is implicitly success() and could never fire here.
+      - name: Symbolise test crash frames
+        if: failure()
+        env:
+          BUILDDIR: build-linux-${{ matrix.compiler }}-${{ matrix.build_type }}
+        run: scripts/ci/symbolise-crash-frames.sh "$BUILDDIR/meson-logs"
+
       # Run every registered migration pilot on the full Linux debug leg.
       # Keep the native reports and source identity even when a contract fails;
       # only the collector's portable bundle is uploaded (raw inputs stay private).
@@ -2343,6 +2367,20 @@ jobs:
           YUZU_SERVER_BIN: build-linux-${{ matrix.compiler }}-${{ matrix.build_type }}/server/core/yuzu-server
           YUZU_REQUIRE_PSQL: "1"
         run: bash tests/shell/test_gateway_peer_boot_refusal.sh
+
+      # /metrics pre-routing admission, driven through the real binary: the default refusal (401
+      # JSON for no credential, a wrong bearer token and a remote peer), --metrics-trust-loopback
+      # (a direct loopback peer admitted, refused with any of the six forwarding headers or from
+      # another peer), and --metrics-no-auth (any peer admitted). The Catch2 suite never builds
+      # ServerImpl, so no other test makes a request through the real pre-routing handler.
+      # YUZU_REQUIRE_PSQL: the test creates one database per boot through psql, so a missing psql
+      # is a failure here, never a skip.
+      - name: /metrics pre-routing live test
+        timeout-minutes: 10
+        env:
+          YUZU_SERVER_BIN: build-linux-${{ matrix.compiler }}-${{ matrix.build_type }}/server/core/yuzu-server
+          YUZU_REQUIRE_PSQL: "1"
+        run: bash tests/shell/test_metrics_preauth_live.sh
 
       - name: Gateway entrypoint cookie refusal test
         timeout-minutes: 3

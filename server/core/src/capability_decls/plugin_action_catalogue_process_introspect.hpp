@@ -15,7 +15,9 @@
 /// opens `/proc/<pid>` once (Linux) and reads bounded numbers, masks and fixed tokens (resource
 /// limits, signal masks, capabilities, seccomp, OOM and scheduling state) of ONE named process.
 /// On macOS it reads only the nice value, through libproc (one `proc_pidinfo` call, never a task
-/// port); the other facets answer a permanent `unsupported` row and read nothing.
+/// port); on Windows only the priority class and CPU list, through one process handle with query
+/// and wait rights; on both, the other facets answer a permanent `unsupported` row and read
+/// nothing.
 ///
 /// ONE row covers every facet at the top tier: data above this contract (file or memory
 /// contents, environment values, socket payloads, command-line arguments) is a NEW action with

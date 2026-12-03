@@ -71,6 +71,18 @@ stripped, whitespace collapsed) and checks:
      identifier the lambda uses; and EVERY use of the name `set_pre_routing_handler`, however
      spelled (a space or newline before the paren, a comment between, a bare mention), counts as
      a registration;
+ 12b. the unauthenticated answer is decided and rendered once: server.cpp calls
+     `unauthenticated_answer(` exactly once and `respond_unauthenticated(` exactly once and uses
+     neither name anywhere else; `renderer_problems` reads unauthenticated_response.hpp and
+     requires one `switch` in `respond_unauthenticated` with exactly one `case` per enumerator of
+     `UnauthenticatedAnswer` (read from web_utils.hpp) and no `default:` label, and its
+     signature and whole body equal the pinned text (every status, the 401 JSON literal, the
+     content types, `HX-Redirect` and the redirect), so a new
+     enumerator is a `-Werror=switch` compile error (the switch lives there because a `switch` is
+     banned in the stretch pinned by 11);
+ 12c. `answer_inventory_problems` reads every source under server/core/src and requires that none
+     other than server.cpp, web_utils.hpp and unauthenticated_response.hpp names
+     `unauthenticated_answer`, `UnauthenticatedAnswer` or `respond_unauthenticated`;
  13. a registration inventory (`inventory_problems`) reads every C / C++ / Objective-C(++) source
      (`SOURCE_SUFFIXES`: `.cpp .hpp .h .inc .inl .cc .cxx .hh .hxx .ipp .mm .m`) under
      server/core/src (comments stripped, literals blanked, line splices applied) and requires
@@ -87,6 +99,11 @@ What the lexical gate cannot see:
     `resolve_session` (statements before it are unconstrained beyond the four pinned early
     returns, the lambda head and the forbidden-token lists; the stretch after it is pinned
     exactly);
+  - a `#define`, `using` or declaration elsewhere in unauthenticated_response.hpp (or in a header
+    it includes) that changes what a pinned statement of `respond_unauthenticated` means: only
+    the function's signature and body are compared. The Catch2 test
+    `tests/unit/server/test_unauthenticated_response.cpp` asserts the rendered response of every
+    answer and is the backstop;
   - a macro defined in a header that server.cpp includes (only server.cpp's own `#define` lines
     are read), or a rebinding of a pinned name that the declaration scan does not recognise
     (a captured init, a structured binding);
@@ -457,14 +474,93 @@ NORETURN_CALL = re.compile(r"(?<![\w])(?:__builtin_unreachable|__builtin_trap|__
 # condition or status) breaks the equality. Changing it is a review event (see HINT).
 PINNED_RESOLVE_TO_GATE = (
     "auth_routes_->resolve_session(req); if (!session) { "
-    'if (req.path.starts_with("/api/") || req.path == "/events" || '
-    'req.path.starts_with("/mcp/")) { res.status = 401; '
-    'res.set_content(R"({"error":{"code":401,"message":"unauthorized"},'
-    '"meta":{"api_version":"v1"}})", "application/json"); } '
-    'else if (!req.get_header_value("HX-Request").empty()) { res.status = 401; '
-    'res.set_header("HX-Redirect", "/home"); res.set_content("", "text/plain"); } '
-    "else { res.set_redirect(home_ui::sign_in_location(req.path)); } "
+    "const auto answer = unauthenticated_answer(req.path, "
+    '!req.get_header_value("HX-Request").empty()); '
+    "respond_unauthenticated(answer, req, res); "
     "return httplib::Server::HandlerResponse::Handled; } ")
+
+# The answer's rendering: server.cpp decides once and renders once; the exhaustive `switch` lives
+# in unauthenticated_response.hpp (a `switch` is banned in the stretch above), and the enumerators
+# in web_utils.hpp.
+DECIDE_CALL = "unauthenticated_answer("
+RENDER_CALL = "respond_unauthenticated("
+RENDERER_HEADER = "unauthenticated_response.hpp"
+# The renderer's signature and body, EXACTLY (whitespace-collapsed, comments stripped, literals
+# kept): the status, the 401 JSON literal, the content types, `HX-Redirect` and the redirect are
+# the answer the unauthenticated request gets, so a change to any of them (or an early `return`
+# before the switch) is a review event.
+PINNED_RENDERER_SIGNATURE = ("inline void respond_unauthenticated(UnauthenticatedAnswer answer, "
+                             "const httplib::Request& req, httplib::Response& res)")
+PINNED_RENDERER_BODY = (
+    '{ switch (answer) { case UnauthenticatedAnswer::Json401: res.status = 401; '
+    'res.set_header("WWW-Authenticate", "Bearer"); '
+    'res.set_content(detail::a4_denial(res, 401, "unauthorized"), "application/json"); return; '
+    'case UnauthenticatedAnswer::HtmxRedirect401: res.status = 401; '
+    'res.set_header("HX-Redirect", "/home"); res.set_content("", "text/plain"); return; '
+    'case UnauthenticatedAnswer::SignInRedirect: '
+    'res.set_redirect(home_ui::sign_in_location(req.path)); return; } res.status = 401; }')
+ANSWER_ENUM = re.compile(r"\benum\s+class\s+UnauthenticatedAnswer\s*\{([^}]*)\}")
+ANSWER_CASE = re.compile(r"\bcase\s+UnauthenticatedAnswer::(\w+)\s*:")
+
+
+def answer_call_problems(tb):
+    """`tb` is server.cpp collapsed, comment-stripped and literal-blanked. The decision and the
+    rendering are each called exactly once (a second decision site or a second renderer is a
+    fork of the mapping), and no other spelling of the name is used."""
+    out = []
+    for name in (DECIDE_CALL, RENDER_CALL):
+        bare = name[:-1]
+        calls = len(re.findall(r"(?<![\w:.>])" + re.escape(bare) + r"\s*\(", tb))
+        uses = len(re.findall(r"(?<![\w])" + re.escape(bare) + r"\b", tb))
+        if calls != 1 or uses != 1:
+            out.append(f"server.cpp must call `{name}` exactly once and use the name nowhere "
+                       f"else (found {calls} call(s), {uses} use(s))")
+    return out
+
+
+def renderer_problems(header_src, utils_src):
+    """Problems with unauthenticated_response.hpp: the `switch` names every enumerator that
+    web_utils.hpp declares, exactly once each, and has no `default` label (so a new enumerator is
+    a compile error, not a fall into the sign-in redirect)."""
+    out = []
+    enum = ANSWER_ENUM.search(normalise(utils_src))
+    names = [n.strip() for n in enum.group(1).split(",") if n.strip()] if enum else []
+    if not names:
+        return ["web_utils.hpp does not declare `enum class UnauthenticatedAnswer {...}`"]
+    hc = collapse(strip_comments(splice_lines(header_src)))
+    hb = blank_literals(hc)  # same length as hc
+    at = hb.find("respond_unauthenticated(")
+    brace = hb.find("{", hb.find(")", at)) if at >= 0 else -1
+    close = find_close(hb, brace) if brace >= 0 else -1
+    if close < 0:
+        return [f"{RENDERER_HEADER} does not define respond_unauthenticated( with a body"]
+    body = hb[brace:close + 1]
+    actual_body = hc[brace:close + 1]
+    if actual_body != PINNED_RENDERER_BODY:
+        k = 0
+        while (k < min(len(actual_body), len(PINNED_RENDERER_BODY))
+               and actual_body[k] == PINNED_RENDERER_BODY[k]):
+            k += 1
+        out.append("the body of respond_unauthenticated is not exactly the pinned rendering "
+                   "(status, 401 JSON literal, content types, HX-Redirect, redirect, return "
+                   f"per case, the closing 401); first difference at offset {k}: expected "
+                   f"`{PINNED_RENDERER_BODY[max(0, k - 20):k + 40]}`, found "
+                   f"`{actual_body[max(0, k - 20):k + 40]}`. A formatting-only edit is a "
+                   "review event too: update PINNED_RENDERER_BODY in the same change")
+    actual_sig = hc[hc.rfind("inline", 0, at + 1):brace].strip()
+    if actual_sig != PINNED_RENDERER_SIGNATURE:
+        out.append("the signature of respond_unauthenticated is not the pinned one: expected "
+                   f"`{PINNED_RENDERER_SIGNATURE}`, found `{actual_sig}`")
+    if len(re.findall(r"\bswitch\s*\(", body)) != 1:
+        out.append("respond_unauthenticated must contain exactly one `switch`")
+    if re.search(r"\bdefault\s*:", body):
+        out.append("respond_unauthenticated has a `default:` label: a new enumerator would not "
+                   "be a compile error")
+    cases = ANSWER_CASE.findall(body)
+    if sorted(cases) != sorted(names):
+        out.append("respond_unauthenticated must have one case per UnauthenticatedAnswer "
+                   f"enumerator (enum: {sorted(names)}, cases: {sorted(cases)})")
+    return out
 
 
 def registration_in_conditional(sb):
@@ -526,6 +622,7 @@ def problems(src):
     if registration_in_conditional(sb):
         out.append("the set_pre_routing_handler( registration is inside a preprocessor "
                    "conditional (#if / #ifdef / #ifndef)")
+    out.extend(answer_call_problems(tb))
     body = lambda_body(t, REGISTRATION, tb)
     if body is None:
         out.append("could not extract the set_pre_routing_handler( lambda body")
@@ -794,6 +891,32 @@ SOURCE_SUFFIXES = frozenset({".cpp", ".hpp", ".h", ".inc", ".inl", ".cc", ".cxx"
 EXPECTED_REGISTRARS = {"health_routes.cpp": 1}
 
 
+ANSWER_USERS_ALLOWED = frozenset({"server.cpp", "web_utils.hpp", RENDERER_HEADER})
+ANSWER_NAMES = re.compile(r"\bunauthenticated_answer\b|\bUnauthenticatedAnswer\b|"
+                          r"\brespond_unauthenticated\b")
+
+
+def answer_inventory_problems(src_dir):
+    """No source file under `src_dir` other than server.cpp, web_utils.hpp (the decision) and
+    unauthenticated_response.hpp (the renderer) names the decision, the enumerators or the
+    renderer: a second consumer would be a second mapping from the answer to a response."""
+    src_dir = Path(src_dir)
+    if not src_dir.is_dir():
+        return [f"{src_dir} does not exist"]
+    out = []
+    for f in sorted(src_dir.rglob("*")):
+        rel = f.relative_to(src_dir).as_posix()
+        if f.suffix not in SOURCE_SUFFIXES or rel in ANSWER_USERS_ALLOWED:
+            continue
+        text = blank_literals(collapse(strip_comments(splice_lines(
+            f.read_text(encoding="utf-8", errors="replace")))))
+        if ANSWER_NAMES.search(text):
+            out.append(f"{rel} names the unauthenticated answer (unauthenticated_answer, "
+                       "UnauthenticatedAnswer or respond_unauthenticated): the mapping from the "
+                       "answer to a response lives in unauthenticated_response.hpp only")
+    return out
+
+
 def inventory_problems(src_dir):
     """Problems with the `set_pre_routing_handler` registrations in every source file under
     `src_dir` other than `server.cpp` (which `problems` covers)."""
@@ -836,6 +959,20 @@ class SameSiteWiring(unittest.TestCase):
 
     def test_source_is_clean(self):
         p = problems(self.raw)
+        for m in p:
+            print(f"\n::error::{TAG}: {m}{HINT}", file=sys.stderr)
+        self.assertEqual(p, [])
+
+    def test_answer_renderer_is_exhaustive(self):
+        p = renderer_problems(
+            (self.src_dir / RENDERER_HEADER).read_text(encoding="utf-8"),
+            (self.src_dir / "web_utils.hpp").read_text(encoding="utf-8"))
+        for m in p:
+            print(f"\n::error::{TAG}: {m}{HINT}", file=sys.stderr)
+        self.assertEqual(p, [])
+
+    def test_answer_has_no_other_consumer(self):
+        p = answer_inventory_problems(self.src_dir)
         for m in p:
             print(f"\n::error::{TAG}: {m}{HINT}", file=sys.stderr)
         self.assertEqual(p, [])
