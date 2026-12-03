@@ -229,6 +229,9 @@ exists, copy it into this table and change its row.
   freed space is reused. A purged record is removed from the store, but its bytes can remain in the
   file's free pages and write-ahead log until SQLite reuses them; the agent does not overwrite them.
 - Cancelling keeps the answers already collected until the 30 days are up.
+- Cancelling a survey the device does not hold answers `not_found`. If the agent moved its store aside
+  at its last start, the answer also says so (`bridge:store_reset`): the device cannot tell a survey it
+  never held from one that went with the old store.
 
 **Who can read the copy on the device.** The right to read results on the server (`Forensics:Read`,
 in the next table) does not cover this copy. It is a file on the device, and the bridge does not

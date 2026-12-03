@@ -301,7 +301,10 @@ record's `cancelled_at` is set, live collectors are told to stop, and their form
 10 s stop grace. It answers `stream_id`, `state` and `cancelled_members|<n>`. The `state` row is the
 survey after the call: `cancelled` when this call withdrew it, otherwise the survey's own state
 (`complete`, `expired` or `cancelled`) with `cancelled_members|0`. That includes a survey whose last
-answer was held in memory: this call stores it, and the survey then reads `complete`.
+answer was held in memory: this call stores it, and the survey then reads `complete`. A cancel of a
+survey the device does not hold answers `state|not_found` like a read does, and after a store reset it
+also carries `bridge:store_reset` (`CONSTRAINED` + `PARTIAL`): it cannot tell a survey it never held from one that went
+with the old store.
 
 - **Answers already collected are kept** until the 30-day purge. Cancel withdraws the question; it
   does not delete what was answered. That includes an answer the store has not taken yet: it is kept
