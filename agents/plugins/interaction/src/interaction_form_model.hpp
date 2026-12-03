@@ -409,6 +409,12 @@ namespace detail {
     return out;
 }
 
+/// The answer for a form that could not be shown, however that came about.
+[[nodiscard]] inline CallOutcome could_not_show() {
+    return not_answered("status|unavailable|dialog could not be shown", YUZU_RESULT_STATUS_UNAVAILABLE,
+                        "interaction:window_create_failed");
+}
+
 [[nodiscard]] inline std::string_view button_word(FormButton b) {
     switch (b) {
     case FormButton::ok:
@@ -442,8 +448,7 @@ namespace detail {
         return not_answered("status|unavailable|dialog cancelled", YUZU_RESULT_STATUS_CONSTRAINED,
                             "interaction:dialog_cancelled");
     case FormEnd::unavailable:
-        return not_answered("status|unavailable|dialog could not be shown",
-                            YUZU_RESULT_STATUS_UNAVAILABLE, "interaction:window_create_failed");
+        return detail::could_not_show();
     case FormEnd::submitted:
     case FormEnd::dismissed:
         break;
@@ -463,14 +468,12 @@ namespace detail {
                 button = FormButton::cancel;
                 break;
             case FormButtons::yes_no: // has no close item: nothing the user did can end it so
-                return not_answered("status|unavailable|dialog could not be shown",
-                                    YUZU_RESULT_STATUS_UNAVAILABLE, "interaction:window_create_failed");
+                return detail::could_not_show();
             }
         }
         const std::string_view word = detail::button_word(button);
         if (word.empty())
-            return not_answered("status|unavailable|dialog could not be shown",
-                                YUZU_RESULT_STATUS_UNAVAILABLE, "interaction:window_create_failed");
+            return detail::could_not_show();
         out.rows.push_back("response|" + std::string{word});
         return out;
     }
@@ -499,8 +502,7 @@ namespace detail {
         out.rows.push_back("question_count|" + std::to_string(spec.questions.size()));
         return out;
     }
-    return not_answered("status|unavailable|dialog could not be shown", YUZU_RESULT_STATUS_UNAVAILABLE,
-                        "interaction:window_create_failed");
+    return detail::could_not_show();
 }
 
 /// What a collector run returns for a form that ended so.
