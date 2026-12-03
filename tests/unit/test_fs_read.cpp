@@ -230,6 +230,82 @@ TEST_CASE("fs_read: a chunk whose own status is changed ends the read changed wi
     }
 }
 
+TEST_CASE("fs_read: a failed or changed read returns to where it began, and a resume skips nothing", "[fs_read]") {
+    // ok, ok, then the third chunk fails (an io status, a chunk that says changed, a stamp that moved): the two
+    // good chunks are discarded, so next_offset and stamp must be the call's own, never past them.
+    enum class Third { io, changed, stamp_moved };
+    for (const Third third : {Third::io, Third::changed, Third::stamp_moved}) {
+        for (const std::uint64_t offset : {std::uint64_t{0}, std::uint64_t{4096}}) {
+            for (const bool with_expect : {false, true}) {
+                Source src{pattern(2 * kMiB), {}, {}, {}};
+                FakeClock clock;
+                src.script = [&](std::size_t n) -> std::optional<fr::Chunk> {
+                    if (n != 2)
+                        return std::nullopt;
+                    if (third == Third::io)
+                        return bad(fr::ReadStatus::io);
+                    if (third == Third::changed)
+                        return bad(fr::ReadStatus::changed);
+                    fr::Chunk c = src.ok_chunk(src.calls[n].first, src.calls[n].second);
+                    c.stamp.mtime_ns += 1;
+                    return c;
+                };
+                const std::optional<fr::FileStamp> expect =
+                    with_expect ? std::optional<fr::FileStamp>{src.stamp()} : std::nullopt;
+                const fr::ReadResult r =
+                    fr::read_bounded(src.fn(), offset, budget(8 * kMiB, clock), clock.fn(), {}, expect);
+                INFO("third " << static_cast<int>(third) << " offset " << offset << " expect " << with_expect);
+                REQUIRE(src.calls.size() == 3);
+                CHECK((r.stop == fr::ReadStop::failed || r.stop == fr::ReadStop::changed));
+                CHECK(r.bytes.empty());
+                CHECK(r.next_offset == offset);
+                CHECK(r.stamp == expect);
+
+                // The documented resume of what it returned reads the whole range, byte for byte.
+                src.script = nullptr;
+                const fr::ReadResult again =
+                    fr::read_bounded(src.fn(), r.next_offset, budget(8 * kMiB, clock), clock.fn(), {}, r.stamp);
+                CHECK(again.stop == fr::ReadStop::complete);
+                CHECK(again.bytes == src.data.substr(static_cast<std::size_t>(offset)));
+            }
+        }
+    }
+}
+
+TEST_CASE("fs_read: a read that ends before its first chunk has no stamp, and its resume completes", "[fs_read]") {
+    // An immediate stop (the device-load yield path), a deadline that has already passed and a zero byte budget
+    // each end before any chunk was read: no file was seen, so there is no stamp to hand back, and handing back
+    // what the result holds must not read an untouched file as `changed`.
+    FakeClock clock;
+    struct Early {
+        fr::ReadStop stop;
+        fr::ReadBudget budget;
+        std::function<bool()> should_stop;
+    };
+    const std::vector<Early> early = {
+        {fr::ReadStop::stopped, budget(8 * kMiB, clock), [] { return true; }},
+        {fr::ReadStop::budget_time, fr::ReadBudget{8 * kMiB, 256 * kKiB, clock.t}, {}},
+        {fr::ReadStop::budget_bytes, budget(0, clock), {}},
+    };
+    for (const Early& e : early) {
+        Source src{pattern(kMiB + 3), {}, {}, {}};
+        const fr::ReadResult r = fr::read_bounded(src.fn(), 0, e.budget, clock.fn(), e.should_stop);
+        INFO("stop " << static_cast<int>(e.stop));
+        CHECK(r.stop == e.stop);
+        CHECK(r.status == fr::ReadStatus::ok);
+        CHECK(r.bytes.empty());
+        CHECK(r.next_offset == 0);
+        CHECK_FALSE(r.stamp.has_value());
+        CHECK(src.calls.empty());
+
+        const fr::ReadResult resumed =
+            fr::read_bounded(src.fn(), r.next_offset, budget(8 * kMiB, clock), clock.fn(), {}, r.stamp);
+        CHECK(resumed.stop == fr::ReadStop::complete);
+        CHECK(resumed.bytes == src.data);
+        CHECK(resumed.stamp == src.stamp());
+    }
+}
+
 TEST_CASE("fs_read: stamped_chunk stamps before and after the read, in that order (P1)", "[fs_read]") {
     const fr::FileStamp a{1, 2, 10, 100, 0};
     std::string order;
