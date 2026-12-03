@@ -6,8 +6,8 @@ release-preflight.sh, integration-test.sh and others source the helper under
 activate the pinned OTP when one exists, and leave PATH unchanged (and say so)
 when none does. Each case runs a fresh bash with HOME, PATH and the pin
 pointed at fake installs in a temp dir; the pin is a made-up major (97) so a
-real OTP on the host can never satisfy it. POSIX bash only; when zsh is
-installed, every case also runs with the helper sourced from zsh (the macOS
+real OTP on the host can never satisfy it. POSIX shells only: bash, and when
+zsh is installed, every case also runs with the helper sourced from zsh (the macOS
 login shell), which the helper re-sources under `emulate -R sh`.
 """
 import os
@@ -156,6 +156,20 @@ class EnsureErlangTests(unittest.TestCase):
         rc, erl, err = self.source_with_tools(tools, pin="96.1")
         self.assertEqual(rc, 0, err)
         self.assertIsNotNone(erl, err)
+
+    def test_an_inherited_zsh_self_path_cannot_choose_the_resolver(self):
+        # _yz_zsh_self is the zsh re-entry marker; a value in the caller's
+        # environment must never pick the directory whose erlang_toolchain.py
+        # is run.
+        planted = os.path.join(self.tmp, "planted")
+        os.makedirs(planted)
+        marker = os.path.join(self.tmp, "PLANTED_RAN")
+        with open(os.path.join(planted, "erlang_toolchain.py"), "w") as f:
+            f.write(f"open({marker!r}, 'w').close()\n")
+        rc, _, err = self.source(extra_env={
+            "_yz_zsh_self": os.path.join(planted, "ensure-erlang.sh")})
+        self.assertEqual(rc, 0, err)
+        self.assertFalse(os.path.exists(marker), err)
 
     def test_an_invalid_pin_falls_back_to_the_default_never_looser(self):
         rc, _, err = self.source(pin="'28; rm -rf x'")

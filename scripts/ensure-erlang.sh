@@ -42,18 +42,30 @@
 # would mistake a zsh `source` for a subprocess run and `exit` the caller's
 # shell: zsh asks $zsh_eval_context instead ("file" = being sourced). The
 # zsh-only syntax is inside eval strings so bash never parses it.
-if [ -n "${ZSH_VERSION:-}" ] && [ -z "${_yz_zsh_self:-}" ]; then
-    case " ${zsh_eval_context[*]:-} " in
-        *" file "*) ;;
-        *)
-            echo "ensure-erlang.sh must be sourced: source scripts/ensure-erlang.sh" >&2
-            exit 1
-            ;;
-    esac
-    eval '_yz_zsh_self=${(%):-%x}'
-    eval 'emulate -R sh -c ". \"\$_yz_zsh_self\""'
+# The re-entry is recognised only when $_yz_zsh_self names the file zsh is
+# sourcing right now AND sh emulation is active, so a value inherited from the
+# environment can never pick the directory whose erlang_toolchain.py runs;
+# under any other shell the variable is discarded before it is read.
+if [ -n "${ZSH_VERSION:-}" ] && [ -z "${BASH_VERSION:-}" ]; then
+    eval '_yz_zsh_here=${(%):-%x}'
+    if [ "${_yz_zsh_self:-}" != "$_yz_zsh_here" ] || [ "$(emulate)" != sh ]; then
+        case " ${zsh_eval_context[*]:-} " in
+            *" file "*) ;;
+            *)
+                echo "ensure-erlang.sh must be sourced: source scripts/ensure-erlang.sh" >&2
+                exit 1
+                ;;
+        esac
+        unset _yz_zsh_self
+        _yz_zsh_self=$_yz_zsh_here
+        unset _yz_zsh_here
+        eval 'emulate -R sh -c ". \"\$_yz_zsh_self\""'
+        unset _yz_zsh_self
+        return 0
+    fi
+    unset _yz_zsh_here
+else
     unset _yz_zsh_self
-    return 0
 fi
 
 # Refuse to run as a subprocess: PATH mutations would be discarded.
@@ -63,8 +75,8 @@ if [ -z "${_yz_zsh_self:-}" ] && [ "${BASH_SOURCE[0]:-$0}" = "${0}" ]; then
     exit 1
 fi
 
-# bash, or zsh through the re-entry above; dash and other shells are
-# unsupported (BASH_SOURCE, shopt).
+# dash and other shells are unsupported: the body needs bash (BASH_SOURCE,
+# shopt) or the zsh re-entry above.
 if [ -z "${BASH_VERSION:-}" ] && [ -z "${_yz_zsh_self:-}" ]; then
     echo "ensure-erlang.sh requires bash or zsh (got: ${SHELL:-unknown})" >&2
     return 0 2>/dev/null || true
