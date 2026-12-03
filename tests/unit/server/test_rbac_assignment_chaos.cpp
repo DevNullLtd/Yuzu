@@ -31,6 +31,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <functional>
 #include <memory>
 #include <string>
@@ -80,17 +81,26 @@ private:
 /// the second action lands inside the first. The functions must not touch Catch2 assertions.
 void race(const std::function<void()>& f0, const std::function<void()>& f1,
           std::chrono::microseconds f1_delay = std::chrono::microseconds{0}) {
-    std::atomic<int> ready{0};
-    const auto body = [&ready](const std::function<void()>& f, std::chrono::microseconds delay) {
-        ready.fetch_add(1);
-        while (ready.load() < 2)
+    // `go` is released by this thread once both workers exist, so a failed second thread
+    // construction releases the first (it then runs and is joined) instead of leaving it spinning.
+    std::atomic<bool> go{false};
+    const auto body = [&go](const std::function<void()>& f, std::chrono::microseconds delay) {
+        while (!go.load())
             std::this_thread::yield();
         if (delay.count() > 0)
             std::this_thread::sleep_for(delay);
         f();
     };
     ScopedJoin t0{std::thread([&] { body(f0, std::chrono::microseconds{0}); })};
-    ScopedJoin t1{std::thread([&] { body(f1, f1_delay); })};
+    ScopedJoin t1{[&] {
+        try {
+            return std::thread([&] { body(f1, f1_delay); });
+        } catch (...) {
+            go.store(true);
+            throw;
+        }
+    }()};
+    go.store(true);
     t0.join();
     t1.join();
 }
@@ -587,7 +597,7 @@ TEST_CASE("rbac assignment chaos CH-3 [residual]: an Administrator grant outlive
         CHECK(holds_admin(h, kLocalA));
     }
 
-    // The row returns (the same id signs in again): counted again, with NO new assignment.
+    // The row is reactivated by direct SQL (no sign-in or product path does it): counted again, with NO new assignment.
     h.audit_log.clear();
     REQUIRE(raw_set_active(h, kDOidc, true));
     CHECK(counted_admins(h) == 2);

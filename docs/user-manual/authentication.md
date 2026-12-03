@@ -920,7 +920,7 @@ Keep these limits in view when you do this:
 - **The grant outlives the person.** SCIM deprovisioning, a soft-deleted account and a later sign-in never remove a grant. A grant made before the person first signs in becomes live at that first sign-in, and an identity provider that reuses a subject, or a SAML NameID that is reused, inherits the grant its earlier holder left.
 - **A departed SSO administrator stays counted.** The last-Administrator guard counts an `Administrator` grant held by a principal with an active account row, and nothing deactivates an OpenID Connect row, so the guard keeps counting the person until the row is deactivated by other means (see the Auth Store Recovery Runbook, `docs/ops-runbooks/auth-db-recovery.md`). A SAML principal has no row: its grant is accepted but never counted, and a SAML session cannot use the assignment routes.
 - **Offboarding an SSO administrator:** unassign the grant first (`DELETE /api/v1/rbac/roles/Administrator/assignments?principal_id=<percent-encoded id>`, or the `unassign_rbac_role` MCP tool), confirm `removed` is `true`, then revoke the person's API tokens.
-- **Enforcement on and every administrator is an SSO principal:** turning enforcement off is refused unless an active local account has `role=admin`; recovery is the break-glass account or direct SQL.
+- **Enforcement on and every administrator is an SSO principal:** turning enforcement off is refused unless an active local account has `role=admin`; recovery is the break-glass account or direct SQL. With enforcement on, a local `role=admin` account that holds no `Administrator` grant is also refused on the assignment routes, so the recovery needs a grant for it as well (see the Auth Store Recovery Runbook).
 
 ### Listing Tokens
 

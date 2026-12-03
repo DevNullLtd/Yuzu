@@ -2790,7 +2790,7 @@ routes (they probe the same factor state), and stays refused until `yuzu-server 
 factor. The central check on the 41 ordinary rows refuses only while `--mfa-step-up-window-secs` is above 0 (at 0 it
 passes them without reading the store); approve and reject are two of those 41 but also run the approver rule in their
 own handler, which refuses regardless of the setting, as do the 2 factor-credential routes and the elevation routes. Settings self-disable and recovery-code regeneration are
-two of those routes, so such an account cannot use them to recover. An administrator API token passes the 40
+two of those routes, so such an account cannot use them to recover. An administrator API token passes the 41
 ordinary rows at the central check (issuing it was the step-up moment), but is refused `403` on the 2
 factor-credential routes and cannot approve or reject; and an administrator at generation `0` cannot mint one while
 the window is above 0, because creating a token is itself an ordinary step-up row.

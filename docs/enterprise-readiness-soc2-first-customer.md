@@ -626,7 +626,7 @@ deprovision and group-derived demotion site (a `409` on SCIM, audited as
 that keeps the fleet from losing its last administrator through an ordinary
 operation, **not** proof that anyone can sign in (a counted administrator may have no
 usable credential or step-up factor), and **not** an HA claim. Limits an assessor
-should know: SAML administrators (no `auth.users` row) and SSO administrators on the local-account column population are not counted (#5182), and a provisioned OpenID Connect administrator counted on the grant population stays counted for as long as its `auth.users` row is active, and no product path deactivates that row (SCIM deprovisioning revokes tokens and sessions but leaves it), so a departed SSO administrator stays counted until the row is deactivated by other means, whatever the identity provider's group says;
+should know: SAML administrators (no `auth.users` row) and SSO administrators on the local-account column population are not counted (#5182), and a provisioned OpenID Connect administrator counted on the grant population stays counted for as long as its `auth.users` row is active, and no product path deactivates that row (SCIM deprovisioning revokes the linked identity's tokens and sessions but leaves it), so a departed SSO administrator stays counted until the row is deactivated by other means, whatever the identity provider's group says;
 a rolling upgrade or a rollback runs without the guard on the binaries that lack it;
 direct SQL against the database is outside the rule; the SCIM Group role recompute has
 documented known limits and no alert rule ships for it yet (tracked in #5673; the

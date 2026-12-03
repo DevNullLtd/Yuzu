@@ -2356,19 +2356,19 @@ SQL
 
 **Symptom.** An `Administrator` grant held by a signed-in-through-OIDC principal (`oidc:...`) is counted by the
 last-Administrator guard, and removing the last other administrator's grant is allowed, or
-`POST /api/v1/rbac/enforcement` reports a `post_transition_administrators` that includes a person who has left
+`PUT /api/v1/rbac/enforcement` reports a `post_transition_administrators` that includes a person who has left
 the identity provider. Either way the guard is counting an account nobody can sign in to as an administrator.
 
 **Cause.** The guard counts every `Administrator` grant whose `principal_id` names an active `auth.users` row. An
 OpenID Connect sign-in provisions that row, and no product path deactivates it: SCIM deprovisioning revokes the
-person's API tokens and sessions and denies the login, but leaves the row active. A SAML principal has no row and is
+API tokens and sessions of the linked identity and denies its login, but leaves the row active. A SAML principal has no row and is
 never counted. Nothing removes the grant either: a grant is deleted only by an explicit unassign.
 
-**Find the principal.** List the active SSO rows that hold the grant, and compare them with the identity provider:
+**Find the principal.** List every account row that holds the `Administrator` grant (SSO rows have a `username` starting `oidc:`), and compare them with the identity provider:
 
 ```bash
 psql "$YUZU_POSTGRES_DSN" -c \
-  "SELECT u.username, u.is_active, u.last_login_at
+  "SELECT u.username, u.is_active, u.last_seen_at
      FROM rbac_store.principal_roles pr
      JOIN auth.users u ON u.username = pr.principal_id
     WHERE pr.role_name = 'Administrator' AND pr.principal_type = 'user'
@@ -2382,9 +2382,14 @@ psql "$YUZU_POSTGRES_DSN" -c \
    `unassign_rbac_role` MCP tool) and check that `removed` is `true`, then revoke the person's API tokens. This
    removes the grant; it does not deactivate the row, but a row with no grant counts for nothing.
 2. **No trusted administrator is left (or enforcement is on and only SSO administrators remain).** Arm the
-   break-glass account (see [Break-glass arm](#break-glass-arm-idp-outage-under---auth-modesso-only)), sign in as
-   it, and grant `Administrator` to a local user, or have a local `role=admin` account do it. Then do remedy 1.
-3. **Direct SQL, when neither is possible.** Deactivate the departed principal's row so the guard stops counting it:
+   break-glass account (see [Break-glass arm](#break-glass-arm-idp-outage-under---auth-modesso-only)) and sign in as
+   it. With enforcement on, the assignment routes also need the caller's own `Administrator` grant on an active
+   account, and a local `role=admin` account without that grant is refused with `403`. Insert the grant directly (see
+   "If the guard refuses an action you intend" in [RBAC](../user-manual/rbac.md)), then grant `Administrator` to a
+   local user and do remedy 1.
+3. **Direct SQL, when neither is possible.** First check that another counted administrator, or a local `role=admin`
+   account, will remain: deactivating the departed row can leave none. Then deactivate the departed principal's row so
+   the guard stops counting it:
 
    ```bash
    psql "$YUZU_POSTGRES_DSN" -c \

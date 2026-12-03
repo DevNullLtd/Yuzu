@@ -5320,7 +5320,7 @@ deprovisioning revokes the person's tokens and sessions and denies the login but
 SSO administrator reads `"active"` here until the row is deactivated by other means. Do not read `"active"` on an
 SSO row as proof the person is still in the identity provider; compare the export with the identity provider's
 roster, and offboard by unassigning the grant (see "Fleet-Wide Role Assignment" in `docs/user-manual/rbac.md`).
-A SAML principal has no `auth.users` row, so its grant has no account row to take a lifecycle state from.
+A SAML principal has no `auth.users` row, so its grant exports as `source="orphan"`, `lifecycle_state="unknown"`.
 
 #### `GET /api/v1/access-reviews`
 
@@ -5555,7 +5555,7 @@ separate, explicit operator action performed after reading this evidence.
 flag ≠ revoke.
 
 The access review itself revokes nothing at either scope. A fleet-wide role is removed with
-`DELETE /api/v1/rbac/roles/{name}/assignments/{principal_id}`. A role granted on a
+`DELETE /api/v1/rbac/roles/{name}/assignments/{principal_id}`, or, for an `oidc:` or `saml:` principal id, with the query form `DELETE /api/v1/rbac/roles/{name}/assignments?principal_id=<percent-encoded id>`. A role granted on a
 management group is removed with `DELETE /api/v1/management-groups/{id}/roles` (body
 `principal_type`, `principal_id`, `role_name`), which needs the global
 `ManagementGroup:Write` permission or `ITServiceOwner` on that group (an `ITServiceOwner`

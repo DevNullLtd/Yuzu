@@ -367,7 +367,10 @@ struct RbacRoleHarness {
                             [this](const httplib::Request& req, httplib::Response& res,
                                    const yuzu::server::auth::Session& session,
                                    const std::string& action) -> bool {
-                                step_up_actions.push_back(action);
+                                {
+                                    const std::lock_guard<std::mutex> lk(audit_mu);
+                                    step_up_actions.push_back(action);
+                                }
                                 return !step_up || step_up(req, res, session, action);
                             },
                             /*guardian_push_fn=*/{},
