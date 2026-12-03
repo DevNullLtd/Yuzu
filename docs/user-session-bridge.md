@@ -273,7 +273,7 @@ expires_at|<epoch seconds>
 user|CORP\jsmith
 status|answered | pending | suppressed | declined | cancelled | expired
 <the member's answer rows>
-gap|<from>/<to> <reason>           (a row the agent could not keep: row_limit, row_dropped, retry, ...)
+gap|<from>/<to> <reason>           (a row the agent could not keep: row_limit, row_dropped, retry, disconnect, start_failed)
 trail|shown 2026-11-28T09:00:00Z
 trail|closed answered 2026-11-28T09:04:12Z
 ```
