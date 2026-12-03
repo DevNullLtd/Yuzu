@@ -1,5 +1,6 @@
-// proc_snapshot_read.cpp -- bounded libproc read of one process. See proc_snapshot_read.hpp for
-// why this lives in agent-core rather than in the process_introspect plugin.
+// proc_snapshot_read.cpp -- bounded read of one process (macOS libproc, Windows process handle).
+// See proc_snapshot_read.hpp for why this lives in agent-core rather than in the
+// process_introspect plugin.
 
 #include <yuzu/agent/proc_snapshot_read.hpp>
 
@@ -11,6 +12,16 @@
 #include <sys/resource.h>
 
 #include <cstring>
+#elif defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+#include "guard_win_handle.hpp"
 #endif
 
 namespace yuzu::agent {
@@ -52,11 +63,59 @@ ProcSnapshot read_snapshot(int pid) {
     return out;
 }
 
+#elif defined(_WIN32)
+
+static_assert(kWinErrorAccessDenied == ERROR_ACCESS_DENIED);
+static_assert(kWinErrorInvalidParameter == ERROR_INVALID_PARAMETER);
+static_assert(kWinIdlePriorityClass == IDLE_PRIORITY_CLASS);
+static_assert(kWinBelowNormalPriorityClass == BELOW_NORMAL_PRIORITY_CLASS);
+static_assert(kWinNormalPriorityClass == NORMAL_PRIORITY_CLASS);
+static_assert(kWinAboveNormalPriorityClass == ABOVE_NORMAL_PRIORITY_CLASS);
+static_assert(kWinHighPriorityClass == HIGH_PRIORITY_CLASS);
+static_assert(kWinRealtimePriorityClass == REALTIME_PRIORITY_CLASS);
+
+ProcSnapshot read_snapshot(int pid) {
+    ProcSnapshot out;
+    const DWORD target = static_cast<DWORD>(pid);
+    // The one open: the limited pair, never inheritable; the code enables or adjusts no privilege.
+    const detail::ScopedWinHandle<&detail::close_handle_> process{
+        ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, target)};
+    if (!process) {
+        const DWORD e = ::GetLastError();
+        out.win_open_err = e != 0 ? e : ERROR_GEN_FAILURE; // a failed open never reads as opened
+        return out;
+    }
+    // Zero timeout: returns at once.
+    const auto exited = [&process, &out] {
+        const DWORD w = ::WaitForSingleObject(process.get(), 0);
+        if (w != WAIT_OBJECT_0 && w != WAIT_TIMEOUT)
+            out.win_wait_failed = true;
+        return w == WAIT_OBJECT_0;
+    };
+    // A pid with low bits set opens the process it rounds down to; the decision compares.
+    out.win_opened_pid = ::GetProcessId(process.get());
+    out.win_exited_before = exited();
+    FILETIME created{}, ended{}, kernel{}, user{};
+    if (::GetProcessTimes(process.get(), &created, &ended, &kernel, &user))
+        out.win_creation_filetime =
+            (static_cast<std::uint64_t>(created.dwHighDateTime) << 32) | created.dwLowDateTime;
+    out.win_priority_class = ::GetPriorityClass(process.get());
+    DWORD_PTR process_mask = 0;
+    DWORD_PTR system_mask = 0;
+    if (::GetProcessAffinityMask(process.get(), &process_mask, &system_mask)) {
+        out.win_affinity_ok = true;
+        out.win_process_affinity = process_mask;
+        out.win_system_affinity = system_mask;
+    }
+    out.win_exited_after = exited();
+    return out;
+}
+
 #else
 
 ProcSnapshot read_snapshot(int) {
     ProcSnapshot out;
-    out.err = ENOSYS; // non-Apple build: the only consumer (the macOS leg) never calls this
+    out.err = ENOSYS; // Linux builds only: neither consumer (the macOS, Windows legs) calls this
     return out;
 }
 
