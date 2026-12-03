@@ -134,7 +134,7 @@ are in the same --risks they are still sent to every agent (the run says so on s
 given with no destructive or forensic class selected are ignored, with a warning. A server-internal
 definition is never sent a target: it names no agent plugin, so if selected it is broadcast and the
 dispatch chokepoint denies it. A definition the server boot-seeds kill-switched (an action-level
-default-off seed, today crossplatform.components.native) is classed default-off: the server refuses it
+default-off seed; no definition is one today) is classed default-off: the server refuses it
 until an operator enables its kill switch, so it runs only with --risks default-off, broadcast like a
 safe row, on a stack where that has been done. A server.* row that the risk table classes destructive is skipped in
 a targeted run for the same reason, as is testing.chargen.start (it streams until stopped; start and
