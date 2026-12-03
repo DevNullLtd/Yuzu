@@ -145,8 +145,8 @@ void emit_spark_heartbeat_tags(TagMap& tags, bool running, const SparkEngineStat
         // Registry episode stays armable there (the watch is accepted and served once a pass
         // succeeds), but has nothing to serve right now, so it correctly drops out of THIS
         // CSV for that same window. A DEAD Service worker is inert yet its rule also stays in
-        // Guardian's supported set and armed, while watch() refuses it (#8985): boot_inert is
-        // never set by a runtime cause.
+        // Guardian's supported set (#8985): boot_inert is never set by a runtime cause, and a
+        // new arm attempt is refused by watch() and logged (design doc R5.7 (g)(5)).
         if (ms.inert)
             continue; // registered but not currently serviceable: not a capability
         if (!mechs.empty())

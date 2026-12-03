@@ -141,6 +141,19 @@ history:
     a pass in flight across a long suspend can read stalled on wake; forced native thread termination is
     not proven covered. No Service alert (#8988). This change does not resolve the liveness remainder
     for any other mechanism (R5.7 (g)(5)).
+  - 2026-12-03 - #8985 (governance round; no design change): the Linux bus-lost cause clears only when
+    the reopen connected, the bus answered a bus-level `org.freedesktop.DBus.GetId` probe, and the re-arm
+    pass saw no transport failure. A bus with no `systemd1` owner is unit absence by design, not a bus
+    fault, so it counts as recovered and every unit reads Stopped. A failed open, a failed probe or a
+    re-arm pass that finds the bus dead again now waits for the next retry (30 s in production) instead
+    of retrying at once. Limits added: a flaky bus can flap `service` in and out of the fleet series
+    with no hysteresis (no Service alert, #8988); a pause longer than the stall deadline that is not a
+    suspend (`SIGSTOP`, a container freeze, a virtual machine snapshot) can read as a stalled pass on
+    Linux too; after a worker dies the refusal of new watches starts a moment after the inert reading,
+    and a watch in that window is queued and never served; an agent not yet upgraded still advertises
+    a dead Service worker. Found by reading, not run: at the `prefer_spark` flip Guardian withdraws the
+    legacy guard before attaching the Spark rule, so a dead worker's refused arm would leave a rule with
+    neither (a flip-gate item; `prefer_spark` is never true in production today).
 ---
 
 # Spark Stage 2 — Guardian as the first SparkEngine consumer
@@ -1953,15 +1966,17 @@ consumer of `inert` needs and two further recorded limits.
    it must be resolved or explicitly accepted before the flip.
    **Status (2026-12-02, #8985, Service mechanisms on Linux and Windows).** The Service mechanism now leaves
    `yuzu.spark_mechs` while its worker thread is dead (the Linux poll thread, the Windows SCM thread;
-   until the agent restarts), its system bus is lost (Linux only), or one pass has run past 180 s. No alert reads the Service series (#8988): the shipped
+   until the agent restarts), its system bus is lost and no reconnect has yet passed (Linux only: the
+   reopen connected, the bus answered a bus-level probe and the re-arm pass saw no transport failure; a
+   bus with no systemd1 owner is unit absence by design, not a bus fault), or one pass has run past 180 s. No alert reads the Service series (#8988): the shipped
    `Yuzu*MechanismInert` rules are File and Registry only. A brief single-agent episode can be missed
    by one-minute sampling, and the alert hold applies to the fleet deficit, not to one endpoint.
    Accepted limits: a worker that dies or wedges while parked in its idle wait is not detected;
    the wire carries no cause, so the fleet series cannot tell dead from stalled from bus-lost
    (#8987); a dead Service worker is log-only for Guardian (the rule stays supported while `watch()`
-   refuses, and where a refused arm lands is a flip-time check); on Windows and macOS a pass in
-   flight across a long suspend can read stalled on wake, because the steady clock counts sleep
-   there; forced native thread termination is not proven covered. This change does not resolve the
+   refuses, and where a refused arm lands is a flip-time check); on Windows (and, unverified, macOS) a
+   pass in flight across a long suspend can read stalled on wake, because the steady clock counts
+   sleep there, and on Linux a non-suspend pause past the deadline can do the same; forced native thread termination is not proven covered. This change does not resolve the
    remainder for any other mechanism.
 
 **R5.7 as implemented (rung 9c PR-6 item 2, 2026-09-19)**: the re-measurement this section

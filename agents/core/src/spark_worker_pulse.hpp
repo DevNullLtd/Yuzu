@@ -2,12 +2,13 @@
  * spark_worker_pulse.hpp - one definition of "inside a pass" for a Spark mechanism worker
  * (#8985: a dead or wedged mechanism worker must not read healthy).
  *
- * WHAT THIS IS. A worker (the Service poll or SCM thread, the File completion-port thread, the
- * Registry sweeper) brackets the stretch of its loop that is NOT a deliberate wait with
+ * WHAT THIS IS. A worker brackets the stretch of its loop that is NOT a deliberate wait with
  * `begin()` ... `end()`. A reader on any other thread (the mechanism's lock-free `stats()`) asks
  * `stalled(deadline)`: has the worker been inside the current stretch for longer than the
  * deadline? The header is header-only and names no OS type, so it compiles on every platform and
  * its pure half is tested on all three (tests/unit/test_spark_worker_pulse.cpp, [8985][pulse]).
+ * Today the Service poll thread (Linux) and SCM thread (Windows) use it; the File and Registry
+ * workers adopt it in later stages.
  *
  * MEANING (read this before quoting "stalled" anywhere). The pulse measures an ACTIVE INTERVAL
  * between two chosen wait boundaries on the stamped worker thread, not all work the thread ever
@@ -56,7 +57,8 @@
 namespace yuzu::agent {
 
 /// The shipped stall deadline for every Spark mechanism worker (owner ruling 66): an active
-/// interval longer than this reads as stalled.
+/// interval longer than this reads as stalled. Today the Service poll thread (Linux) and SCM
+/// thread (Windows) use the pulse; the File and Registry workers adopt it in later stages.
 inline constexpr std::chrono::seconds kSparkWorkerStallDeadline{180};
 
 /// The pure half: the arithmetic on the packed word, with no clock and no state, so a test can

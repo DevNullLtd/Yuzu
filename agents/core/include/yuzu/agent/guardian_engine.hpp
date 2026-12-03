@@ -1011,8 +1011,8 @@ public:
     /// Unsupported causes #4685 asks the log to tell apart: Warn for a mechanism that IS
     /// registered but refused to bind at start() (boot-inert - never emitted for a merely
     /// runtime-degraded episode, which stays armable, nor for a dead Service worker, whose
-    /// rule stays supported and armed while watch() refuses; neither reaches this branch at
-    /// all), Info for a spark type with no mechanism registered on this host at all (the
+    /// rule stays in the supported set (a new arm attempt is refused by watch() and logged);
+    /// neither reaches this branch at all), Info for a spark type with no mechanism registered on this host at all (the
     /// routine cross-platform gap). `level == None` (the default) means no Unsupported
     /// classification has logged yet this run. Locked, returned by value - same rationale
     /// as the sibling accessors above. No production caller.

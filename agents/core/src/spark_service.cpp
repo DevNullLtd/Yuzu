@@ -389,7 +389,7 @@ public:
     /// capability from one that is not. `inert_` is ENTIRELY boot-time (#4685: the system
     /// bus never opened, the container case), and that alone is `.boot_inert`. `.inert` is
     /// the union of that and the three runtime causes (#8985): the poll thread died
-    /// (`worker_dead_`), the system bus was lost and not yet confirmed again
+    /// (`worker_dead_`), the system bus was lost and no reconnect has yet passed
     /// (`backend_down_`), or the poll thread has been inside one pass past the stall
     /// deadline (`pulse_`). A runtime cause NEVER sets `.boot_inert`: Guardian arms against
     /// `!boot_inert`, and a runtime cause must not read as a bind failure.
@@ -944,11 +944,11 @@ private:
                 nfds = 1;
             }
             // No mechanism lock is held here. If the interval that is ending ran past the stall
-            // deadline, the mechanism read inert for the excess: say so once, off every lock,
-            // BEFORE closing the interval (if the logger itself wedged, the worker then still
-            // reads stalled, which is true). A stuck worker cannot log its own onset.
-            // try/catch: an escaping logger exception would reach run()'s catch and kill the
-            // worker.
+            // deadline, the mechanism read inert from the deadline until now: say so once, off
+            // every lock, BEFORE closing the interval (if the logger itself wedged, the worker
+            // then still reads stalled, which is true). A stuck worker cannot log its own
+            // onset. try/catch: an escaping logger exception would reach run()'s catch and
+            // kill the worker.
             {
                 const auto ran = pulse_.active_for();
                 const auto deadline =
@@ -957,8 +957,8 @@ private:
                     try {
                         spdlog::warn(
                             "spark_service: poll thread ran one pass for {} ms (stall deadline "
-                            "{} ms): the service mechanism read inert for the excess and is "
-                            "resuming",
+                            "{} ms): the service mechanism read inert from the deadline until "
+                            "the pass ended, and now reads healthy",
                             std::chrono::duration_cast<std::chrono::milliseconds>(ran).count(),
                             std::chrono::duration_cast<std::chrono::milliseconds>(deadline)
                                 .count());
@@ -1202,7 +1202,8 @@ private:
     /// The poll thread terminated on an error and will not run again (#8985). Reset in start()
     /// before the thread exists and in stop() after the join.
     std::atomic<bool> worker_dead_{false};
-    /// The system bus was lost and has not been confirmed again (#8985). Same reset points.
+    /// The system bus was lost and no reconnect has yet passed the probe and a re-arm pass
+    /// without a transport failure (#8985). Same reset points.
     std::atomic<bool> backend_down_{false};
     /// "Inside a pass" for the poll thread (spark_worker_pulse.hpp).
     SparkWorkerPulse pulse_;
@@ -2275,11 +2276,11 @@ private:
             }
 
             // No mechanism lock is held here. If the interval that is ending ran past the stall
-            // deadline, the mechanism read inert for the excess: say so once, off every lock,
-            // BEFORE closing the interval (if the logger itself wedged, the worker then still
-            // reads stalled, which is true). A stuck worker cannot log its own onset.
-            // try/catch: an escaping logger exception would reach run()'s catch and kill the
-            // worker.
+            // deadline, the mechanism read inert from the deadline until now: say so once, off
+            // every lock, BEFORE closing the interval (if the logger itself wedged, the worker
+            // then still reads stalled, which is true). A stuck worker cannot log its own
+            // onset. try/catch: an escaping logger exception would reach run()'s catch and
+            // kill the worker.
             {
                 const auto ran = pulse_.active_for();
                 const auto deadline =
@@ -2288,8 +2289,8 @@ private:
                     try {
                         spdlog::warn(
                             "spark_service: SCM thread ran one pass for {} ms (stall deadline "
-                            "{} ms): the service mechanism read inert for the excess and is "
-                            "resuming",
+                            "{} ms): the service mechanism read inert from the deadline until "
+                            "the pass ended, and now reads healthy",
                             std::chrono::duration_cast<std::chrono::milliseconds>(ran).count(),
                             std::chrono::duration_cast<std::chrono::milliseconds>(deadline)
                                 .count());

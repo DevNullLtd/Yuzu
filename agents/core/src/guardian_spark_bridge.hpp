@@ -115,11 +115,13 @@ enum class RulePlacement {
 /// with nothing to proactively re-reconcile once the mechanism recovers (the bug
 /// #4685 exists to close - see guardian_engine.cpp's reconcile_rule_locked for
 /// the caller). A DEAD Linux or Windows Service worker is inert (#8985) but its
-/// rule also stays in this set and armed while watch() refuses it, because
-/// boot_inert is never set by a runtime cause (owner ruling 69: log-only for
-/// Guardian); a stalled or bus-lost Service worker is inert but still accepts
-/// watch(). This filter reads boot_inert only, by design. Callers therefore pass the BOOT-INERT-filtered set, never the
-/// heartbeat's own (union) inert-filtered set. CRITICAL: the discriminator is
+/// rule also stays in this set (it is not reclassified Unsupported), because
+/// boot_inert is never set by a runtime cause; a new arm attempt is refused by
+/// watch() and logged, and where a refused arm lands under prefer_spark is a
+/// flip-time check (design doc R5.7 (g)(5), the #8985 owner ruling). A stalled or
+/// bus-lost Service worker is inert but still accepts watch(). This filter reads
+/// boot_inert only, by design. Callers therefore pass the BOOT-INERT-filtered
+/// set, never the heartbeat's own (union) inert-filtered set. CRITICAL: the discriminator is
 /// capability membership, NEVER the text of an arm() rejection message
 /// (ADR-0021 platform-rejection) - a string match would silently misfile a
 /// rejection the day the message wording changes.

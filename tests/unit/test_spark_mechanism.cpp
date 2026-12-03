@@ -4428,7 +4428,7 @@ TEST_CASE("Service mechanism (Linux, direct): a poll thread stuck in its first p
     INFO("captured nothing: the default-logger swap may not reach libyuzu_agent_core (#3355)");
     CHECK(logged);
     if (logged) {
-        CHECK(line.find("resuming") != std::string::npos);
+        CHECK(line.find("now reads healthy") != std::string::npos);
         CHECK(line.find("(stall deadline 50 ms)") != std::string::npos); // the deadline is stated
     }
 }
@@ -4879,8 +4879,8 @@ TEST_CASE(YUZU_SPARK_8985_BUSLOSS_CHILD_CASE_NAME, "[.][8985-busloss-child]") {
     expect_all_stats_false_8985(mech->stats());
 }
 
-TEST_CASE("Service mechanism (Linux, private bus): a lost system bus reads inert until the bus "
-          "is confirmed again (#8985)",
+TEST_CASE("Service mechanism (Linux, private bus): a lost system bus reads inert until a "
+          "reconnect passes the probe and the re-arm pass (#8985)",
           "[spark][mechanism][linux][8985][busloss]") {
     const std::string daemon = find_on_path("dbus-daemon");
     if (daemon.empty())
@@ -14112,7 +14112,7 @@ TEST_CASE("Service mechanism (Windows, direct): an SCM thread stuck inside a pas
     CHECK(logged);
     if (logged) {
         CHECK(line.find("service mechanism") != std::string::npos);
-        CHECK(line.find("resuming") != std::string::npos);
+        CHECK(line.find("now reads healthy") != std::string::npos);
         CHECK(line.find("(stall deadline 50 ms)") != std::string::npos); // the deadline is stated
     }
 }

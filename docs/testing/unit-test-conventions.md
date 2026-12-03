@@ -20,9 +20,9 @@ Use `yuzu::test::unique_temp_path(prefix)` / `yuzu::test::TempDbFile` / `yuzu::t
 
 **Echo registry-live cases skip only on a named ETW environment cause.** When the Kernel-Registry ETW session does not open, `require_etw_or_skip` (`tests/unit/test_echo_registry_source.cpp`) reads the Win32 code from `RegistryReader::etw_start_error` and SKIPs for exactly two: 1450 (`ERROR_NO_SYSTEM_RESOURCES`, "the system trace-session limit is reached", whatever the elevation) and 5 on a non-elevated token ("not elevated"). Any other start error, elevated or not, FAILs with the code in the message; the 15 s await-timeout failure is unchanged. The classification is the pure `etw_skip_reason`, tested on every host.
 
-## Skip-versus-fail contract for the Linux Service spark case
+## Skip-versus-fail contract for the Linux Service spark cases
 
-The Linux Service spark case in `test_spark_mechanism.cpp` (a private `dbus-daemon` plus a child process, #5719 item 5) has its own skip-vs-fail contract: it SKIPs when `dbus-daemon` is not installed or the socket path is too long for `sockaddr_un`, and `YUZU_REQUIRE_SPARK_DBUS_TESTS` (non-empty and not `0`) turns that skip into a FAIL; no CI leg sets it yet (tracked in #7901).
+The Linux Service spark cases in `test_spark_mechanism.cpp` share one skip-vs-fail contract: the #5719 deaf-watch case and the #8985 private-bus `pollfail`, `busloss`, `reopen` and `restart` cases (each a private `dbus-daemon` plus a hidden child process of the test binary) SKIP when `dbus-daemon` is not installed or the socket path is too long for `sockaddr_un`, and the direct `[8985]` Linux cases SKIP when the mechanism reads boot-inert (no system bus). `YUZU_REQUIRE_SPARK_DBUS_TESTS` (non-empty and not `0`) turns every one of those skips into a FAIL; no CI leg sets it yet (tracked in #7901).
 
 ## Echo fresh-database opens: `echo_test_db.hpp`
 

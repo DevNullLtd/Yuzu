@@ -3922,12 +3922,13 @@ GuardianEngine::reconcile_rule_locked(const gpb::GuaranteedStateRule& rule, bool
         // recovery (the bug this fixes). Only a mechanism that could not bind its OS
         // facility at start() (every watch() refused) is excluded. A DEAD Linux or Windows
         // Service worker is inert (#8985) yet is NOT excluded either: boot_inert is never set
-        // by a runtime cause, so its rule stays in this set and armed while watch() refuses
-        // (owner ruling 69: log-only for Guardian). A stalled or bus-lost Service worker is
-        // inert but still accepts watch(). `registered` tracks
-        // every type this engine has ANY mechanism for, regardless of boot_inert - it
-        // backs the Unsupported-branch log split below (never-registered vs
-        // registered-but-boot-inert).
+        // by a runtime cause, so its rule stays in this set and is not reclassified
+        // Unsupported. A new arm attempt is refused by watch() and logged; where a refused arm
+        // lands under prefer_spark is a flip-time check (design doc R5.7 (g)(5), the #8985
+        // owner ruling). A stalled or bus-lost Service worker is inert but still accepts
+        // watch(). `registered` tracks every type this engine has ANY mechanism for,
+        // regardless of boot_inert - it backs the Unsupported-branch log split below
+        // (never-registered vs registered-but-boot-inert).
         std::set<SparkType> supported;
         std::set<SparkType> registered;
         if (spark_engine_)
@@ -4071,12 +4072,12 @@ GuardianEngine::reconcile_rule_locked(const gpb::GuaranteedStateRule& rule, bool
         // one that is registered but BOOT-INERT (#4685) - a TRANSIENT runtime-degraded
         // mechanism (a failed-pass File/Registry episode, a stalled or bus-lost Service worker)
         // is EXCLUDED from this branch (it stays armable, see the capability set above), and
-        // so is a DEAD Service worker (boot_inert is never set by a runtime cause, so the rule
-        // stays armed while watch() refuses it). A distinct terminal state now, not a legacy
-        // fallback - withdraw
-        // from BOTH backends and record it. Enforcement is unchanged from before F7 for
-        // the common off-Windows File/Registry case (legacy already no-ops there); what
-        // changes is reporting. That is NOT a universal guarantee, though:
+        // so is a DEAD Service worker (boot_inert is never set by a runtime cause, so its rule
+        // stays in the supported set; a new arm attempt is refused by watch() and logged). A
+        // distinct terminal state now, not a legacy fallback - withdraw from BOTH backends and
+        // record it. Enforcement is unchanged from before F7 for the common off-Windows
+        // File/Registry case (legacy already no-ops there); what changes is reporting. That is
+        // NOT a universal guarantee, though:
         // classify() keys off the REGISTERED-AND-ARMABLE capability set above, so a
         // registration failure or a registered-but-boot-inert mechanism can also land a
         // rule here on a platform where legacy might otherwise have worked. Fleet-loud
