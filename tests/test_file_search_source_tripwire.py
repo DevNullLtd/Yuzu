@@ -476,7 +476,10 @@ def selftest() -> int:
            "positional-read: an identifier that merely contains `pread` must not count")
     # The plugin's own names that begin with a pinned one are not the pinned call: exact spellings only.
     own = canonical("write_output(a); write_row = 1; read_file_extents(p); sync_state(1); recv_buf = 2; "
-                    "fwrite_x(1); ifstream_like = 3; O_CREATED = 1; async(f); prewrite(1);")
+                    "fwrite_x(1); ifstream_like = 3; O_CREATED = 1; async(f); prewrite(1); "
+                    "auto o = open_checked_x(p); auto m = my_fs_read; auto r = fs_reader(p); "
+                    "auto c = read_file_content_chunks(p); auto u = unset_file_content_for_test(1); "
+                    "auto v = reopen_for_content_x(p);")
     own_ids = {r for r, _ in source_problems(dict(src, **{driver: src[driver] + own}))}
     expect(own_ids == set(), f"scope: write_output(, read_file_extents( and the like must not count: {sorted(own_ids)}")
 
