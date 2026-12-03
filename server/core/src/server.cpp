@@ -2932,6 +2932,11 @@ public:
                           "Collection duration of a facet over its measured devices, by quantile "
                           "(0.5, 0.95), fleet-wide, refreshed with the catalogue rollup",
                           "gauge");
+        metrics_.describe("yuzu_software_facet_devices_at_limit",
+                          "Devices per installed-software collection facet whose enabled full or "
+                          "delta section carries lim=1 (a collection budget was reached), "
+                          "fleet-wide, refreshed with the catalogue rollup. No agent label.",
+                          "gauge");
         metrics_.describe("yuzu_software_normalization_pass_total",
                           "Software-title normalisation ticks by outcome (success/error); hourly, "
                           "or every 60 s while a backlog remains or the catalogue rollup has not "
@@ -6703,22 +6708,6 @@ public:
             }
         }
 
-        // SAM-22: component_inventory's `native` action ships switched off — an operator must
-        // enable it explicitly via PUT /api/v1/plugin-config/component_inventory/kill-switch with
-        // action=native. An ACTION-level seed: `scan` stays on. ON CONFLICT DO NOTHING, so an
-        // operator's own row is never overwritten on a restart.
-        if (plugin_config_store_ && !startup_failed_) {
-            if (!plugin_config_store_->seed_action_kill_switch_default_off(
-                    "component_inventory", "native",
-                    "default-off: reads every shared library under the application roots; enable per "
-                    "PUT /api/v1/plugin-config/component_inventory/kill-switch with action=native")) {
-                spdlog::error(
-                    "[PG] Refusing to start: component_inventory.native default-off kill-switch "
-                    "seed failed");
-                startup_failed_ = true;
-            }
-        }
-
         // process_introspect ships default-off (Forensics class, like remote_access_audit);
         // enable via PUT /api/v1/plugin-config/process_introspect/kill-switch.
         if (plugin_config_store_ && !startup_failed_) {
@@ -9580,15 +9569,11 @@ public:
                     tree.push_back(cset::GroupNode{g.id, g.parent_id, g.created_at});
                 return tree;
             };
-            deps.read_killed = [this]() -> std::optional<std::map<std::string, bool>> {
-                std::map<std::string, bool> killed;
-                for (const auto p : cset::kCollectionPlugins) {
-                    const auto ks = plugin_config_store_->get_kill_switch(p, "");
-                    if (!ks) // a degraded read must never read as every collector off
-                        return std::nullopt;
-                    killed[std::string{p}] = !ks->enabled;
-                }
-                return killed;
+            deps.read_killed = [this] {
+                return cset::fold_kill_switches(
+                    [this](std::string_view plugin, std::string_view action) {
+                        return plugin_config_store_->get_kill_switch(plugin, action);
+                    });
             };
             deps.read_membership =
                 [this](const std::string& agent_id) -> std::optional<std::vector<std::string>> {

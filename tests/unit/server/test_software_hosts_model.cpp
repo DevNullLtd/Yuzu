@@ -69,6 +69,67 @@ TEST_CASE("parse_hosts_params: a repeated key keeps the first value", "[server][
     CHECK(r->q == "alpha");
 }
 
+TEST_CASE("parse_hosts_params: the component coverage filter", "[server][software_hosts_model]") {
+    auto r = parse_hosts_params(params({{"component_coverage", "incomplete"}}));
+    REQUIRE(r);
+    CHECK(r->component_incomplete);
+    CHECK(r->component_kind.empty());
+    for (const char* kind : {"java", "native", "python", "node"}) {
+        r = parse_hosts_params(params({{"component_coverage", "incomplete"}, {"component_kind", kind}}));
+        REQUIRE(r);
+        CHECK(r->component_incomplete);
+        CHECK(r->component_kind == kind);
+    }
+    CHECK_FALSE(parse_hosts_params(params({}))->component_incomplete);
+
+    const auto complete = parse_hosts_params(params({{"component_coverage", "complete"}}));
+    REQUIRE_FALSE(complete);
+    CHECK(complete.error() == "invalid component_coverage (expected incomplete)");
+    const auto ruby = parse_hosts_params(
+        params({{"component_coverage", "incomplete"}, {"component_kind", "ruby"}}));
+    REQUIRE_FALSE(ruby);
+    CHECK(ruby.error() == "invalid component_kind (expected java, native, python or node)");
+    const auto bare = parse_hosts_params(params({{"component_kind", "java"}}));
+    REQUIRE_FALSE(bare);
+    CHECK(bare.error() == "component_kind requires component_coverage=incomplete");
+    CHECK_FALSE(parse_hosts_params(params({{"component_coverage", std::string("incomplete\0", 11)}})));
+}
+
+TEST_CASE("hosts cursor: bound to the component coverage filter", "[server][software_hosts_model]") {
+    const auto none = *parse_hosts_params(params({}));
+    const auto any = *parse_hosts_params(params({{"component_coverage", "incomplete"}}));
+    std::vector<std::string> fps{hosts_fingerprint(none), hosts_fingerprint(any)};
+    for (const char* kind : {"java", "native", "python", "node"})
+        fps.push_back(hosts_fingerprint(*parse_hosts_params(
+            params({{"component_coverage", "incomplete"}, {"component_kind", kind}}))));
+    CHECK(std::unordered_set<std::string>(fps.begin(), fps.end()).size() == fps.size());
+
+    // A cursor minted without the filter is refused with it, and the reverse.
+    const auto unfiltered = encode_hosts_cursor("x", 0, fps[0]);
+    const auto filtered = encode_hosts_cursor("x", 0, fps[1]);
+    CHECK(decode_hosts_cursor(unfiltered, fps[1]).error() == swc::CursorError::kFilterMismatch);
+    CHECK(decode_hosts_cursor(filtered, fps[0]).error() == swc::CursorError::kFilterMismatch);
+    CHECK(decode_hosts_cursor(filtered, fps[1]));
+
+    // The store query carries both members.
+    const auto sq = store_query(make_query(
+        *parse_hosts_params(params({{"component_coverage", "incomplete"}, {"component_kind", "node"}}))));
+    CHECK(sq.component_incomplete);
+    CHECK(sq.component_kind == "node");
+}
+
+TEST_CASE("audit_target: names the component coverage filter on one line", "[server][software_hosts_model]") {
+    CHECK(audit_target(*parse_hosts_params(params({}))) == "hosts:fleet");
+    CHECK(audit_target(*parse_hosts_params(params({{"component_coverage", "incomplete"}}))) ==
+          "hosts:fleet;component_coverage=incomplete");
+    const auto hostile = audit_target(*parse_hosts_params(
+        params({{"q", "a\nb\r;x"}, {"component_coverage", "incomplete"}, {"component_kind", "java"}})));
+    CHECK(hostile.find_first_of("\r\n") == std::string::npos);
+    CHECK(audit_target(*parse_hosts_params(
+              params({{"component_coverage", "incomplete"}, {"component_kind", "java"}}))) ==
+          "hosts:fleet;component_coverage=incomplete;component_kind=java");
+}
+
 TEST_CASE("resolve_host_search: case-insensitive literal substring over hostname and id",
           "[server][software_hosts_model]") {
     const Roster roster{{"a1", "Web-Server_01"}, {"a2", "db%host"}, {"b-xyz", ""}, {"a4", "other"}};
@@ -227,6 +288,25 @@ TEST_CASE("host_row_json: row_status equals derive_status for every combination"
             CHECK(j["facets"][0]["row_status"] == software_list::derive_status(status, enabled));
             CHECK(j["facets"][0]["enabled"] == enabled);
         }
+}
+
+TEST_CASE("host_row_json: only the component facet's row_status follows its token",
+          "[server][software_hosts_model]") {
+    for (const auto& [token, current] :
+         std::vector<std::pair<std::string, bool>>{{"", true},
+                                                   {"native=part", false},
+                                                   {"cut=rows", false},
+                                                   {"native=off", true},
+                                                   {"lim=1", true}}) {
+        CAPTURE(token);
+        auto r = host_row("a");
+        r.facets.push_back({.facet = "component_inventory", .status = "full", .token = token});
+        // Any other facet with the same token keeps derive_status.
+        r.facets.push_back({.facet = "installed_software.dpkg", .status = "full", .token = token});
+        const auto j = host_row_json(r, {});
+        CHECK(j["facets"][0]["row_status"] == (current ? "current" : "unconfirmed"));
+        CHECK(j["facets"][1]["row_status"] == "current");
+    }
 }
 
 TEST_CASE("hosts_response_json and host_detail_json shapes", "[server][software_hosts_model]") {

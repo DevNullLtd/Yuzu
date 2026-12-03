@@ -129,6 +129,15 @@ std::string_view derive_status(std::string_view facet_status, bool facet_enabled
     return "unconfirmed";
 }
 
+std::string_view derive_component_status(std::string_view facet_status, bool facet_enabled,
+                                         std::string_view facet_token) noexcept {
+    const auto status = derive_status(facet_status, facet_enabled);
+    // The two marker literals are mirrored in software_inventory_store.hpp kRowStatusCaseSql.
+    if (status == "current" && (facet_token.contains("=part") || facet_token.contains("cut=")))
+        return "unconfirmed";
+    return status;
+}
+
 // ── Parameters ───────────────────────────────────────────────────────────────
 
 std::expected<ListRequest, std::string> parse_list_params(const Params& p) {
@@ -521,7 +530,8 @@ nlohmann::json component_row_json(const SoftwareComponentRow& r, const DeviceFac
         {"path", r.path},
         {"anchor_app", r.anchor_app},
         {"first_seen", r.first_seen},
-        {"status", std::string(derive_status(r.facet_status, r.facet_enabled))},
+        {"status", std::string(derive_component_status(r.facet_status, r.facet_enabled,
+                                                        r.facet_token))},
         {"component_last_confirmed_at", epoch_or_null(r.last_confirmed_at)},
     };
 }
@@ -592,7 +602,8 @@ std::string components_csv(const std::vector<SoftwareComponentRow>& rows, const 
         append_row(out, {r.agent_id, host_text(facts, r.agent_id),
                          epoch_text(last_seen_of(facts, r.agent_id)), r.kind, r.name, r.version,
                          r.version_source, r.path, r.anchor_app, std::to_string(r.first_seen),
-                         std::string(derive_status(r.facet_status, r.facet_enabled)),
+                         std::string(derive_component_status(r.facet_status, r.facet_enabled,
+                                                             r.facet_token)),
                          epoch_text(r.last_confirmed_at)});
     return out;
 }

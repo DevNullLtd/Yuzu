@@ -75,6 +75,32 @@ TEST_CASE("publish_facet_health_gauges: all seven statuses, zeros included, no a
     CHECK(text.find("agent-secret") == std::string::npos);
 }
 
+TEST_CASE("publish_facet_health_gauges: devices_at_limit is its own per-facet family, cleared with the others; "
+          "the plugin-health JSON does not carry it",
+          "[software_plugin_health][model]") {
+    yuzu::MetricsRegistry m;
+    FacetHealth a = make("component_inventory", {{"full", 3}});
+    a.devices_at_limit = 2;
+    FacetHealth b = make("installed_software.dpkg", {{"full", 1}});
+    sph::publish_facet_health_gauges(m, {a, b});
+    auto text = m.serialize();
+    CHECK(text.find("yuzu_software_facet_devices_at_limit{facet=\"component_inventory\"} 2") !=
+          std::string::npos);
+    CHECK(text.find("yuzu_software_facet_devices_at_limit{facet=\"installed_software.dpkg\"} 0") !=
+          std::string::npos);
+
+    sph::publish_facet_health_gauges(m, {b});
+    text = m.serialize();
+    CHECK(text.find("yuzu_software_facet_devices_at_limit{facet=\"component_inventory\"}") ==
+          std::string::npos);
+
+    // The JSON body is the same whatever the at-limit count.
+    FacetHealth none_at_limit = a;
+    none_at_limit.devices_at_limit = 0;
+    CHECK(sph::plugin_health_json({a}, {}, 1, "").dump() ==
+          sph::plugin_health_json({none_at_limit}, {}, 1, "").dump());
+}
+
 TEST_CASE("plugin_health_json: duration and bytes distributions keep p50, p95 and max apart",
           "[software_plugin_health][model]") {
     // Six distinct values, so a swap of any two columns in the model or in the store's in-order
