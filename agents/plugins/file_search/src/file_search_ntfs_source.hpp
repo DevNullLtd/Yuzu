@@ -202,6 +202,7 @@ public:
         }
         std::tie(page_start_, last_) = *at;
         serial_ = resume.root_dev;
+        have_serial_ = !resume.after.empty(); // a resumed read already bound a serial, even a zero one
         pages();
         if (moved_)
             walk.position = fsr::Position{serial_, 0, {}, frn_position(page_start_, last_)};
@@ -281,8 +282,10 @@ private:
                 out_.end = SourceEnd::read_failed;
                 return;
             }
-            if (serial_ == 0)
+            if (!have_serial_) { // 0 is a real serial: "bound" is its own fact, not serial_ != 0
                 serial_ = page.volume_serial;
+                have_serial_ = true;
+            }
             if (page.volume_serial != serial_) {
                 out_.end = SourceEnd::volume_changed;
                 return;
@@ -486,6 +489,7 @@ private:
 
     NtfsEnumResult out_;
     std::uint64_t serial_{0};
+    bool have_serial_{false}; // true once a page (or the resume position) bound serial_
     std::uint64_t page_start_{0};
     std::uint64_t last_{0}; // the last finished record number of the page at page_start_
     bool moved_{false};
