@@ -69,6 +69,8 @@ covers the wait for the slot and the call together.
   This is kept because a real hang started by a queued caller must be marked.
 - `read_proc_snapshot_bounded` (macOS, its own slot, `kProcSnapshotDeadline` 5000 ms) keeps the
   immediate `Busy`: its documented `call_in_progress` answer does not change.
+- Update (2026-11-28, #8071): the same function also serves the Windows leg (one process handle),
+  with the same slot, the same constant and the same immediate `Busy`.
 
 ### D3. The worker owns every resource
 
@@ -115,8 +117,9 @@ covers the wait for the slot and the call together.
 
 ### D5. The plugin boundary
 
-- Of the headers this decision adds, a plugin includes `bounded_status.hpp` and the `win_*.hpp`
-  headers only. It does not include `bounded_single_flight.hpp`.
+- Of the headers this decision adds, a plugin includes `bounded_status.hpp`, `binary_version_read.hpp`
+  (which itself includes only `bounded_status.hpp` of this decision's headers) and the `win_*.hpp` headers only. It does
+  not include `bounded_single_flight.hpp`.
 - One transitive exception: `process_introspect` includes `proc_snapshot_read.hpp` for its status
   type, and that header includes the driver. Instantiating the driver there does not compile
   (`YUZU_AGENT_CORE_CONSUMER`).
@@ -142,6 +145,7 @@ covers the wait for the slot and the call together.
 | `read_local_group_members` | `win_account_enum.hpp` | `kGroupMembersDeadline` | 5000 ms | `g_members_slot` | all pages, up to 16,384 members |
 | `read_adapters` | `win_adapter_list.hpp` | `kAdapterListDeadline` | 5000 ms | `g_adapter_slot` | the adapter list |
 | `read_join_info` | `win_join_info.hpp` | `kJoinInfoDeadline` | 5000 ms | `g_join_slot` | one call |
+| `read_etw_sessions` | `win_etw_sessions.hpp` | `kEtwSessionsDeadline` | 5000 ms | `g_etw_slot` | the caller-token check, the logger-limit query and one session query (up to 256 sessions) |
 | `read_ntfs_volume` | `win_ntfs_enum.hpp` | `kNtfsVolumeDeadline` | 5000 ms | `g_volume_slot` | the volume open and the four control calls of one volume's facts |
 | `read_usn_enum_page` | `win_ntfs_enum.hpp` | `kUsnEnumDeadline` | 60000 ms | `g_usn_slot` | one `FSCTL_GET_NTFS_VOLUME_DATA` call for the serial and one `FSCTL_ENUM_USN_DATA` call into a 1 MiB buffer; one such page spanning 2,894,239 MFT record slots, with 6,292 records, ran past 5000 ms twice (the figures are at the constant in the header) |
 | `read_file_names_by_id` | `win_ntfs_enum.hpp` | `kFileNamesDeadline` | 5000 ms | `g_names_slot` | up to 1,024 ids and all their names, and the volume serial; the first id is always attempted, then the worker stops taking ids at three quarters of it and answers each remaining id as unattempted (1460, or 234 past the 8 MiB result cap) |
@@ -151,6 +155,8 @@ covers the wait for the slot and the call together.
 | `read_share_page` | `win_share_enum.hpp` | `kShareEnumDeadline` | 5000 ms | `g_share_slot` | one page |
 | `read_vss_snapshots` | `win_vss_snapshots.hpp` | `kVssDeadline` | 15000 ms | `g_vss_slot` | the whole walk, up to 1,024 entries |
 | `read_wts_sessions` | `win_wts_sessions.hpp` | `kWtsSessionsDeadline` | 5000 ms | `g_wts_slot` | the list and its queries, up to 4,096 sessions |
+
+`read_binary_version` (`yuzu::agent`, `binary_version_read.hpp`, constant `kBinaryVersionDeadline`, 2000 ms, slot `g_slot`) is a portable read: a Linux, macOS and Windows worker that re-opens one file and reads its executable header, one file per call, and waits behind a healthy call inside the same deadline. Its worker owns every descriptor and handle (D3) and sets its own thread environment. The measured worst healthy time that sets the constant is reported in the pull request that adds the function, as D6 requires.
 
 `yuzu::agent::read_device_load` (`agents/core/src/device_load_read.hpp`, `kDeviceLoadDeadline` 1000 ms,
 `g_load_slot`) bounds one device load reading on every OS.

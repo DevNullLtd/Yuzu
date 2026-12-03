@@ -11,12 +11,20 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <cstdint>
+#include <fstream>
 #include <functional>
 #include <map>
 #include <set>
 #include <string>
 #include <utility>
 #include <vector>
+
+#if defined(__linux__)
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 using namespace yuzu::server;
 namespace live = yuzu::server::live;
@@ -49,12 +57,44 @@ TEST_CASE("live kind table: one table, 22 dashboard kinds", "[live][model]") {
         CHECK(lk->audit_action == "device.live." + k);
         // A secondary dispatch is declared as a pair or not at all.
         CHECK(lk->plugin2.empty() == lk->action2.empty());
-        // Generic pipe-row kinds declare a prefix and columns together.
-        CHECK(lk->row_prefix.empty() == lk->columns.empty());
+        // Generic pipe-row kinds declare a prefix and columns together (services declares its columns
+        // per OS, through `os_shapes`).
+        CHECK(lk->row_prefix.empty() == (lk->columns.empty() && lk->os_shapes.empty()));
         seen_pairs.insert(lk->plugin + "/" + lk->action + "/" + lk->plugin2 + "/" + lk->action2);
     }
     // No two kinds resolve to the same dispatch (process_tree and processes differ by action).
     CHECK(seen_pairs.size() == 22);
+}
+
+// #9164: the dashboard result poll admits a stored row when its server-recorded plugin equals the
+// kind's plugin and decides the service-token ceiling on the SUPPLIED kind. That is only sound while
+// the kinds that share a plugin share the securables they are held to: a plugin whose kinds fell
+// under different securables would let a session whose ceiling holds one kind read the other's
+// output with a command id it did not dispatch. This pins the property for the table as it stands.
+// It says nothing about OTHER actions of the same plugin that are not a kind (the stored row carries
+// the plugin, not the action: tracked as a follow-up).
+TEST_CASE("live kind table: kinds that share a plugin share the securables they are held to",
+          "[live][model][security][ceiling]") {
+    std::map<std::string, std::set<std::pair<std::string, std::string>>> by_plugin;
+    for (const auto& k : all_kinds()) {
+        CAPTURE(k);
+        const auto lk = live::resolve_dashboard_kind(k);
+        REQUIRE(lk);
+        const auto pairs = live::kind_grant_pairs(k);
+        REQUIRE_FALSE(pairs.empty());
+        // The primary pair is the kind's own plugin's; the secondary belongs to plugin2.
+        by_plugin[lk->plugin].insert({std::string(pairs.front().securable),
+                                      std::string(pairs.front().operation)});
+        if (!lk->plugin2.empty()) {
+            REQUIRE(pairs.size() == 2);
+            by_plugin[lk->plugin2].insert({std::string(pairs.back().securable),
+                                           std::string(pairs.back().operation)});
+        }
+    }
+    for (const auto& [plugin, pairs] : by_plugin) {
+        CAPTURE(plugin);
+        CHECK(pairs.size() == 1);
+    }
 }
 
 // CO-2: the 22 `device.live.<kind>` audit verbs, written out as literals. The works-council
@@ -119,11 +159,12 @@ TEST_CASE("live kind table: the 22 pinned tokens resolve and listed neighbours d
     }
 }
 
-TEST_CASE("live kind table: escaped_rows is exactly the five kinds whose writers escape",
+TEST_CASE("live kind table: escaped_rows is exactly the six kinds whose writers escape",
           "[live][model]") {
     // hw_memory and hw_processors (#7040: the hardware cpu and dimm rows), smart and volumes
     // (disk_actions' format_*_row) and thermal (power_health's format_thermal_line) write every
-    // free-text field through safe_output_field, which escapes a pipe as `\|`. hw_disks and
+    // free-text field through safe_output_field, which escapes a pipe as `\|`; so does wifi (every
+    // free cell of the connected row goes through `sof` on all three legs, wifi_plugin.cpp). hw_disks and
     // hw_drivers write raw text (a Windows model or driver name is not escaped) and battery has
     // no free text. Any kind on the escape-aware split whose writer does not escape would let a
     // trailing backslash swallow the next separator, so the set is pinned exactly, in both
@@ -135,33 +176,45 @@ TEST_CASE("live kind table: escaped_rows is exactly the five kinds whose writers
         if (d->escaped_rows)
             escaped.insert(k);
     }
+    // adapters, users, netconfig, arp, dns_cache, listening and connections write raw text (an
+    // interface, account, host or alias name is not escaped), so they stay on the plain split.
     CHECK(escaped == std::set<std::string>{"hw_memory", "hw_processors", "thermal", "smart",
-                                           "volumes"});
+                                           "volumes", "wifi"});
     // The escape flag is independent of REST eligibility: the kinds that carry it are served
     // and their rows are split on an unescaped pipe by the shared parser.
-    for (const char* k : {"hw_memory", "hw_processors", "thermal", "smart", "volumes"})
+    for (const char* k : {"hw_memory", "hw_processors", "thermal", "smart", "volumes", "wifi"})
         CHECK(live::resolve_dashboard_kind(k)->rest_v1);
 }
 
-TEST_CASE("live kind table: REST subset is exactly the eleven served kinds", "[live][model]") {
+TEST_CASE("live kind table: REST subset is exactly the twenty-two served kinds", "[live][model]") {
     std::set<std::string> rest;
     for (const auto& k : all_kinds())
         if (live::resolve_rest_kind(k))
             rest.insert(k);
     // This exact-set pin is the tripwire for a positional mis-port of a boolean into LiveKind
     // (the hazard #8122 raised for `escaped_rows`): a positional `true` after `columns` would
-    // silently bind to `rest_v1` and widen the REST surface to a dashboard-only kind, which
-    // this check turns into a failure. Do not loosen it to a subset check.
-    CHECK(rest == std::set<std::string>{"uptime", "processes", "disk", "hw_disks", "hw_memory",
+    // silently bind to `rest_v1` and widen the REST surface to a kind that is not meant to be
+    // served, which this check turns into a failure. Do not loosen it to a subset check.
+    CHECK(rest == std::set<std::string>{"uptime", "processes", "process_tree", "services", "users",
+                                        "netconfig", "arp", "dns_cache", "listening", "connections",
+                                        "capture_sources", "disk", "hw_disks", "hw_memory",
                                         "hw_processors", "hw_drivers", "battery", "thermal", "smart",
-                                        "volumes"});
-    // The token list the surfaces print is the table's own, in table order.
+                                        "volumes", "adapters", "wifi"});
+    // All 22 dashboard kinds are served: the REST view is the whole table.
+    CHECK(rest.size() == all_kinds().size());
+    // The token list the surfaces print is the table's own, in TABLE order (the dashboard's
+    // historical order, which is also the order of kAllKindLabels): both published kind enums
+    // (OpenAPI, MCP) are written in this order.
     CHECK(live::rest_kind_tokens() ==
-          std::vector<std::string>{"uptime", "processes", "disk", "hw_disks", "hw_memory",
+          std::vector<std::string>{"uptime", "processes", "process_tree", "services", "users",
+                                   "netconfig", "arp", "dns_cache", "listening", "connections",
+                                   "capture_sources", "disk", "hw_disks", "hw_memory",
                                    "hw_processors", "hw_drivers", "battery", "thermal", "smart",
-                                   "volumes"});
+                                   "volumes", "adapters", "wifi"});
     CHECK(live::rest_kind_list("|") ==
-          "uptime|processes|disk|hw_disks|hw_memory|hw_processors|hw_drivers|battery|thermal|smart|volumes");
+          "uptime|processes|process_tree|services|users|netconfig|arp|dns_cache|listening|"
+          "connections|capture_sources|disk|hw_disks|hw_memory|hw_processors|hw_drivers|battery|"
+          "thermal|smart|volumes|adapters|wifi");
     // The REST view is the SAME row as the dashboard view, not a second table.
     for (const char* k : {"uptime", "processes", "hw_disks", "volumes"}) {
         const auto d = live::resolve_dashboard_kind(k);
@@ -189,13 +242,8 @@ TEST_CASE("live kind table: unknown or malformed tokens resolve to nothing", "[l
         CHECK_FALSE(live::resolve_dashboard_kind(k));
         CHECK_FALSE(live::resolve_rest_kind(k));
     }
-    // The eleven dashboard kinds that are not served yet stay dashboard-only.
-    for (const char* k : {"process_tree", "services", "users", "netconfig", "arp", "dns_cache",
-                          "listening", "connections", "capture_sources", "adapters", "wifi"}) {
-        CAPTURE(k);
-        CHECK(live::resolve_dashboard_kind(k));
-        CHECK_FALSE(live::resolve_rest_kind(k));
-    }
+    // process_tree is served like every other kind, but only as its exact token.
+    CHECK(live::resolve_rest_kind("process_tree"));
 }
 
 TEST_CASE("live kind table: process_tree carries the secondary connections dispatch",
@@ -206,6 +254,38 @@ TEST_CASE("live kind table: process_tree carries the secondary connections dispa
     CHECK(lk->action == "list_tree");
     CHECK(lk->plugin2 == "network_diag");
     CHECK(lk->action2 == "connections");
+    // Served on REST and MCP, slow class (the tree hashes every image under the plugin's 120 s
+    // budget), 2000 nodes on MCP (the output schema's maxItems for the kind is this value).
+    CHECK(lk->rest_v1);
+    CHECK(lk->slow);
+    CHECK(lk->mcp_max_rows == 2000);
+    CHECK(lk->audit_action == "device.live.process_tree");
+    // It is the ONLY kind with a second command.
+    for (const auto& k : all_kinds())
+        CHECK((k == "process_tree") == !live::resolve_dashboard_kind(k)->plugin2.empty());
+}
+
+TEST_CASE("live process_tree connections plan: only a pid-reporting OS is asked", "[live][model]") {
+    // Windows reports the owning pid and macOS the socket walk's pid: the join is sound.
+    for (const char* os : {"windows", "darwin"}) {
+        CAPTURE(os);
+        const auto plan = live::plan_process_tree_connections(os);
+        CHECK(plan.dispatch);
+        CHECK(plan.skip_reason.empty());
+    }
+    // Linux writes the socket INODE where the join needs a pid: never asked (owner ruling).
+    const auto lin = live::plan_process_tree_connections("linux");
+    CHECK_FALSE(lin.dispatch);
+    CHECK(lin.skip_reason == "no_pid_attribution");
+    CHECK(live::kConnectionsNoPidAttribution == "no_pid_attribution");
+    // An OS outside the agent's closed vocabulary is never guessed at, and never refuses the tree.
+    for (const char* os : {"", "?", "macos", "Windows", "WINDOWS", "Darwin", "freebsd", " linux", "linux "}) {
+        CAPTURE(os);
+        const auto plan = live::plan_process_tree_connections(os);
+        CHECK_FALSE(plan.dispatch);
+        CHECK(plan.skip_reason == "os_unknown");
+    }
+    CHECK(live::kConnectionsOsUnknown == "os_unknown");
 }
 
 TEST_CASE("live helpers: split_lines and pipe_fields", "[live][model]") {
@@ -248,6 +328,79 @@ TEST_CASE("live parsers: process tree guards uint32 narrowing", "[live][model][s
     CHECK(conns[0].remote_addr == "2.2.2.2");
     CHECK(conns[0].remote_port == 443);
     CHECK(conns[0].local_port == 80);
+}
+
+TEST_CASE("live parsers: the tree and connection parsers report a cut, never a silent stop",
+          "[live][model][security]") {
+    // At exactly kMaxLiveRows rows nothing was cut; one further data row is a cut and the parse stops.
+    const auto run_tree = [](std::size_t n, std::vector<std::string>* skipped, std::size_t* dropped) {
+        std::string in;
+        for (std::size_t i = 0; i < n; ++i)
+            in += "proc|" + std::to_string(i + 1) + "|0|n|h|p\n";
+        bool capped = false;
+        const auto nodes = live::parse_process_tree(in, skipped, dropped, &capped);
+        return std::pair{nodes.size(), capped};
+    };
+    CHECK(run_tree(live::kMaxLiveRows - 1, nullptr, nullptr) ==
+          std::pair<std::size_t, bool>{live::kMaxLiveRows - 1, false});
+    CHECK(run_tree(live::kMaxLiveRows, nullptr, nullptr) ==
+          std::pair<std::size_t, bool>{live::kMaxLiveRows, false});
+    CHECK(run_tree(live::kMaxLiveRows + 1, nullptr, nullptr) ==
+          std::pair<std::size_t, bool>{live::kMaxLiveRows, true});
+    const auto run_conns = [](std::size_t n) {
+        std::string in;
+        for (std::size_t i = 0; i < n; ++i)
+            in += "conn|tcp|1.1.1.1|1|2.2.2.2|2|9\n";
+        bool capped = false;
+        const auto conns = live::parse_process_conns(in, nullptr, nullptr, &capped);
+        return std::pair{conns.size(), capped};
+    };
+    CHECK(run_conns(live::kMaxLiveRows) == std::pair<std::size_t, bool>{live::kMaxLiveRows, false});
+    CHECK(run_conns(live::kMaxLiveRows + 1) == std::pair<std::size_t, bool>{live::kMaxLiveRows, true});
+    // A caller that passes no out-parameter keeps the old behaviour (the dashboard).
+    CHECK(live::parse_process_tree("proc|1|0|a|\n").size() == 1);
+
+    SECTION("every line that made no row is a kept skipped line") {
+        std::vector<std::string> skipped;
+        std::size_t dropped = 0;
+        bool capped = false;
+        const auto nodes = live::parse_process_tree(
+            "error|boom\nproc|4|0|System||\nproc|4294967296|4|huge|x|y\nproc|zz|0|bad|\nproc|1|2\n"
+            "garbage\n",
+            &skipped, &dropped, &capped);
+        REQUIRE(nodes.size() == 1);
+        CHECK(skipped == std::vector<std::string>{"error|boom", "proc|4294967296|4|huge|x|y",
+                                                  "proc|zz|0|bad|", "proc|1|2", "garbage"});
+        CHECK(dropped == 0);
+        CHECK_FALSE(capped);
+        std::vector<std::string> cskipped;
+        const auto conns = live::parse_process_conns(
+            "listen|tcp|0.0.0.0|22|9\nconn|tcp|1|2|3\nconn|tcp|1|2|3|4|4294967296\nconn|tcp|1|2|3|4|x\n"
+            "conn|tcp|1.1.1.1|80|2.2.2.2|443|800\n",
+            &cskipped, nullptr, nullptr);
+        REQUIRE(conns.size() == 1);
+        CHECK(cskipped.size() == 4);
+    }
+    SECTION("skipped lines past the bound are counted, not kept") {
+        std::string in;
+        for (std::size_t i = 0; i < live::kMaxLiveRows + 5; ++i)
+            in += "note " + std::to_string(i) + "\n";
+        in += "proc|1|0|a|\n";
+        std::vector<std::string> skipped;
+        std::size_t dropped = 0;
+        const auto nodes = live::parse_process_tree(in, &skipped, &dropped, nullptr);
+        CHECK(nodes.size() == 1);
+        CHECK(skipped.size() == live::kMaxLiveRows);
+        CHECK(dropped == 5);
+        std::string cin;
+        for (std::size_t i = 0; i < live::kMaxLiveRows + 3; ++i)
+            cin += "note\n";
+        std::vector<std::string> cs;
+        std::size_t cd = 0;
+        (void)live::parse_process_conns(cin, &cs, &cd, nullptr);
+        CHECK(cs.size() == live::kMaxLiveRows);
+        CHECK(cd == 3);
+    }
 }
 
 TEST_CASE("live parsers: services shapes follow the device OS, then the sniff", "[live][model]") {
@@ -625,14 +778,18 @@ TEST_CASE("live kind table: status_rows exist only on generic kinds, and every g
         const auto d = live::resolve_dashboard_kind(k);
         REQUIRE(d);
         CAPTURE(k);
-        if (d->columns.empty()) {
+        if (d->columns.empty() && d->os_shapes.empty()) {
             CHECK(d->status_rows.empty());
             continue;
         }
+        // A kind with per-OS shapes names its status rows against the narrowest of its shapes.
+        std::size_t width = d->columns.size();
+        for (const auto& shape : d->os_shapes)
+            width = width == 0 ? shape.columns.size() : std::min(width, shape.columns.size());
         for (const auto& conj : d->status_rows) {
             CHECK_FALSE(conj.empty());
             for (const auto& t : conj)
-                CHECK(t.column < d->columns.size());
+                CHECK(t.column < width);
         }
     }
     // The kinds that name status rows are exactly these (a new generic kind states its own).
@@ -640,8 +797,9 @@ TEST_CASE("live kind table: status_rows exist only on generic kinds, and every g
     for (const auto& k : all_kinds())
         if (!live::resolve_dashboard_kind(k)->status_rows.empty())
             with.insert(k);
-    CHECK(with == std::set<std::string>{"hw_disks", "hw_memory", "hw_processors", "hw_drivers",
-                                        "battery", "thermal", "smart", "volumes"});
+    CHECK(with == std::set<std::string>{"services", "hw_disks", "hw_memory", "hw_processors",
+                                        "hw_drivers", "battery", "thermal", "smart", "volumes",
+                                        "adapters", "wifi"});
 }
 
 TEST_CASE("live kind table: empty_is_normal and the MCP row caps are the recorded per-kind decisions",
@@ -650,14 +808,76 @@ TEST_CASE("live kind table: empty_is_normal and the MCP row caps are the recorde
     for (const auto& k : all_kinds())
         if (live::resolve_dashboard_kind(k)->empty_is_normal)
             normal.insert(k);
-    CHECK(normal == std::set<std::string>{"hw_drivers", "battery", "thermal", "smart", "volumes"});
+    CHECK(normal == std::set<std::string>{"users", "netconfig", "arp", "dns_cache", "listening",
+                                          "connections", "hw_drivers", "battery", "thermal", "smart",
+                                          "volumes", "wifi"});
     const std::map<std::string, std::size_t> caps{
         {"processes", 1000}, {"hw_drivers", 1000}, {"disk", 16},     {"hw_disks", 256},
         {"hw_memory", 256},  {"hw_processors", 256}, {"battery", 64}, {"thermal", 256},
-        {"smart", 128},      {"volumes", 256}};
+        {"smart", 128},      {"volumes", 256},     {"adapters", 256}, {"wifi", 16},
+        {"users", 256},      {"netconfig", 1000},  {"arp", 1000},     {"dns_cache", 1000},
+        {"listening", 1000}, {"connections", 1000},   {"services", 1000},  {"capture_sources", 64},
+        {"process_tree", 2000}};
     for (const auto& [k, cap] : caps) {
         CAPTURE(k);
         CHECK(live::resolve_dashboard_kind(k)->mcp_max_rows == cap);
+    }
+}
+
+TEST_CASE("live kind table: no_output_is_normal is exactly the five kinds whose legs write nothing when empty",
+          "[live][model][notes]") {
+    // Evidence is the producing plugin source: users (users_plugin.cpp do_logged_on writes one row per
+    // session and nothing else), listening and connections (network_diag_plugin.cpp writes neither a
+    // status nor an `error|` line on any path) and netconfig and arp (an empty table writes nothing;
+    // a failed read declares itself through `error|` or a typed status). Every other kind's leg always
+    // writes at least one line. The set is pinned in both directions: a kind joining it re-opens the
+    // "a silently failed read reads as 200 count 0" residual for that kind.
+    std::set<std::string> no_output;
+    for (const auto& k : all_kinds()) {
+        const auto d = live::resolve_dashboard_kind(k);
+        REQUIRE(d);
+        CAPTURE(k);
+        if (d->no_output_is_normal) {
+            no_output.insert(k);
+            // The flag only relaxes the no-line test: it is meaningless without empty_is_normal.
+            CHECK(d->empty_is_normal);
+        }
+    }
+    CHECK(no_output == std::set<std::string>{"users", "netconfig", "arp", "listening", "connections"});
+}
+
+TEST_CASE("live kind table: each newly served kind declares its recorded row, grant class and retry class",
+          "[live][model][notes]") {
+    struct Row {
+        const char* kind;
+        const char* plugin;
+        const char* action;
+        const char* prefix;
+        std::vector<std::string> columns;
+        bool slow;
+    };
+    const std::vector<Row> rows = {
+        {"users", "users", "logged_on", "user", {"user", "host_or_domain", "logon_type", "session"}, false},
+        {"netconfig", "network_config", "ip_addresses", "ip", {"adapter", "address", "prefix_len", "gateway"}, false},
+        {"arp", "network_config", "arp", "arp", {"iface", "ip", "mac", "type"}, false},
+        {"dns_cache", "network_config", "dns_cache", "cache_entry", {"name", "record_type"}, true},
+        {"listening", "network_diag", "listening", "listen", {"proto", "address", "port", "pid_or_inode"}, false},
+        {"connections", "network_diag", "connections", "conn",
+         {"proto", "local_address", "local_port", "remote_address", "remote_port", "pid_or_inode"}, false},
+        {"adapters", "network_config", "adapters", "adapter", {"name", "mac", "speed_mbps", "status"}, false},
+        {"wifi", "wifi", "connected", "connected",
+         {"ssid", "signal", "security", "bssid", "interface_or_channel"}, true}};
+    for (const auto& r : rows) {
+        CAPTURE(r.kind);
+        const auto lk = live::resolve_rest_kind(r.kind);
+        REQUIRE(lk);
+        CHECK(lk->plugin == r.plugin);
+        CHECK(lk->action == r.action);
+        CHECK(lk->row_prefix == r.prefix);
+        CHECK(lk->columns == r.columns);
+        CHECK(lk->slow == r.slow);
+        CHECK(lk->plugin2.empty());
+        CHECK(lk->audit_action == std::string("device.live.") + r.kind);
     }
 }
 
@@ -877,9 +1097,55 @@ TEST_CASE("live kind table: the OpenAPI kind enums and the empty-answer sentence
     REQUIRE(start != std::string::npos);
     CHECK(split_name_list(description.substr(start + lead.size(), end - start - lead.size())) ==
           empty_is_normal_tokens_in_table_order());
+    // The same sentence names the kinds where no line at all is also a normal answer: exactly the
+    // table's `no_output_is_normal` set, in table order.
+    {
+        const std::string no_output_lead = "that is still a 200 with count 0 for ";
+        const std::string no_output_tail = " (their plugins write nothing";
+        const auto e2 = description.find(no_output_tail);
+        REQUIRE(e2 != std::string::npos);
+        const auto s2 = description.rfind(no_output_lead, e2);
+        REQUIRE(s2 != std::string::npos);
+        std::vector<std::string> expected;
+        for (const auto& k : live::rest_kind_tokens())
+            if (live::resolve_rest_kind(k)->no_output_is_normal)
+                expected.push_back(k);
+        CHECK(split_name_list(description.substr(s2 + no_output_lead.size(),
+                                                 e2 - s2 - no_output_lead.size())) == expected);
+    }
     // The 400 text the route answers lists the same kinds.
     CHECK(live::rest_kind_list("|") ==
-          "uptime|processes|disk|hw_disks|hw_memory|hw_processors|hw_drivers|battery|thermal|smart|volumes");
+          "uptime|processes|process_tree|services|users|netconfig|arp|dns_cache|listening|"
+          "connections|capture_sources|disk|hw_disks|hw_memory|hw_processors|hw_drivers|battery|thermal|smart|"
+          "volumes|adapters|wifi");
+    // The shapes only services and capture_sources carry: the OS of a services answer and the
+    // sources of a capture_sources answer, both in the response schema.
+    CHECK(enum_of(result.at("properties").at("os")) == std::vector<std::string>{"windows", "linux", "darwin"});
+    const auto& src = result.at("properties").at("sources");
+    CHECK(src.at("type") == "array");
+    CHECK(src.at("items").at("required") == nlohmann::json::array({"name", "enabled", "rows"}));
+    CHECK(enum_of(src.at("items").at("properties").at("enabled")) ==
+          std::vector<std::string>{"true", "false", "errored"});
+    // The description names both kinds with their grant and the unreadable-OS refusal.
+    const auto& desc = post.at("description").get<std::string>();
+    CHECK(desc.find("Infrastructure:Read for adapters, services, netconfig, arp, dns_cache, listening, "
+                    "connections, capture_sources and wifi") != std::string::npos);
+    CHECK(desc.find("last_exit_status is launchctl's last exit code and pid - means not running") !=
+          std::string::npos);
+    const auto& r503 = post.at("responses").at("503").at("description").get<std::string>();
+    CHECK(r503.find("the operating system read that it needs before it sends anything failed") !=
+          std::string::npos);
+    CHECK(r503.find("failure audit row reason=os_lookup_failed") != std::string::npos);
+    CHECK(r503.find("the device is not connected (no_agents_reached, failure audit row "
+                    "reason=os_offline)") != std::string::npos);
+    // The permanent cause is its own status with no retry hint, and the ceiling is stated.
+    CHECK(post.at("responses").at("422").at("description").get<std::string>().find(
+              "(reason os_unsupported)") != std::string::npos);
+    CHECK(desc.find("A service-scoped token is also held to the ITServiceOwner role on every pair the "
+                    "kind dispatches, whatever its minter holds: users is outside that role") !=
+          std::string::npos);
+    CHECK(desc.find("the partial audit row names os_cause=os_offline, os_lookup_failed or os_unsupported") !=
+          std::string::npos);
 }
 
 TEST_CASE("kAllKindLabels: unknown is the last entry and every other entry is a table token",
@@ -889,4 +1155,578 @@ TEST_CASE("kAllKindLabels: unknown is the last entry and every other entry is a 
     CHECK(live::kAllKindLabels.size() == all_kinds().size() + 1);
     for (std::size_t i = 0; i + 1 < live::kAllKindLabels.size(); ++i)
         CHECK(live::kAllKindLabels[i] != "unknown");
+}
+
+// ── C2 (services and capture_sources): per-OS shapes, the absorb rule and the capture-source parser ─────
+
+TEST_CASE("live kind table: services carries per-OS shapes and no columns of its own; capture_sources is bespoke",
+          "[live][model][services]") {
+    const auto sv = live::resolve_rest_kind("services");
+    REQUIRE(sv);
+    CHECK(sv->plugin == "services");
+    CHECK(sv->action == "list");
+    CHECK(sv->audit_action == "device.live.services");
+    CHECK(sv->row_prefix == "svc");
+    CHECK(sv->columns.empty()); // the columns come from the device OS, never a default
+    CHECK(sv->plugin2.empty());
+    CHECK(sv->slow);
+    CHECK_FALSE(sv->empty_is_normal);
+    CHECK_FALSE(sv->no_output_is_normal);
+    CHECK_FALSE(sv->escaped_rows); // the agent writes the display name and the description raw
+    CHECK(sv->mcp_max_rows == 1000);
+    REQUIRE(sv->os_shapes.size() == 3);
+    const auto shape = [&](const char* os) -> const live::LiveOsShape& {
+        for (const auto& s : sv->os_shapes)
+            if (s.os == os)
+                return s;
+        FAIL("no shape for " << os);
+        return sv->os_shapes.front();
+    };
+    CHECK(shape("windows").columns == std::vector<std::string>{"name", "display_name", "status", "startup"});
+    CHECK(shape("linux").columns == std::vector<std::string>{"name", "status", "description"});
+    CHECK(shape("darwin").columns ==
+          std::vector<std::string>{"label", "pid", "last_exit_status", "startup"});
+    // No shape claims a run state: the macOS columns name the launchctl facts as they are.
+    for (const auto& s : sv->os_shapes)
+        for (const auto& c : s.columns)
+            CHECK(c != "state");
+    // The absorb rule of each shape leaves room for its anchored tail.
+    for (const auto& s : sv->os_shapes) {
+        CAPTURE(s.os);
+        REQUIRE(s.absorb_column != live::kNoAbsorb);
+        CHECK(s.absorb_column + 1 + s.absorb_tail <= s.columns.size());
+    }
+    CHECK(shape("windows").absorb_column == 1);
+    CHECK(shape("windows").absorb_tail == 2);
+    CHECK(shape("linux").absorb_column == 2);
+    CHECK(shape("linux").absorb_tail == 0);
+    CHECK(shape("darwin").absorb_column == 0);
+    CHECK(shape("darwin").absorb_tail == 3);
+    // The macOS agent's own row-cap sentinel is a status row on every shape.
+    REQUIRE(sv->status_rows.size() == 1);
+    CHECK(sv->status_rows[0].size() == 1);
+    CHECK(sv->status_rows[0][0].column == 0);
+    CHECK(sv->status_rows[0][0].value == "__truncated__");
+    // No other kind has per-OS shapes, and only `users` has an absorb rule of its own (CPP-1).
+    for (const auto& k : all_kinds()) {
+        const auto d = live::resolve_dashboard_kind(k);
+        REQUIRE(d);
+        CAPTURE(k);
+        CHECK(d->os_shapes.empty() == (std::string_view(k) != "services"));
+        CHECK((d->absorb_column == live::kNoAbsorb) == (std::string_view(k) != "users"));
+    }
+    const auto users = live::resolve_rest_kind("users");
+    REQUIRE(users);
+    CHECK(users->absorb_column == 1); // host_or_domain
+    CHECK(users->absorb_tail == 2);   // logon_type, session
+    CHECK(users->absorb_column + 1 + users->absorb_tail <= users->columns.size());
+
+    const auto cs = live::resolve_rest_kind("capture_sources");
+    REQUIRE(cs);
+    CHECK(cs->plugin == "echo");
+    CHECK(cs->action == "status");
+    CHECK(cs->audit_action == "device.live.capture_sources");
+    CHECK(cs->columns.empty());
+    CHECK(cs->os_shapes.empty());
+    CHECK_FALSE(cs->slow);
+    CHECK_FALSE(cs->empty_is_normal);
+    CHECK(cs->mcp_max_rows == 64);
+}
+
+TEST_CASE("resolve_kind_for_os: a shape per OS, never a guess, and a kind without shapes is unchanged",
+          "[live][model][services]") {
+    const auto sv = live::resolve_rest_kind("services");
+    REQUIRE(sv);
+    for (const char* os : {"windows", "linux", "darwin"}) {
+        CAPTURE(os);
+        CHECK(live::is_live_os(os));
+        const auto r = live::resolve_kind_for_os(*sv, os);
+        REQUIRE(r);
+        CHECK_FALSE(r->columns.empty());
+        CHECK(r->absorb_column != live::kNoAbsorb);
+        CHECK(r->plugin == "services");
+    }
+    // The vocabulary is the agent's compile-time one: nothing else, in any case or spelling.
+    for (const char* os : {"", "?", "Windows", "LINUX", "macos", "Darwin", "freebsd", "windows ", " linux"}) {
+        CAPTURE(os);
+        CHECK_FALSE(live::is_live_os(os));
+        CHECK_FALSE(live::resolve_kind_for_os(*sv, os));
+    }
+    // A kind with no shapes is returned as it is, whatever the OS text is.
+    const auto up = live::resolve_rest_kind("hw_memory");
+    REQUIRE(up);
+    for (const char* os : {"", "linux", "anything"}) {
+        const auto r = live::resolve_kind_for_os(*up, os);
+        REQUIRE(r);
+        CHECK(r->columns == up->columns);
+        CHECK(r->absorb_column == live::kNoAbsorb);
+    }
+}
+
+namespace {
+// The cells of every data row `parse_generic_rows` builds for `os`, one vector per row.
+std::vector<std::vector<std::string>> services_rows(const char* os, const std::string& output,
+                                                      std::vector<std::string>* raw = nullptr) {
+    const auto sv = live::resolve_rest_kind("services");
+    REQUIRE(sv);
+    const auto resolved = live::resolve_kind_for_os(*sv, os);
+    REQUIRE(resolved);
+    const auto g = live::parse_generic_rows(*resolved, output);
+    if (raw)
+        *raw = g.raw_rows;
+    return g.rows;
+}
+using Rows = std::vector<std::vector<std::string>>;
+} // namespace
+
+TEST_CASE("services rows: Windows display names with pipes stay in their column (absorb from both ends)",
+          "[live][model][services][absorb]") {
+    // svc|name|display_name|status|startup. The agent writes the display name raw.
+    CHECK(services_rows("windows", "svc|wuauserv|Windows Update|running|automatic\n") ==
+          Rows{{"wuauserv", "Windows Update", "running", "automatic"}});
+    // A pipe, several pipes and a leading or trailing pipe in the display name: status and startup
+    // are read from the END of the row, so they never shift.
+    CHECK(services_rows("windows",
+                        "svc|Fabrikam|Fab|rikam Sync | Service|running|automatic\n"
+                        "svc|X1|a||b|stopped|manual\n"
+                        "svc|X2||lead|stopped|disabled\n"
+                        "svc|X3|trail||stopped|manual\n"
+                        "svc|X4|a|b|c|d|e|f|start_pending|boot\n") ==
+          Rows{{"Fabrikam", "Fab|rikam Sync | Service", "running", "automatic"},
+               {"X1", "a||b", "stopped", "manual"},
+               {"X2", "|lead", "stopped", "disabled"},
+               {"X3", "trail|", "stopped", "manual"},
+               {"X4", "a|b|c|d|e|f", "start_pending", "boot"}});
+    // A short row is padded, not absorbed (a row at exactly the width is untouched).
+    CHECK(services_rows("windows", "svc|n|d\nsvc|n|d|running|auto\n") ==
+          Rows{{"n", "d", "", ""}, {"n", "d", "running", "auto"}});
+}
+
+TEST_CASE("services rows: Linux descriptions with pipes stay in the description",
+          "[live][model][services][absorb]") {
+    // svc|name|status|description. The description is the last cell and takes every surplus cell.
+    CHECK(services_rows("linux", "svc|sshd.service|running|OpenSSH server daemon\n") ==
+          Rows{{"sshd.service", "running", "OpenSSH server daemon"}});
+    CHECK(services_rows("linux",
+                        "svc|odd.service|exited|a | b | c\n"
+                        "svc|x.service|failed|\n"
+                        "svc|y.service|running|a||b\n"
+                        "svc|z.service|dead|||\n") ==
+          Rows{{"odd.service", "exited", "a | b | c"},
+               {"x.service", "failed", ""},
+               {"y.service", "running", "a||b"},
+               {"z.service", "dead", "||"}});
+    // A Linux description with a pipe makes a FIVE-field row, which is NOT the Windows shape here:
+    // the device OS decides the shape, and the row keeps its three Linux columns.
+    const auto rows = services_rows("linux", "svc|a.service|running|one|two\n");
+    REQUIRE(rows.size() == 1);
+    CHECK(rows[0].size() == 3);
+    CHECK(rows[0][2] == "one|two");
+}
+
+TEST_CASE("services rows: macOS exposes pid and last_exit_status and never a state",
+          "[live][model][services][absorb]") {
+    // svc|label|pid|last_exit_status|startup
+    CHECK(services_rows("darwin",
+                        "svc|com.apple.Finder|421|0|automatic\n"
+                        "svc|com.apple.mdworker|-|-9|disabled\n"
+                        "svc|com.vendor.job|-|0|unknown\n") ==
+          Rows{{"com.apple.Finder", "421", "0", "automatic"},
+               {"com.apple.mdworker", "-", "-9", "disabled"},
+               {"com.vendor.job", "-", "0", "unknown"}});
+    // An older agent wrote four fields (no startup): padded, startup reads empty.
+    CHECK(services_rows("darwin", "svc|com.old|12|0\n") == Rows{{"com.old", "12", "0", ""}});
+    // A malformed row with surplus cells: the label (the one cell that is text) absorbs them, so the
+    // three cells after it keep their columns.
+    CHECK(services_rows("darwin", "svc|com|evil|12|0|automatic\n") ==
+          Rows{{"com|evil", "12", "0", "automatic"}});
+    // The cap sentinel the agent writes is a row in the table of cells; the kind's status-row test
+    // (not the parser) turns it into a note.
+    const auto sv = live::resolve_rest_kind("services");
+    const auto rows = services_rows("darwin", "svc|__truncated__|-|512|-\n");
+    REQUIRE(rows.size() == 1);
+    CHECK(live::is_status_row(*sv, rows[0]));
+    CHECK_FALSE(live::is_status_row(*sv, {"com.apple.Finder", "421", "0", "automatic"}));
+}
+
+TEST_CASE("absorb: the rule applies only to a kind that declares it, only to a longer row, and never to an escaped kind",
+          "[live][model][services][absorb]") {
+    // A kind with no absorb rule trims a surplus cell, as ever.
+    const auto netconfig = live::resolve_rest_kind("netconfig");
+    REQUIRE(netconfig);
+    const auto g = live::parse_generic_rows(*netconfig, "ip|d|a|b|c|e|f\n");
+    REQUIRE(g.rows.size() == 1);
+    CHECK(g.rows[0] == std::vector<std::string>{"d", "a", "b", "c"});
+    // A kind that is escape-aware never absorbs: its pipes are escaped, so a surplus cell is a defect.
+    live::LiveKind esc = *live::resolve_rest_kind("services");
+    esc.columns = {"name", "status", "description"};
+    esc.absorb_column = 2;
+    esc.absorb_tail = 0;
+    esc.escaped_rows = true;
+    const auto e = live::parse_generic_rows(esc, "svc|a|b|c|d\n");
+    REQUIRE(e.rows.size() == 1);
+    CHECK(e.rows[0] == std::vector<std::string>{"a", "b", "c"});
+    // An inconsistent rule (head plus tail wider than the columns) is ignored, never an out-of-range read.
+    live::LiveKind bad = *live::resolve_rest_kind("services");
+    bad.columns = {"a", "b"};
+    bad.absorb_column = 1;
+    bad.absorb_tail = 3;
+    const auto b = live::parse_generic_rows(bad, "svc|1|2|3|4|5\n");
+    REQUIRE(b.rows.size() == 1);
+    CHECK(b.rows[0].size() == 2);
+    // A line made of pipes is bounded by its own length and builds exactly the declared cells.
+    const std::string pipes(5000, '|');
+    const auto lin = live::resolve_kind_for_os(*live::resolve_rest_kind("services"), "linux");
+    REQUIRE(lin);
+    const auto p = live::parse_generic_rows(*lin, "svc" + pipes + "\n");
+    REQUIRE(p.rows.size() == 1);
+    CHECK(p.rows[0].size() == 3);
+    CHECK(p.rows[0][2].size() == 4997); // every pipe after the first two cells is description text
+}
+
+TEST_CASE("parse_capture_status: the agent's own tri-state per source, in the agent's order, with the qualifying lines as notes",
+          "[live][model][capture]") {
+    const std::string out =
+        "storage_state|ok\n"
+        "db_health|ok|0\n"
+        "record_count|12\n"
+        "config|schema_version|7\n"
+        "config|warehouse_tables_ok|true\n"
+        "config|process_enabled|true\n"
+        "config|process_paused_at|0\n"
+        "config|process_rows|120\n"
+        "config|process_oldest_ts|1700000000\n"
+        "config|dns_enabled|errored\n"
+        "config|dns_rows|7\n"
+        "config|usage_enabled|false\n"
+        "config|arp_enabled|true\n"
+        "config|netqual_boot_rows|4\n"
+        "config|network_capture_method|etw\n";
+    const auto st = live::parse_capture_status(out);
+    REQUIRE(st.sources.size() == 4);
+    CHECK(st.sources[0].name == "process");
+    CHECK(st.sources[0].enabled == "true");
+    CHECK(st.sources[0].rows == 120);
+    // `errored` is reported as it is: the dashboard card shows it as off, the API does not.
+    CHECK(st.sources[1].name == "dns");
+    CHECK(st.sources[1].enabled == "errored");
+    CHECK(st.sources[1].rows == 7);
+    CHECK(st.sources[2].name == "usage");
+    CHECK(st.sources[2].enabled == "false");
+    CHECK(st.sources[2].rows == -1); // no `_rows` line: unknown, not zero
+    CHECK(st.sources[3].name == "arp");
+    CHECK(st.notes.empty()); // a healthy store qualifies nothing
+    CHECK_FALSE(st.capped);
+}
+
+TEST_CASE("parse_capture_status: a value outside the tri-state, a repeated key, an odd name, a bad count and an unhealthy store are notes",
+          "[live][model][capture]") {
+    const std::string out =
+        "config|tcp_enabled|maybe\n"            // not a tri-state value: no source, a note
+        "config|process_enabled|true\n"
+        "config|process_enabled|false\n"        // a repeat: the first wins, a note
+        "config|Bad Name_enabled|true\n"        // not a plausible source name: a note
+        "config|arp_enabled|true\n"
+        "config|arp_rows|abc\n"                 // not a number: rows unknown, a note
+        "config|dns_enabled|false\n"
+        "config|dns_rows|-5\n"                  // negative: rows unknown, a note
+        "storage_state|degraded\n"
+        "db_health|quarantined|1700000001\n"
+        "config|warehouse_tables_ok|false\n";
+    const auto st = live::parse_capture_status(out);
+    REQUIRE(st.sources.size() == 3);
+    CHECK(st.sources[0].name == "process");
+    CHECK(st.sources[0].enabled == "true");
+    CHECK(st.sources[1].name == "arp");
+    CHECK(st.sources[1].rows == -1);
+    CHECK(st.sources[2].name == "dns");
+    CHECK(st.sources[2].rows == -1);
+    const std::vector<std::string> expect{
+        "config|tcp_enabled|maybe",
+        "config|process_enabled|false",
+        "config|Bad Name_enabled|true",
+        "storage_state|degraded",
+        "db_health|quarantined|1700000001",
+        "config|warehouse_tables_ok|false",
+        "config|arp_rows: not a number; rows unknown",
+        "config|dns_rows: not a number; rows unknown"};
+    CHECK(st.notes == expect);
+    // Nothing at all (or only lines of other kinds) yields no source: the caller reads that as an
+    // agent that did not answer the question.
+    CHECK(live::parse_capture_status("").sources.empty());
+    CHECK(live::parse_capture_status("record_count|1\nconfig|x|y\n").sources.empty());
+}
+
+TEST_CASE("parse_capture_status: the source list is bounded by the parser cap",
+          "[live][model][capture][cap]") {
+    std::string out;
+    for (std::size_t i = 0; i < live::kMaxLiveRows + 3; ++i)
+        out += "config|s" + std::to_string(i) + "_enabled|true\n";
+    const auto st = live::parse_capture_status(out);
+    CHECK(st.sources.size() == live::kMaxLiveRows);
+    CHECK(st.capped);
+}
+
+// ── users absorb, the adapters unknown-speed sentinel, tree parser bounds ──
+
+TEST_CASE("users rows: a pipe in ut_host or ut_user never moves a cell into logon_type or session",
+          "[live][model][users][absorb]") {
+    const auto users = live::resolve_rest_kind("users");
+    REQUIRE(users);
+    const auto rows = [&](const std::string& out) {
+        const auto g = live::parse_generic_rows(*users, out);
+        std::vector<std::vector<std::string>> r(g.rows.begin(), g.rows.end());
+        return r;
+    };
+    using Rows = std::vector<std::vector<std::string>>;
+    // The CPP-1 wire example: a host written as `x|console|1` (raw utmp text) used to give
+    // logon_type `console` and session `1` to a remote pts session.
+    CHECK(rows("user|alice|x|console|1|remote|pts/0\n") ==
+          Rows{{"alice", "x|console|1", "remote", "pts/0"}});
+    // Hostile pipes in the host: one, several, leading, trailing, adjacent.
+    CHECK(rows("user|a|h|1|remote|pts/1\n"
+               "user|b||h|remote|pts/2\n"
+               "user|c|h||remote|pts/3\n"
+               "user|d|h||||remote|pts/4\n") ==
+          Rows{{"a", "h|1", "remote", "pts/1"},
+               {"b", "|h", "remote", "pts/2"},
+               {"c", "h|", "remote", "pts/3"},
+               {"d", "h|||", "remote", "pts/4"}});
+    // A pipe in ut_user shifts the user/host split only: the two anchored cells stay put.
+    const auto u = rows("user|al|ice|host|console|tty1\n");
+    REQUIRE(u.size() == 1);
+    CHECK(u[0][2] == "console");
+    CHECK(u[0][3] == "tty1");
+    // The shapes of all three OS legs (Linux `local` or a host, macOS `local` or a paren host,
+    // Windows a domain or `local`) are four cells and are untouched, and a short row is padded.
+    CHECK(rows("user|root|local|console|tty1\nuser|bob|10.0.0.5|remote|pts/0\n"
+               "user|carol|CORP|console|2\nuser|dan\n") ==
+          Rows{{"root", "local", "console", "tty1"},
+               {"bob", "10.0.0.5", "remote", "pts/0"},
+               {"carol", "CORP", "console", "2"},
+               {"dan", "", "", ""}});
+}
+
+TEST_CASE("adapters rows: the Windows all-ones speed sentinel reads 0, any other speed is kept",
+          "[live][model][adapters]") {
+    // UINT64_MAX / 10^6 with integer division: what the Windows agent writes for an adapter with no link.
+    static_assert(UINT64_MAX / 1'000'000ULL == 18446744073709ULL);
+    CHECK(live::kUnknownLinkSpeedMbps == "18446744073709");
+    const auto adapters = live::resolve_rest_kind("adapters");
+    REQUIRE(adapters);
+    CHECK(adapters->unknown_speed_column == 2);
+    const auto g = live::parse_generic_rows(
+        *adapters,
+        "adapter|Ethernet|AA:BB:CC:DD:EE:FF|1000|up\n"
+        "adapter|Wi-Fi 2|-|18446744073709|down\n"
+        "adapter|Odd|-|18446744073710|down\n"
+        "adapter|Odd2|-|184467440737090|down\n"
+        "adapter|tun0|-|0|unknown\n"
+        "adapter|18446744073709|18446744073709|5|up\n");
+    REQUIRE(g.rows.size() == 6);
+    CHECK(g.rows[0][2] == "1000");
+    CHECK(g.rows[1][2] == "0");              // the sentinel
+    CHECK(g.rows[2][2] == "18446744073710"); // one above: the device's own number
+    CHECK(g.rows[3][2] == "184467440737090");
+    CHECK(g.rows[4][2] == "0");
+    CHECK(g.rows[5][0] == "18446744073709"); // other columns are never mapped
+    CHECK(g.rows[5][1] == "18446744073709");
+    // No other kind maps a speed.
+    for (const auto& k : all_kinds()) {
+        const auto d = live::resolve_dashboard_kind(k);
+        REQUIRE(d);
+        CAPTURE(k);
+        CHECK((d->unknown_speed_column == live::kNoAbsorb) == (std::string_view(k) != "adapters"));
+    }
+}
+
+TEST_CASE("process tree parsers: a line of pipes builds at most the cells they read",
+          "[live][model][tree][security]") {
+    const std::string pipes(1u << 20, '|');
+    // A pipe-only line has no pid: it is a skipped line, not a node or a connection.
+    std::vector<std::string> skipped;
+    std::size_t dropped = 0;
+    CHECK(live::parse_process_tree("proc" + pipes + "\n", &skipped, &dropped).empty());
+    CHECK(skipped.size() == 1);
+    skipped.clear();
+    CHECK(live::parse_process_conns("conn" + pipes + "\n", &skipped, &dropped).empty());
+    CHECK(skipped.size() == 1);
+    // A valid row followed by a flood of pipes keeps fields 0 to 5 exactly (the path ends at the next
+    // pipe, as before the bound), and a valid connection likewise.
+    const auto nodes = live::parse_process_tree("proc|5|1|name|hash|/p/x" + pipes + "\n");
+    REQUIRE(nodes.size() == 1);
+    CHECK(nodes[0].pid == 5);
+    CHECK(nodes[0].ppid == 1);
+    CHECK(nodes[0].name == "name");
+    CHECK(nodes[0].sha256 == "hash");
+    CHECK(nodes[0].path == "/p/x");
+    const auto conns = live::parse_process_conns("conn|tcp|1.1.1.1|80|2.2.2.2|443|77" + pipes + "\n");
+    REQUIRE(conns.size() == 1);
+    CHECK(conns[0].pid == 77);
+    CHECK(conns[0].remote_addr == "2.2.2.2");
+    CHECK(conns[0].remote_port == 443);
+    // A four-cell proc row and a seven-cell conn row are the minimum, unchanged.
+    CHECK(live::parse_process_tree("proc|1|0|n\n").size() == 1);
+    CHECK(live::parse_process_conns("conn|tcp|a|1|b|2|9\n").size() == 1);
+    CHECK(live::parse_process_conns("conn|tcp|a|1|b|2\n").empty());
+}
+
+#if defined(__linux__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__) && \
+    !defined(__SANITIZE_UNDEFINED__)
+#if defined(__has_feature)
+#if !__has_feature(address_sanitizer) && !__has_feature(thread_sanitizer)
+#define YUZU_LIVE_MODEL_RLIMIT_TEST 1
+#endif
+#else
+#define YUZU_LIVE_MODEL_RLIMIT_TEST 1
+#endif
+#endif
+#ifdef YUZU_LIVE_MODEL_RLIMIT_TEST
+// The allocation bound itself: the pipe-only line is parsed in a child whose address space may grow by
+// only 160 MiB. Parsing one 16 MiB line into every cell (unbounded pipe_fields) needs 16 M strings of
+// 32 bytes, about 512 MiB, which the limit refuses; the bounded parse needs a few copies of the line.
+TEST_CASE("process tree parsers: a 16 MiB pipe-only line parses inside a bounded address space",
+          "[live][model][tree][security][rlimit]") {
+    const std::string pipes(16u << 20, '|');
+    const std::string tree_in = "proc" + pipes + "\n";
+    const std::string conn_in = "conn" + pipes + "\n";
+    std::ifstream statm("/proc/self/statm");
+    unsigned long pages = 0;
+    statm >> pages;
+    const auto here = static_cast<rlim_t>(pages) * static_cast<rlim_t>(::sysconf(_SC_PAGESIZE));
+    // Only the SOFT limit is lowered, and never above the hard limit the process already has: raising
+    // the hard limit is refused to an unprivileged process, and a hard limit already below the
+    // headroom this test needs cannot exercise the bound at all, so the test skips rather than fails.
+    rlimit current{};
+    REQUIRE(::getrlimit(RLIMIT_AS, &current) == 0);
+    const rlim_t wanted = here + (160ull << 20);
+    if (current.rlim_max != RLIM_INFINITY && current.rlim_max < wanted)
+        SKIP("the address-space hard limit is below the headroom this test needs");
+    const rlimit lim{std::min(wanted, current.rlim_max), current.rlim_max};
+    const pid_t child = ::fork();
+    REQUIRE(child >= 0);
+    if (child == 0) {
+        if (::setrlimit(RLIMIT_AS, &lim) != 0)
+            ::_exit(3);
+        try {
+            const auto n = live::parse_process_tree(tree_in);
+            const auto c = live::parse_process_conns(conn_in);
+            ::_exit(n.empty() && c.empty() ? 0 : 1);
+        } catch (...) {
+            ::_exit(2); // std::bad_alloc: the parse was not bounded
+        }
+    }
+    int status = 0;
+    REQUIRE(::waitpid(child, &status, 0) == child);
+    CHECK(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == 0);
+}
+#endif
+
+TEST_CASE("capture status parser: a flood of unique source names is capped, and the cap is reported",
+          "[live][model][capture][security]") {
+    std::string out;
+    for (std::size_t i = 0; i < live::kMaxLiveRows + 50; ++i)
+        out += "config|s" + std::to_string(i) + "_enabled|true\nconfig|s" + std::to_string(i) + "_rows|7\n";
+    // Bad `_rows` values for a flood of names add notes only up to the same bound.
+    for (std::size_t i = 0; i < live::kMaxLiveRows + 50; ++i)
+        out += "config|x" + std::to_string(i) + "_rows|nan\n";
+    const auto st = live::parse_capture_status(out);
+    CHECK(st.capped);
+    CHECK(st.sources.size() == live::kMaxLiveRows);
+    CHECK(st.sources[0].name == "s0");
+    CHECK(st.sources[0].rows == 7);
+    CHECK(st.notes.size() <= live::kMaxLiveRows);
+    // A repeated key is still a note and the first line still wins.
+    const auto rep = live::parse_capture_status("config|a_enabled|true\nconfig|a_enabled|false\n");
+    REQUIRE(rep.sources.size() == 1);
+    CHECK(rep.sources[0].enabled == "true");
+    CHECK(rep.notes.size() == 1);
+    CHECK_FALSE(rep.capped);
+}
+
+// A qualifying note line past the parser's own bound is COUNTED and cuts the answer (ADR-1005 C2
+// "Bounds"), as a skipped line does for every other kind: it never just vanishes.
+TEST_CASE("capture status parser: qualifying note lines past the bound are counted and cut the answer",
+          "[live][model][capture][cap]") {
+    constexpr std::size_t kCap = live::kMaxLiveRows;
+    const auto build = [](std::size_t n) {
+        std::string s = "config|dns_enabled|true\n";
+        for (std::size_t i = 0; i < n; ++i)
+            s += "storage_state|degraded\n";
+        return s;
+    };
+    const auto over = live::parse_capture_status(build(kCap + 5));
+    CHECK(over.capped);
+    CHECK(over.notes.size() == kCap);
+    CHECK(over.notes_dropped == 5);
+    CHECK(over.sources.size() == 1);
+    // One line past the bound is the smallest cut.
+    const auto one = live::parse_capture_status(build(kCap + 1));
+    CHECK(one.capped);
+    CHECK(one.notes_dropped == 1);
+    // Exactly the bound is not a cut.
+    const auto at = live::parse_capture_status(build(kCap));
+    CHECK_FALSE(at.capped);
+    CHECK(at.notes.size() == kCap);
+    CHECK(at.notes_dropped == 0);
+    // The not-a-number `_rows` notes appended after the loop count the same way.
+    std::string rows = build(kCap);
+    rows += "config|dns_rows|nan\n";
+    const auto late = live::parse_capture_status(rows);
+    CHECK(late.capped);
+    CHECK(late.notes_dropped == 1);
+}
+
+// The DEX group guide is the discovery projection an agentic worker reads before the operation
+// schema: it must name every served kind and the right audit-verb count, or the three kinds added
+// after it was written look unavailable (C2 adversarial review, C2/K1).
+TEST_CASE("live kind table: the DEX group guide names every served kind and the audit-verb count",
+          "[live][model][openapi]") {
+    // The default document is lean: the group guides ride only in the with-guides projection.
+    const auto spec = nlohmann::json::parse(yuzu::server::openapi_spec_with_guides_json());
+    const nlohmann::json* dex = nullptr;
+    for (const auto& t : spec.at("tags"))
+        if (t.at("name") == "DEX")
+            dex = &t;
+    REQUIRE(dex != nullptr);
+    const auto& guide = dex->at("x-yuzu-guide");
+    std::string live_text;
+    for (const auto& g : guide.at("good_to_know"))
+        if (g.at("label") == "Live read")
+            live_text = g.at("text").get<std::string>();
+    REQUIRE_FALSE(live_text.empty());
+    const auto& kinds = live::rest_kind_tokens();
+    for (const auto& k : kinds) {
+        INFO(k);
+        CHECK(live_text.find(k) != std::string::npos);
+    }
+    const std::string whole = guide.dump();
+    CHECK(whole.find("one verb for each of the twenty-two served kinds") != std::string::npos);
+    CHECK(kinds.size() == 22);
+    CHECK(whole.find("nineteen") == std::string::npos);
+}
+
+// ── the per-kind grant pairs (the service-token ceiling reads them) ───────────────────────────────
+
+TEST_CASE("kind_grant_pairs: every kind of the table names its pair, a Read on its securable; process_tree names two",
+          "[live][model][ceiling]") {
+    for (const auto& token : live::dashboard_kind_tokens()) {
+        INFO(token);
+        const auto pairs = live::kind_grant_pairs(token);
+        REQUIRE_FALSE(pairs.empty()); // a kind added without a pair would never reach the ceiling
+        for (const auto& p : pairs)
+            CHECK(p.operation == "Read");
+        CHECK(pairs.size() == (token == "process_tree" ? 2u : 1u));
+    }
+    const auto tree = live::kind_grant_pairs("process_tree");
+    REQUIRE(tree.size() == 2);
+    CHECK(tree[0] == live::LiveGrantPair{"Inventory", "Read"});         // the tree's own command
+    CHECK(tree[1] == live::LiveGrantPair{"Infrastructure", "Read"});   // network_diag/connections
+    CHECK(live::kind_grant_pairs("users") ==
+          std::vector<live::LiveGrantPair>{{"UserManagement", "Read"}});
+    // A token that is not a kind has no pair: a caller refuses it, never admits it.
+    CHECK(live::kind_grant_pairs("").empty());
+    CHECK(live::kind_grant_pairs("not_a_kind").empty());
+    CHECK(live::kind_grant_pairs("USERS").empty()); // exact match, as the kind resolvers
 }

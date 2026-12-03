@@ -406,6 +406,32 @@ TEST_CASE("openapi_spec_json(): GET /hardware-ci and DELETE /sle/agents state th
     CHECK(r500.find("retry_after_ms is 60000") != std::string::npos);
 }
 
+// The live read's omission reasons, its dns_cache wording and its 403 ceiling refusal: the
+// literal is split at the responses object (segment ceiling), so an edit that drops a reason here
+// would otherwise only show in the document.
+TEST_CASE("openapi_spec_json(): POST /dex/devices/{id}/live names every connections omission reason and "
+          "the ceiling refusal",
+          "[openapi][live]") {
+    json spec = json::parse(yuzu::server::openapi_spec_json(), nullptr, /*allow_exceptions=*/false);
+    REQUIRE_FALSE(spec.is_discarded());
+    const json& op = spec["paths"]["/dex/devices/{id}/live"]["post"];
+    const std::string d = op["description"].get<std::string>();
+    for (const char* reason : {"store_degraded", "shutting_down", "invalid_scope", "no_pid_attribution"})
+        CHECK(d.find(reason) != std::string::npos);
+    // One host was observed (systemd 259); an older systemd is by the agent's code only.
+    CHECK(d.find("an older systemd that still has the cache verb was not observed") !=
+          std::string::npos);
+    CHECK(d.find("an older systemd can still return") == std::string::npos);
+    const std::string r403 = op["responses"]["403"]["description"].get<std::string>();
+    CHECK(r403.find("ITServiceOwner ceiling lacks a pair the kind dispatches (reason dispatch_denied") !=
+          std::string::npos);
+    const std::string reason_desc =
+        spec["components"]["schemas"]["DexLiveResult"]["properties"]["connections_omitted_reason"]
+            ["description"].get<std::string>();
+    for (const char* reason : {"store_degraded", "shutting_down", "invalid_scope"})
+        CHECK(reason_desc.find(reason) != std::string::npos);
+}
+
 // #3844: that a write reported failed may be stored, where to check, and that the live stream
 // is not ordered are stated in the spec itself, not only in the manual.
 TEST_CASE("openapi_spec_json(): execution cancel, rerun and events state the unconfirmed write and "

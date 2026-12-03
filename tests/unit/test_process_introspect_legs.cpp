@@ -2,14 +2,14 @@
  * test_process_introspect_legs.cpp -- the OS-free decision seam of the process_introspect plugin:
  * the pure errno classifiers, inspect_linux over an in-memory fake /proc that returns RAW errnos
  * (so the real classification arms run), inspect_macos over an in-memory fake libproc and sysctl
- * (the MacFake cases at the end), report's status/result pairing and execute_inspect's
- * validation and containment. Compiles and runs on every OS; no host file is read and nothing
+ * (the MacFake cases), inspect_windows over a fake agent-core snapshot (the WinFake cases at the
+ * end), report's status/result pairing and execute_inspect's validation and containment. Compiles and runs on every OS; no host file is read and nothing
  * is spawned.
  *
  * The fakes are the injected boundary: the /proc fake records every read name and whether
  * boot_id and mountinfo were called, so the read-order rules (identity first, stat last, mount
  * table only on the not-found open path) are asserted, not assumed; MacFake counts its two
- * calls, so the one-snapshot rule is asserted too.
+ * calls and WinFake its one, so the one-snapshot rule is asserted too.
  *
  * Tagged [process_introspect] ONLY: a carved tag would move a case to another shard.
  */
@@ -1333,4 +1333,267 @@ TEST_CASE("process_introspect macOS: MacBsdInfo carries numbers only", "[process
     CHECK(nice == 0);
     CHECK(start_abstime == 0);
     CHECK(bound == MacBsdInfo::Bound::answered);
+}
+
+// ---- Windows -------------------------------------------------------------------------------
+
+namespace {
+
+constexpr std::uint64_t kWinFiletime = 133000000000000001ULL;
+const std::string kWinToken = "00000000.133000000000000001";
+const std::string kWinTokPrefix = "windows:process_introspect:";
+
+/// A complete read of pid 4242: opened, alive at both waits, Normal class, CPUs 0-7.
+yuzu::agent::ProcSnapshotResult win_complete() {
+    yuzu::agent::ProcSnapshotResult r;
+    r.status = yuzu::agent::ProcSnapshotStatus::Completed;
+    r.snap.win_opened_pid = 4242;
+    r.snap.win_creation_filetime = kWinFiletime;
+    r.snap.win_priority_class = yuzu::agent::kWinNormalPriorityClass;
+    r.snap.win_affinity_ok = true;
+    r.snap.win_process_affinity = 0xFF;
+    r.snap.win_system_affinity = 0xFF;
+    return r;
+}
+
+/// The fake agent-core read: counts its calls.
+struct WinFake {
+    yuzu::agent::ProcSnapshotResult result = win_complete();
+    mutable int calls = 0;
+
+    WinSource src() const {
+        WinSource s;
+        s.snapshot = [this] {
+            ++calls;
+            return result;
+        };
+        return s;
+    }
+};
+
+Inspection run_win(const WinFake& fk, Facet f, const std::string& start_time = {}) {
+    return inspect_windows(req(f, start_time), fk.src());
+}
+
+/// One refusal: the state, the token and no row at all.
+void check_win_refusal(const WinFake& fk, StatusState state, const std::string& cause,
+                       const std::string& start_time = {}) {
+    const auto r = run_win(fk, Facet::sched, start_time);
+    INFO(cause);
+    CHECK(r.status == state);
+    CHECK(r.reason == kWinTokPrefix + cause);
+    CHECK(r.rows.empty());
+    CHECK(fk.calls == 1);
+}
+
+} // namespace
+
+TEST_CASE("process_introspect Windows: sched answers the class and CPU list from one snapshot",
+          "[process_introspect]") {
+    const WinFake fk;
+    const auto r = run_win(fk, Facet::sched);
+    CHECK(r.status == StatusState::constrained);
+    CHECK(r.reason == kWinTokPrefix + "sched:class_and_affinity");
+    CHECK(r.rows == std::vector<std::string>{"target|4242|" + kWinToken + "|sched",
+                                             "sched|win_normal|-|-|0-7"});
+    CHECK(fk.calls == 1);
+}
+
+TEST_CASE("process_introspect Windows: the other five facets answer unsupported and read nothing",
+          "[process_introspect]") {
+    struct Case {
+        Facet facet;
+        const char* token;
+    };
+    const Case cases[] = {
+        {Facet::resource_limits, "resource_limits:not_exposed_for_another_process"},
+        {Facet::sigmasks, "sigmasks:no_os_equivalent"},
+        {Facet::caps, "caps:no_os_equivalent"},
+        {Facet::seccomp, "seccomp:no_os_equivalent"},
+        {Facet::oom, "oom:no_os_equivalent"},
+    };
+    // These five plus sched are every facet.
+    CHECK(std::size(cases) + 1 == kFacetNames.size());
+    for (const auto& c : cases) {
+        for (const std::string& st : {std::string{}, kWinToken}) {
+            const WinFake fk;
+            const auto r = run_win(fk, c.facet, st);
+            INFO(c.token);
+            CHECK(r.status == StatusState::unsupported);
+            CHECK(r.reason == kWinTokPrefix + c.token);
+            CHECK(r.rows.empty());
+            CHECK(fk.calls == 0);
+        }
+    }
+}
+
+TEST_CASE("process_introspect Windows: a bounded call that did not answer is never an empty ok",
+          "[process_introspect]") {
+    using yuzu::agent::ProcSnapshotStatus;
+    const std::pair<ProcSnapshotStatus, const char*> cases[] = {
+        {ProcSnapshotStatus::TimedOut, "deadline_exceeded"},
+        {ProcSnapshotStatus::Rejected, "deadline_exceeded"},
+        {ProcSnapshotStatus::Busy, "call_in_progress"},
+        {ProcSnapshotStatus::Abandoned, "abandoned_call_pending"},
+    };
+    for (const auto& [status, cause] : cases) {
+        WinFake fk; // the numbers a fake still carries must not leak into an answer
+        fk.result.status = status;
+        check_win_refusal(fk, StatusState::unavailable, cause);
+    }
+}
+
+TEST_CASE("process_introspect Windows: the open error is classified once", "[process_introspect]") {
+    CHECK(classify_win_open_error(0) == ReadState::ok);
+    struct Case {
+        std::uint32_t err;
+        StatusState state;
+        const char* cause;
+    };
+    const Case cases[] = {
+        {5, StatusState::permission_denied, "permission_denied"},
+        {87, StatusState::unavailable, "no_such_process"},
+        {6, StatusState::unavailable, "identity_unreadable"},
+        {31, StatusState::unavailable, "identity_unreadable"},
+        {1, StatusState::unavailable, "identity_unreadable"},
+    };
+    for (const auto& c : cases) {
+        WinFake fk;
+        fk.result.snap = {};
+        fk.result.snap.win_open_err = c.err;
+        check_win_refusal(fk, c.state, c.cause);
+    }
+}
+
+TEST_CASE("process_introspect Windows: an identity the handle cannot give is refused",
+          "[process_introspect]") {
+    {
+        WinFake fk; // a pid with low bits set opens the process it rounds down to
+        fk.result.snap.win_opened_pid = 4240;
+        check_win_refusal(fk, StatusState::unavailable, "no_such_process");
+    }
+    {
+        WinFake fk;
+        fk.result.snap.win_exited_before = true;
+        fk.result.snap.win_exited_after = true;
+        check_win_refusal(fk, StatusState::unavailable, "no_such_process");
+    }
+    {
+        WinFake fk;
+        fk.result.snap.win_wait_failed = true;
+        check_win_refusal(fk, StatusState::unavailable, "identity_unreadable");
+    }
+    {
+        WinFake fk;
+        fk.result.snap.win_creation_filetime = 0;
+        check_win_refusal(fk, StatusState::unavailable, "identity_unreadable");
+    }
+}
+
+TEST_CASE("process_introspect Windows: the start_time guard", "[process_introspect]") {
+    {
+        const WinFake fk;
+        const auto r = run_win(fk, Facet::sched, kWinToken);
+        CHECK(r.status == StatusState::constrained);
+        REQUIRE(r.rows.size() == 2);
+        CHECK(r.rows[0] == "target|4242|" + kWinToken + "|sched");
+    }
+    for (const char* other : {"00000000.133000000000000002", "0123abcd.133000000000000001"}) {
+        const WinFake fk;
+        check_win_refusal(fk, StatusState::unavailable, "pid_reused", other);
+    }
+    {
+        WinFake fk; // another process answers as reused even if it also exited during the read
+        fk.result.snap.win_exited_after = true;
+        check_win_refusal(fk, StatusState::unavailable, "pid_reused", "00000000.1");
+    }
+}
+
+TEST_CASE("process_introspect Windows: a process that exits during the read is a torn read",
+          "[process_introspect]") {
+    for (const std::string& st : {std::string{}, kWinToken}) {
+        WinFake fk;
+        fk.result.snap.win_exited_after = true;
+        check_win_refusal(fk, StatusState::unavailable, "torn_read", st);
+    }
+}
+
+TEST_CASE("process_introspect Windows: a sched value that cannot be reported keeps the target row",
+          "[process_introspect]") {
+    const auto target_only = [](const WinFake& fk, const char* cause) {
+        const auto r = run_win(fk, Facet::sched);
+        INFO(cause);
+        CHECK(r.status == StatusState::constrained);
+        CHECK(r.reason == kWinTokPrefix + "sched:" + cause);
+        CHECK(r.rows == std::vector<std::string>{"target|4242|" + kWinToken + "|sched"});
+    };
+    {
+        WinFake fk;
+        fk.result.snap.win_priority_class = 0;
+        target_only(fk, "unreadable");
+    }
+    {
+        WinFake fk;
+        fk.result.snap.win_affinity_ok = false;
+        fk.result.snap.win_process_affinity = 0;
+        fk.result.snap.win_system_affinity = 0;
+        target_only(fk, "unreadable");
+    }
+    {
+        WinFake fk;
+        fk.result.snap.win_priority_class = 0x60;
+        target_only(fk, "malformed");
+    }
+    {
+        WinFake fk;
+        fk.result.snap.win_process_affinity = 0;
+        target_only(fk, "malformed");
+    }
+}
+
+TEST_CASE("process_introspect Windows: both affinity masks zero reads a dash CPU list",
+          "[process_introspect]") {
+    WinFake fk;
+    fk.result.snap.win_process_affinity = 0;
+    fk.result.snap.win_system_affinity = 0;
+    const auto r = run_win(fk, Facet::sched);
+    CHECK(r.status == StatusState::constrained);
+    CHECK(r.reason == kWinTokPrefix + "sched:affinity_outside_primary_group");
+    CHECK(r.rows == std::vector<std::string>{"target|4242|" + kWinToken + "|sched",
+                                             "sched|win_normal|-|-|-"});
+}
+
+TEST_CASE("process_introspect Windows: no input answers supported", "[process_introspect]") {
+    static const std::regex shape{R"(^[a-z_]+(\|[a-z0-9_.,:-]+)*$)"};
+    std::vector<WinFake> fakes(11);
+    fakes[1].result.status = yuzu::agent::ProcSnapshotStatus::TimedOut;
+    fakes[2].result.snap.win_open_err = 5;
+    fakes[3].result.snap.win_opened_pid = 0;
+    fakes[4].result.snap.win_wait_failed = true;
+    fakes[5].result.snap.win_exited_before = true;
+    fakes[6].result.snap.win_exited_after = true;
+    fakes[7].result.snap.win_creation_filetime = 0;
+    fakes[8].result.snap.win_priority_class = 0;
+    fakes[9].result.snap.win_affinity_ok = false;
+    fakes[10].result.snap = {};
+    for (const std::string& start_time : {std::string{}, std::string{"00000000.1"}}) {
+        for (const auto& fk : fakes) {
+            for (const auto& name : kFacetNames) {
+                const auto f = parse_facet(name);
+                REQUIRE(f.has_value());
+                const auto r = run_win(fk, *f, start_time);
+                INFO(name);
+                INFO(start_time);
+                CHECK(r.status != StatusState::supported);
+                // refuse and facet_token default to the Linux prefix.
+                CHECK(r.reason.starts_with(kWinTokPrefix));
+                if (r.status == StatusState::constrained)
+                    CHECK_FALSE(r.rows.empty());
+                else
+                    CHECK(r.rows.empty());
+                for (const auto& row : r.rows)
+                    CHECK(std::regex_match(row, shape));
+            }
+        }
+    }
 }

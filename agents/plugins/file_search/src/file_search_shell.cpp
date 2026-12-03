@@ -105,6 +105,7 @@ RunOutcome<WorkResult> run_on_worker(std::chrono::milliseconds timeout, std::fun
 
 // ---- the slice ----
 
+// A filtered slice's header read is not in this sum: its bound adds header_read_limit (run_live_slice, tripwired).
 static_assert(3 * yuzu::agent::kDeviceLoadDeadline < kSliceGrace,
               "two readings before a slice and one in flight at its deadline must fit inside the grace");
 
@@ -124,6 +125,8 @@ SliceResult run_live_slice(const Request& req) {
     b.read_user_roots = &os_user_roots; // read by the driver on the worker, never here
     b.make_load_reader = &make_live_load_reader; // likewise made on the worker
     b.run_bounded = &run_on_worker;
+    // The limit the POSIX and Windows shells give each header read.
+    b.header_read_limit = yuzu::agent::kBinaryVersionDeadline;
     b.now = [] { return fsr::Clock::now(); };
     b.sleep = [](std::chrono::milliseconds d) { std::this_thread::sleep_for(d); };
     b.stop_requested = [] { return g_stop.load(std::memory_order_acquire); };

@@ -217,6 +217,7 @@ class AccessReviewStore;
 class SoftwareLicensingStore;
 class PluginConfigStore;
 class EnablementStore;
+class FileSearchJobStore;
 class AppUsageStore;
 class CertificateInventoryStore;
 class ProductRegistryStore;
@@ -454,6 +455,7 @@ struct Deps {
     ScheduleEngine* schedule_engine{nullptr};
     ExecutionTracker* execution_tracker{nullptr};
     CommandOutboxStore* command_outbox_store{nullptr}; // WS-3 3.3
+    FileSearchJobStore* file_search_job_store{nullptr}; // fleet file search jobs (born on PG)
 
     // ---- stores checked by /readyz ONLY ----
     ApiTokenStore* api_token_store{nullptr};
