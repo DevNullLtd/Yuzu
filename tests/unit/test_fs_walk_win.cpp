@@ -73,6 +73,7 @@
 #endif
 
 using namespace yuzu::shared::fs_walk;
+namespace fs_read = yuzu::shared::fs_read;
 using Type = DirEntry::Type;
 
 namespace {
@@ -513,6 +514,23 @@ TEST_CASE("component_legs_win: read_range refuses what it cannot serve whole ins
     CHECK_FALSE(asked);                                                                // refused before any read
 }
 
+TEST_CASE("fs_walk_win: content_read_refusal decides in a fixed precedence (P3)", "[fs_walk][fs_win]") {
+    using S = fs_read::ReadStatus;
+    CHECK(content_read_refusal(0x20) == S::ok);   // archive
+    CHECK(content_read_refusal(0x80) == S::ok);   // normal
+    // A directory or a device wins over every other bit, a recall bit included.
+    for (const std::uint32_t attributes : {0x10u, 0x40u, 0x400010u}) {
+        INFO("attributes " << attributes);
+        CHECK(content_read_refusal(attributes) == S::not_regular);
+    }
+    // A recall or offline bit wins over the reparse bit: the measured unhydrated cloud files carry both.
+    for (const std::uint32_t attributes : {0x400020u, 0x401620u, 0x481620u, 0x501620u, 0x40020u, 0x1020u}) {
+        INFO("attributes " << attributes);
+        CHECK(content_read_refusal(attributes) == S::placeholder);
+    }
+    CHECK(content_read_refusal(0x420) == S::link); // a reparse point that is none of those
+}
+
 // ---- Windows only: the real leg over a real tree ----
 
 #if defined(_WIN32)
@@ -829,6 +847,70 @@ TEST_CASE("component_fs_win: a volume that is not fixed is refused at every open
     const FsOps live = make_fs_ops(live_drive_class);
     CHECK_FALSE(live.list(dir, 100).error);
     CHECK(live.open_file(file).has_value());
+}
+
+TEST_CASE("fs_walk_win: an attribute-only handle carries no data right, and the default open still reads (P8)",
+          "[fs_walk][fs_win]") {
+    WinTree t;
+    write_file(t.root / "a.bin", "abcdef");
+    const auto wide = native_path_from_walk(walk_of(t.root / "a.bin"));
+    REQUIRE(wide.has_value());
+    const std::wstring path = win_detail::to_wstring(*wide);
+
+    const auto probe = yuzu::win::open_file_no_reparse(path, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                                       FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+    REQUIRE(probe.status == yuzu::win::NoReparseOpen::ok);
+    char buf[16] = {};
+    DWORD got = 0;
+    CHECK_FALSE(ReadFile(probe.file.get(), buf, sizeof buf, &got, nullptr));
+    CHECK(GetLastError() == ERROR_ACCESS_DENIED); // no data right was asked for
+    CHECK(content_stamp(probe.file.get()).has_value()); // the attributes are still readable
+
+    const auto data = yuzu::win::open_file_no_reparse(path); // the existing two-argument form
+    REQUIRE(data.status == yuzu::win::NoReparseOpen::ok);
+    REQUIRE(ReadFile(data.file.get(), buf, sizeof buf, &got, nullptr));
+    CHECK(got == 6);
+}
+
+TEST_CASE("fs_walk_win: open_for_content says why a file did not open, and open_regular_file answers as before (P3)",
+          "[fs_walk][fs_win]") {
+    using fs_read::ReadStatus;
+    WinTree t;
+    const fs::path target = t.root / "target";
+    REQUIRE(fs::create_directory(target));
+    write_file(target / "secret.txt", "secret");
+    write_file(t.root / "plain.txt", "plain");
+    const fs::path link = t.root / "link";
+    REQUIRE(yuzu::test::create_junction(link, target));
+    yuzu::test::JunctionCleanup cleanup{link};
+
+    const DriveClassTest fixed = [](char) { return DriveClass::fixed; };
+    const auto reason = [&](const std::string& walk_path) {
+        const auto opened = open_for_content(walk_path, fixed);
+        return opened ? ReadStatus::ok : opened.error();
+    };
+
+    {
+        const auto plain = open_for_content(walk_of(t.root / "plain.txt"), fixed);
+        REQUIRE(plain.has_value());
+        const auto stamp = content_stamp(plain->get());
+        REQUIRE(stamp.has_value());
+        CHECK(stamp->size == 5);
+        CHECK(stamp->mtime_s > 1600000000); // a real, recent last-write time as Unix seconds
+    }
+    CHECK(reason(walk_of(link / "secret.txt")) == ReadStatus::refused); // a junction at an ancestor
+    CHECK(reason(walk_of(target)) == ReadStatus::refused);              // a directory leaf: refused by the kernel
+    CHECK(reason(walk_of(t.root / "absent.txt")) == ReadStatus::not_found);
+    CHECK(reason("relative\\path") == ReadStatus::refused);              // not a walk path
+    const auto not_fixed = open_for_content(walk_of(t.root / "plain.txt"), [](char) { return DriveClass::not_fixed; });
+    REQUIRE_FALSE(not_fixed.has_value());
+    CHECK(not_fixed.error() == ReadStatus::mount_refused);
+
+    // open_regular_file keeps its single open: the same files open and refuse as before.
+    CHECK(open_regular_file(walk_of(t.root / "plain.txt"), fixed).has_value());
+    CHECK_FALSE(open_regular_file(walk_of(link / "secret.txt"), fixed).has_value());
+    CHECK_FALSE(open_regular_file(walk_of(target), fixed).has_value());
+    CHECK_FALSE(open_regular_file(walk_of(t.root / "absent.txt"), fixed).has_value());
 }
 
 #endif // _WIN32

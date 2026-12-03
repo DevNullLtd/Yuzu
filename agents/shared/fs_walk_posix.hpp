@@ -52,6 +52,20 @@
  * else does; (4) it reports the facts the search needs: a listed directory's device and inode, a match's
  * size and time from the opened descriptor, and what a root path is.
  *
+ * WHY A CONTENT OPEN FAILED (PosixFs::open_checked, for the bounded content reader, fs_read.hpp). open_file
+ * answers only "not opened"; open_checked answers the reason, from what the leg already records
+ * (Acquired::err and Acquired::link, and kMountHopRefused):
+ *   mount_refused      the path, or a hop of it, is a mount point the leg was told to avoid
+ *   link               a hop or the leaf is a link (ELOOP on the leaf; a failed hop that probes as a link)
+ *   not_found          ENOENT or ENOTDIR
+ *   permission_denied  EACCES or EPERM
+ *   placeholder        EDEADLK (macOS: a dataless file or directory with materialisation off)
+ *   not_regular        opened, and not a regular file (a directory, FIFO, device or socket; a FIFO is opened
+ *                      O_NONBLOCK, never waited on)
+ *   invalid            a path that is not absolute, has no leaf or holds a NUL
+ *   io                 anything else
+ * content_stamp(fd) is the stamp of an open descriptor (fs_read::stamped_chunk): device, inode, size, mtime.
+ *
  * No Windows code: the Windows leg of this seam is fs_walk_win.hpp, and the file search has had a Windows
  * leg of its own since #8738 (file_search_win.cpp).
  */
@@ -62,6 +76,7 @@
 #include <fs_walk.hpp>
 
 #include <file_search_position.hpp>
+#include <fs_read.hpp>
 #include <network_fstype.hpp>
 #include <posix_dir_walk.hpp>
 #include <posix_secure_read.hpp>
@@ -71,6 +86,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <expected>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -174,6 +190,24 @@ inline constexpr int kMountHopRefused = EXDEV;
         return ListError::dataless;
 #endif
     return ListError::unreadable;
+}
+
+// Why an open failed, for a content read (PosixFs::open_checked). See the reason table in the banner.
+[[nodiscard]] inline fs_read::ReadStatus read_status_of(int err) noexcept {
+    using fs_read::ReadStatus;
+    if (err == kMountHopRefused)
+        return ReadStatus::mount_refused;
+    if (err == ENOENT || err == ENOTDIR)
+        return ReadStatus::not_found;
+    if (err == EACCES || err == EPERM)
+        return ReadStatus::permission_denied;
+#if defined(__APPLE__)
+    if (err == EDEADLK)
+        return ReadStatus::placeholder;
+#endif
+    if (err == EINVAL)
+        return ReadStatus::invalid;
+    return ReadStatus::io;
 }
 
 // A container host's table runs to tens of megabytes, so it is streamed line-wise rather than held
@@ -290,6 +324,18 @@ struct PosixFsOptions {
     ReadDirFn read_dir;           // test seam; empty = readdir(3)
 };
 
+/// The stamp of an open descriptor: device, inode, size and modification time, for fs_read::stamped_chunk.
+/// nullopt when fstat fails.
+[[nodiscard]] inline std::optional<fs_read::FileStamp> content_stamp(int fd) {
+    struct stat st {};
+    if (::fstat(fd, &st) != 0)
+        return std::nullopt;
+    const struct timespec mt = shared::mtime_of(st);
+    return fs_read::FileStamp{posix_detail::device_of(st), static_cast<std::uint64_t>(st.st_ino),
+                              static_cast<std::uint64_t>(st.st_size), static_cast<std::int64_t>(mt.tv_sec),
+                              static_cast<std::int64_t>(mt.tv_nsec)};
+}
+
 class PosixFs {
 public:
     explicit PosixFs(const std::vector<std::string>& network_mounts = {}, AccessLog log = {},
@@ -354,21 +400,38 @@ public:
         return out;
     }
 
-    [[nodiscard]] std::optional<FileView> open_file(const std::string& path) const {
+    // Opens the regular file `path` (absolute) one component at a time from "/", no link followed at any
+    // component, the leaf opened without blocking, and answers the reason when it does not open (the table
+    // in the banner). The one open both open_file and the bounded content reader go through.
+    [[nodiscard]] std::expected<shared::FileOpen, fs_read::ReadStatus> open_checked(const std::string& path) const {
+        using fs_read::ReadStatus;
         const std::size_t slash = path.rfind('/');
-        if (slash == std::string::npos || slash + 1 == path.size() || path.find('\0') != std::string::npos ||
-            mounts_.contains(path))
-            return std::nullopt;
+        if (slash == std::string::npos || slash + 1 == path.size() || path.find('\0') != std::string::npos)
+            return std::unexpected(ReadStatus::invalid);
+        if (mounts_.contains(path))
+            return std::unexpected(ReadStatus::mount_refused);
         const std::string leaf = path.substr(slash + 1);
-        Acquired parent = acquire(slash == 0 ? std::string{"/"} : path.substr(0, slash));
+        const Acquired parent = acquire(slash == 0 ? std::string{"/"} : path.substr(0, slash));
         if (!parent.opened())
-            return std::nullopt;
+            return std::unexpected(parent.link ? ReadStatus::link : posix_detail::read_status_of(parent.err));
         posix_detail::note(log_, path);
         shared::FileOpen f = shared::open_file_no_follow_at(parent.fd(), leaf.c_str());
-        if (!f.opened())
+        if (!f.opened()) {
+            if (f.error == shared::ReadError::symlink_refused)
+                return std::unexpected(ReadStatus::link);
+            if (f.error == shared::ReadError::not_regular)
+                return std::unexpected(ReadStatus::not_regular);
+            return std::unexpected(posix_detail::read_status_of(f.err));
+        }
+        return f;
+    }
+
+    [[nodiscard]] std::optional<FileView> open_file(const std::string& path) const {
+        auto opened = open_checked(path);
+        if (!opened)
             return std::nullopt;
 
-        const auto held = std::make_shared<shared::FileOpen>(std::move(f));
+        const auto held = std::make_shared<shared::FileOpen>(std::move(*opened));
 
         FileView v;
         v.size = held->size;

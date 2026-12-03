@@ -64,6 +64,7 @@
 
 namespace fs = std::filesystem;
 using namespace yuzu::shared::fs_walk;
+namespace fs_read = yuzu::shared::fs_read;
 using namespace std::chrono_literals;
 using Type = DirEntry::Type;
 
@@ -975,6 +976,103 @@ TEST_CASE("component_legs: read_mount_entries_stream fails closed, never returni
     // entries the filter drops do not count either
     const MountKeep only_root = [](const shared_mount& e) { return e.mount_point == "/"; };
     CHECK(read_mount_entries_stream(serve(table, 4096), only_root, kMaxMountTable, 1).has_value());
+}
+// ---- the content open: why a file did not open, and the stamp of an open descriptor ----
+
+TEST_CASE("fs_walk_posix: open_checked says why a file did not open, and open_file answers as before",
+          "[fs_walk][fs_posix]") {
+    using fs_read::ReadStatus;
+    Tree t;
+    write_file(t.root / "plain.txt", "plain");
+    REQUIRE(fs::create_directories(t.root / "dir" / "inner"));
+    write_file(t.root / "dir" / "inner" / "deep.txt", "deep");
+    fs::create_symlink(t.root / "plain.txt", t.root / "link_leaf");
+    fs::create_directory_symlink(t.root / "dir", t.root / "link_dir");
+    const auto fifo = (t.root / "pipe").string();
+    REQUIRE(::mkfifo(fifo.c_str(), 0600) == 0);
+    const auto refused_mount = (t.root / "dir" / "inner").string();
+
+    const PosixFs fs_plain;
+    const PosixFs fs_mounts{std::vector<std::string>{refused_mount}};
+    const auto reason = [](const PosixFs& fs, const fs::path& p) -> ReadStatus {
+        const auto opened = fs.open_checked(p.string());
+        return opened ? ReadStatus::ok : opened.error();
+    };
+
+    CHECK(reason(fs_plain, t.root / "plain.txt") == ReadStatus::ok);
+    CHECK(reason(fs_plain, t.root / "link_leaf") == ReadStatus::link);                  // a link leaf
+    CHECK(reason(fs_plain, t.root / "link_dir" / "inner" / "deep.txt") == ReadStatus::link); // a link at an ancestor
+    CHECK(reason(fs_plain, fifo) == ReadStatus::not_regular);                           // opened non-blocking, never waited on
+    CHECK(reason(fs_plain, t.root / "dir") == ReadStatus::not_regular);                 // a directory
+    CHECK(reason(fs_plain, t.root / "nope.txt") == ReadStatus::not_found);
+    CHECK(reason(fs_plain, t.root / "plain.txt" / "below") == ReadStatus::not_found);    // a file used as a directory
+    CHECK(reason(fs_mounts, t.root / "dir" / "inner" / "deep.txt") == ReadStatus::mount_refused); // under the mount
+    CHECK(reason(fs_mounts, refused_mount) == ReadStatus::mount_refused);               // the mount point itself
+    CHECK(reason(fs_plain, "relative/path") == ReadStatus::invalid);
+    CHECK(reason(fs_plain, t.root / "dir" / "") == ReadStatus::invalid);                // no leaf
+    CHECK(fs_plain.open_checked(std::string("/tmp/x\0y", 8)).error() == ReadStatus::invalid);
+
+    // open_file refuses exactly what open_checked refuses, and opens what it opens.
+    for (const char* name : {"plain.txt", "link_leaf", "pipe", "dir", "nope.txt"}) {
+        INFO(name);
+        CHECK(fs_plain.open_file((t.root / name).string()).has_value() ==
+              fs_plain.open_checked((t.root / name).string()).has_value());
+    }
+    CHECK(fs_plain.open_file((t.root / "plain.txt").string()).has_value());
+    CHECK_FALSE(fs_mounts.open_file(refused_mount + "/deep.txt").has_value());
+}
+
+TEST_CASE("fs_walk_posix: open_checked says permission_denied for a file the account may not read",
+          "[fs_walk][fs_posix]") {
+    if (::geteuid() == 0) {
+        WARN("running as root: a mode 000 file is still readable, the refusal cannot be staged here");
+        return;
+    }
+    Tree t;
+    write_file(t.root / "locked.txt", "secret");
+    REQUIRE(::chmod((t.root / "locked.txt").c_str(), 0000) == 0);
+    const ModeGuard guard{t.root / "locked.txt"};
+    const auto opened = PosixFs{}.open_checked((t.root / "locked.txt").string());
+    REQUIRE_FALSE(opened.has_value());
+    CHECK(opened.error() == fs_read::ReadStatus::permission_denied);
+}
+
+TEST_CASE("fs_walk_posix: content_stamp under stamped_chunk shows a file that moved during the read (P1)",
+          "[fs_walk][fs_posix]") {
+    using fs_read::ReadStatus;
+    Tree t;
+    const fs::path file = t.root / "growing.bin";
+    write_file(file, std::string(100, 'x'));
+    const auto opened = PosixFs{}.open_checked(file.string());
+    REQUIRE(opened.has_value());
+    const int fd = opened->file.fd();
+    const auto stamp = [fd] { return content_stamp(fd); };
+    const auto read = [fd](std::size_t asked) { return [fd, asked] { return pread_range(fd, 0, asked); }; };
+
+    SECTION("an untouched file is ok, with eof on a short read") {
+        const fs_read::Chunk short_read = fs_read::stamped_chunk(stamp, read(4096), 4096);
+        CHECK(short_read.status == ReadStatus::ok);
+        CHECK(short_read.bytes.size() == 100);
+        CHECK(short_read.eof);
+        CHECK(short_read.stamp == *content_stamp(fd));
+        CHECK(short_read.stamp.size == 100);
+        const fs_read::Chunk exact = fs_read::stamped_chunk(stamp, read(100), 100);
+        CHECK(exact.status == ReadStatus::ok);
+        CHECK_FALSE(exact.eof);
+    }
+    SECTION("a file appended to inside the read is changed with no bytes, also when the read reached the end") {
+        for (const std::size_t asked : {std::size_t{100}, std::size_t{4096}}) {
+            const auto append_during_read = [&]() -> std::optional<std::string> {
+                auto bytes = pread_range(fd, 0, asked);
+                std::ofstream(file, std::ios::binary | std::ios::app) << "more";
+                return bytes;
+            };
+            const fs_read::Chunk c = fs_read::stamped_chunk(stamp, append_during_read, asked);
+            INFO("asked " << asked);
+            CHECK(c.status == ReadStatus::changed);
+            CHECK(c.bytes.empty());
+        }
+    }
 }
 
 #endif // !_WIN32

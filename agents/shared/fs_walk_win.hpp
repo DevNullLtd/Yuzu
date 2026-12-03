@@ -56,9 +56,36 @@
  *    a file and restores its size and time cannot be told from no change (the POSIX leg's residual).
  *  - The directory listing reports no directory identity (ListResult::dev and file_id stay 0): the
  *    component walk does not read it.
+ *
+ * THE CONTENT OPEN (open_for_content), for the bounded content reader (fs_read.hpp). The reader never
+ * hands a file a data right until the file has shown it is a plain local file:
+ *   1. a path that is not a walk path is `refused`; a volume that is not a fixed local disk is mount_refused;
+ *   2. an ATTRIBUTE-ONLY handle (FILE_READ_ATTRIBUTES | SYNCHRONIZE, no data right) is opened, its attributes
+ *      are read and content_read_refusal decides them, and GetFileType must say a disk; any refusal returns
+ *      here, and NO data-capable open is made; the probe is closed;
+ *   3. the data handle is opened the way open_regular_file opens one;
+ *   4. the checks of step 2 are made again on the data handle before it is returned, so a file swapped
+ *      between the two opens is refused before any ReadFile.
+ * What this gives BY CONSTRUCTION is only that no data right is requested for a file whose attribute-only
+ * handle shows a recall or offline bit. It makes no measured claim about recall. Residuals: whether an
+ * attribute-only open of a recall-on-open file recalls it is unmeasured (#8755); a file that becomes a
+ * placeholder between the data-handle check and the ReadFile is read; and in the default view a hydrated
+ * cloud file reads as a plain file.
+ *
+ * WHY A CONTENT OPEN WAS REFUSED, in a fixed precedence (content_read_refusal), over the attributes:
+ *   not_regular   a directory (0x10) or a device (0x40), whatever else is set
+ *   placeholder   RECALL_ON_OPEN (0x40000), RECALL_ON_DATA_ACCESS (0x400000) or OFFLINE (0x1000), even when the
+ *                 reparse bit is also set (the measured unhydrated cloud files carry both)
+ *   link          a reparse point (0x400) that is none of those
+ * The opener folds its causes together (win_no_reparse_open.hpp), so the open itself answers only not_found
+ * (absent) or `refused` (refused and unsupported). On Windows an access denial, a reparse point at an
+ * ANCESTOR, a directory leaf (refused by the kernel under FILE_NON_DIRECTORY_FILE before a handle exists)
+ * and a name the NT open cannot spell are therefore all `refused`; `permission_denied` is never produced
+ * here, and `link` means a leaf reparse point only.
  */
 #pragma once
 
+#include "fs_read.hpp"
 #include "fs_walk.hpp"
 
 #include <algorithm>
@@ -289,6 +316,26 @@ inline constexpr std::uint32_t kAttrReparsePoint = 0x00000400;
     return DirEntry::Type::file;
 }
 
+/// The cloud and offline attribute bits a content read refuses (stable Windows constants; the shell below
+/// static_asserts them against the SDK's).
+inline constexpr std::uint32_t kAttrOffline = 0x00001000;
+inline constexpr std::uint32_t kAttrRecallOnOpen = 0x00040000;
+inline constexpr std::uint32_t kAttrRecallOnDataAccess = 0x00400000;
+
+/// Pure. Whether a file with these attributes may be read for content, and why not: `ok` or the reason, in a
+/// FIXED precedence. (1) a directory or a device is not_regular, whatever else is set; (2) a recall-on-open,
+/// recall-on-data-access or offline bit is `placeholder`, even when the reparse bit is set too; (3) a reparse
+/// point that is none of those is a `link`; (4) anything else is ok.
+[[nodiscard]] constexpr fs_read::ReadStatus content_read_refusal(std::uint32_t attributes) noexcept {
+    if ((attributes & (kAttrDirectory | kAttrDevice)) != 0)
+        return fs_read::ReadStatus::not_regular;
+    if ((attributes & (kAttrRecallOnOpen | kAttrRecallOnDataAccess | kAttrOffline)) != 0)
+        return fs_read::ReadStatus::placeholder;
+    if ((attributes & kAttrReparsePoint) != 0)
+        return fs_read::ReadStatus::link;
+    return fs_read::ReadStatus::ok;
+}
+
 /// Layout of one FILE_ID_BOTH_DIR_INFO record, the batch GetFileInformationByHandleEx returns for
 /// FileIdBothDirectoryInfo (little-endian). Offsets of the fields the leg reads; the shell
 /// static_asserts them against the SDK struct on the host that compiles it.
@@ -441,6 +488,7 @@ using ReadOnce = std::function<std::optional<std::size_t>(std::uint64_t offset, 
 #include <win_no_reparse_open.hpp>
 
 #include <chrono>
+#include <expected>
 #include <memory>
 
 namespace yuzu::shared::fs_walk {
@@ -452,6 +500,9 @@ static_assert(sizeof(wchar_t) == sizeof(char16_t), "UTF-16 units are copied betw
 static_assert(kAttrDirectory == FILE_ATTRIBUTE_DIRECTORY);
 static_assert(kAttrDevice == FILE_ATTRIBUTE_DEVICE);
 static_assert(kAttrReparsePoint == FILE_ATTRIBUTE_REPARSE_POINT);
+static_assert(kAttrOffline == FILE_ATTRIBUTE_OFFLINE);
+static_assert(kAttrRecallOnOpen == FILE_ATTRIBUTE_RECALL_ON_OPEN);
+static_assert(kAttrRecallOnDataAccess == FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS);
 static_assert(kDriveRemovable == DRIVE_REMOVABLE);
 static_assert(kDriveFixed == DRIVE_FIXED);
 static_assert(kDriveRemote == DRIVE_REMOTE);
@@ -565,6 +616,62 @@ struct Stamp {
         return now && now->size == size && now->last_write == last_write;
     };
     return v;
+}
+
+/// The stamp of an open handle (fs_read::stamped_chunk): volume serial, file index, size and last-write time.
+/// nullopt when the query fails.
+[[nodiscard]] inline std::optional<fs_read::FileStamp> content_stamp(HANDLE h) {
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!GetFileInformationByHandle(h, &info))
+        return std::nullopt;
+    const std::uint64_t ticks = (static_cast<std::uint64_t>(info.ftLastWriteTime.dwHighDateTime) << 32) |
+                                info.ftLastWriteTime.dwLowDateTime;
+    return fs_read::FileStamp{info.dwVolumeSerialNumber,
+                              (static_cast<std::uint64_t>(info.nFileIndexHigh) << 32) | info.nFileIndexLow,
+                              (static_cast<std::uint64_t>(info.nFileSizeHigh) << 32) | info.nFileSizeLow,
+                              unix_seconds_from_filetime(ticks), static_cast<std::int64_t>(ticks % 10000000u) * 100};
+}
+
+/// Opens `walk_path` for a content read: an attribute-only probe first, the data handle only after the probe
+/// showed a plain local file, and the same checks again on the data handle (the order and the reasons are in
+/// the banner). The handle, or why not.
+[[nodiscard]] inline std::expected<yuzu::win::NoReparseHandle, fs_read::ReadStatus>
+open_for_content(const std::string& walk_path, const DriveClassTest& drive_class) {
+    using fs_read::ReadStatus;
+    const auto wide = native_path_from_walk(walk_path);
+    if (!wide)
+        return std::unexpected(ReadStatus::refused);
+    if (!volume_is_fixed(walk_path, drive_class))
+        return std::unexpected(ReadStatus::mount_refused);
+    const std::wstring path = win_detail::to_wstring(*wide);
+
+    const auto opener_reason = [](yuzu::win::NoReparseOpen s) {
+        return s == yuzu::win::NoReparseOpen::absent ? ReadStatus::not_found : ReadStatus::refused;
+    };
+    // What one handle says: its attributes (content_read_refusal) and that it is a disk file.
+    const auto refusal_of = [](HANDLE h) {
+        const auto stamp = win_detail::stamp_of(h);
+        if (!stamp)
+            return ReadStatus::io;
+        if (const ReadStatus r = content_read_refusal(stamp->attributes); r != ReadStatus::ok)
+            return r;
+        return GetFileType(h) == FILE_TYPE_DISK ? ReadStatus::ok : ReadStatus::not_regular;
+    };
+
+    {
+        const auto probe = yuzu::win::open_file_no_reparse(
+            path, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+        if (probe.status != yuzu::win::NoReparseOpen::ok)
+            return std::unexpected(opener_reason(probe.status));
+        if (const ReadStatus r = refusal_of(probe.file.get()); r != ReadStatus::ok)
+            return std::unexpected(r); // no data-capable open has been made
+    } // the probe closes before the data handle is asked for
+    auto data = yuzu::win::open_file_no_reparse(path);
+    if (data.status != yuzu::win::NoReparseOpen::ok)
+        return std::unexpected(opener_reason(data.status));
+    if (const ReadStatus r = refusal_of(data.file.get()); r != ReadStatus::ok)
+        return std::unexpected(r); // swapped between the two opens: refused before any ReadFile
+    return std::move(data.file);
 }
 
 /// The filesystem the walk goes through: every directory and file is opened relative to its volume root with
