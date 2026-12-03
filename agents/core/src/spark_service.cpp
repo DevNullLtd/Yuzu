@@ -1067,7 +1067,11 @@ private:
                     // dispatch batch (governance Gate-6 sre finding).
                     for (auto& [name, uwp] : units_) {
                         arm_unit(bus, *uwp, emits, faults, established);
-                        if (!bus_ok_)
+                        if (!bus_ok_) {
+                            // Units this pass never reached would keep a stale next_backstop
+                            // and the next poll() would return at once: pace every unit like a
+                            // failed reopen (#8985, UP-1 residual).
+                            pace_reopen_retry();
                             break; // the connection died again mid-pass — fault_all(true)
                                    // inside arm_unit already covers every unit including
                                    // the ones not yet reached; re-trying them against the
@@ -1077,6 +1081,7 @@ private:
                                    // fault_all call) despite emitting healthy data — no
                                    // per-unit success clears a fault, only the NEXT reopen's
                                    // recovered edge does (governance Gate-3 cpp-expert finding)
+                        }
                     }
                     if (bus_ok_) {
                         // What this proves (#8985), and no more: the reopen connected, the bus
