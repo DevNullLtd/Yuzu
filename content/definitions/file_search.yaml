@@ -62,8 +62,9 @@ metadata:
     root's own path, whose components are opened (never listed) before any listing decision,
     and, on the file records, the parent folder of a matched local file, opened by id for its
     attributes only, together with every folder hop of a resolved path that opens a recall-marked
-    folder before its attributes are rechecked. Recovery: the plugin kill switch
-    (action search, os windows) turns the search off.
+    folder before its attributes are rechecked. The recall behaviour of both opens must be measured on a real OneDrive client (#8755)
+    before the release that ships this. Recovery: the plugin kill switch (action search,
+    os windows) turns the search off.
   tags: [filesystem, search, inventory, extents]
 
 spec:
