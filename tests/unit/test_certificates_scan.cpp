@@ -693,10 +693,16 @@ TEST_CASE("scan parser: the file buffer is zero after the parse, and after a thr
     CHECK(all_zero(thrown));
 }
 
-TEST_CASE("scan keys: container.format is a filter key and a typo is unknown_key", "[certificates_scan][keys]") {
-    const auto where = sc::parse_where("container.format eq pkcs7");
-    CHECK(where.error.empty());
-    REQUIRE(where.predicates.size() == 1);
-    CHECK(where.predicates[0].key == "container.format");
-    CHECK(sc::parse_where("container.formt eq pkcs7").error == "unknown_key");
+TEST_CASE("scan keys: every property key a scan reader sets is a filter key and a typo is unknown_key",
+          "[certificates_scan][keys]") {
+    // each key passes a filter (the positive control), and the same key with one letter wrong is unknown_key
+    for (const char* key : {"container.format", "ks.opened_with", "java.entry_type", "p12.friendly_name",
+                            "p12.local_key_id", "nss.trust"}) {
+        const auto where = sc::parse_where(std::string(key) + " eq aa"); // hex, so it is a value of every type
+        CHECK(where.error.empty());
+        REQUIRE(where.predicates.size() == 1);
+        CHECK(where.predicates[0].key == key);
+        CHECK(sc::parse_where(std::string(key) + "x eq aa").error == "unknown_key");
+    }
 }
+
