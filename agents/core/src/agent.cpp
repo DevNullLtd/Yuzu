@@ -4904,7 +4904,7 @@ private:
 
     void execute_command_task(const YuzuPluginDescriptor* target, const pb::CommandRequest& cmd,
                               const std::shared_ptr<SubscribeStream>& stream, bool claimed_here,
-                              const CommandSecrets* secrets) {
+                              CommandSecrets* secrets) {
         // A task still queued (or about to sleep) when the pool closes never starts, EXCEPT a protective
         // action (ADR-2005): a containment queued ahead of a teardown still runs, so the
         // close can never strand it (a rule push is answered inline and is never queued). The same single predicate chooses the reserved lane at submit.
@@ -5011,8 +5011,10 @@ private:
         // doesn't have the same blast radius.
         int rc;
         // ADR-3011: the command's secrets are readable by THIS plugin, on this thread, for the
-        // plugin call only. The scope ends (and the previous one is restored) before the output
-        // is flushed; the owner itself is wiped when the last task copy is destroyed.
+        // plugin call only. The scope ends (and the previous one is restored) and the owner is
+        // wiped the moment the call returns, before the output is flushed or any response is
+        // written. The bag has been in memory since the command arrived, through any queue wait
+        // and stagger or delay (up to 600 s above): the window ends here, it does not begin here.
         std::optional<ScopedCommandSecrets> secret_scope;
         if (secrets != nullptr)
             secret_scope.emplace(target->name, *secrets);
@@ -5032,6 +5034,8 @@ private:
             rc = 1;
         }
         secret_scope.reset();
+        if (secrets != nullptr)
+            secrets->wipe();
 
         // Flush any buffered output before sending timing/status
         ctx_impl.flush_output();

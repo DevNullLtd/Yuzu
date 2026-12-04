@@ -130,6 +130,20 @@ TEST_CASE("command secrets: adding up to the cap never relocates an earlier secr
     CHECK(std::string(bag.find("k0")) == "s1");
 }
 
+TEST_CASE("command secrets: wiping the bag inside the scope empties it and the lookup answers null",
+          "[command_secrets]") {
+    // The agent wipes the bag the moment the plugin call returns (execute_command_task), while
+    // task copies may still hold the owner: from then on nothing answers, even a still-installed
+    // scope that points at it.
+    auto bag = bag_with("k", "s3cret-value");
+    ScopedCommandSecrets scope("example", bag);
+    REQUIRE(current_command_secret("example", "k") != nullptr);
+    bag.wipe();
+    CHECK(bag.empty());
+    CHECK(bag.find("k") == nullptr);
+    CHECK(current_command_secret("example", "k") == nullptr);
+}
+
 TEST_CASE("command secrets: a moved-from bag is empty and the move wipes the target's old values",
           "[command_secrets]") {
     CommandSecrets a = bag_with("k", "v1");
