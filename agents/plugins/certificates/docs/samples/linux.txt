@@ -163,6 +163,7 @@ C=US, O=Google Trust Services LLC, CN=GTS Root R4|C=US, O=Google Trust Services 
 occ|96bcec06264976f37460779acf28c5a7cfe8a3c0aae11a8ffcee05c0bddf08c6|ef62e11033fac5617b2f5393662b4c35|trust|linux:/etc/ssl/certs|/etc/ssl/certs|/etc/ssl/certs/ca-certificates.crt||||54|80313
 prop|96bcec06264976f37460779acf28c5a7cfe8a3c0aae11a8ffcee05c0bddf08c6|ef62e11033fac5617b2f5393662b4c35|file.modified|time|2026-12-02T06:33:22Z|20
 prop|96bcec06264976f37460779acf28c5a7cfe8a3c0aae11a8ffcee05c0bddf08c6|ef62e11033fac5617b2f5393662b4c35|file.changed|time|2026-12-02T06:33:22Z|20
+prop|96bcec06264976f37460779acf28c5a7cfe8a3c0aae11a8ffcee05c0bddf08c6|ef62e11033fac5617b2f5393662b4c35|file.birth|time|2026-12-02T06:33:21Z|20
 prop|96bcec06264976f37460779acf28c5a7cfe8a3c0aae11a8ffcee05c0bddf08c6|ef62e11033fac5617b2f5393662b4c35|key.association|text|unknown|7
 prop|96bcec06264976f37460779acf28c5a7cfe8a3c0aae11a8ffcee05c0bddf08c6|ef62e11033fac5617b2f5393662b4c35|key.exportable|text|unknown|7
 prop|96bcec06264976f37460779acf28c5a7cfe8a3c0aae11a8ffcee05c0bddf08c6|ef62e11033fac5617b2f5393662b4c35|key.note|text|key_may_since_have_been_deleted|31
@@ -217,6 +218,7 @@ bytes|96bcec06264976f37460779acf28c5a7cfe8a3c0aae11a8ffcee05c0bddf08c6|0|1391|MI
 occ|96bcec06264976f37460779acf28c5a7cfe8a3c0aae11a8ffcee05c0bddf08c6|b184912309e10ca4d50ac62a37ab85fb|trust|linux:/usr/share/ca-certificates|/usr/share/ca-certificates|/usr/share/ca-certificates/mozilla/ISRG_Root_X1.crt||||0|0
 prop|96bcec06264976f37460779acf28c5a7cfe8a3c0aae11a8ffcee05c0bddf08c6|b184912309e10ca4d50ac62a37ab85fb|file.modified|time|2026-11-30T14:00:13Z|20
 prop|96bcec06264976f37460779acf28c5a7cfe8a3c0aae11a8ffcee05c0bddf08c6|b184912309e10ca4d50ac62a37ab85fb|file.changed|time|2026-12-02T06:33:20Z|20
+prop|96bcec06264976f37460779acf28c5a7cfe8a3c0aae11a8ffcee05c0bddf08c6|b184912309e10ca4d50ac62a37ab85fb|file.birth|time|2026-12-02T06:33:20Z|20
 prop|96bcec06264976f37460779acf28c5a7cfe8a3c0aae11a8ffcee05c0bddf08c6|b184912309e10ca4d50ac62a37ab85fb|key.association|text|unknown|7
 prop|96bcec06264976f37460779acf28c5a7cfe8a3c0aae11a8ffcee05c0bddf08c6|b184912309e10ca4d50ac62a37ab85fb|key.exportable|text|unknown|7
 prop|96bcec06264976f37460779acf28c5a7cfe8a3c0aae11a8ffcee05c0bddf08c6|b184912309e10ca4d50ac62a37ab85fb|key.note|text|key_may_since_have_been_deleted|31
@@ -237,7 +239,7 @@ coverage|linux:p11kit:/usr/share/ca-certificates/trust-source|trust|complete|abs
 coverage|linux:p11kit:/etc/ca-certificates/trust-source|trust|complete|absent|objects=0
 coverage|linux:p11kit:/usr/share/pki/ca-trust-source|trust|complete|absent|objects=0
 coverage|linux:p11kit:/etc/pki/ca-trust/source|trust|complete|absent|objects=0
-discover|ok|-|seq=1|q=1b0bcce6|as_of=-|coverage=complete
+discover|ok|-|seq=1|q=bdafbed5|as_of=-|coverage=complete
 [result_status] UNDECLARED / UNKNOWN / 
 
 == action=delete
