@@ -2569,8 +2569,8 @@ lands. The two are kept consistent as follows.
   live state: the collection after an agent-count drop and `malloc_trim` reclaim garbage and
   allocator slack. ADR-0074's wave 0 hibernation work (decided by the owner on 2026-11-03) names
   measures for the agent listener (HPACK send table off and receive table at 4096 bytes; no
-  per-message Cowboy hibernate, and whether an idle-only compaction replaces it is open; see
-  ADR-0074's Delivery plan, wave 0), the TLS socket (it hibernates after 5 seconds), the per-agent
+  per-message Cowboy hibernate, replaced by an idle-only compaction sweeper; see ADR-0074's
+  Delivery plan, wave 0), the TLS socket (it hibernates after 5 seconds), the per-agent
   owner (it hibernates) and the relay (it collects its garbage when idle). The inet port and buffer
   and the index rows still have no named measure in either ADR.
 - **State.** Both ADRs use the same rule: no per-agent state beyond the connection. Fleet-level state
