@@ -47627,10 +47627,13 @@ TEST_CASE("MCP result-sets: a supplied-but-empty/wrong-type parent_id is refused
 // type_error on a type mismatch rather than coercing - a non-boolean
 // include_empty must be a clean kInvalidParams, never an uncaught exception
 // (matches REST's identical fix on the same field, same handler shape).
-TEST_CASE("MCP Echo accepts a quantified matcher and preserves it for the fill",
+TEST_CASE("MCP Echo quantified sets select definite members after the fill",
           "[mcp][integration][result-sets][echo][quantified]") {
     yuzu::test::ExecutionTrackerPg tracker_bundle;
     yuzu::test::ResultSetStorePg rs_bundle;
+    yuzu::server::ResponseStore responses(rs_bundle.pool());
+    REQUIRE(responses.is_open());
+    const std::string kind = GENERATE("all", "none");
     McpTestServer ts;
     ts.execution_tracker_for_test = tracker_bundle.get();
     ts.result_set_store_for_test = rs_bundle.get();
@@ -47643,13 +47646,43 @@ TEST_CASE("MCP Echo accepts a quantified matcher and preserves it for the fill",
         ++calls;
         return {.sent = 1, .command_id = "cmd-quantified"};
     }, "operator");
-    auto reply = ts.call(R"({"jsonrpc":"2.0","method":"tools/call","id":11,"params":{"name":"create_result_set_from_echo_query","arguments":{"sql":"SELECT 1","matcher":{"kind":"all","where":{"column":"name","op":"exists"}}}}})");
+    nlohmann::json request = nlohmann::json::parse(
+        R"({"jsonrpc":"2.0","method":"tools/call","id":11,"params":{"name":"create_result_set_from_echo_query","arguments":{"sql":"SELECT 1","matcher":{"where":{"column":"name","op":"eq","value":"alpha"}}}}})");
+    request["params"]["arguments"]["matcher"]["kind"] = kind;
+    auto reply = ts.call(request.dump());
     REQUIRE(reply);
-    const auto payload = operator_surface_payload(reply);
-    auto set = rs_bundle.get()->get(payload["id"].get<std::string>());
-    REQUIRE(set.has_value());
-    REQUIRE(set->has_value());
-    CHECK(nlohmann::json::parse((*set)->matcher).at("kind") == "all");
+    const std::string id = operator_surface_payload(reply).at("id");
+    auto pending = rs_bundle->list_pending();
+    REQUIRE(pending.size() == 1);
+    REQUIRE(pending.front().id == id);
+    REQUIRE(nlohmann::json::parse(pending.front().matcher).at("kind") == kind);
+    auto answer = [&](const char* agent, const char* output) {
+        yuzu::server::StoredResponse row;
+        row.agent_id = agent;
+        row.execution_id = pending.front().source_execution_id;
+        row.instruction_id = "echo-quantified";
+        row.plugin = yuzu::server::test::kOrdinaryPlugin;
+        row.status = yuzu::server::rs_matcher::kStatusSuccess;
+        row.output = output;
+        row.timestamp = 100;
+        REQUIRE(responses.store(row) == yuzu::server::StoreOutcome::Stored);
+    };
+    answer("device-empty", "__schema__|name\n__total__|0");
+    answer("device-missing", "__schema__|other\nbeta\n__total__|1");
+    answer("device-alpha", "__schema__|name\nalpha\n__total__|1");
+    const auto members = yuzu::server::result_set_members(
+        responses, &yuzu::server::test::forensics_plugin_set(), pending.front());
+    REQUIRE(members.has_value());
+    CHECK(members->agents_failed == 1);
+    REQUIRE(rs_bundle->materialize(id, *members, members->agents_failed).has_value());
+
+    request["params"] = {{"name", "get_result_set_members"}, {"arguments", {{"id", id}}}};
+    auto read = ts.call(request.dump());
+    REQUIRE(read);
+    const std::vector<std::string> expected = kind == "none"
+        ? std::vector<std::string>{"device-empty"}
+        : std::vector<std::string>{"device-alpha", "device-empty"};
+    CHECK(operator_surface_payload(read).at("device_ids") == expected);
     auto refusal = ts.call(R"({"jsonrpc":"2.0","method":"tools/call","id":12,"params":{"name":"create_result_set_from_echo_query","arguments":{"sql":"SELECT 1","matcher":{"kind":"none","where":{"and":[]}}}}})");
     REQUIRE(refusal);
     CHECK(nlohmann::json::parse(refusal->body)["error"]["code"] == kInvalidParams);
