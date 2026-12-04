@@ -1,0 +1,527 @@
+/**
+ * test_protocols_legs.cpp -- the certificates plugin's OS-free protocol legs: the three fixed source
+ * plans and collect_source over fake boundaries (file, directory, registry, command, clock). Every
+ * test feeds fixture strings; nothing touches a disk, a registry, a process or a clock. Portable.
+ *
+ * Fixture provenance: CONSTRUCTED; none is a capture.
+ */
+#include <catch2/catch_test_macros.hpp>
+
+#include "protocols_legs.hpp"
+
+#include <algorithm>
+#include <map>
+#include <string>
+#include <vector>
+
+using namespace yuzu::certificates_protocols;
+
+namespace {
+namespace win = yuzu::agent::win;
+
+struct Fake {
+    std::map<std::string, std::string> files;
+    std::map<std::string, ReadStatus> file_status;
+    std::map<std::string, std::vector<std::string>> dirs;
+    std::map<std::string, ListStatus> dir_status;
+    std::vector<std::string> truncated_dirs;
+    std::map<std::string, win::RegRead> regs;
+    bool reg_unanswered = false;
+    RunResult run_result;
+    std::vector<std::string> calls; ///< "read <path>", "list <dir>", "reg <subkey>", "run <argv0>"
+    std::vector<char> events;       ///< 'R' a read, 'W' a row
+    std::size_t out_of_time_after = static_cast<std::size_t>(-1); ///< calls made before the clock runs out
+
+    [[nodiscard]] Boundaries boundaries() {
+        Boundaries b;
+        b.read_file = [this](const std::string& path) {
+            calls.push_back("read " + path);
+            events.push_back('R');
+            FileRead r;
+            if (const auto s = file_status.find(path); s != file_status.end()) {
+                r.status = s->second;
+                return r;
+            }
+            const auto it = files.find(path);
+            if (it == files.end()) {
+                r.status = ReadStatus::absent;
+                return r;
+            }
+            r.status = ReadStatus::ok;
+            r.text = it->second;
+            return r;
+        };
+        b.list_dir = [this](const std::string& dir, std::size_t) {
+            calls.push_back("list " + dir);
+            ListResult r;
+            if (const auto s = dir_status.find(dir); s != dir_status.end()) {
+                r.status = s->second;
+                return r;
+            }
+            const auto it = dirs.find(dir);
+            if (it == dirs.end()) {
+                r.status = ListStatus::absent;
+                return r;
+            }
+            r.status = ListStatus::ok;
+            r.names = it->second;
+            r.truncated = std::find(truncated_dirs.begin(), truncated_dirs.end(), dir) != truncated_dirs.end();
+            return r;
+        };
+        b.read_reg = [this](const win::RegRequest& q) {
+            calls.push_back("reg " + q.hklm_subkey);
+            win::RegRead r;
+            r.status = reg_unanswered ? yuzu::agent::BoundedStatus::TimedOut : yuzu::agent::BoundedStatus::Completed;
+            if (reg_unanswered)
+                return r;
+            if (const auto it = regs.find(q.hklm_subkey); it != regs.end())
+                return it->second;
+            r.win_error = 2;
+            return r;
+        };
+        b.run = [this](const std::vector<std::string>& argv) {
+            calls.push_back("run " + argv[0]);
+            return run_result;
+        };
+        b.out_of_time = [this] { return calls.size() >= out_of_time_after; };
+        b.windir = "C:\\Windows";
+        b.program_data = "C:\\ProgramData";
+        b.program_files = "C:\\Program Files";
+        return b;
+    }
+};
+
+struct Got {
+    std::vector<std::string> rows;
+    SourceEnd end;
+};
+
+Got collect(const SourceSpec& spec, Fake& f, std::size_t stop_after_rows = static_cast<std::size_t>(-1)) {
+    Got g;
+    const auto b = f.boundaries();
+    const RowSink sink = [&](const Row& r) {
+        g.rows.push_back(format_row(r));
+        f.events.push_back('W');
+        return g.rows.size() < stop_after_rows;
+    };
+    g.end = collect_source(spec, b, sink);
+    return g;
+}
+
+const SourceSpec& find(std::span<const SourceSpec> plan, std::string_view id) {
+    for (const auto& s : plan)
+        if (s.id == id)
+            return s;
+    FAIL("no such source " << id);
+    return plan[0];
+}
+
+win::RegKeyValues child(std::string name, std::vector<win::RegValue> values = {}) {
+    win::RegKeyValues k;
+    k.child = std::move(name);
+    k.values = std::move(values);
+    return k;
+}
+win::RegValue dword(std::string name, std::uint64_t n) {
+    win::RegValue v;
+    v.name = std::move(name);
+    v.present = true;
+    v.type = 4;
+    v.number = n;
+    return v;
+}
+win::RegRead reg_children(std::vector<win::RegKeyValues> kids, bool truncated = false) {
+    win::RegRead r;
+    r.status = yuzu::agent::BoundedStatus::Completed;
+    r.keys = std::move(kids);
+    r.truncated = truncated;
+    return r;
+}
+
+std::string nginx_with_include(const std::string& inc) {
+    return "http { include " + inc + "; }\n";
+}
+
+} // namespace
+
+TEST_CASE("protocols legs: each OS plan lists every source in a fixed order and reads nothing", "[protocols][legs]") {
+    Fake f; // plan_*() takes no boundary: nothing can have been read
+    const auto ids = [](std::span<const SourceSpec> plan) {
+        std::vector<std::string> out;
+        for (const auto& s : plan)
+            out.emplace_back(s.id);
+        return out;
+    };
+    CHECK(ids(plan_linux()) ==
+          std::vector<std::string>{"linux.openssl", "linux.crypto_policies", "linux.gnutls", "linux.nginx", "linux.apache",
+                                   "linux.java", "linux.sshd", "linux.ssh", "linux.strongswan", "linux.ipsec_conf",
+                                   "linux.openvpn", "linux.networkmanager", "linux.wpa_supplicant"});
+    CHECK(ids(plan_macos()) ==
+          std::vector<std::string>{"mac.openssl", "mac.nginx", "mac.apache", "mac.java", "mac.sshd", "mac.ssh",
+                                   "mac.strongswan", "mac.openvpn", "mac.profiles", "mac.managed_prefs"});
+    const auto win_ids = ids(plan_windows());
+    REQUIRE(win_ids.size() == 20);
+    CHECK(win_ids.front() == "win.schannel.protocols");
+    CHECK(win_ids[6] == "win.iis");
+    CHECK(win_ids.back() == "win.apache");
+    CHECK(ids(plan_linux()) == ids(plan_linux()));
+    CHECK(f.calls.empty());
+    // The spike sources are marked unverified, and only those.
+    for (const auto plan : {plan_windows(), plan_linux(), plan_macos()})
+        for (const auto& s : plan)
+            CHECK(s.unverified == (std::find(kUnverifiedSources.begin(), kUnverifiedSources.end(), s.id) != kUnverifiedSources.end()));
+}
+
+TEST_CASE("protocols legs: every source over empty boundaries ends with a coverage state", "[protocols][legs]") {
+    for (const auto plan : {plan_windows(), plan_linux(), plan_macos()})
+        for (const auto& s : plan) {
+            Fake f;
+            const auto g = collect(s, f);
+            INFO(s.id);
+            CHECK_FALSE(g.end.interrupted);
+            CHECK(g.end.rows == g.rows.size());
+            if (s.source_kind == "unsupported") {
+                CHECK(g.end.state == CoverageState::unsupported);
+                CHECK(f.calls.empty());
+            } else if (s.source_kind == "file") {
+                CHECK((g.end.state == CoverageState::complete || g.end.state == CoverageState::not_attempted));
+            }
+        }
+    Fake f;
+    const auto g = collect(find(plan_windows(), "win.ldaps"), f);
+    CHECK(g.end.reason == reason::implicit_certificate_selection);
+    CHECK(collect(find(plan_windows(), "win.nginx"), f).end.reason == reason::no_fixed_location);
+    CHECK(collect(find(plan_windows(), "win.ipsec"), f).end.reason == reason::ipsec_policy_format);
+}
+
+TEST_CASE("protocols legs: an absent file is complete with reason absent, an unreadable one is inaccessible",
+          "[protocols][legs]") {
+    Fake f;
+    const auto& sshd = find(plan_linux(), "linux.sshd");
+    auto g = collect(sshd, f);
+    CHECK(g.end.state == CoverageState::complete);
+    CHECK(g.end.reason == reason::absent);
+    CHECK(g.rows.empty()); // no file, no evidence: a default row would claim an sshd that was never seen
+
+    f.file_status["/etc/ssh/sshd_config"] = ReadStatus::unreadable;
+    g = collect(sshd, f);
+    CHECK(g.end.state == CoverageState::inaccessible);
+    CHECK(g.end.reason == reason::unreadable);
+    CHECK(g.rows.empty());
+
+    f.file_status["/etc/ssh/sshd_config"] = ReadStatus::refused_mount;
+    CHECK(collect(sshd, f).end.reason == reason::refused_mount);
+
+    f.file_status["/etc/ssh/sshd_config"] = ReadStatus::over_bound;
+    g = collect(sshd, f);
+    CHECK(g.end.state == CoverageState::partial);
+    CHECK(g.end.reason == reason::config_over_parse_bound);
+}
+
+TEST_CASE("protocols legs: crypto-policies absent everywhere is not attempted with its own reason", "[protocols][legs]") {
+    Fake f;
+    const auto g = collect(find(plan_linux(), "linux.crypto_policies"), f);
+    CHECK(g.end.state == CoverageState::not_attempted);
+    CHECK(g.end.reason == reason::no_system_policy_file);
+
+    f.files["/etc/crypto-policies/config"] = "DEFAULT\n";
+    f.files["/etc/crypto-policies/back-ends/openssh.config"] = "Ciphers aes256-ctr\n";
+    f.files["/etc/crypto-policies/back-ends/libreswan.config"] = "conn %default\n  ike=aes256-sha2\n";
+    const auto h = collect(find(plan_linux(), "linux.crypto_policies"), f);
+    CHECK(h.end.state == CoverageState::complete);
+    REQUIRE(h.rows.size() == 3);
+    CHECK(h.rows[0].starts_with("proto|tls|crypto-policies|both|explicit|linux.crypto_policies|"));
+    CHECK(h.rows[1].starts_with("proto|ssh|openssh|client|explicit|"));
+    CHECK(h.rows[2].starts_with("proto|ipsec|libreswan|both|explicit|"));
+}
+
+TEST_CASE("protocols legs: a registry that does not answer, and the 256-child cap, each give their own reason",
+          "[protocols][legs]") {
+    Fake f;
+    f.reg_unanswered = true;
+    auto g = collect(find(plan_windows(), "win.schannel.protocols"), f);
+    CHECK(g.end.state == CoverageState::inaccessible);
+    CHECK(g.end.reason == reason::registry_unanswered);
+    CHECK(f.calls.size() == 1); // an unanswered call stops the source: no second call is made
+
+    Fake c;
+    c.regs["SYSTEM\\CurrentControlSet\\Control\\SecurityProviders\\SCHANNEL\\Ciphers"] =
+        reg_children({child("RC4 128/128", {dword("Enabled", 0)})}, true);
+    g = collect(find(plan_windows(), "win.schannel.ciphers"), c);
+    CHECK(g.end.state == CoverageState::partial);
+    CHECK(g.end.reason == reason::registry_child_cap);
+    REQUIRE(g.rows.size() == 1);
+    CHECK(g.rows[0].find("|cipher=RC4 128/128|enabled|no") != std::string::npos);
+
+    // An absent protocol key is one default row per protocol and claims nothing.
+    Fake e;
+    g = collect(find(plan_windows(), "win.schannel.protocols"), e);
+    CHECK(g.end.state == CoverageState::complete);
+    REQUIRE(g.rows.size() == 10);
+    CHECK(g.rows[0].find("|default|") != std::string::npos);
+    CHECK(g.rows[0].find("os_default") != std::string::npos);
+}
+
+TEST_CASE("protocols legs: the SQL Server instance key is host data taken only through valid_sql_instance_key",
+          "[protocols][legs]") {
+    Fake f;
+    f.regs["SOFTWARE\\Microsoft\\Microsoft SQL Server"] =
+        reg_children({child("MSSQL16.MSSQLSERVER"), child("Instance Names"), child("MSSQL..x"), child("MSSQL\\evil"),
+                      child("150")});
+    const std::string key = "SOFTWARE\\Microsoft\\Microsoft SQL Server\\MSSQL16.MSSQLSERVER\\MSSQLServer\\SuperSocketNetLib";
+    f.regs[key] = reg_children({child("", {dword("ForceEncryption", 1)})});
+    const auto g = collect(find(plan_windows(), "win.sqlserver"), f);
+    REQUIRE(f.calls.size() == 2);
+    CHECK(f.calls[1] == "reg " + key);
+    REQUIRE(g.rows.size() == 1);
+    CHECK(g.rows[0].find("instance=MSSQL16.MSSQLSERVER|force_encryption|yes") != std::string::npos);
+}
+
+TEST_CASE("protocols legs: IIS bindings join HTTP.sys through the registry and the file is read at its resolved path",
+          "[protocols][legs]") {
+    Fake f;
+    f.files["C:\\Windows\\System32\\inetsrv\\config\\applicationHost.config"] =
+        "<configuration><system.applicationHost><sites><site name=\"S\"><bindings>"
+        "<binding protocol=\"https\" bindingInformation=\"*:443:\"/></bindings></site></sites>"
+        "</system.applicationHost></configuration>";
+    win::RegValue hash;
+    hash.name = "SslCertHash";
+    hash.present = true;
+    hash.type = 3;
+    hash.bytes.assign(20, 0xAB);
+    f.regs["SYSTEM\\CurrentControlSet\\Services\\HTTP\\Parameters\\SslBindingInfo"] = reg_children({child("0.0.0.0:443", {hash})});
+    const auto g = collect(find(plan_windows(), "win.iis"), f);
+    CHECK(g.end.state == CoverageState::complete);
+    REQUIRE(g.rows.size() == 1);
+    CHECK(g.rows[0].find("|sha1|abababababababababababababababababababab|") != std::string::npos);
+
+    Fake none; // the shell resolved no %windir%: the source is not attempted, no call is made
+    auto b = none.boundaries();
+    b.windir.clear();
+    const RowSink sink = [](const Row&) { return true; };
+    const auto end = collect_source(find(plan_windows(), "win.iis"), b, sink);
+    CHECK(end.state == CoverageState::not_attempted);
+    CHECK(end.reason == reason::path_unresolved);
+    CHECK(none.calls.empty());
+}
+
+TEST_CASE("protocols legs: include depth, the file count and a truncated listing are coverage reasons", "[protocols][legs]") {
+    // depth: a chain of includes 6 deep
+    Fake f;
+    f.files["/etc/nginx/nginx.conf"] = nginx_with_include("n1.conf");
+    for (int i = 1; i <= 6; ++i)
+        f.files["/etc/nginx/n" + std::to_string(i) + ".conf"] = nginx_with_include("n" + std::to_string(i + 1) + ".conf");
+    auto g = collect(find(plan_linux(), "linux.nginx"), f);
+    CHECK(g.end.state == CoverageState::partial);
+    CHECK(g.end.reason == reason::include_depth);
+    // main + 4 levels of include were read, the fifth was not
+    CHECK(std::count_if(f.calls.begin(), f.calls.end(), [](const auto& c) { return c.starts_with("read "); }) == 5);
+
+    // file count: a glob that matches 100 files stops at 64 reads
+    Fake many;
+    many.files["/etc/nginx/nginx.conf"] = nginx_with_include("conf.d/*.conf");
+    for (int i = 0; i < 100; ++i) {
+        char name[16];
+        std::snprintf(name, sizeof name, "c%03d.conf", i);
+        many.dirs["/etc/nginx/conf.d"].push_back(name);
+        many.files[std::string("/etc/nginx/conf.d/") + name] = "http { }\n";
+    }
+    g = collect(find(plan_linux(), "linux.nginx"), many);
+    CHECK(g.end.state == CoverageState::partial);
+    CHECK(g.end.reason == reason::include_files);
+    CHECK(std::count_if(many.calls.begin(), many.calls.end(), [](const auto& c) { return c.starts_with("read "); }) == 64);
+
+    // a listing that was cut
+    Fake cut;
+    cut.files["/etc/nginx/nginx.conf"] = nginx_with_include("conf.d/*.conf");
+    cut.dirs["/etc/nginx/conf.d"] = {"a.conf"};
+    cut.truncated_dirs = {"/etc/nginx/conf.d"};
+    cut.files["/etc/nginx/conf.d/a.conf"] = "http { }\n";
+    g = collect(find(plan_linux(), "linux.nginx"), cut);
+    CHECK(g.end.reason == reason::include_entries);
+
+    // an include the grammar cannot resolve
+    Fake odd;
+    odd.files["/etc/nginx/nginx.conf"] = nginx_with_include("~/x.conf");
+    CHECK(collect(find(plan_linux(), "linux.nginx"), odd).end.reason == reason::include_unsupported);
+}
+
+TEST_CASE("protocols legs: a private-key directive is never followed and a dot-dot path is never handed to a reader",
+          "[protocols][legs]") {
+    Fake f;
+    f.files["/etc/nginx/nginx.conf"] =
+        "http {\n server {\n listen 443 ssl;\n ssl_certificate /etc/ssl/a.pem;\n ssl_certificate_key /etc/ssl/private/a.key;\n"
+        " include ../../shadow;\n include /etc/nginx/../shadow;\n }\n}\n";
+    const auto g = collect(find(plan_linux(), "linux.nginx"), f);
+    for (const auto& c : f.calls) {
+        CHECK(c.find(".key") == std::string::npos);
+        CHECK(c.find("..") == std::string::npos);
+        CHECK(c.find("a.pem") == std::string::npos); // the certificate is a reference: the leg never reads it
+    }
+    CHECK(g.end.state == CoverageState::partial);
+    CHECK(g.end.reason == reason::include_path_refused);
+    CHECK(std::count_if(f.calls.begin(), f.calls.end(), [](const auto& c) { return c.starts_with("read "); }) == 1);
+
+    Fake s;
+    s.files["/etc/ssh/sshd_config"] = "HostKey /etc/ssh/ssh_host_ed25519_key\nInclude ../x.conf\n";
+    collect(find(plan_linux(), "linux.sshd"), s);
+    CHECK(s.calls == std::vector<std::string>{"read /etc/ssh/sshd_config"});
+    CHECK(has_dotdot_component("/a/../b"));
+    CHECK(has_dotdot_component("..\\x"));
+    CHECK_FALSE(has_dotdot_component("/a/b..c/d"));
+}
+
+TEST_CASE("protocols legs: include matches are read in byte order and rows are in the same order on every run",
+          "[protocols][legs]") {
+    Fake f;
+    f.files["/etc/ssh/sshd_config"] = "Include sshd_config.d/*.conf\n";
+    f.dirs["/etc/ssh/sshd_config.d"] = {"60-b.conf", "10-a.conf", "50-c.conf", "README", ".hidden.conf"};
+    f.files["/etc/ssh/sshd_config.d/10-a.conf"] = "Ciphers a\n";
+    f.files["/etc/ssh/sshd_config.d/50-c.conf"] = "MACs c\n";
+    f.files["/etc/ssh/sshd_config.d/60-b.conf"] = "KexAlgorithms b\n";
+    const auto& s = find(plan_linux(), "linux.sshd");
+    const auto first = collect(s, f);
+    const auto second = collect(s, f);
+    CHECK(first.rows == second.rows);
+    REQUIRE(first.rows.size() == 3);
+    CHECK(first.rows[0].find("|ciphers|a") != std::string::npos);
+    CHECK(first.rows[1].find("|macs|c") != std::string::npos);
+    CHECK(first.rows[2].find("|kexalgorithms|b") != std::string::npos);
+    std::vector<std::string> reads;
+    for (const auto& c : f.calls)
+        if (c.starts_with("read /etc/ssh/sshd_config.d"))
+            reads.push_back(c);
+    CHECK(std::is_sorted(reads.begin(), reads.begin() + 3));
+    CHECK(std::count(reads.begin(), reads.end(), "read /etc/ssh/sshd_config.d/README") == 0); // not matched
+}
+
+TEST_CASE("protocols legs: a sink that returns false, or a clock that has run out, means no further boundary call",
+          "[protocols][legs]") {
+    Fake f;
+    f.files["/etc/openvpn/a.conf"] = "tls-version-min 1.2\ncipher AES\n";
+    f.files["/etc/openvpn/b.conf"] = "tls-version-min 1.2\n";
+    f.dirs["/etc/openvpn"] = {"a.conf", "b.conf"};
+    const auto& s = find(plan_linux(), "linux.openvpn");
+    const auto g = collect(s, f, 1);
+    CHECK(g.end.interrupted);
+    CHECK(g.rows.size() == 1);
+    CHECK(std::count(f.calls.begin(), f.calls.end(), "read /etc/openvpn/b.conf") == 0);
+
+    Fake t;
+    t.files["/etc/ssh/sshd_config"] = "Ciphers a\n";
+    t.out_of_time_after = 0; // out of time before the first call
+    const auto h = collect(find(plan_linux(), "linux.sshd"), t);
+    CHECK(h.end.interrupted);
+    CHECK(t.calls.empty());
+
+    Fake u;
+    u.files["/etc/ssh/sshd_config"] = "Include a.conf b.conf c.conf\n";
+    u.files["/etc/ssh/a.conf"] = "Ciphers a\n";
+    u.out_of_time_after = 2; // the main read and one include
+    const auto k = collect(find(plan_linux(), "linux.sshd"), u);
+    CHECK(k.end.interrupted);
+    CHECK(u.calls.size() == 2);
+}
+
+TEST_CASE("protocols legs: 64 files of maximal allow-listed lines hold one buffer at a time and no row list",
+          "[protocols][legs]") {
+    Fake f;
+    std::string big;
+    while (big.size() < 200 * 1024)
+        big += "tls-cipher TLS-ECDHE-RSA-WITH-AES-256-GCM-SHA384\n";
+    for (int i = 0; i < 64; ++i) {
+        char name[16];
+        std::snprintf(name, sizeof name, "f%02d.conf", i);
+        f.dirs["/etc/openvpn"].push_back(name);
+        f.files[std::string("/etc/openvpn/") + name] = big;
+    }
+    const auto g = collect(find(plan_linux(), "linux.openvpn"), f);
+    CHECK(g.end.state == CoverageState::complete);
+    CHECK(g.end.peak_buffer_bytes == big.size()); // one buffer, never two
+    CHECK(g.rows.size() > 64 * 1000); // every line of every file was a row
+    // rows were delivered before the next file was read: between two reads there is always a row
+    bool row_since_read = true;
+    for (const char e : f.events) {
+        if (e == 'R') {
+            CHECK(row_since_read);
+            row_since_read = false;
+        } else {
+            row_since_read = true;
+        }
+    }
+
+    // nested includes: one buffer per level, at most four
+    Fake n;
+    std::string pad(50 * 1024, '#');
+    n.files["/etc/nginx/nginx.conf"] = "# " + pad + "\ninclude n1.conf;\n";
+    for (int i = 1; i <= 3; ++i)
+        n.files["/etc/nginx/n" + std::to_string(i) + ".conf"] = "# " + pad + "\ninclude n" + std::to_string(i + 1) + ".conf;\n";
+    n.files["/etc/nginx/n4.conf"] = "# " + pad + "\nhttp { ssl_protocols TLSv1; }\n";
+    const auto h = collect(find(plan_linux(), "linux.nginx"), n);
+    CHECK(h.end.state == CoverageState::complete);
+    CHECK(h.end.peak_buffer_bytes <= 5 * (pad.size() + 64));
+    CHECK(h.end.peak_buffer_bytes >= 4 * pad.size());
+}
+
+TEST_CASE("protocols legs: macOS reads a config-named path under /etc, /var or /tmp at its /private form",
+          "[protocols][legs]") {
+    CHECK(macos_private_alias("/etc/ssl/extra.cnf") == "/private/etc/ssl/extra.cnf");
+    CHECK(macos_private_alias("/var/db/x") == "/private/var/db/x");
+    CHECK(macos_private_alias("/tmp") == "/private/tmp");
+    CHECK(macos_private_alias("/etc") == "/private/etc");
+    CHECK(macos_private_alias("/etc2/x") == "/etc2/x");
+    CHECK(macos_private_alias("/opt/homebrew/etc/x") == "/opt/homebrew/etc/x");
+    CHECK(macos_private_alias("/private/etc/x") == "/private/etc/x");
+
+    Fake f;
+    f.files["/private/etc/ssl/openssl.cnf"] =
+        "openssl_conf = a\n[a]\nssl_conf = b\n[b]\nsystem_default = c\n[c]\n.include /etc/ssl/extra.cnf\n";
+    f.files["/private/etc/ssl/extra.cnf"] = "MinProtocol = TLSv1.2\n";
+    const auto g = collect(find(plan_macos(), "mac.openssl"), f);
+    REQUIRE(g.rows.size() == 1);
+    CHECK(g.rows[0].find("/private/etc/ssl/extra.cnf:1") != std::string::npos);
+    CHECK(std::count(f.calls.begin(), f.calls.end(), "read /etc/ssl/extra.cnf") == 0);
+}
+
+TEST_CASE("protocols legs: the macOS profiles command and the managed preferences", "[protocols][legs]") {
+    Fake f;
+    f.run_result.ran = false;
+    auto g = collect(find(plan_macos(), "mac.profiles"), f);
+    CHECK(g.end.state == CoverageState::inaccessible);
+    CHECK(g.end.reason == reason::profiles_not_readable);
+    CHECK(f.calls == std::vector<std::string>{"run /usr/bin/profiles"});
+
+    f.run_result = {true, true,
+                    "<plist><dict><key>TLSMinimumVersion</key><string>1.2</string></dict></plist>"};
+    g = collect(find(plan_macos(), "mac.profiles"), f);
+    CHECK(g.end.state == CoverageState::complete);
+    REQUIRE(g.rows.size() == 1);
+
+    f.run_result = {true, true, "<plist><dict/></plist>"};
+    CHECK(collect(find(plan_macos(), "mac.profiles"), f).end.reason == reason::no_tls_keys_found);
+
+    Fake m;
+    m.dirs["/Library/Managed Preferences"] = {"com.example.plist", "bin.plist", "notes.txt"};
+    m.files["/Library/Managed Preferences/com.example.plist"] =
+        "<plist><dict><key>TLSMinimumVersion</key><string>1.2</string></dict></plist>";
+    m.files["/Library/Managed Preferences/bin.plist"] = "bplist00\x01\x02";
+    const auto h = collect(find(plan_macos(), "mac.managed_prefs"), m);
+    CHECK(h.end.state == CoverageState::partial);
+    CHECK(h.end.reason == reason::binary_plist_unsupported);
+    REQUIRE(h.rows.size() == 1);
+    CHECK(h.rows[0].find("|com.example|") != std::string::npos);
+}
+
+TEST_CASE("protocols legs: glob_match follows fnmatch for one component", "[protocols][legs]") {
+    CHECK(glob_match("*.conf", "a.conf"));
+    CHECK_FALSE(glob_match("*.conf", "a.confx"));
+    CHECK_FALSE(glob_match("*.conf", ".hidden.conf"));
+    CHECK(glob_match(".*.conf", ".hidden.conf"));
+    CHECK(glob_match("a?c", "abc"));
+    CHECK(glob_match("[ab]x", "bx"));
+    CHECK_FALSE(glob_match("[!ab]x", "bx"));
+    CHECK(glob_match("[a-c]x", "cx"));
+    CHECK(glob_match("*", "anything"));
+    CHECK(glob_match("a*b*c", "aXbYc"));
+    CHECK_FALSE(glob_match("a*b*c", "aXbY"));
+}

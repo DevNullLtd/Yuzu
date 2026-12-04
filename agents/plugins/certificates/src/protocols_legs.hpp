@@ -1,0 +1,983 @@
+#pragma once
+
+// protocols_legs.hpp -- the pure decision seam of the protocol report: each OS's fixed ordered
+// source plan, and collect_source, which reads ONE source at a time over injected boundaries and
+// streams its rows to a sink. No OS header, no file, no registry, no process, no clock: unit tests
+// feed fixture strings through the Boundaries and the OS shells (protocols_win.cpp,
+// protocols_linux.cpp, protocols_macos.cpp) build the real ones.
+//
+// BOUNDS. One config file is read whole (the boundary's own bound, kMaxConfigBytes) and is a
+// coverage reason (config_over_parse_bound) when larger; includes nest at most kMaxIncludeDepth
+// deep, a listing returns at most kMaxListEntries names and a source reads at most kMaxSourceFiles
+// files, each a coverage reason when hit. Memory held by a leg is the row in hand plus one file
+// buffer per include level; the buffer is wiped before it is released.
+//
+// STOP RULES. The leg asks out_of_time() before every boundary call; when it answers true, or the
+// sink answers false, the leg makes no further call and returns `interrupted`.
+//
+// PATHS. A path a config file names (an include, a certificate) is host data: it is read only
+// through the boundary, a path with a `..` component is refused before any call (the reader and the
+// walker refuse such a path too: they are never handed one), and on macOS it goes through the one
+// alias table macos_private_alias() because the reader follows no link. A private-key directive is
+// never followed (the parsers drop it).
+//
+// ORDER. Rows reach the sink in file order; include matches in byte order of the entry name;
+// registry children in the order the reader returns them (name order).
+
+#include "protocols_model.hpp"
+#include "protocols_parsers_ipsec.hpp"
+#include "protocols_parsers_servers.hpp"
+#include "protocols_parsers_ssh.hpp"
+#include "protocols_parsers_tls.hpp"
+
+#include <yuzu/agent/bounded_status.hpp>
+#include <yuzu/agent/win_registry_read.hpp>
+
+#include <sshd_config_lex.hpp>
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <utility>
+#include <string_view>
+#include <vector>
+
+namespace yuzu::certificates_protocols {
+
+inline constexpr std::size_t kMaxConfigBytes = 8 * 1024 * 1024; ///< one config file; the boundary enforces it
+inline constexpr std::size_t kMaxIncludeDepth = 4;
+inline constexpr std::size_t kMaxListEntries = 256; ///< names one listing returns
+inline constexpr std::size_t kMaxSourceFiles = 64;  ///< files one source reads
+/// The slice's source budget (kProtocolsSliceWork): the shell's out_of_time is this deadline on a
+/// steady clock. Named here so the shells and the follow-up action agree.
+inline constexpr std::chrono::seconds kProtocolsSliceWork{30};
+
+/// Sources whose format or location still needs a spike on a lab host: their parser or reason is
+/// from documentation (README: `unverified`). What each spike must still prove:
+///   win.winrm       the value names under WSMAN\Listener (CertificateThumbprint, Port, Transport)
+///   win.ipsec       whether the connection-security rule values are a stable text form
+///   mac.profiles    that `profiles show -output stdout-xml` prints device profiles for the root
+///                   daemon with no prompt, and the real payload keys in its output
+///   mac.managed_prefs the keys a seeded profile writes there, and whether the files are binary plists
+inline constexpr std::array<std::string_view, 4> kUnverifiedSources = {"win.winrm", "win.ipsec", "mac.profiles",
+                                                                       "mac.managed_prefs"};
+
+// ---------------------------------------------------------------------------
+// The injected boundaries
+// ---------------------------------------------------------------------------
+
+enum class ReadStatus { ok, absent, unreadable, refused_mount, over_bound };
+
+struct FileRead {
+    ReadStatus status = ReadStatus::unreadable;
+    std::string text;
+};
+/// Reads one regular file whole, up to kMaxConfigBytes, following no link.
+using ReadFileFn = std::function<FileRead(const std::string& path)>;
+
+enum class ListStatus { ok, absent, unreadable, refused_mount };
+struct ListResult {
+    ListStatus status = ListStatus::unreadable;
+    std::vector<std::string> names; ///< entry names, one level
+    bool truncated = false;         ///< more than max_entries existed
+};
+using ListDirFn = std::function<ListResult(const std::string& dir, std::size_t max_entries)>;
+
+using ReadRegFn = std::function<yuzu::agent::win::RegRead(const yuzu::agent::win::RegRequest&)>;
+
+struct RunResult {
+    bool ran = false;      ///< the program started
+    bool complete = false; ///< it exited 0 within its deadline and its output was not cut
+    std::string out;
+};
+using RunArgvFn = std::function<RunResult(const std::vector<std::string>& argv)>;
+
+struct Boundaries {
+    ReadFileFn read_file;
+    ListDirFn list_dir;
+    ReadRegFn read_reg;
+    RunArgvFn run;
+    std::function<bool()> out_of_time;
+    /// Windows directories the shell resolved (empty elsewhere): `%windir%`, `%ProgramData%`,
+    /// `%ProgramFiles%` in a source's path.
+    std::string windir, program_data, program_files;
+};
+
+struct SourceEnd {
+    CoverageState state = CoverageState::complete;
+    std::string_view reason;
+    bool interrupted = false;
+    std::size_t rows = 0;
+    std::size_t peak_buffer_bytes = 0; ///< the most file text held at once (one buffer per include level)
+};
+
+using CollectFn = std::function<SourceEnd(const Boundaries&, const RowSink&)>;
+
+struct SourceSpec {
+    std::string_view id;
+    Family family = Family::tls;
+    std::string_view implementation;
+    std::string_view source_kind; ///< file, registry, command or unsupported
+    bool unverified = false;
+    CollectFn collect;
+};
+
+// ---------------------------------------------------------------------------
+// Pure helpers
+// ---------------------------------------------------------------------------
+
+/// `/etc`, `/var` and `/tmp` are links to `/private/...` on macOS and the reader follows no link, so
+/// a path a config names is read at its real spelling. Any other path is unchanged.
+[[nodiscard]] inline std::string macos_private_alias(std::string_view path) {
+    for (const std::string_view root : {"/etc", "/var", "/tmp"})
+        if (path == root || (path.starts_with(root) && path.size() > root.size() && path[root.size()] == '/'))
+            return "/private" + std::string(path);
+    return std::string(path);
+}
+
+/// True when any component of the path is `..`: such a path is never handed to a reader.
+[[nodiscard]] inline bool has_dotdot_component(std::string_view path) {
+    std::size_t i = 0;
+    while (i <= path.size()) {
+        const auto j = path.find_first_of("/\\", i);
+        const auto part = path.substr(i, j == std::string_view::npos ? std::string_view::npos : j - i);
+        if (part == "..")
+            return true;
+        if (j == std::string_view::npos)
+            break;
+        i = j + 1;
+    }
+    return false;
+}
+
+/// fnmatch for one path component: `*`, `?` and `[set]` (with `!` or `^` negation and ranges). A name
+/// starting with `.` matches only a pattern that starts with `.`.
+[[nodiscard]] inline bool glob_match(std::string_view pattern, std::string_view name) {
+    if (!name.empty() && name[0] == '.' && (pattern.empty() || pattern[0] != '.'))
+        return false;
+    std::size_t p = 0, n = 0, star = std::string_view::npos, mark = 0;
+    const auto backtrack = [&] {
+        if (star == std::string_view::npos)
+            return false;
+        p = star + 1;
+        n = ++mark;
+        return true;
+    };
+    while (n < name.size()) {
+        if (p < pattern.size() && pattern[p] == '*') {
+            star = p++;
+            mark = n;
+        } else if (p < pattern.size() && pattern[p] == '[') {
+            const auto close = pattern.find(']', p + 2);
+            if (close == std::string_view::npos)
+                return false;
+            auto set = pattern.substr(p + 1, close - p - 1);
+            const bool neg = !set.empty() && (set[0] == '!' || set[0] == '^');
+            if (neg)
+                set.remove_prefix(1);
+            bool hit = false;
+            for (std::size_t k = 0; k < set.size(); ++k) {
+                if (k + 2 < set.size() && set[k + 1] == '-') {
+                    hit |= name[n] >= set[k] && name[n] <= set[k + 2];
+                    k += 2;
+                } else {
+                    hit |= set[k] == name[n];
+                }
+            }
+            if (hit != neg) {
+                p = close + 1;
+                ++n;
+            } else if (!backtrack()) {
+                return false;
+            }
+        } else if (p < pattern.size() && (pattern[p] == '?' || pattern[p] == name[n])) {
+            ++p;
+            ++n;
+        } else if (!backtrack()) {
+            return false;
+        }
+    }
+    while (p < pattern.size() && pattern[p] == '*')
+        ++p;
+    return p == pattern.size();
+}
+
+namespace detail {
+
+inline void wipe(std::string& s) {
+    volatile char* p = s.data();
+    for (std::size_t i = 0; i < s.size(); ++i)
+        p[i] = 0;
+    s.clear();
+}
+
+[[nodiscard]] inline bool has_wild(std::string_view s) { return s.find_first_of("*?[") != std::string_view::npos; }
+
+} // namespace detail
+
+// ---------------------------------------------------------------------------
+// One source being collected
+// ---------------------------------------------------------------------------
+
+class Src {
+public:
+    Src(const Boundaries& b, const RowSink& sink, const SourceSpec& spec, bool macos, bool windows)
+        : b_(b), spec_(spec), macos_(macos), windows_(windows),
+          counting_([this, &sink](const Row& r) {
+              ++rows_;
+              return sink(r);
+          }),
+          out_(counting_, end_) {}
+    Src(const Src&) = delete;
+    Src& operator=(const Src&) = delete;
+
+    Emitter& out() { return out_; }
+    ParseEnd& end() { return end_; }
+    [[nodiscard]] bool windows() const { return windows_; }
+
+    /// The identity every row of this source carries; `family` and `impl` override the source's own
+    /// (crypto-policies spans several).
+    [[nodiscard]] FileCtx ctx(std::string path, std::optional<Family> family = std::nullopt,
+                              std::optional<std::string_view> impl = std::nullopt) const {
+        return FileCtx{spec_.id, impl.value_or(spec_.implementation), family.value_or(spec_.family), std::move(path)};
+    }
+
+    /// Asked before every boundary call: false once the clock ran out or a sink refused a row.
+    [[nodiscard]] bool alive() {
+        if (end_.interrupted)
+            return false;
+        if (b_.out_of_time && b_.out_of_time()) {
+            end_.interrupted = true;
+            return false;
+        }
+        return true;
+    }
+
+    /// `%windir%`, `%ProgramData%` and `%ProgramFiles%` at the start of a path; false when the shell
+    /// did not resolve it (the source is then not attempted).
+    [[nodiscard]] bool resolve(std::string& path) {
+        const std::array<std::pair<std::string_view, const std::string*>, 3> dirs = {{
+            {"%windir%", &b_.windir}, {"%ProgramData%", &b_.program_data}, {"%ProgramFiles%", &b_.program_files}}};
+        for (const auto& [token, dir] : dirs) {
+            if (!path.starts_with(token))
+                continue;
+            if (dir->empty())
+                return false;
+            path = *dir + path.substr(token.size());
+        }
+        return true;
+    }
+
+    /// One file, held for the duration of `use(path, text)`: the dot-dot, file-count and clock checks
+    /// run first and make no call when they refuse; the text is wiped when `use` returns. Returns false
+    /// when the collection must stop. An absent file is not an error (callers name their candidates).
+    template <class F>
+    bool with_file(std::string path, F&& use) {
+        if (!alive())
+            return false;
+        if (has_dotdot_component(path)) {
+            end_.note(CoverageState::partial, reason::include_path_refused);
+            return true;
+        }
+        if (files_read_ >= kMaxSourceFiles) {
+            end_.partial(reason::include_files);
+            return true;
+        }
+        if (macos_)
+            path = macos_private_alias(path);
+        ++files_read_;
+        auto fr = b_.read_file(path);
+        switch (fr.status) {
+        case ReadStatus::absent:
+            return true;
+        case ReadStatus::unreadable:
+            end_.note(CoverageState::inaccessible, reason::unreadable);
+            return true;
+        case ReadStatus::refused_mount:
+            end_.note(CoverageState::inaccessible, reason::refused_mount);
+            return true;
+        case ReadStatus::over_bound:
+            end_.note(CoverageState::partial, reason::config_over_parse_bound);
+            return true;
+        case ReadStatus::ok:
+            break;
+        }
+        present_ = true;
+        live_ += fr.text.size();
+        peak_ = std::max(peak_, live_);
+        const bool more = use(std::as_const(path), std::string_view(fr.text));
+        live_ -= fr.text.size();
+        detail::wipe(fr.text);
+        return more && !end_.interrupted;
+    }
+
+    /// The names under `dir` that match `leaf`, sorted by bytes; nullopt when the call was not made or
+    /// failed (the reason is noted). A truncated listing is a coverage reason.
+    [[nodiscard]] std::optional<std::vector<std::string>> list(const std::string& dir, std::string_view leaf) {
+        if (!alive())
+            return std::nullopt;
+        if (has_dotdot_component(dir)) {
+            end_.note(CoverageState::partial, reason::include_path_refused);
+            return std::nullopt;
+        }
+        const auto r = b_.list_dir(macos_ ? macos_private_alias(dir) : dir, kMaxListEntries);
+        switch (r.status) {
+        case ListStatus::absent:
+            return std::nullopt;
+        case ListStatus::unreadable:
+            end_.note(CoverageState::inaccessible, reason::unreadable);
+            return std::nullopt;
+        case ListStatus::refused_mount:
+            end_.note(CoverageState::inaccessible, reason::refused_mount);
+            return std::nullopt;
+        case ListStatus::ok:
+            break;
+        }
+        if (r.truncated)
+            end_.partial(reason::include_entries);
+        std::vector<std::string> names;
+        for (const auto& n : r.names)
+            if (glob_match(leaf, n))
+                names.push_back(n);
+        std::sort(names.begin(), names.end());
+        return names;
+    }
+
+    /// A path with `*` in any component (`/usr/lib/jvm/*/conf/x`, `...\Interfaces\*\*.xml`) -> the
+    /// candidate paths, one directory listing per wildcard component, in byte order; a path with no
+    /// wildcard is itself. Never more than kMaxSourceFiles candidates.
+    [[nodiscard]] std::vector<std::string> expand(std::string pattern) {
+        std::vector<std::string> paths{std::string{}};
+        const char sep = windows_ ? '\\' : '/';
+        std::size_t i = 0;
+        bool first = true;
+        while (i <= pattern.size() && !paths.empty()) {
+            const auto j = pattern.find_first_of("/\\", i);
+            const auto part = pattern.substr(i, j == std::string::npos ? std::string::npos : j - i);
+            std::vector<std::string> next;
+            for (const auto& base : paths) {
+                if (!detail::has_wild(part)) {
+                    next.push_back(first ? part : base + sep + part);
+                } else if (const auto names = list(base.empty() ? std::string(1, sep) : base, part)) {
+                    for (const auto& n : *names)
+                        next.push_back(base + sep + n);
+                }
+                if (next.size() > kMaxSourceFiles) {
+                    end_.partial(reason::include_files);
+                    next.resize(kMaxSourceFiles);
+                    break;
+                }
+            }
+            paths = std::move(next);
+            first = false;
+            if (j == std::string::npos)
+                break;
+            i = j + 1;
+        }
+        return paths;
+    }
+
+    /// The include seam a parser is handed: resolves the pattern against `ctx`, lists a glob leaf,
+    /// reads each match in byte order of its name and calls the parser on it while its buffer is held.
+    [[nodiscard]] IncludeFn include_fn(yuzu::shared::sshd_lex::IncludeContext ctx) {
+        return [this, ctx = std::move(ctx)](std::string_view pattern, const IncludeParse& one) -> bool {
+            if (depth_ >= kMaxIncludeDepth) {
+                end_.partial(reason::include_depth);
+                return true;
+            }
+            const auto spec = yuzu::shared::sshd_lex::expand_include_pattern(pattern, ctx);
+            using K = yuzu::shared::sshd_lex::IncludeSpec::Kind;
+            if (spec.kind == K::unsupported) {
+                end_.partial(reason::include_unsupported);
+                return true;
+            }
+            std::vector<std::string> paths;
+            if (spec.kind == K::single) {
+                paths.push_back(spec.path);
+            } else if (const auto names = list(spec.dir, spec.leaf)) {
+                for (const auto& n : *names)
+                    paths.push_back(spec.dir + (spec.dir.ends_with('/') ? "" : "/") + n);
+            }
+            for (auto& p : paths) {
+                ++depth_;
+                const bool more = with_file(std::move(p), [&](const std::string& path, std::string_view text) {
+                    return one(text, path);
+                });
+                --depth_;
+                if (!more)
+                    return false;
+            }
+            return true;
+        };
+    }
+
+    /// One registry call: nullopt when it was not made or did not answer (noted). A missing key
+    /// (ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND) is an empty answer; a child cap is a reason.
+    [[nodiscard]] std::optional<yuzu::agent::win::RegRead> reg(const yuzu::agent::win::RegRequest& req) {
+        if (reg_dead_ || !alive())
+            return std::nullopt;
+        auto r = b_.read_reg(req);
+        if (r.status != yuzu::agent::BoundedStatus::Completed) {
+            reg_dead_ = true; // an unanswered call: every later one would be refused the same way
+            end_.note(CoverageState::inaccessible, reason::registry_unanswered);
+            return std::nullopt;
+        }
+        if (r.win_error == 2 || r.win_error == 3)
+            return yuzu::agent::win::RegRead{yuzu::agent::BoundedStatus::Completed, 0, false, {}};
+        if (r.win_error != 0) {
+            end_.note(CoverageState::inaccessible, reason::unreadable);
+            return std::nullopt;
+        }
+        if (r.truncated)
+            end_.partial(req.each_child ? reason::registry_child_cap : reason::value_over_bound);
+        return r;
+    }
+
+    /// A command run on the bounded runner; nullopt when it was not made. The caller judges the result.
+    [[nodiscard]] std::optional<RunResult> run(const std::vector<std::string>& argv) {
+        if (!alive())
+            return std::nullopt;
+        return b_.run(argv);
+    }
+
+    /// Closes the source: no candidate present and nothing else wrong is a complete source whose
+    /// reason is `absent`.
+    [[nodiscard]] SourceEnd finish(bool file_source) {
+        if (file_source && !present_ && end_.state == CoverageState::complete && !end_.interrupted)
+            end_.reason = reason::absent;
+        return SourceEnd{end_.state, end_.reason, end_.interrupted, rows_, peak_};
+    }
+
+private:
+    const Boundaries& b_;
+    const SourceSpec& spec_;
+    bool macos_, windows_;
+    ParseEnd end_;
+    std::size_t rows_ = 0, files_read_ = 0, live_ = 0, peak_ = 0, depth_ = 0;
+    bool present_ = false, reg_dead_ = false;
+    RowSink counting_;
+    Emitter out_;
+};
+
+// ---------------------------------------------------------------------------
+// The sources
+// ---------------------------------------------------------------------------
+
+namespace detail {
+
+using FileParse = std::function<bool(Src&, const std::string& path, std::string_view text)>;
+
+[[nodiscard]] inline bool is_unverified(std::string_view id) {
+    return std::find(kUnverifiedSources.begin(), kUnverifiedSources.end(), id) != kUnverifiedSources.end();
+}
+
+[[nodiscard]] inline SourceSpec spec_of(std::string_view id, Family f, std::string_view impl, std::string_view kind) {
+    SourceSpec s;
+    s.id = id;
+    s.family = f;
+    s.implementation = impl;
+    s.source_kind = kind;
+    s.unverified = is_unverified(id);
+    return s;
+}
+
+/// A file source: each pattern is expanded (wildcards allowed in any component), each candidate read
+/// and handed to `parse` with its buffer held. `macos` selects the alias table, `windows` the path
+/// spelling.
+[[nodiscard]] inline SourceSpec file_source(std::string_view id, Family f, std::string_view impl,
+                                            std::vector<std::string> patterns, FileParse parse, bool macos = false,
+                                            bool windows = false) {
+    auto s = spec_of(id, f, impl, "file");
+    s.collect = [spec = s, patterns = std::move(patterns), parse = std::move(parse), macos, windows](
+                    const Boundaries& b, const RowSink& sink) mutable {
+        Src src(b, sink, spec, macos, windows);
+        for (auto pattern : patterns) {
+            if (!src.resolve(pattern)) {
+                src.end().note(CoverageState::not_attempted, reason::path_unresolved);
+                continue;
+            }
+            for (auto& path : src.expand(std::move(pattern)))
+                if (!src.with_file(std::move(path), [&](const std::string& p, std::string_view t) { return parse(src, p, t); }))
+                    return src.finish(true);
+        }
+        return src.finish(true);
+    };
+    return s;
+}
+
+[[nodiscard]] inline SourceSpec unsupported_source(std::string_view id, Family f, std::string_view impl,
+                                                   std::string_view why) {
+    auto s = spec_of(id, f, impl, "unsupported");
+    s.collect = [why](const Boundaries&, const RowSink&) {
+        return SourceEnd{CoverageState::unsupported, why, false, 0, 0};
+    };
+    return s;
+}
+
+inline std::string dir_of(const std::string& path) { return dirname_of(path); }
+
+// --- per-format file parsers ---------------------------------------------------------------
+
+inline FileParse openssl_parse(std::string include_base) {
+    return [include_base](Src& s, const std::string& path, std::string_view text) {
+        const auto f = s.ctx(path);
+        OpensslState st;
+        const auto inc = s.include_fn({include_base, false});
+        return parse_openssl_cnf(text, f, st, s.out(), inc) && finish_openssl_cnf(f, st, s.out());
+    };
+}
+
+inline FileParse nginx_parse(std::string conf_prefix) {
+    return [conf_prefix](Src& s, const std::string& path, std::string_view text) {
+        NginxState st;
+        st.conf_prefix = conf_prefix;
+        const bool ok = parse_nginx_conf(text, s.ctx(path), st, s.out(), s.include_fn({conf_prefix, false}));
+        finish_nginx_conf(st, s.end());
+        return ok;
+    };
+}
+
+inline FileParse apache_parse(std::string server_root) {
+    return [server_root](Src& s, const std::string& path, std::string_view text) {
+        ApacheState st;
+        st.server_root = server_root;
+        const bool ok = parse_apache_conf(text, s.ctx(path), st, s.out(), s.include_fn({server_root, false}));
+        finish_apache_conf(st, s.end());
+        return ok;
+    };
+}
+
+inline FileParse java_parse() {
+    return [](Src& s, const std::string& path, std::string_view text) { return parse_java_security(text, s.ctx(path), s.out()); };
+}
+
+inline FileParse ssh_parse(SshDialect d, yuzu::shared::sshd_lex::IncludeContext ictx) {
+    return [d, ictx](Src& s, const std::string& path, std::string_view text) {
+        SshState st;
+        st.dialect = d;
+        const auto f = s.ctx(path);
+        return parse_ssh_config(text, f, st, s.out(), s.include_fn(ictx)) && finish_ssh_config(f, st, s.out());
+    };
+}
+
+inline FileParse swanctl_parse(std::string root) {
+    return [root](Src& s, const std::string& path, std::string_view text) {
+        SwanctlState st;
+        st.root = root;
+        const bool ok = parse_swanctl_conf(text, s.ctx(path), st, s.out(), s.include_fn({root + "/", false}));
+        finish_swanctl_conf(st, s.end());
+        return ok;
+    };
+}
+
+inline FileParse ipsec_conf_parse() {
+    return [](Src& s, const std::string& path, std::string_view text) {
+        return parse_ipsec_conf(text, s.ctx(path), s.out(), s.include_fn({"/etc/", false}));
+    };
+}
+
+inline FileParse openvpn_parse() {
+    return [](Src& s, const std::string& path, std::string_view text) { return parse_openvpn_conf(text, s.ctx(path), s.out()); };
+}
+
+inline FileParse nm_parse() {
+    return [](Src& s, const std::string& path, std::string_view text) { return parse_nm_keyfile(text, s.ctx(path), s.out()); };
+}
+
+inline FileParse wpa_parse() {
+    return [](Src& s, const std::string& path, std::string_view text) { return parse_wpa_supplicant(text, s.ctx(path), s.out()); };
+}
+
+inline FileParse eap_xml_parse() {
+    return [](Src& s, const std::string& path, std::string_view text) { return parse_eap_profile_xml(text, s.ctx(path), s.out()); };
+}
+
+/// crypto-policies: one parser per file, chosen by its name; the openssh and libreswan back-ends are
+/// other families. A fragment is not a whole configuration, so no default rows are added.
+inline FileParse crypto_policies_parse() {
+    return [](Src& s, const std::string& path, std::string_view text) {
+        const auto name = path.substr(path.find_last_of('/') + 1);
+        if (path.ends_with("/config"))
+            return parse_crypto_policy_name(text, s.ctx(path), "policy", s.out());
+        if (path.ends_with("/state/current"))
+            return parse_crypto_policy_name(text, s.ctx(path), "policy_current", s.out());
+        if (name == "opensslcnf.config")
+            return parse_crypto_policy_opensslcnf(text, s.ctx(path), s.out());
+        if (name == "gnutls.config")
+            return parse_gnutls_config(text, s.ctx(path), "crypto_policies.gnutls", s.out());
+        if (name == "nss.config")
+            return parse_crypto_policy_nss(text, s.ctx(path), s.out());
+        if (name == "java.config")
+            return parse_java_security(text, s.ctx(path), s.out());
+        if (name == "openssh.config" || name == "opensshserver.config") {
+            SshState st;
+            st.dialect = name == "openssh.config" ? SshDialect::client : SshDialect::server;
+            return parse_ssh_config(text, s.ctx(path, Family::ssh, "openssh"), st, s.out(), nullptr);
+        }
+        if (name == "libreswan.config")
+            return parse_ipsec_conf(text, s.ctx(path, Family::ipsec, "libreswan"), s.out(), nullptr);
+        return true;
+    };
+}
+
+} // namespace detail
+
+// --- Windows registry sources -------------------------------------------------------------
+
+namespace detail {
+
+using yuzu::agent::win::RegRequest;
+using yuzu::agent::win::RegRead;
+
+inline constexpr std::string_view kSchannel = "SYSTEM\\CurrentControlSet\\Control\\SecurityProviders\\SCHANNEL";
+inline constexpr std::array<std::string_view, 10> kSchannelProtocols = {
+    "SSL 2.0", "SSL 3.0", "TLS 1.0", "TLS 1.1", "TLS 1.2", "TLS 1.3", "DTLS 1.0", "DTLS 1.2", "PCT 1.0",
+    "Multi-Protocol Unified Hello"};
+inline constexpr std::string_view kSslConfig = "\\Cryptography\\Configuration\\SSL\\00010002";
+inline constexpr std::string_view kSqlRoot = "SOFTWARE\\Microsoft\\Microsoft SQL Server";
+
+inline SourceSpec registry_source(std::string_view id, std::string_view impl,
+                                  std::function<void(Src&)> body) {
+    auto s = spec_of(id, Family::tls, impl, "registry");
+    s.collect = [spec = s, body = std::move(body)](const Boundaries& b, const RowSink& sink) {
+        Src src(b, sink, spec, false, true);
+        body(src);
+        return src.finish(false);
+    };
+    return s;
+}
+
+/// `<subkey>` each_child with `names` as one call; the children (empty when the key is missing).
+inline std::optional<std::vector<yuzu::agent::win::RegKeyValues>> children_of(Src& s, std::string subkey,
+                                                                              std::vector<std::string> names) {
+    auto r = s.reg(RegRequest{std::move(subkey), std::move(names), true, false});
+    if (!r)
+        return std::nullopt;
+    return std::move(r->keys);
+}
+
+inline std::vector<std::string> sv_list(std::initializer_list<std::string_view> l) {
+    return std::vector<std::string>(l.begin(), l.end());
+}
+
+inline SourceSpec schannel_protocols() {
+    return registry_source("win.schannel.protocols", "schannel", [](Src& s) {
+        for (const auto p : kSchannelProtocols) {
+            const std::string key = std::string(kSchannel) + "\\Protocols\\" + std::string(p);
+            const auto kids = children_of(s, key, sv_list({"Enabled", "DisabledByDefault"}));
+            if (!kids)
+                return;
+            if (!parse_schannel_protocol(s.ctx(key), p, *kids, s.out()))
+                return;
+        }
+    });
+}
+
+inline SourceSpec schannel_algorithms(std::string_view id, std::string_view branch, std::string_view kind) {
+    return registry_source(id, "schannel", [branch, kind](Src& s) {
+        const std::string key = std::string(kSchannel) + "\\" + std::string(branch);
+        if (const auto kids = children_of(s, key, sv_list({"Enabled"})))
+            (void)parse_schannel_algorithms(s.ctx(key), kind, *kids, s.out());
+    });
+}
+
+inline SourceSpec schannel_suite_order() {
+    return registry_source("win.schannel.suite_order", "schannel", [](Src& s) {
+        const std::pair<std::string, std::string_view> keys[] = {
+            {"SOFTWARE\\Policies\\Microsoft" + std::string(kSslConfig), "policy"},
+            {"SYSTEM\\CurrentControlSet\\Control\\Cryptography\\Configuration\\Local\\SSL\\00010002", "local"}};
+        for (const auto& [key, scope] : keys) {
+            auto r = s.reg(RegRequest{key, sv_list({"Functions"}), false, false});
+            if (!r)
+                return;
+            const yuzu::agent::win::RegKeyValues empty;
+            if (!parse_schannel_suite_order(s.ctx(key), scope, r->keys.empty() ? empty : r->keys[0], s.out()))
+                return;
+        }
+    });
+}
+
+inline std::optional<std::vector<HttpSysRecord>> httpsys_records(Src& s, std::string_view branch) {
+    const auto kids = children_of(s, "SYSTEM\\CurrentControlSet\\Services\\HTTP\\Parameters\\" + std::string(branch),
+                                  sv_list({"SslCertHash", "SslCertStoreName", "AppId"}));
+    if (!kids)
+        return std::nullopt;
+    return read_httpsys_records(*kids);
+}
+
+inline SourceSpec httpsys() {
+    return registry_source("win.httpsys", "schannel:httpsys", [](Src& s) {
+        for (const std::string_view branch : {"SslBindingInfo", "SslSniBindingInfo"}) {
+            const auto recs = httpsys_records(s, branch);
+            if (!recs)
+                return;
+            if (!parse_httpsys(s.ctx("SYSTEM\\CurrentControlSet\\Services\\HTTP\\Parameters\\" + std::string(branch)), *recs,
+                               s.out()))
+                return;
+        }
+    });
+}
+
+inline SourceSpec iis() {
+    auto spec = spec_of("win.iis", Family::tls, "schannel:iis", "file");
+    spec.collect = [spec](const Boundaries& b, const RowSink& sink) {
+        Src s(b, sink, spec, false, true);
+        std::string path = "%windir%\\System32\\inetsrv\\config\\applicationHost.config";
+        if (!s.resolve(path)) {
+            s.end().note(CoverageState::not_attempted, reason::path_unresolved);
+            return s.finish(true);
+        }
+        (void)s.with_file(path, [&](const std::string& p, std::string_view text) {
+            const auto ip = httpsys_records(s, "SslBindingInfo");
+            const auto sni = ip ? httpsys_records(s, "SslSniBindingInfo") : std::nullopt;
+            if (!ip || !sni)
+                return !s.end().interrupted;
+            return parse_iis_application_host(text, s.ctx(p), *ip, *sni, s.out());
+        });
+        return s.finish(true);
+    };
+    return spec;
+}
+
+inline SourceSpec rdp() {
+    return registry_source("win.rdp", "schannel:rdp", [](Src& s) {
+        const std::string key = "SYSTEM\\CurrentControlSet\\Control\\Terminal Server\\WinStations\\RDP-Tcp";
+        auto r = s.reg(RegRequest{key, sv_list({"SSLCertificateSHA1Hash", "SecurityLayer", "MinEncryptionLevel", "UserAuthentication"}),
+                                  false, false});
+        if (!r)
+            return;
+        const yuzu::agent::win::RegKeyValues empty;
+        (void)parse_rdp(s.ctx(key), r->keys.empty() ? empty : r->keys[0], s.out());
+    });
+}
+
+inline SourceSpec winrm() {
+    return registry_source("win.winrm", "schannel:winrm", [](Src& s) {
+        const std::string key = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WSMAN\\Listener";
+        if (const auto kids = children_of(s, key, sv_list({"CertificateThumbprint", "Port"})))
+            (void)parse_winrm_listeners(s.ctx(key), *kids, s.out());
+    });
+}
+
+inline SourceSpec sqlserver() {
+    return registry_source("win.sqlserver", "schannel:sqlserver", [](Src& s) {
+        // The one host-derived subkey: instance names are the child names of the SQL Server key, taken
+        // only through valid_sql_instance_key (ADR-3008 D5).
+        const auto instances = children_of(s, std::string(kSqlRoot), {});
+        if (!instances)
+            return;
+        for (const auto& inst : *instances) {
+            if (!inst.child.starts_with("MSSQL") || !valid_sql_instance_key(inst.child))
+                continue;
+            const std::string key = std::string(kSqlRoot) + "\\" + inst.child + "\\MSSQLServer\\SuperSocketNetLib";
+            auto r = s.reg(RegRequest{key, sv_list({"Certificate", "ForceEncryption"}), false, false});
+            if (!r)
+                return;
+            if (r->keys.empty())
+                continue;
+            if (!parse_sql_server(s.ctx(key), inst.child, r->keys[0], s.out()))
+                return;
+        }
+    });
+}
+
+} // namespace detail
+
+// --- macOS command and plist sources ------------------------------------------------------
+
+namespace detail {
+
+inline SourceSpec mac_profiles() {
+    auto spec = spec_of("mac.profiles", Family::tls, "profiles", "command");
+    spec.collect = [spec](const Boundaries& b, const RowSink& sink) {
+        Src s(b, sink, spec, true, false);
+        const auto r = s.run({"/usr/bin/profiles", "show", "-output", "stdout-xml"});
+        if (!r)
+            return s.finish(false);
+        if (!r->ran || !r->complete || r->out.empty()) {
+            s.end().note(CoverageState::inaccessible, reason::profiles_not_readable);
+            return s.finish(false);
+        }
+        (void)parse_plist_tls_keys(r->out, s.ctx("profiles show -output stdout-xml"), "profile", s.out());
+        if (s.out().rows() == 0 && s.end().state == CoverageState::complete)
+            s.end().reason = reason::no_tls_keys_found;
+        return s.finish(false);
+    };
+    return spec;
+}
+
+inline SourceSpec mac_managed_prefs() {
+    return file_source(
+        "mac.managed_prefs", Family::tls, "managed_prefs", {"/Library/Managed Preferences/*.plist"},
+        [](Src& s, const std::string& path, std::string_view text) {
+            if (text.starts_with("bplist00")) {
+                s.end().partial(reason::binary_plist_unsupported);
+                return true;
+            }
+            const auto base = path.substr(path.find_last_of('/') + 1);
+            return parse_plist_tls_keys(text, s.ctx(path), base.substr(0, base.rfind('.')), s.out());
+        },
+        true);
+}
+
+} // namespace detail
+
+// ---------------------------------------------------------------------------
+// The three plans
+// ---------------------------------------------------------------------------
+
+/// The Windows plan: fixed order, reads nothing.
+[[nodiscard]] inline std::span<const SourceSpec> plan_windows() {
+    using namespace detail;
+    using yuzu::shared::sshd_lex::IncludeContext;
+    static const std::vector<SourceSpec> plan = [] {
+        std::vector<SourceSpec> p;
+        p.push_back(schannel_protocols());
+        p.push_back(schannel_algorithms("win.schannel.ciphers", "Ciphers", "cipher"));
+        p.push_back(schannel_algorithms("win.schannel.hashes", "Hashes", "hash"));
+        p.push_back(schannel_algorithms("win.schannel.kex", "KeyExchangeAlgorithms", "kex"));
+        p.push_back(schannel_suite_order());
+        p.push_back(httpsys());
+        p.push_back(iis());
+        p.push_back(rdp());
+        p.push_back(winrm());
+        p.push_back(sqlserver());
+        p.push_back(file_source("win.wlan", Family::tls, "wlansvc",
+                                {"%ProgramData%\\Microsoft\\Wlansvc\\Profiles\\Interfaces\\*\\*.xml"}, eap_xml_parse(),
+                                false, true));
+        p.push_back(file_source("win.dot3", Family::tls, "dot3svc",
+                                {"%ProgramData%\\Microsoft\\dot3svc\\Profiles\\Interfaces\\*\\*.xml"}, eap_xml_parse(),
+                                false, true));
+        // The ProgramData ssh directory is the include base; the shell resolves it into program_data.
+        p.push_back(file_source("win.sshd", Family::ssh, "sshd", {"%ProgramData%\\ssh\\sshd_config"},
+                                [](Src& s, const std::string& path, std::string_view text) {
+                                    return ssh_parse(SshDialect::server, IncludeContext{dir_of(path), true})(s, path, text);
+                                },
+                                false, true));
+        p.push_back(file_source("win.ssh", Family::ssh, "ssh", {"%ProgramData%\\ssh\\ssh_config"},
+                                [](Src& s, const std::string& path, std::string_view text) {
+                                    return ssh_parse(SshDialect::client, IncludeContext{dir_of(path), true})(s, path, text);
+                                },
+                                false, true));
+        p.push_back(file_source("win.openvpn", Family::tls, "openvpn",
+                                {"%ProgramFiles%\\OpenVPN\\config\\*.ovpn", "%ProgramFiles%\\OpenVPN\\config-auto\\*.ovpn"},
+                                openvpn_parse(), false, true));
+        p.push_back(file_source("win.java", Family::tls, "java",
+                                {"%ProgramFiles%\\Java\\*\\conf\\security\\java.security",
+                                 "%ProgramFiles%\\Java\\*\\lib\\security\\java.security",
+                                 "%ProgramFiles%\\Eclipse Adoptium\\*\\conf\\security\\java.security",
+                                 "%ProgramFiles%\\Eclipse Adoptium\\*\\lib\\security\\java.security"},
+                                java_parse(), false, true));
+        p.push_back(unsupported_source("win.ipsec", Family::ipsec, "ipsec", reason::ipsec_policy_format));
+        p.push_back(unsupported_source("win.ldaps", Family::tls, "ldaps", reason::implicit_certificate_selection));
+        p.push_back(unsupported_source("win.nginx", Family::tls, "nginx", reason::no_fixed_location));
+        p.push_back(unsupported_source("win.apache", Family::tls, "apache", reason::no_fixed_location));
+        return p;
+    }();
+    return plan;
+}
+
+/// The Linux plan: fixed order, reads nothing.
+[[nodiscard]] inline std::span<const SourceSpec> plan_linux() {
+    using namespace detail;
+    static const std::vector<SourceSpec> plan = [] {
+        std::vector<SourceSpec> p;
+        p.push_back(file_source("linux.openssl", Family::tls, "openssl", {"/etc/ssl/openssl.cnf", "/etc/pki/tls/openssl.cnf"},
+                                openssl_parse("/etc/ssl/")));
+        p.push_back(file_source("linux.crypto_policies", Family::tls, "crypto-policies",
+                                {"/etc/crypto-policies/config", "/etc/crypto-policies/state/current",
+                                 "/etc/crypto-policies/back-ends/opensslcnf.config",
+                                 "/etc/crypto-policies/back-ends/gnutls.config", "/etc/crypto-policies/back-ends/nss.config",
+                                 "/etc/crypto-policies/back-ends/openssh.config",
+                                 "/etc/crypto-policies/back-ends/opensshserver.config",
+                                 "/etc/crypto-policies/back-ends/libreswan.config",
+                                 "/etc/crypto-policies/back-ends/java.config"},
+                                crypto_policies_parse()));
+        // Where crypto-policies is not installed there is no system policy file to read.
+        p.back().collect = [inner = p.back().collect](const Boundaries& b, const RowSink& sink) {
+            auto e = inner(b, sink);
+            if (e.state == CoverageState::complete && e.reason == reason::absent) {
+                e.state = CoverageState::not_attempted;
+                e.reason = reason::no_system_policy_file;
+            }
+            return e;
+        };
+        p.push_back(file_source("linux.gnutls", Family::tls, "gnutls", {"/etc/gnutls/config"},
+                                [](Src& s, const std::string& path, std::string_view text) {
+                                    return parse_gnutls_config(text, s.ctx(path), "gnutls", s.out());
+                                }));
+        p.push_back(file_source("linux.nginx", Family::tls, "nginx", {"/etc/nginx/nginx.conf"}, nginx_parse("/etc/nginx")));
+        p.push_back(file_source("linux.apache", Family::tls, "apache", {"/etc/apache2/apache2.conf", "/etc/httpd/conf/httpd.conf"},
+                                [](Src& s, const std::string& path, std::string_view text) {
+                                    return apache_parse(path.starts_with("/etc/httpd") ? "/etc/httpd" : "/etc/apache2")(s, path, text);
+                                }));
+        p.push_back(file_source("linux.java", Family::tls, "java",
+                                {"/usr/lib/jvm/*/conf/security/java.security", "/usr/lib/jvm/*/lib/security/java.security"},
+                                java_parse()));
+        p.push_back(file_source("linux.sshd", Family::ssh, "sshd", {"/etc/ssh/sshd_config"}, ssh_parse(SshDialect::server, {"/etc/ssh/", false})));
+        p.push_back(file_source("linux.ssh", Family::ssh, "ssh", {"/etc/ssh/ssh_config"}, ssh_parse(SshDialect::client, {"/etc/ssh/", false})));
+        p.push_back(file_source("linux.strongswan", Family::ipsec, "strongswan", {"/etc/swanctl/swanctl.conf"}, swanctl_parse("/etc/swanctl")));
+        p.push_back(file_source("linux.ipsec_conf", Family::ipsec, "ipsec.conf", {"/etc/ipsec.conf"}, ipsec_conf_parse()));
+        p.push_back(file_source("linux.openvpn", Family::tls, "openvpn",
+                                {"/etc/openvpn/*.conf", "/etc/openvpn/client/*.conf", "/etc/openvpn/server/*.conf"}, openvpn_parse()));
+        p.push_back(file_source("linux.networkmanager", Family::tls, "networkmanager",
+                                {"/etc/NetworkManager/system-connections/*.nmconnection"}, nm_parse()));
+        p.push_back(file_source("linux.wpa_supplicant", Family::tls, "wpa_supplicant", {"/etc/wpa_supplicant/*.conf"}, wpa_parse()));
+        return p;
+    }();
+    return plan;
+}
+
+/// The macOS plan: fixed order, reads nothing. Every path goes through macos_private_alias.
+[[nodiscard]] inline std::span<const SourceSpec> plan_macos() {
+    using namespace detail;
+    static const std::vector<SourceSpec> plan = [] {
+        std::vector<SourceSpec> p;
+        p.push_back(file_source("mac.openssl", Family::tls, "openssl",
+                                {"/private/etc/ssl/openssl.cnf", "/opt/homebrew/etc/openssl@3/openssl.cnf",
+                                 "/usr/local/etc/openssl@3/openssl.cnf"},
+                                openssl_parse("/private/etc/ssl/"), true));
+        p.push_back(file_source("mac.nginx", Family::tls, "nginx",
+                                {"/opt/homebrew/etc/nginx/nginx.conf", "/usr/local/etc/nginx/nginx.conf"},
+                                [](Src& s, const std::string& path, std::string_view text) {
+                                    return nginx_parse(dir_of(path))(s, path, text);
+                                },
+                                true));
+        p.push_back(file_source("mac.apache", Family::tls, "apache", {"/private/etc/apache2/httpd.conf"},
+                                apache_parse("/private/etc/apache2"), true));
+        p.push_back(file_source("mac.java", Family::tls, "java",
+                                {"/Library/Java/JavaVirtualMachines/*/Contents/Home/conf/security/java.security",
+                                 "/Library/Java/JavaVirtualMachines/*/Contents/Home/lib/security/java.security"},
+                                java_parse(), true));
+        p.push_back(file_source("mac.sshd", Family::ssh, "sshd", {"/private/etc/ssh/sshd_config"},
+                                ssh_parse(SshDialect::server, {"/private/etc/ssh/", false}), true));
+        p.push_back(file_source("mac.ssh", Family::ssh, "ssh", {"/private/etc/ssh/ssh_config"},
+                                ssh_parse(SshDialect::client, {"/private/etc/ssh/", false}), true));
+        p.push_back(file_source("mac.strongswan", Family::ipsec, "strongswan",
+                                {"/opt/homebrew/etc/swanctl/swanctl.conf", "/usr/local/etc/swanctl/swanctl.conf"},
+                                [](Src& s, const std::string& path, std::string_view text) {
+                                    return swanctl_parse(dir_of(path))(s, path, text);
+                                },
+                                true));
+        p.push_back(file_source("mac.openvpn", Family::tls, "openvpn",
+                                {"/opt/homebrew/etc/openvpn/*.conf", "/usr/local/etc/openvpn/*.conf"}, openvpn_parse(), true));
+        p.push_back(mac_profiles());
+        p.push_back(mac_managed_prefs());
+        return p;
+    }();
+    return plan;
+}
+
+/// Reads one source (and only that one), streaming its rows to the sink, and says how it ended.
+[[nodiscard]] inline SourceEnd collect_source(const SourceSpec& spec, const Boundaries& b, const RowSink& sink) {
+    if (!spec.collect)
+        return SourceEnd{CoverageState::not_attempted, reason::unreadable, false, 0, 0};
+    return spec.collect(b, sink);
+}
+
+} // namespace yuzu::certificates_protocols
