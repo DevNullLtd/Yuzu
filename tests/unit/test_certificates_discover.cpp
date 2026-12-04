@@ -1012,6 +1012,32 @@ TEST_CASE("discover slices: a property over its bound makes the source partial, 
     CHECK(b.trailer().ends_with("|coverage=complete"));
 }
 
+TEST_CASE("discover slices: an object whose decode failed is delivered under a filter on its decoded fields",
+          "[certificates_discover]") {
+    FakeStore a;
+    a.certs = {"readable", "unreadable"};
+    std::vector<cd::Source> plan = {keyed("win:A", "machine", a)};
+    const auto req = request_of({{"subject", "readable"}});
+    auto env = env_for(req, &plan);
+    env.decode = [](std::span<const unsigned char> bytes, std::optional<std::int64_t> as_of) {
+        auto rec = fake_decode(bytes, as_of);
+        if (std::string(bytes.begin(), bytes.end()) == "unreadable") { // walks as a certificate, libcrypto rejects it
+            rec.decode = sc::DecodeStatus::failed;
+            rec.fields.clear();
+        }
+        return rec;
+    };
+    const Answer ans = run(env, req);
+    // `subject=readable` matches the readable one by its field; the unreadable one has no fields to judge, so it is
+    // delivered with its decode status rather than silently filtered out
+    CHECK(ans.count("cert") == 2);
+    bool failed_row = false;
+    for (const auto& r : ans.rows)
+        if (r.starts_with("cert|") && col(r).size() > 3 && col(r)[3] == "failed")
+            failed_row = true;
+    CHECK(failed_row);
+}
+
 TEST_CASE("discover slices: a deadline ends the slice between two objects with a cursor, and a slice with no time reads nothing new",
           "[certificates_discover]") {
     FakeStore a;
