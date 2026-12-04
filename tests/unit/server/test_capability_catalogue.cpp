@@ -830,6 +830,40 @@ TEST_CASE("capability catalogue: every row with a secret_param is well formed, a
     CHECK(ref->dispatch_class == DispatchClass::ReadOnly);
 }
 
+/// ADR-3011 D5 / the secret-row invariant: a row that takes a delivered secret is judged under
+/// `PluginSecret:Read` and nothing else. Synthetic rows, each broken in exactly one way.
+TEST_CASE("capability catalogue: secret_row_well_formed pins PluginSecret:Read, the gate and the key",
+          "[server][dispatch][capability][dispatch_secrets]") {
+    constexpr CommandCapability good{
+        .plugin = "synthetic",
+        .action = "take_secret",
+        .dispatch_class = DispatchClass::ReadOnly,
+        .mutability = Mutability::None,
+        .securable = "Inventory",
+        .operation = authz::Operation::Read,
+        .risk_tier = authz::RiskTier::Medium,
+        .system_reserved = false,
+        .execute_gate = ExecuteGate::AdminOrApproval,
+        .param_escalation_key = "ref",
+        .param_escalation_securable = "PluginSecret",
+        .secret_param = "ref",
+    };
+    STATIC_REQUIRE(secret_row_well_formed(good));
+    const auto verdict = [&](auto mutate) {
+        CommandCapability r = good;
+        mutate(r);
+        return secret_row_well_formed(r);
+    };
+    CHECK(verdict([](CommandCapability& r) { r.execute_gate = ExecuteGate::AlwaysApproval; }));
+    CHECK_FALSE(verdict([](CommandCapability& r) { r.operation = authz::Operation::Write; }));
+    CHECK_FALSE(verdict([](CommandCapability& r) { r.operation = authz::Operation::Execute; }));
+    CHECK_FALSE(verdict([](CommandCapability& r) { r.securable = "PluginSecret"; }));
+    CHECK_FALSE(verdict([](CommandCapability& r) { r.execute_gate = ExecuteGate::None; }));
+    CHECK_FALSE(verdict([](CommandCapability& r) { r.param_escalation_key = "other"; }));
+    CHECK_FALSE(verdict([](CommandCapability& r) { r.param_escalation_securable = "Inventory"; }));
+    CHECK_FALSE(verdict([](CommandCapability& r) { r.secret_param = {}; }));
+}
+
 TEST_CASE("capability catalogue: classify() resolves every declared plugin.action across every "
           "source",
           "[server][dispatch][capability]") {

@@ -154,16 +154,23 @@ struct CommandCapability {
 };
 
 /// The ONE rule for a row that takes a delivered secret (ADR-3011 D5): an approval gate
-/// (`AdminOrApproval` or `AlwaysApproval`, never `None`), and the `PluginSecret` parameter
-/// escalation on the SAME parameter, so a dispatch that names a secret is judged under
-/// `PluginSecret:<operation>` by `classify_and_authorize_dispatch`. False for a row with no
-/// `secret_param`; the sweep and the attach step call it only for a row that declares one.
+/// (`AdminOrApproval` or `AlwaysApproval`, never `None`); the `PluginSecret` parameter escalation on
+/// the SAME parameter; the row's own operation `Read` and its base securable not `PluginSecret`.
+/// The escalation REPLACES the row's securable (`classify_and_authorize_dispatch`), so a dispatch
+/// that names a secret is judged under `PluginSecret:<row operation>` and nothing else: pinning the
+/// operation to `Read` keeps that the grant the ADR names (`PluginSecret:Read`, never `:Write`),
+/// and a base securable that is already `PluginSecret` would make the system-caller refusal
+/// (`cap.securable != classified->securable`) read false and let a system caller reach the opener.
+/// A row that needs another operation needs a both-checks rule first (ADR-3011 extension points).
+/// False for a row with no `secret_param`; the sweep and the attach step call it only for a row
+/// that declares one.
 [[nodiscard]] constexpr bool secret_row_well_formed(const CommandCapability& row) noexcept {
     return !row.secret_param.empty() &&
            (row.execute_gate == ExecuteGate::AdminOrApproval ||
             row.execute_gate == ExecuteGate::AlwaysApproval) &&
            row.param_escalation_key == row.secret_param &&
-           row.param_escalation_securable == "PluginSecret";
+           row.param_escalation_securable == "PluginSecret" &&
+           row.operation == authz::Operation::Read && row.securable != "PluginSecret";
 }
 
 /// The ONE well-formedness rule for dispatch parameters (sg10, UP-1). A parameter KEY must hold no
