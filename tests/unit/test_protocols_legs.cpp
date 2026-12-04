@@ -40,6 +40,7 @@ struct Fake {
     std::map<std::string, win::RegRead> regs;
     Bounded reg_status = Bounded::Completed; ///< how a registry call ends; anything else answers nothing
     std::vector<std::string> calls; ///< "read <path>", "list <dir>", "reg <subkey>"
+    std::vector<std::vector<std::string>> reg_value_names; ///< the value names each registry call asked for
     std::vector<char> events;       ///< 'R' a read, 'W' a row
     std::size_t out_of_time_after = static_cast<std::size_t>(-1); ///< calls made before the clock runs out
 
@@ -97,6 +98,7 @@ struct Fake {
         };
         b.read_reg = [this](const win::RegRequest& q) {
             calls.push_back("reg " + q.hklm_subkey);
+            reg_value_names.push_back(q.value_names);
             win::RegRead r;
             r.status = reg_status;
             if (reg_status != Bounded::Completed)
@@ -939,6 +941,15 @@ TEST_CASE("protocols legs: a parser that ends its source at a state bound stops 
     CHECK(g.end.reason == reason::config_over_parse_bound);
     CHECK_FALSE(g.end.interrupted);
     CHECK(g.rows.empty()); // the line after the include was never read, and no default row was claimed
+}
+
+TEST_CASE("protocols legs: the WinRM leg asks only for the value a parser reads", "[protocols][legs]") {
+    Fake f;
+    f.regs["SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WSMAN\\Listener"] = reg_children({child("*+HTTP")});
+    const auto g = collect(find(plan_windows(), "win.winrm"), f);
+    REQUIRE(f.reg_value_names.size() == 1);
+    CHECK(f.reg_value_names[0] == std::vector<std::string>{"CertificateThumbprint"}); // no `Port`: nothing reads it
+    CHECK(g.rows.size() == 1);
 }
 
 TEST_CASE("protocols legs: glob_match treats a `[` with no closing `]` as a literal character", "[protocols][legs]") {

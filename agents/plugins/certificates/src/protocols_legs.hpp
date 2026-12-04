@@ -92,8 +92,7 @@ inline constexpr std::size_t kMaxGlobLeafBytes = 1024; ///< the pattern of one i
 ///   win.winrm         (lab Windows, a seeded HTTPS listener) that the listeners are the children of
 ///                     HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\WSMAN\Listener named
 ///                     `<address>+<transport>`; that the certificate is the value `CertificateThumbprint`
-///                     and which type it has (REG_SZ text or REG_BINARY: reg_sha1 takes both); and
-///                     whether `Port` is a value of that key (the leg asks for it, no parser reads it)
+///                     and which type it has (REG_SZ text or REG_BINARY: reg_sha1 takes both)
 ///   win.ipsec         (lab Windows, a seeded connection-security rule) where the rules are stored
 ///                     (documented as ConnectionSecurityRules under SharedAccess\Parameters\FirewallPolicy),
 ///                     whether their values are a text form stable across builds, and whether it names the
@@ -1102,7 +1101,7 @@ inline SourceSpec rdp() {
 inline SourceSpec winrm() {
     return registry_source("win.winrm", "schannel:winrm", [](Src& s) {
         const std::string key = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WSMAN\\Listener";
-        if (const auto kids = children_of(s, key, sv_list({"CertificateThumbprint", "Port"})))
+        if (const auto kids = children_of(s, key, sv_list({"CertificateThumbprint"})))
             (void)parse_winrm_listeners(s.ctx(key), *kids, s.out());
     });
 }
