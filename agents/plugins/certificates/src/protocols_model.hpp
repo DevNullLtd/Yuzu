@@ -273,6 +273,11 @@ inline constexpr std::string_view permission_denied = "permission_denied";
 inline constexpr std::string_view changed = "changed";
 inline constexpr std::string_view source_row_cap = "source_row_cap";
 inline constexpr std::string_view binding_unresolved = "binding_unresolved";
+inline constexpr std::string_view source_changed = "source_changed";
+inline constexpr std::string_view source_work_budget = "source_work_budget";
+inline constexpr std::string_view slice_continues = "slice_continues";
+inline constexpr std::string_view source_failed = "source_failed";
+inline constexpr std::string_view no_source_here = "no_source_here";
 } // namespace reason
 
 /// The three bounded-call causes (yuzu::agent::bounded_cause): a source that stopped because the agent-core
@@ -294,7 +299,8 @@ inline constexpr std::array kProtocolReasons = {
     reason::block_ref_cap, reason::path_unresolved, reason::binary_plist_unsupported, reason::no_fixed_location,
     reason::implicit_certificate_selection, reason::no_system_policy_file, reason::ipsec_policy_format,
     reason::profiles_not_readable, reason::permission_denied, reason::changed, reason::source_row_cap,
-    reason::binding_unresolved, bounded_reason::deadline_exceeded,
+    reason::binding_unresolved, reason::source_changed, reason::source_work_budget, reason::slice_continues,
+    reason::source_failed, reason::no_source_here, bounded_reason::deadline_exceeded,
     bounded_reason::call_in_progress, bounded_reason::abandoned_call_pending};
 
 [[nodiscard]] constexpr bool known_reason(std::string_view r) {
@@ -318,20 +324,6 @@ struct ParseEnd {
     }
     void partial(std::string_view r) { note(CoverageState::partial, r); }
 };
-
-[[nodiscard]] inline std::string coverage_row(std::string_view source_id, std::string_view source_kind,
-                                              CoverageState state, std::string_view why, std::size_t rows) {
-    std::string r = "coverage|";
-    r += yuzu::shared::row_field(source_id);
-    r += '|';
-    r += yuzu::shared::row_field(source_kind);
-    r += '|';
-    r += token(state);
-    r += '|';
-    r += why.empty() ? std::string{"-"} : yuzu::shared::row_field(why);
-    r += "|rows=" + std::to_string(rows);
-    return r;
-}
 
 // ---------------------------------------------------------------------------
 // Bounding and emission

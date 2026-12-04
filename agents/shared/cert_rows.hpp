@@ -375,15 +375,17 @@ inline void put_inline(std::string& row, std::string_view v) {
 
 } // namespace detail
 
-/// The coverage row of one source: `coverage|source_id|source_kind|state|reason|objects=n`.
+/// The coverage row of one source: `coverage|source_id|source_kind|state|reason|<unit>=n`. `unit` names what the
+/// count counts: `objects` for discover, `rows` for the protocol report.
 [[nodiscard]] inline std::string coverage_row(std::string_view source_id, std::string_view source_kind,
-                                              std::string_view state, std::string_view reason, std::uint64_t objects) {
+                                              std::string_view state, std::string_view reason, std::uint64_t objects,
+                                              std::string_view unit = "objects") {
     std::string row = "coverage";
     detail::put(row, source_id, kMaxCoverageIdBytes);
     detail::put(row, source_kind, kToken);
     detail::put(row, state, kToken);
     detail::put(row, reason.empty() ? "-" : reason, kToken);
-    row += "|objects=" + std::to_string(objects);
+    row += "|" + std::string(unit) + "=" + std::to_string(objects);
     return row;
 }
 

@@ -10,6 +10,8 @@
 #include "protocols_model.hpp"
 #include "protocols_parsers_tls.hpp"
 
+#include <cert_rows.hpp>
+
 #include <array>
 #include <map>
 #include <stdexcept>
@@ -82,9 +84,12 @@ TEST_CASE("protocols model: every token is spelled as the contract says", "[prot
     CHECK(token(RefKind::sha1) == "sha1");
     CHECK(token(Resolve::unsupported_ref) == "unsupported_ref");
     CHECK(token(CoverageState::inaccessible) == "inaccessible");
-    CHECK(coverage_row("win.rdp", "registry", CoverageState::partial, reason::value_over_bound, 3) ==
+    // the one coverage formatter is the shared one, with the unit word of this report
+    namespace sc = yuzu::shared::cert;
+    CHECK(sc::coverage_row("win.rdp", "registry", token(CoverageState::partial), reason::value_over_bound, 3, "rows") ==
           "coverage|win.rdp|registry|partial|value_over_bound|rows=3");
-    CHECK(coverage_row("a", "file", CoverageState::complete, "", 0) == "coverage|a|file|complete|-|rows=0");
+    CHECK(sc::coverage_row("a", "file", token(CoverageState::complete), "", 0, "rows") == "coverage|a|file|complete|-|rows=0");
+    CHECK(sc::coverage_row("a", "trust", "complete", "", 2) == "coverage|a|trust|complete|-|objects=2"); // discover's unit
 }
 
 TEST_CASE("protocols model: a value over the bound is dashed with its length and marks the source partial",

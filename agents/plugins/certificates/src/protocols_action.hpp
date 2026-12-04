@@ -34,19 +34,54 @@
 // block did not decode) at most kMaxResolveMemo per slice, and select_for_use applies the use rule on EVERY
 // lookup, so an answer never depends on the order the directives came in. An answer the clock cut is never
 // stored. A failed read IS stored: the same reference twice is one boundary call.
+//
+// ONE SLICE (run_protocols_slice). 1. The request (a closed `family` and `implementation`; a typo is `invalid`
+// with no boundary call). 2. The cursor `cp1` (agent-sealed under the key discover draws, a label of its own):
+// its mac, then the query it names, before ANY boundary call; no agent state, so a replayed cursor repeats its
+// slice. 3. The sources the request selects, by SourceSpec family and implementation alone (every source has
+// one of each, so there is no row filter). 4. One device-load reading: a busy device answers `busy` with the
+// cursor it was given. 5. Boundaries built once with a fresh work deadline (kProtocolsSliceWork) and sources
+// one at a time from the cursor's index. Each source's rows reach the sink as the leg reads them; a source
+// failing, or throwing, is one coverage row and moves no other source.
+//
+// RESUMING INSIDE A SOURCE. The cursor holds the source's index, the index R of the first row not yet written,
+// and the digest of rows 0..R-1 AS THE LEG EMITTED THEM, before resolution (a resolve answer may differ between
+// slices and must not read as a changed source). On resume the sink counts and digests those R rows without
+// resolving or writing them and compares the digest the moment the count reaches R. A source whose prefix was
+// not validated is never complete: if the clock ended the slice first, no row past the cursor was written and
+// the NO-PROGRESS rule closes the source (partial, source_work_budget) so no cursor repeats; otherwise (it ended
+// before row R, or the digest differs) it is partial, source_changed unless it has a reason of its own, counted
+// as one gap, and the cursor moves to the next source. A source that ends exactly at R with a matching digest is
+// validated and ends as it ends. The cursor also carries one flag, `unresolved`: a binding of this source could
+// not be read in an EARLIER slice, so the source ends partial, binding_unresolved whichever slice it ends in.
+//
+// COVERAGE. A source's gap is counted once, when the source ends. is_gap is one closed table: partial and
+// inaccessible are gaps; not_attempted is a gap except no_system_policy_file (nothing to read on this host);
+// unsupported and complete are not (each such source still has its coverage row in every answer). The
+// trailer's coverage is `complete` only when the plan is finished and no gap was counted.
 
 #include "certificates_discover.hpp"
 #include "protocols_legs.hpp"
 
 #include <cert_object.hpp>
+#include <cert_rows.hpp>
+#include <row_byte_budget.hpp>
+#include <sealed_token.hpp>
+#include <sha256.hpp>
 
+#include <algorithm>
+#include <array>
+#include <chrono>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <tuple>
 #include <utility>
+#include <vector>
 
 namespace yuzu::certificates_protocols {
 
@@ -290,6 +325,426 @@ namespace detail {
     apply(facts);
     memo.keep(key, std::move(facts));
     return res;
+}
+
+// ---------------------------------------------------------------------------
+// The request
+// ---------------------------------------------------------------------------
+
+using ParamFn = yuzu::certificates_discover::ParamFn;
+using RowWriter = yuzu::certificates_discover::RowWriter;
+using SliceResult = yuzu::certificates_discover::SliceResult;
+namespace st = ::yuzu::shared::sealed_token;
+namespace sc = ::yuzu::shared::cert;
+
+/// The most work one slice does before it ends with a cursor.
+inline constexpr std::chrono::seconds kProtocolsSliceWork{30};
+inline constexpr std::size_t kMaxImplementationBytes = 64;
+inline constexpr std::string_view kProtocolsCursorPrefix = "cp1";
+inline constexpr std::string_view kProtocolsCursorLabel = "yuzu.certificates.protocols.cursor";
+inline constexpr unsigned char kProtocolsCursorVersion = 1;
+inline constexpr std::size_t kMaxProtocolsCursorBytes = 1024;
+
+// A fresh slice always has room for one row, a coverage row and the tail, so a slice that wrote nothing past
+// its cursor can only be one the clock ended: no cursor can repeat for ever.
+static_assert(kMaxProtoRowBytes + 1 + sc::kCoverageRowBytes + sc::kTailReserve <= sc::kSliceBytes);
+
+struct ProtoRequest {
+    std::string family;         ///< empty (every family), tls, ssh or ipsec
+    std::string implementation; ///< empty (every implementation) or one a plan names
+    std::string cursor;
+    std::array<unsigned char, 16> query_hash{}; ///< of the canonical request without the cursor
+    std::string error; ///< a closed token (bad_family, unknown_implementation); empty when valid
+};
+
+namespace detail {
+
+[[nodiscard]] inline std::array<unsigned char, 16> hash16(std::string_view text) {
+    ::yuzu::shared::Sha256 h;
+    h.update(text.data(), text.size());
+    const auto d = h.raw_digest();
+    std::array<unsigned char, 16> out{};
+    std::copy_n(d.begin(), 16, out.begin());
+    return out;
+}
+
+/// True when some OS plan has a source of this implementation (an implementation known on another OS is valid
+/// everywhere: a fleet dispatch must not fail on the OS that lacks it).
+[[nodiscard]] inline bool known_implementation(std::string_view impl) {
+    for (const auto plan : {plan_windows(), plan_linux(), plan_macos()})
+        for (const auto& spec : plan)
+            if (spec.implementation == impl)
+                return true;
+    return false;
+}
+
+} // namespace detail
+
+/// Reads and validates the parameters. `get(name)` returns the parameter's text, empty when it is absent.
+[[nodiscard]] inline ProtoRequest parse_protocols_request(const ParamFn& get) {
+    ProtoRequest r;
+    r.cursor = get("cursor");
+    std::string family = get("family");
+    if (family == "all")
+        family.clear();
+    r.implementation = get("implementation");
+    if (!family.empty() && family != "tls" && family != "ssh" && family != "ipsec")
+        r.error = "bad_family";
+    else if (!r.implementation.empty() &&
+             (r.implementation.size() > kMaxImplementationBytes || !detail::known_implementation(r.implementation)))
+        r.error = "unknown_implementation";
+    r.family = std::move(family);
+    r.query_hash = detail::hash16("protocols\nfamily=" + (r.family.empty() ? std::string("all") : r.family) +
+                                  "\nimplementation=" + r.implementation + "\n");
+    return r;
+}
+
+/// The sources of `plan` the request selects, in plan order, by family and implementation alone.
+[[nodiscard]] inline std::vector<const SourceSpec*> select_sources(std::span<const SourceSpec> plan, const ProtoRequest& r) {
+    std::vector<const SourceSpec*> out;
+    for (const auto& spec : plan)
+        if ((r.family.empty() || token(spec.family) == r.family) &&
+            (r.implementation.empty() || spec.implementation == r.implementation))
+            out.push_back(&spec);
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// The cursor
+// ---------------------------------------------------------------------------
+
+struct ProtoCursor {
+    std::array<unsigned char, 16> query{};
+    std::uint64_t sequence = 0;
+    std::uint32_t gaps = 0;         ///< sources that ended with a gap, over every slice so far
+    std::uint32_t source_index = 0; ///< into the SELECTED sources
+    std::uint32_t row_index = 0;    ///< the first row of that source not yet written
+    bool unresolved = false;        ///< a binding of that source was unreadable in an earlier slice
+    std::array<unsigned char, 16> digest{}; ///< of the leg's rows 0..row_index-1 (0 rows: not compared)
+};
+
+namespace detail {
+inline void put_be(std::string& out, std::uint64_t v, int bytes) {
+    for (int i = bytes - 1; i >= 0; --i)
+        out += static_cast<char>((v >> (8 * i)) & 0xFF);
+}
+[[nodiscard]] inline std::optional<std::uint64_t> get_be(std::string_view in, std::size_t& at, int bytes) {
+    if (in.size() - at < static_cast<std::size_t>(bytes))
+        return std::nullopt;
+    std::uint64_t v = 0;
+    for (int i = 0; i < bytes; ++i)
+        v = (v << 8) | static_cast<unsigned char>(in[at++]);
+    return v;
+}
+} // namespace detail
+
+[[nodiscard]] inline std::string encode_cursor(const ProtoCursor& c, const st::Key& key) {
+    std::string body;
+    body += static_cast<char>(kProtocolsCursorVersion);
+    body.append(reinterpret_cast<const char*>(c.query.data()), c.query.size());
+    detail::put_be(body, c.sequence, 8);
+    detail::put_be(body, c.gaps, 4);
+    detail::put_be(body, c.source_index, 4);
+    detail::put_be(body, c.row_index, 4);
+    body += static_cast<char>(c.unresolved ? 1 : 0);
+    body.append(reinterpret_cast<const char*>(c.digest.data()), c.digest.size());
+    return st::seal(kProtocolsCursorPrefix, kProtocolsCursorLabel, body, key);
+}
+
+/// The state a token carries, when it is a protocols token this process issued (its mac). nullopt otherwise;
+/// the caller checks the query hash.
+[[nodiscard]] inline std::optional<ProtoCursor> decode_cursor(std::string_view token, const st::Key& key) {
+    const auto body = st::open(kProtocolsCursorPrefix, kProtocolsCursorLabel, token, key, kMaxProtocolsCursorBytes);
+    if (!body || body->empty() || static_cast<unsigned char>((*body)[0]) != kProtocolsCursorVersion)
+        return std::nullopt;
+    ProtoCursor c;
+    std::size_t at = 1;
+    if (body->size() - at < c.query.size())
+        return std::nullopt;
+    std::copy_n(body->data() + at, c.query.size(), c.query.begin());
+    at += c.query.size();
+    const auto seq = detail::get_be(*body, at, 8);
+    const auto gaps = detail::get_be(*body, at, 4);
+    const auto idx = detail::get_be(*body, at, 4);
+    const auto row = detail::get_be(*body, at, 4);
+    const auto flag = detail::get_be(*body, at, 1);
+    if (!seq || !gaps || !idx || !row || !flag || *flag > 1 || body->size() - at != c.digest.size())
+        return std::nullopt;
+    std::copy_n(body->data() + at, c.digest.size(), c.digest.begin());
+    c.sequence = *seq;
+    c.gaps = static_cast<std::uint32_t>(*gaps);
+    c.source_index = static_cast<std::uint32_t>(*idx);
+    c.row_index = static_cast<std::uint32_t>(*row);
+    c.unresolved = *flag == 1;
+    return c;
+}
+
+// ---------------------------------------------------------------------------
+// One slice
+// ---------------------------------------------------------------------------
+
+struct ProtoEnv {
+    const ProtoRequest* request = nullptr;
+    std::span<const SourceSpec> plan; ///< plan_windows(), plan_linux() or plan_macos()
+    st::Key key{};
+    std::function<bool()> device_busy; ///< empty: never busy
+    /// The real boundaries with `deadline` as the slice's work deadline (out_of_time and every file read use it).
+    std::function<Boundaries(std::chrono::steady_clock::time_point deadline)> make_boundaries;
+    std::function<std::chrono::steady_clock::time_point()> clock;
+    std::chrono::steady_clock::duration work = kProtocolsSliceWork;
+    bool macos = false, windows = false; ///< how paths are spelled
+    std::size_t slice_bytes = sc::kSliceBytes;
+    std::size_t tail_reserve = sc::kTailReserve;
+};
+
+/// `protocols|status|reason|seq=n|q=8hex|coverage=complete-or-partial`
+[[nodiscard]] inline std::string protocols_trailer_row(std::string_view status, std::string_view reason, std::uint64_t seq,
+                                                       std::string_view query8, bool complete) {
+    std::string row = "protocols|" + detail::field(status) + '|' + (reason.empty() ? std::string("-") : detail::field(reason));
+    row += "|seq=" + std::to_string(seq) + "|q=" + std::string(query8.substr(0, 8));
+    row += complete ? "|coverage=complete" : "|coverage=partial";
+    return row;
+}
+
+/// Whether a source that ended in `state` for `why` makes the whole answer partial. The one table.
+[[nodiscard]] constexpr bool is_gap(CoverageState state, std::string_view why) noexcept {
+    switch (state) {
+    case CoverageState::complete:
+    case CoverageState::unsupported:
+        return false;
+    case CoverageState::partial:
+    case CoverageState::inaccessible:
+        return true;
+    case CoverageState::not_attempted:
+        return why != reason::no_system_policy_file;
+    }
+    return true;
+}
+
+namespace detail {
+
+struct Covered {
+    std::string_view id, kind;
+    CoverageState state = CoverageState::complete;
+    std::string_view why;
+    std::size_t rows = 0;
+};
+
+[[nodiscard]] inline bool digest_is(const ::yuzu::shared::Sha256& running, const std::array<unsigned char, 16>& want) {
+    auto copy = running;
+    const auto d = copy.raw_digest();
+    return std::equal(want.begin(), want.end(), d.begin());
+}
+
+[[nodiscard]] inline std::array<unsigned char, 16> digest_of(const ::yuzu::shared::Sha256& running) {
+    auto copy = running;
+    const auto d = copy.raw_digest();
+    std::array<unsigned char, 16> out{};
+    std::copy_n(d.begin(), 16, out.begin());
+    return out;
+}
+
+} // namespace detail
+
+/// Writes one slice of the answer through `write` (no newline: the caller adds it).
+[[nodiscard]] inline SliceResult run_protocols_slice(const ProtoEnv& env, const RowWriter& write) {
+    SliceResult result;
+    const ProtoRequest& req = *env.request;
+    const std::string q8 = sc::der::hex(std::span<const unsigned char>(req.query_hash.data(), 4));
+    const auto trailer = [&](std::string_view status, std::string_view why, std::uint64_t seq, bool complete) {
+        write(protocols_trailer_row(status, why, seq, q8, complete));
+        result.status = std::string(status);
+    };
+    const auto invalid = [&](std::string_view why) {
+        trailer("invalid", why, 0, false);
+        result.exit_code = 1;
+        return result;
+    };
+    if (!req.error.empty())
+        return invalid(req.error);
+    if (!st::key_is_set(env.key)) {
+        trailer("internal_error", "key_unavailable", 0, false);
+        return result;
+    }
+
+    // 1. the cursor, before any boundary call
+    ProtoCursor cur;
+    if (!req.cursor.empty()) {
+        const auto decoded = decode_cursor(req.cursor, env.key);
+        if (!decoded || decoded->query != req.query_hash)
+            return invalid("bad_cursor");
+        cur = *decoded;
+    } else {
+        cur.query = req.query_hash;
+    }
+
+    // 2. the sources this request selects
+    const auto selected = select_sources(env.plan, req);
+    if (cur.source_index > selected.size())
+        return invalid("bad_cursor");
+    if (selected.empty()) { // an implementation or family this OS has no source for: not a failure, not a read
+        trailer("ok", reason::no_source_here, cur.sequence + 1, true);
+        return result;
+    }
+
+    // 3. one device-load reading
+    if (env.device_busy && env.device_busy()) {
+        if (!req.cursor.empty())
+            write(sc::cursor_row(req.cursor));
+        trailer("busy", "device_busy", cur.sequence, false); // nothing was read: never `complete`
+        return result;
+    }
+
+    // 4. the sources
+    Boundaries bd;
+    try {
+        bd = env.make_boundaries(env.clock() + env.work);
+    } catch (...) {
+        trailer("internal_error", "boundaries_failed", cur.sequence, false);
+        return result;
+    }
+    ResolveMemo memo(env.macos, env.windows);
+    std::string scratch;
+    yuzu::shared::RowByteBudget budget;
+    budget.max_bytes = env.slice_bytes - env.tail_reserve;
+    std::vector<detail::Covered> covered;
+    std::uint32_t gaps = cur.gaps;
+    bool ended = false;
+    ProtoCursor next = cur;
+
+    for (std::size_t si = cur.source_index; si < selected.size() && !ended; ++si) {
+        const SourceSpec& spec = *selected[si];
+        const bool resumed = si == cur.source_index;
+        const std::uint32_t first_row = resumed ? cur.row_index : 0;
+        const auto stay_here = [&] { // end the slice before this source, the cursor as it was given
+            next.source_index = static_cast<std::uint32_t>(si);
+            next.row_index = first_row;
+            next.unresolved = resumed && cur.unresolved;
+            next.digest = resumed ? cur.digest : std::array<unsigned char, 16>{};
+            ended = true;
+        };
+        if (!budget.charge(sc::kCoverageRowBytes, 0)) { // no room for this source's coverage row
+            stay_here();
+            break;
+        }
+
+        ::yuzu::shared::Sha256 running; // the leg's rows 0..index-1, before resolution
+        std::size_t index = 0, written = 0;
+        bool validated = first_row == 0, unresolved = resumed && cur.unresolved;
+        enum class Stop { none, mismatch, budget, clock } stop = Stop::none;
+        const RowSink sink = [&](const Row& row) {
+            const std::string text = format_row(row);
+            const auto digest_row = [&] {
+                running.update(text.data(), text.size());
+                running.update("\n", 1);
+                ++index;
+            };
+            if (index < first_row) { // the prefix: counted and digested, never resolved or written
+                digest_row();
+                if (index == first_row) {
+                    if (!detail::digest_is(running, cur.digest)) {
+                        stop = Stop::mismatch;
+                        return false;
+                    }
+                    validated = true;
+                }
+                return true;
+            }
+            if (bd.out_of_time && bd.out_of_time()) {
+                stop = Stop::clock;
+                return false;
+            }
+            Row out = row;
+            if (auto* binding = std::get_if<Binding>(&out)) {
+                const auto r = resolve_binding(*binding, bd, memo, scratch);
+                if (r.out_of_time) {
+                    stop = Stop::clock;
+                    return false;
+                }
+                unresolved = unresolved || r.gap;
+            }
+            const std::string line = format_row(out);
+            if (!budget.charge(line.size() + 1)) {
+                stop = Stop::budget;
+                return false;
+            }
+            write(line);
+            digest_row();
+            ++written;
+            return true;
+        };
+
+        SourceEnd end;
+        bool threw = false;
+        try {
+            end = collect_source(spec, bd, sink);
+        } catch (...) {
+            threw = true;
+        }
+        const auto close_source = [&](CoverageState state, std::string_view why) { // this source is over; the next is next
+            covered.push_back({spec.id, spec.source_kind, state, why, written});
+            if (is_gap(state, why))
+                ++gaps;
+            next.source_index = static_cast<std::uint32_t>(si + 1);
+            next.row_index = 0;
+            next.unresolved = false;
+            next.digest = {};
+        };
+        // a source that is over without a validated prefix, or whose prefix changed: its own reason when it has one
+        const auto close_changed = [&] {
+            const bool own = is_gap(end.state, end.reason) && !end.reason.empty();
+            close_source(own ? end.state : CoverageState::partial, own ? end.reason : reason::source_changed);
+        };
+
+        if (threw) {
+            close_source(CoverageState::partial, reason::source_failed);
+            continue;
+        }
+        const bool clock_stop = stop == Stop::clock || (stop == Stop::none && source_outcome(end) == SourceOutcome::continuing);
+        if (stop == Stop::mismatch) {
+            close_changed();
+        } else if (clock_stop || stop == Stop::budget) {
+            if (resumed && written == 0) { // NO PROGRESS: this slice moved the cursor nowhere, so the source ends here
+                const bool own = is_gap(end.state, end.reason) && !end.reason.empty();
+                close_source(own ? end.state : CoverageState::partial, own ? end.reason : reason::source_work_budget);
+                if (si + 1 < selected.size())
+                    ended = true; // the clock (or the budget) is spent: the next source starts the next slice
+            } else {
+                const bool own = is_gap(end.state, end.reason) && !end.reason.empty();
+                covered.push_back({spec.id, spec.source_kind, own ? end.state : CoverageState::partial,
+                                   own ? end.reason : reason::slice_continues, written});
+                next.source_index = static_cast<std::uint32_t>(si);
+                next.row_index = static_cast<std::uint32_t>(index);
+                next.unresolved = unresolved;
+                next.digest = detail::digest_of(running);
+                ended = true;
+            }
+        } else if (!validated) { // it ended before the row the cursor names: truncated, replaced or deleted
+            close_changed();
+        } else {
+            if (unresolved)
+                note_binding_unresolved(end);
+            close_source(end.state, end.reason);
+        }
+    }
+
+    // coverage rows (their room was reserved), the cursor, the trailer
+    for (const auto& c : covered)
+        write(sc::coverage_row(c.id, c.kind, token(c.state), c.why, c.rows, "rows"));
+    next.gaps = gaps;
+    next.sequence = cur.sequence + 1;
+    if (ended) {
+        const std::string tok = encode_cursor(next, env.key);
+        if (tok.empty()) { // a key that cannot seal: refuse rather than loop
+            trailer("internal_error", "cursor_unavailable", cur.sequence, false);
+            return result;
+        }
+        write(sc::cursor_row(tok));
+        trailer("ok", "", next.sequence, false);
+    } else {
+        trailer("ok", "", next.sequence, gaps == 0);
+    }
+    return result;
 }
 
 } // namespace yuzu::certificates_protocols
