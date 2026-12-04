@@ -217,29 +217,29 @@ exec bash "$fixture_root/scripts/run-tests.sh" "$2"
 
 
 # What each case costs, in seconds: the median of three runs on an idle Windows host (BigSenga, Git
-# Bash, 2026-12-04; CI's MSYS2 runner is about three times slower). The cases that run the
+# Bash, 2026-12-04, after the Common Test split; CI's MSYS2 runner is about three times slower). The cases that run the
 # Common Test summary step cost the most. Only the ratios matter: they decide the shards below.
 # A case missing from this table, or an entry with no case, fails every shard, so the table cannot
 # drift from the class.
 SHARD_COST = {
     "test_both_binaries_receive_selected_build_root_over_stale_environment": 0.29,
-    "test_common_test_rejects_cancelled_tests": 0.84,
-    "test_common_test_rejects_failed_summary": 0.84,
-    "test_common_test_rejects_missing_summary": 0.84,
-    "test_common_test_rejects_nonzero_exit": 0.84,
-    "test_common_test_rejects_zero_tests": 0.84,
-    "test_common_test_runs_all_four_suites": 0.94,
-    "test_darwin_agent_failure_stays_failure": 0.28,
-    "test_darwin_runs_agent_and_skips_unavailable_server": 0.26,
-    "test_linux_integration_runs_and_preserves_failure": 0.16,
-    "test_linux_missing_server_fails": 0.19,
+    "test_common_test_rejects_cancelled_tests": 0.88,
+    "test_common_test_rejects_failed_summary": 0.83,
+    "test_common_test_rejects_missing_summary": 0.86,
+    "test_common_test_rejects_nonzero_exit": 0.86,
+    "test_common_test_rejects_zero_tests": 0.85,
+    "test_common_test_runs_all_four_suites": 0.91,
+    "test_darwin_agent_failure_stays_failure": 0.23,
+    "test_darwin_runs_agent_and_skips_unavailable_server": 0.25,
+    "test_linux_integration_runs_and_preserves_failure": 0.17,
+    "test_linux_missing_server_fails": 0.21,
     "test_linux_runs_both_binaries": 0.30,
-    "test_linux_server_failure_stays_failure": 0.32,
-    "test_missing_agent_is_not_a_platform_skip": 0.17,
-    "test_no_working_python_fails_loudly": 0.79,
-    "test_non_linux_integration_is_explicitly_skipped": 0.15,
-    "test_performance_tier_rejects_empty_execution": 0.39,
-    "test_store_stub_python3_falls_back_to_python": 1.01,
+    "test_linux_server_failure_stays_failure": 0.28,
+    "test_missing_agent_is_not_a_platform_skip": 0.19,
+    "test_no_working_python_fails_loudly": 0.77,
+    "test_non_linux_integration_is_explicitly_skipped": 0.14,
+    "test_performance_tier_rejects_empty_execution": 0.37,
+    "test_store_stub_python3_falls_back_to_python": 1.07,
     "test_windows_runs_agent_without_server": 0.25,
 }
 
@@ -254,7 +254,8 @@ def assign_shards(cases, count):
     names = {_case_name(case) for case in cases}
     if names != set(SHARD_COST):
         sys.exit(f"SHARD_COST is out of date: no cost for {sorted(names - set(SHARD_COST))}, "
-                 f"no case for {sorted(set(SHARD_COST) - names)}")
+                 f"no case for {sorted(set(SHARD_COST) - names)}. Add an entry for each new case (its "
+                 f"seconds on an idle run; only the ratios matter) and drop each removed one.")
     shards, loads = [[] for _ in range(count)], [0.0] * count
     for case in sorted(cases, key=lambda c: (-SHARD_COST[_case_name(c)], c.id())):
         target = min(range(count), key=lambda k: (loads[k], k))
