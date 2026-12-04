@@ -21,6 +21,10 @@ using namespace yuzu::certificates_protocols;
 
 namespace {
 namespace win = yuzu::agent::win;
+namespace fr = yuzu::shared::fs_read;
+namespace fsw = yuzu::shared::fs_walk;
+using Bounded = yuzu::agent::BoundedStatus;
+using TimePoint = std::chrono::steady_clock::time_point;
 
 struct Fake {
     std::map<std::string, std::string> files;
@@ -33,7 +37,7 @@ struct Fake {
     std::map<std::string, std::vector<SkippedEntry>> skipped; ///< entries a listing names but never enters
     std::vector<std::string> truncated_dirs;
     std::map<std::string, win::RegRead> regs;
-    bool reg_unanswered = false;
+    Bounded reg_status = Bounded::Completed; ///< how a registry call ends; anything else answers nothing
     RunResult run_result;
     std::vector<std::string> calls; ///< "read <path>", "list <dir>", "reg <subkey>", "run <argv0>"
     std::vector<char> events;       ///< 'R' a read, 'W' a row
@@ -94,8 +98,8 @@ struct Fake {
         b.read_reg = [this](const win::RegRequest& q) {
             calls.push_back("reg " + q.hklm_subkey);
             win::RegRead r;
-            r.status = reg_unanswered ? yuzu::agent::BoundedStatus::TimedOut : yuzu::agent::BoundedStatus::Completed;
-            if (reg_unanswered)
+            r.status = reg_status;
+            if (reg_status != Bounded::Completed)
                 return r;
             if (const auto it = regs.find(q.hklm_subkey); it != regs.end())
                 return it->second;
@@ -164,11 +168,6 @@ win::RegRead reg_children(std::vector<win::RegKeyValues> kids, bool truncated = 
 std::string nginx_with_include(const std::string& inc) {
     return "http { include " + inc + "; }\n";
 }
-
-namespace fr = yuzu::shared::fs_read;
-namespace fsw = yuzu::shared::fs_walk;
-using Bounded = yuzu::agent::BoundedStatus;
-using TimePoint = std::chrono::steady_clock::time_point;
 
 /// The bounded content reader as the shell binds it, over one file's bytes served in the chunks asked, or
 /// over one fixed refusal. Records every call: path, refused mounts, offset and bytes asked.
@@ -458,12 +457,21 @@ TEST_CASE("protocols legs: crypto-policies absent everywhere is not attempted wi
 
 TEST_CASE("protocols legs: a registry that does not answer, and the 256-child cap, each give their own reason",
           "[protocols][legs]") {
-    Fake f;
-    f.reg_unanswered = true;
-    auto g = collect(find(plan_windows(), "win.schannel.protocols"), f);
-    CHECK(g.end.state == CoverageState::inaccessible);
-    CHECK(g.end.reason == reason::registry_unanswered);
-    CHECK(f.calls.size() == 1); // an unanswered call stops the source: no second call is made
+    // an unanswered call keeps its own cause and stops the source: no second call is made
+    const std::pair<Bounded, std::string_view> causes[] = {{Bounded::TimedOut, "deadline_exceeded"},
+                                                           {Bounded::Busy, "call_in_progress"},
+                                                           {Bounded::Abandoned, "abandoned_call_pending"},
+                                                           {Bounded::Rejected, "deadline_exceeded"}};
+    for (const auto& [how, token] : causes) {
+        Fake f;
+        f.reg_status = how;
+        const auto u = collect(find(plan_windows(), "win.schannel.protocols"), f);
+        INFO(token);
+        CHECK(u.end.state == CoverageState::inaccessible);
+        CHECK(u.end.reason == token);
+        CHECK(f.calls.size() == 1);
+    }
+    Got g;
 
     Fake c;
     c.regs["SYSTEM\\CurrentControlSet\\Control\\SecurityProviders\\SCHANNEL\\Ciphers"] =

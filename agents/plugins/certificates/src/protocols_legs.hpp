@@ -667,15 +667,16 @@ public:
         };
     }
 
-    /// One registry call: nullopt when it was not made or did not answer (noted). A missing key
-    /// (ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND) is an empty answer; a child cap is a reason.
+    /// One registry call: nullopt when it was not made or did not answer (noted with the call's own cause,
+    /// bounded_cause). A missing key (ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND) is an empty answer; a
+    /// child cap is a reason.
     [[nodiscard]] std::optional<yuzu::agent::win::RegRead> reg(const yuzu::agent::win::RegRequest& req) {
         if (reg_dead_ || !b_.read_reg || !alive())
             return std::nullopt;
         auto r = b_.read_reg(req);
         if (r.status != yuzu::agent::BoundedStatus::Completed) {
             reg_dead_ = true; // an unanswered call: every later one would be refused the same way
-            end_.note(CoverageState::inaccessible, reason::registry_unanswered);
+            end_.note(CoverageState::inaccessible, yuzu::agent::bounded_cause(r.status));
             return std::nullopt;
         }
         if (r.win_error == 2 || r.win_error == 3)
