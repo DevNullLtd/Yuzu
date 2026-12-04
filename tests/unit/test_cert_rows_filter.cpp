@@ -1,0 +1,735 @@
+/**
+ * test_cert_rows_filter.cpp -- the row generator, its budgets and key table (agents/shared/cert_rows.hpp)
+ * and the predicate filter with its convenience table (agents/shared/cert_filter.hpp). Pure.
+ *
+ * MUTATION NOTES (each case FAILS if the named rule is removed):
+ *  - escaping: a value that reaches a row without row_field, or a control octet that is not folded, adds a
+ *    column or a row in the injection case.
+ *  - order: any other order of the row kinds, or an occ and prop prefix that moves when the identity rows are
+ *    switched off, fails the order case; first_row must skip the rows before it without building them.
+ *  - budgets: a row over kMaxRowBytes (a 64 KiB property, a 4096-byte value of worst-case escaping, a full
+ *    bytes chunk) fails the largest-row case; a chunk over 48 KiB raw, or bytes that do not reassemble byte
+ *    for byte, fails the 3 MiB case.
+ *  - values: an over-bound value written inline, or a span dropped from it, a property that is not inline, or
+ *    an over-bound property without its real length and note, fails the representation cases.
+ *  - key table: a key in the table that no predicate can match, or a key a decode emits that is not in the
+ *    table, fails the table cases.
+ *  - filter: each operator on each field type, `any value matches` for a repeated key, `absent` over every
+ *    value, lt and gt refused for text, the 16-predicate cap and the closed refusal tokens.
+ *  - convenience: each parameter rewrites to the predicate the table states, in table order, and an
+ *    unparseable value is refused rather than ignored.
+ */
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <cert_filter.hpp>
+#include <cert_x509.hpp>
+
+#include "cert_corpus_fixtures.hpp"
+
+#include <algorithm>
+#include <set>
+#include <string>
+#include <vector>
+
+namespace cert = yuzu::shared::cert;
+namespace corpus = yuzu::test::certcorpus;
+
+namespace {
+
+using Bytes = std::vector<unsigned char>;
+
+Bytes from_hex(const std::string& h) {
+    Bytes out;
+    for (std::size_t i = 0; i + 1 < h.size(); i += 2)
+        out.push_back(static_cast<unsigned char>(std::stoi(h.substr(i, 2), nullptr, 16)));
+    return out;
+}
+
+/// The columns of a row: split on a pipe that is not escaped.
+std::vector<std::string> columns(const std::string& row) {
+    std::vector<std::string> out(1);
+    for (std::size_t i = 0; i < row.size(); ++i) {
+        if (row[i] == '\\' && i + 1 < row.size() && row[i + 1] == '|') {
+            out.back() += "\\|";
+            ++i;
+        } else if (row[i] == '|') {
+            out.emplace_back();
+        } else {
+            out.back() += row[i];
+        }
+    }
+    return out;
+}
+
+struct Written {
+    std::vector<std::string> rows;
+    std::vector<std::size_t> indexes;
+};
+
+Written write(const cert::ObjectRecord& rec, const Bytes& bytes, const cert::Occurrence& occ, bool identity,
+              std::size_t first_row = 0) {
+    Written w;
+    const bool done = cert::for_each_row(rec, {bytes.data(), bytes.size()}, occ, identity, first_row,
+                                         [&](std::size_t i, std::string_view row) {
+                                             w.indexes.push_back(i);
+                                             w.rows.emplace_back(row);
+                                             return true;
+                                         });
+    REQUIRE(done);
+    return w;
+}
+
+std::string kind_of(const std::string& row) {
+    return row.substr(0, row.find('|'));
+}
+
+cert::ObjectRecord decode(const std::string& hex, std::optional<std::int64_t> as_of = std::nullopt) {
+    const Bytes b = from_hex(hex);
+    return yuzu::certificates_x509::decode_x509({b.data(), b.size()}, as_of);
+}
+
+cert::Occurrence an_occurrence() {
+    cert::Occurrence o;
+    o.source_kind = "machine";
+    o.source_id = "win:LocalMachine\\Root";
+    o.store_id = "LocalMachine\\Root";
+    o.store_or_path = "LocalMachine\\Root";
+    o.alias = "friendly";
+    o.ordinal = 3;
+    o.discriminator = "0";
+    return o;
+}
+
+} // namespace
+
+TEST_CASE("cert_rows: a subject holding a pipe, CR, LF and a trailing backslash cannot add a row or a column",
+          "[cert_rows]") {
+    cert::ObjectRecord rec;
+    rec.id = std::string(64, 'a');
+    rec.decode = cert::DecodeStatus::ok;
+    const std::string nasty = "a|b\r\nc\td\x01" "e\x7f" "f\\";
+    rec.subject = nasty;
+    rec.issuer = nasty;
+    rec.fields.push_back({"x509.subject_name", cert::FieldType::text, nasty, cert::Span{1, 2}});
+    rec.names.push_back({"subject", 0, 0, "2.5.4.3", "utf8", nasty, cert::Span{1, 2}});
+    rec.sans.push_back({"subject", 0, "dns", nasty, cert::Span{1, 2}});
+    cert::Occurrence occ = an_occurrence();
+    occ.alias = nasty;
+    occ.user = nasty;
+    occ.props.push_back({"win.friendly_name", cert::FieldType::text, nasty, nasty.size(), false});
+    const auto w = write(rec, {}, occ, true);
+    REQUIRE(w.rows.size() == 6); // occ, prop, cert, field, name, san: no row was added
+    const std::size_t expected[] = {12, 7, 12, 7, 10, 8};
+    for (std::size_t i = 0; i < w.rows.size(); ++i) {
+        INFO("row " << i << ": " << w.rows[i]);
+        CHECK(columns(w.rows[i]).size() == expected[i]); // and no column
+        CHECK(w.rows[i].find('\n') == std::string::npos);
+        CHECK(w.rows[i].find('\r') == std::string::npos);
+        CHECK(w.rows[i].find('\x01') == std::string::npos);
+        CHECK(w.rows[i].find('\x7f') == std::string::npos);
+        CHECK(w.rows[i].find('\t') == std::string::npos);
+    }
+    CHECK(w.rows[2].find("a\\|b  c d e f/") != std::string::npos); // folded, escaped, trailing backslash made a slash
+}
+
+TEST_CASE("cert_rows: a group is written in the fixed order and the leading rows do not depend on the identity rows",
+          "[cert_rows]") {
+    const Bytes der = from_hex(corpus::kRsaLeafHex);
+    const auto rec = decode(corpus::kRsaLeafHex, 1767225600);
+    cert::Occurrence occ = an_occurrence();
+    occ.props.push_back({"win.archived", cert::FieldType::boolean, "false", 5, false});
+    occ.props.push_back({"win.friendly_name", cert::FieldType::text, "leaf", 4, false});
+    const auto full = write(rec, der, occ, true);
+    const auto lean = write(rec, der, occ, false);
+    REQUIRE(lean.rows.size() == 3);
+    CHECK(kind_of(lean.rows[0]) == "occ");
+    CHECK(kind_of(lean.rows[1]) == "prop");
+    CHECK(kind_of(lean.rows[2]) == "prop");
+    for (std::size_t i = 0; i < lean.rows.size(); ++i)
+        CHECK(full.rows[i] == lean.rows[i]);
+
+    // kinds in order: occ prop* cert field* name* san* ext* bytes*
+    static const std::vector<std::string> order = {"occ", "prop", "cert", "field", "name", "san", "ext", "bytes"};
+    std::size_t at = 0;
+    for (const auto& row : full.rows) {
+        const std::string k = kind_of(row);
+        while (at < order.size() && order[at] != k)
+            ++at;
+        REQUIRE(at < order.size());
+    }
+    CHECK(std::ranges::count_if(full.rows, [](const auto& r) { return kind_of(r) == "cert"; }) == 1);
+    CHECK(std::ranges::count_if(full.rows, [](const auto& r) { return kind_of(r) == "ext"; }) == 14);
+    CHECK(std::ranges::count_if(full.rows, [](const auto& r) { return kind_of(r) == "san"; }) == 10);
+    CHECK(std::ranges::count_if(full.rows, [](const auto& r) { return kind_of(r) == "name"; }) == 10);
+    CHECK(std::ranges::count_if(full.rows, [](const auto& r) { return kind_of(r) == "bytes"; }) == 1);
+    CHECK(columns(full.rows[3])[0] == "cert");
+    for (std::size_t i = 0; i < full.indexes.size(); ++i)
+        CHECK(full.indexes[i] == i);
+
+    // first_row skips the rows before it, and what follows is identical
+    for (const std::size_t first : {std::size_t{1}, std::size_t{3}, std::size_t{40}, full.rows.size() - 1}) {
+        const auto resumed = write(rec, der, occ, true, first);
+        REQUIRE(resumed.rows.size() == full.rows.size() - first);
+        CHECK(resumed.indexes.front() == first);
+        for (std::size_t i = 0; i < resumed.rows.size(); ++i)
+            CHECK(resumed.rows[i] == full.rows[first + i]);
+    }
+    CHECK(write(rec, der, occ, true, full.rows.size()).rows.empty());
+
+    // the stop: a refused row ends the group at once and says so
+    std::size_t seen = 0;
+    const bool done = cert::for_each_row(rec, {der.data(), der.size()}, occ, true, 0,
+                                         [&](std::size_t, std::string_view) { return ++seen < 5; });
+    CHECK_FALSE(done);
+    CHECK(seen == 5);
+}
+
+TEST_CASE("cert_rows: the occ row, a cert row and the field spans use the stated columns", "[cert_rows]") {
+    const Bytes der = from_hex(corpus::kRsaLeafHex);
+    const auto rec = decode(corpus::kRsaLeafHex, 1767225600);
+    cert::Occurrence occ = an_occurrence();
+    occ.offset = 4096;
+    const auto w = write(rec, der, occ, true);
+    const auto occ_cols = columns(w.rows[0]);
+    REQUIRE(occ_cols.size() == 12);
+    CHECK(occ_cols[1] == rec.id);
+    CHECK(occ_cols[2] == cert::occ_id(rec.id, occ));
+    CHECK(occ_cols[3] == "machine");
+    CHECK(occ_cols[5] == "LocalMachine\\Root");
+    CHECK(occ_cols[9] == "friendly");
+    CHECK(occ_cols[10] == "3");
+    CHECK(occ_cols[11] == "4096");
+    const auto cert_cols = columns(w.rows[1]);
+    REQUIRE(cert_cols.size() == 12);
+    CHECK(cert_cols[2] == "x509");
+    CHECK(cert_cols[3] == "ok");
+    CHECK(cert_cols[6] == "2025-01-01T00:00:00Z");
+    CHECK(cert_cols[8] == "rsaEncryption");
+    CHECK(cert_cols[9] == "2048");
+    CHECK(cert_cols[10] == "sha256WithRSAEncryption");
+    CHECK(cert_cols[11] == "-");
+    // a value read from the object has its span, a computed one has `-|-`
+    for (const auto& row : w.rows) {
+        const auto c = columns(row);
+        if (c[0] != "field")
+            continue;
+        REQUIRE(c.size() == 7);
+        if (c[2] == "x509.serial") {
+            CHECK(c[4] == "A1B2C3D4E5F6");
+            CHECK(c[5] == "15");
+            CHECK(c[6] == "7");
+        }
+        if (c[2] == "x509.sha1") {
+            CHECK(c[5] == "-");
+            CHECK(c[6] == "-");
+        }
+    }
+    // the ext row: order, oid, critical, decode, len, value, offset
+    for (const auto& row : w.rows) {
+        const auto c = columns(row);
+        if (c[0] == "ext" && c[2] == "0") {
+            REQUIRE(c.size() == 9);
+            CHECK(c[3] == "2.5.29.19");
+            CHECK(c[4] == "true");
+            CHECK(c[5] == "ok");
+            CHECK(c[6] == "2");
+            CHECK(c[7] == "3000");
+            CHECK(c[8] == "603");
+        }
+    }
+}
+
+TEST_CASE("cert_rows: a value over 4096 bytes is written `-` with its span, a property is always inline",
+          "[cert_rows]") {
+    const Bytes der = from_hex(corpus::kLongSanHex);
+    const auto rec = decode(corpus::kLongSanHex);
+    const auto w = write(rec, der, an_occurrence(), true);
+    bool found = false;
+    for (const auto& row : w.rows) {
+        const auto c = columns(row);
+        if (c[0] == "field" && c[2] == "x509.san") {
+            found = true;
+            CHECK(c[4] == "-");
+            CHECK(c[5] != "-");
+            CHECK(std::stoul(c[6]) == 4219);
+        }
+        if (c[0] == "san") {
+            CHECK(c[5] == "-");
+            CHECK(std::stoul(c[7]) == 4219);
+        }
+    }
+    CHECK(found);
+
+    // an over-bound DN is `-` in the cert row; its span is on the field row
+    cert::ObjectRecord big;
+    big.id = std::string(64, 'b');
+    big.subject = std::string(5000, 's');
+    big.issuer = "short";
+    big.fields.push_back({"x509.subject_name", cert::FieldType::text, big.subject, cert::Span{10, 5000}});
+    const auto bw = write(big, {}, an_occurrence(), true);
+    CHECK(columns(bw.rows[1])[4] == "-");
+    CHECK(columns(bw.rows[1])[5] == "short");
+    CHECK(columns(bw.rows[1])[11] == "-"); // located: no note
+    CHECK(columns(bw.rows[2])[2] == "x509.subject_name");
+    CHECK(columns(bw.rows[2])[4] == "-");
+    CHECK(columns(bw.rows[2])[5] == "10");
+    CHECK(columns(bw.rows[2])[6] == "5000");
+
+    // the same value with no span cannot be located: `-` and a note, never silently
+    big.fields[0].span.reset();
+    const auto uw = write(big, {}, an_occurrence(), true);
+    CHECK(columns(uw.rows[1])[11] == "value_unlocated");
+    CHECK(columns(uw.rows[2])[4] == "-");
+    CHECK(columns(uw.rows[2])[5] == "-");
+    CHECK(columns(uw.rows[2])[6] == "-");
+
+    // a property: text as text, bytes as hex, the raw length, never a span
+    cert::Occurrence occ = an_occurrence();
+    occ.props.push_back({"win.friendly_name", cert::FieldType::text, "My cert", 7, false});
+    occ.props.push_back({"win.eku_prop", cert::FieldType::bytes, "0a0b", 2, false});
+    const auto pw = write(big, {}, occ, false);
+    REQUIRE(pw.rows.size() == 3);
+    const auto p1 = columns(pw.rows[1]);
+    REQUIRE(p1.size() == 7);
+    CHECK(p1[3] == "win.friendly_name");
+    CHECK(p1[4] == "text");
+    CHECK(p1[5] == "My cert");
+    CHECK(p1[6] == "7");
+    const auto p2 = columns(pw.rows[2]);
+    CHECK(p2[4] == "bytes");
+    CHECK(p2[5] == "0a0b");
+    CHECK(p2[6] == "2");
+    CHECK(p1[2] == cert::occ_id(big.id, occ));
+
+    // one over the reader's bound: `-`, its real length, then the note row
+    cert::Occurrence over = an_occurrence();
+    over.props.push_back({"win.prop.99", cert::FieldType::bytes, "", 70000, true});
+    const auto ow = write(big, {}, over, false);
+    REQUIRE(ow.rows.size() == 3);
+    const auto o1 = columns(ow.rows[1]);
+    CHECK(o1[3] == "win.prop.99");
+    CHECK(o1[5] == "-");
+    CHECK(o1[6] == "70000");
+    const auto o2 = columns(ow.rows[2]);
+    CHECK(o2[3] == "note");
+    CHECK(o2[5] == "prop_over_bound:win.prop.99");
+}
+
+TEST_CASE("cert_rows: a 3 MiB object's bytes rows reassemble byte for byte and no chunk exceeds 48 KiB raw",
+          "[cert_rows]") {
+    Bytes big(3u * 1024 * 1024 + 17);
+    for (std::size_t i = 0; i < big.size(); ++i)
+        big[i] = static_cast<unsigned char>((i * 31 + (i >> 8)) & 0xFF);
+    cert::ObjectRecord rec;
+    rec.id = cert::object_id({big.data(), big.size()});
+    rec.decode = cert::DecodeStatus::failed;
+    const auto w = write(rec, big, an_occurrence(), true);
+    Bytes assembled;
+    std::size_t expected_off = 0, chunks = 0;
+    for (const auto& row : w.rows) {
+        const auto c = columns(row);
+        if (c[0] != "bytes")
+            continue;
+        REQUIRE(c.size() == 5);
+        CHECK(c[1] == rec.id);
+        CHECK(std::stoul(c[2]) == expected_off);
+        CHECK(std::stoul(c[3]) == big.size());
+        CHECK(c[4].size() <= 64 * 1024); // 48 KiB of bytes is 64 KiB of base64
+        const auto chunk = yuzu::shared::base64_decode(c[4]);
+        REQUIRE(chunk.has_value());
+        CHECK(chunk->size() <= cert::kBytesChunkRaw);
+        assembled.insert(assembled.end(), chunk->begin(), chunk->end());
+        expected_off += chunk->size();
+        ++chunks;
+        CHECK(row.size() <= cert::kMaxRowBytes);
+    }
+    CHECK(chunks == (big.size() + cert::kBytesChunkRaw - 1) / cert::kBytesChunkRaw);
+    CHECK(assembled == big);
+
+    // a skipped (over the object bound) object has no bytes rows
+    rec.decode = cert::DecodeStatus::skipped;
+    rec.notes.push_back("over_object_bound");
+    const auto s = write(rec, big, an_occurrence(), true);
+    CHECK(std::ranges::none_of(s.rows, [](const auto& r) { return kind_of(r) == "bytes"; }));
+    CHECK(columns(s.rows[1])[3] == "skipped");
+    CHECK(columns(s.rows[1])[11] == "over_object_bound");
+}
+
+TEST_CASE("cert_rows: no row exceeds kMaxRowBytes, and a fresh slice always has room for one",
+          "[cert_rows]") {
+    static_assert(cert::kMaxRowBytes + cert::kTailReserve <= cert::kSliceBytes);
+    cert::ObjectRecord rec;
+    rec.id = std::string(64, 'c');
+    rec.decode = cert::DecodeStatus::ok;
+    const std::string pipes(cert::kInlineValueBytes, '|'); // worst-case escaping doubles it
+    rec.subject = pipes;
+    rec.issuer = pipes;
+    rec.key_alg = std::string(5000, '|');
+    rec.fields.push_back({std::string(300, 'k') + "|", cert::FieldType::text, pipes, cert::Span{0, 1}});
+    rec.names.push_back({"subject", 1, 1, std::string(300, '1'), std::string(300, '|'), pipes, cert::Span{0, 1}});
+    rec.sans.push_back({"subject", 1, std::string(300, '|'), pipes, cert::Span{0, 1}});
+    rec.notes = {std::string(2000, '|')};
+    cert::Occurrence occ;
+    occ.source_kind = std::string(300, '|');
+    for (std::string* f : {&occ.source_id, &occ.store_id, &occ.store_or_path, &occ.user, &occ.container, &occ.alias})
+        *f = std::string(10000, '|');
+    cert::Prop worst_text{std::string(300, '|'), cert::FieldType::text, std::string(cert::kMaxPropBytes, '|'),
+                          cert::kMaxPropBytes, false};
+    cert::Prop worst_hex{"win.prop.1", cert::FieldType::bytes, std::string(2 * cert::kMaxPropBytes, 'f'),
+                         cert::kMaxPropBytes, false};
+    occ.props = {worst_text, worst_hex};
+    Bytes bytes(cert::kBytesChunkRaw * 2 + 5, 0xFF);
+    const auto w = write(rec, bytes, occ, true);
+    std::size_t largest = 0;
+    for (const auto& row : w.rows)
+        largest = (std::max)(largest, row.size());
+    CHECK(largest <= cert::kMaxRowBytes);
+    CHECK(largest >= 2 * cert::kMaxPropBytes); // the largest row really is the 64 KiB property
+    for (const auto& row : w.rows)
+        CHECK(row.find('\n') == std::string::npos);
+    // the coverage row of a source with the longest id still fits its reservation
+    const std::string cov = cert::coverage_row(std::string(5000, '|'), std::string(500, 'x'), "partial",
+                                               "deadline_exceeded", 18446744073709551615ull);
+    CHECK(cov.size() <= cert::kCoverageRowBytes);
+}
+
+TEST_CASE("cert_rows: the coverage, cursor and trailer rows have the stated shapes", "[cert_rows]") {
+    CHECK(cert::coverage_row("win:LocalMachine\\Root", "machine", "complete", "", 12) ==
+          "coverage|win:LocalMachine\\Root|machine|complete|-|objects=12");
+    CHECK(cert::coverage_row("linux:/etc/ssl/certs", "trust", "inaccessible", "permission_denied", 0) ==
+          "coverage|linux:/etc/ssl/certs|trust|inaccessible|permission_denied|objects=0");
+    CHECK(cert::cursor_row("cd1.abc.def") == "cursor|cd1.abc.def");
+    CHECK(cert::trailer_row("ok", "", 3, "0123456789abcdef", std::nullopt, true) ==
+          "discover|ok|-|seq=3|q=01234567|as_of=-|coverage=complete");
+    CHECK(cert::trailer_row("invalid", "bad_cursor", 0, "deadbeef", 1767225600, false) ==
+          "discover|invalid|bad_cursor|seq=0|q=deadbeef|as_of=2026-01-01T00:00:00Z|coverage=partial");
+    CHECK(cert::kRowKinds.size() == 11);
+}
+
+TEST_CASE("cert_rows: every key in the table is matched by at least one predicate", "[cert_rows][cert_filter]") {
+    const auto sample = [](cert::FieldType t) -> std::string {
+        switch (t) {
+        case cert::FieldType::integer: return "5";
+        case cert::FieldType::time: return "2026-01-01T00:00:00Z";
+        case cert::FieldType::oid: return "1.2.3";
+        case cert::FieldType::bytes: return "aabb";
+        case cert::FieldType::boolean: return "true";
+        default: return "value";
+        }
+    };
+    std::set<std::string_view> seen;
+    for (const auto& k : cert::kKeyTable) {
+        INFO("key " << k.key);
+        CHECK(seen.insert(k.key).second); // no duplicate
+        CHECK(k.key.size() <= cert::kMaxKeyBytes);
+        CHECK_FALSE(k.what.empty());
+        cert::ObjectRecord rec;
+        rec.id = std::string(64, 'a');
+        cert::Occurrence occ;
+        const std::string v = sample(k.type);
+        switch (k.where) {
+        case cert::KeyWhere::field: rec.fields.push_back({std::string(k.key), k.type, v, std::nullopt}); break;
+        case cert::KeyWhere::prop: occ.props.push_back({std::string(k.key), k.type, v, v.size(), false}); break;
+        case cert::KeyWhere::occ_column:
+            if (k.key == "occ.source_kind") occ.source_kind = v;
+            else if (k.key == "occ.source_id") occ.source_id = v;
+            else if (k.key == "occ.store_id") occ.store_id = v;
+            else if (k.key == "occ.store_or_path") occ.store_or_path = v;
+            else if (k.key == "occ.user") occ.user = v;
+            else if (k.key == "occ.container") occ.container = v;
+            else occ.alias = v;
+            break;
+        case cert::KeyWhere::object: break; // `kind`: the object's own
+        }
+        const std::string exists = std::string(k.key) + " exists";
+        const auto parsed = cert::parse_where(exists);
+        REQUIRE(parsed.error.empty());
+        CHECK(cert::matches_all(parsed.predicates, rec, {}, occ));
+        if (k.where != cert::KeyWhere::object) // an object with no such value does not match `exists`
+            CHECK_FALSE(cert::matches_all(parsed.predicates, cert::ObjectRecord{}, {}, cert::Occurrence{}));
+        const auto absent = cert::parse_where(std::string(k.key) + " absent");
+        CHECK_FALSE(cert::matches_all(absent.predicates, rec, {}, occ));
+        const std::string eq = std::string(k.key) + " eq " + (k.key == "kind" ? "x509" : v);
+        const auto eqp = cert::parse_where(eq);
+        REQUIRE(eqp.error.empty());
+        CHECK(cert::matches_all(eqp.predicates, rec, {}, occ));
+    }
+}
+
+TEST_CASE("cert_rows: the key table is the closed set of keys a decode emits", "[cert_rows][cert_filter]") {
+    const std::string* vectors[] = {
+        &corpus::kRsaLeafHex,    &corpus::kRsaCaHex,   &corpus::kEcCaHex,      &corpus::kEd25519Hex,
+        &corpus::kRsaPssHex,     &corpus::kMlDsa44Hex, &corpus::kDsa1024Hex,   &corpus::kEcExplicitHex,
+        &corpus::kV1Hex,         &corpus::kExoticExtsHex, &corpus::kManySansHex, &corpus::kUniqueIdsHex,
+        &corpus::kCdpPolicyVariantsHex, &corpus::kBadExpiryHex,
+    };
+    std::set<std::string> emitted;
+    for (const std::string* hex : vectors)
+        for (const auto& f : decode(*hex, 1767225600).fields)
+            emitted.insert(f.key);
+    for (const auto& key : emitted) {
+        INFO("emitted key " << key);
+        const cert::KeyInfo* info = cert::find_key(key);
+        if (info == nullptr) {
+            CHECK(cert::is_dynamic_key(key));
+        } else {
+            CHECK(info->where == cert::KeyWhere::field);
+        }
+    }
+    for (const auto& k : cert::kKeyTable)
+        if (k.where == cert::KeyWhere::field) {
+            INFO("table key " << k.key << " is never emitted by the corpus");
+            CHECK(emitted.contains(std::string(k.key)));
+        }
+    // the dynamic parts are the two information access families the variants vector carries
+    CHECK(emitted.contains("x509.ext.aia.1.3.6.1.5.5.7.48.9"));
+    CHECK(emitted.contains("x509.ext.sia.1.3.6.1.5.5.7.48.10"));
+}
+
+TEST_CASE("cert_filter: each operator on each field type, a repeated key matches if any value matches",
+          "[cert_filter]") {
+    cert::ObjectRecord rec;
+    rec.id = std::string(64, 'a');
+    rec.fields = {
+        {"t.text", cert::FieldType::text, "Hello World", std::nullopt},
+        {"t.int", cert::FieldType::integer, "2048", std::nullopt},
+        {"t.time", cert::FieldType::time, "2026-06-01T12:00:00Z", std::nullopt},
+        {"t.oid", cert::FieldType::oid, "1.3.6.1.5.5.7.3.1", std::nullopt},
+        {"t.bytes", cert::FieldType::bytes, "00aabbccdd", std::nullopt},
+        {"t.bool", cert::FieldType::boolean, "true", std::nullopt},
+        {"t.many", cert::FieldType::text, "alpha", std::nullopt},
+        {"t.many", cert::FieldType::text, "beta", std::nullopt},
+        {"t.many", cert::FieldType::text, "gamma", std::nullopt},
+    };
+    const auto hit = [&](const std::string& where) {
+        const auto p = cert::parse_where(where);
+        REQUIRE(p.error.empty());
+        return cert::matches_all(p.predicates, rec, {}, {});
+    };
+    // exists and absent
+    CHECK(hit("t.text exists"));
+    CHECK_FALSE(hit("t.nothing exists"));
+    CHECK(hit("t.nothing absent"));
+    CHECK_FALSE(hit("t.many absent"));
+    // text
+    CHECK(hit("t.text eq Hello World"));
+    CHECK_FALSE(hit("t.text eq hello world"));
+    CHECK(hit("t.text contains lo Wo"));
+    CHECK_FALSE(hit("t.text contains lo  Wo"));
+    CHECK(hit("t.text in x,Hello World,y"));
+    CHECK_FALSE(hit("t.text in x,y"));
+    // int: numeric
+    CHECK(hit("t.int eq 2048"));
+    CHECK(hit("t.int lt 4096"));
+    CHECK_FALSE(hit("t.int lt 2048"));
+    CHECK(hit("t.int gt 1024"));
+    CHECK_FALSE(hit("t.int gt 2048"));
+    CHECK(hit("t.int in 1,2048"));
+    CHECK_FALSE(hit("t.int contains 20")); // contains is not for integers
+    // time: ordered text
+    CHECK(hit("t.time lt 2026-07-01T00:00:00Z"));
+    CHECK(hit("t.time gt 2026-01-01T00:00:00Z"));
+    CHECK_FALSE(hit("t.time gt 2026-06-01T12:00:00Z"));
+    CHECK(hit("t.time eq 2026-06-01T12:00:00Z"));
+    // oid
+    CHECK(hit("t.oid eq 1.3.6.1.5.5.7.3.1"));
+    CHECK(hit("t.oid contains 5.5.7"));
+    // bytes: hex, eq in either case, a byte-aligned substring
+    CHECK(hit("t.bytes eq 00AABBCCDD"));
+    CHECK(hit("t.bytes contains aabb"));
+    CHECK(hit("t.bytes contains BBCC"));
+    CHECK_FALSE(hit("t.bytes contains abbc")); // found at an odd offset: not a byte substring
+    CHECK_FALSE(hit("t.bytes contains ee"));
+    // boolean
+    CHECK(hit("t.bool eq true"));
+    CHECK_FALSE(hit("t.bool eq false"));
+    // repeated: any value
+    CHECK(hit("t.many eq beta"));
+    CHECK(hit("t.many contains amm"));
+    CHECK_FALSE(hit("t.many eq delta"));
+    CHECK(hit("t.many in zzz,gamma"));
+    // all must hold
+    CHECK(hit("t.text exists;t.int gt 1;t.many eq alpha"));
+    CHECK_FALSE(hit("t.text exists;t.int gt 1;t.many eq delta"));
+    // a type mismatch never matches
+    CHECK_FALSE(hit("t.text lt 5"));
+    CHECK_FALSE(hit("t.bool gt 1"));
+    CHECK_FALSE(hit("t.int eq notanumber"));
+}
+
+TEST_CASE("cert_filter: lt and gt are refused on a text, oid, bytes or boolean key, and a bad value is refused",
+          "[cert_filter]") {
+    CHECK(cert::parse_where("x509.subject_name lt a").error == "operator_not_for_type");
+    CHECK(cert::parse_where("x509.ext.eku gt 1.2").error == "operator_not_for_type");
+    CHECK(cert::parse_where("x509.sha256 lt aa").error == "operator_not_for_type");
+    CHECK(cert::parse_where("x509.self_signed gt true").error == "operator_not_for_type");
+    CHECK(cert::parse_where("x509.key.bits contains 20").error == "operator_not_for_type");
+    CHECK(cert::parse_where("x509.key.bits lt 2048").error.empty());
+    CHECK(cert::parse_where("x509.not_after lt 2030-01-01T00:00:00Z").error.empty());
+    CHECK(cert::parse_where("x509.not_after lt 2030-01-01").error == "bad_value");
+    CHECK(cert::parse_where("x509.key.bits lt many").error == "bad_value");
+    CHECK(cert::parse_where("x509.ext.ski eq xyz").error == "bad_value");
+    CHECK(cert::parse_where("x509.self_signed eq maybe").error == "bad_value");
+    CHECK(cert::parse_where("x509.key.bits in 1,two").error == "bad_value");
+    // an unknown key is accepted: a type mismatch is a non-match, not an error
+    CHECK(cert::parse_where("other.key lt 5").error.empty());
+}
+
+TEST_CASE("cert_filter: more than 16 predicates and an unknown operator are refused with their own token",
+          "[cert_filter]") {
+    std::string sixteen, seventeen;
+    for (int i = 0; i < 16; ++i)
+        sixteen += (i ? ";" : "") + std::string("k") + std::to_string(i) + " exists";
+    seventeen = sixteen + ";k16 exists";
+    const auto ok = cert::parse_where(sixteen);
+    CHECK(ok.error.empty());
+    CHECK(ok.predicates.size() == 16);
+    CHECK(cert::parse_where(seventeen).error == "too_many_predicates");
+    CHECK(cert::parse_where("k1 near x").error == "unknown_operator");
+    CHECK(cert::parse_where("k1 EQ x").error == "unknown_operator");
+    CHECK(cert::parse_where("k1").error == "bad_predicate");
+    CHECK(cert::parse_where("k1 eq").error == "bad_predicate");
+    CHECK(cert::parse_where("k1 exists x").error == "bad_predicate");
+    CHECK(cert::parse_where("bad key eq x").error == "unknown_operator"); // the key ends at the first space
+    CHECK(cert::parse_where("k$ eq x").error == "bad_predicate");
+    CHECK(cert::parse_where(" eq x").error == "bad_predicate");
+    CHECK(cert::parse_where(std::string(5000, 'a')).error == "where_too_long");
+    CHECK(cert::parse_where("k eq %zz").error == "bad_escape");
+    CHECK(cert::parse_where("k eq %4").error == "bad_escape");
+    CHECK(cert::parse_where("").predicates.empty());
+    CHECK(cert::parse_where(";;").predicates.empty());
+    // escapes: a value may hold ;, a space and a comma
+    const auto esc = cert::parse_where("k eq a%3Bb%20c;j in x%2Cy,z");
+    REQUIRE(esc.error.empty());
+    CHECK(esc.predicates[0].value == "a;b c");
+    REQUIRE(esc.predicates[1].list.size() == 2);
+    CHECK(esc.predicates[1].list[0] == "x,y");
+    CHECK(esc.predicates[1].list[1] == "z");
+    // the cap counts the convenience predicates too
+    std::vector<std::pair<std::string, std::string>> given = {{"issuer", "a"}, {"subject", "b"}};
+    CHECK(cert::expand_convenience(given).predicates.size() == 2);
+}
+
+TEST_CASE("cert_filter: extension and name attribute keys match over rows that are not field rows",
+          "[cert_filter]") {
+    const Bytes der = from_hex(corpus::kRsaLeafHex);
+    const auto rec = decode(corpus::kRsaLeafHex, 1767225600);
+    const auto hit = [&](const std::string& where) {
+        const auto p = cert::parse_where(where);
+        REQUIRE(p.error.empty());
+        return cert::matches_all(p.predicates, rec, {der.data(), der.size()}, an_occurrence());
+    };
+    CHECK(hit("ext.2.5.29.19 exists"));
+    CHECK(hit("ext.2.5.29.19.critical eq true"));
+    CHECK(hit("ext.2.5.29.17.critical eq false"));
+    CHECK(hit("ext.2.5.29.19 contains 3000")); // the value bytes: SEQUENCE {}
+    CHECK_FALSE(hit("ext.1.2.3.4 exists"));
+    CHECK(hit("ext.1.2.3.4 absent"));
+    CHECK(hit("name.subject.2.5.4.3 eq leaf.example.com"));
+    CHECK(hit("name.issuer.2.5.4.3 eq Example RSA CA"));
+    CHECK_FALSE(hit("name.issuer.2.5.4.3 eq leaf.example.com"));
+    CHECK(hit("name.subject.2.5.4.11 contains Plat"));
+    CHECK(hit("occ.source_kind eq machine;occ.store_id eq LocalMachine%5CRoot"));
+    CHECK(hit("kind eq x509"));
+    CHECK(hit("x509.key.bits eq 2048;x509.ext.eku eq 1.3.6.1.5.5.7.3.2")); // one value of the repeated key
+}
+
+TEST_CASE("cert_filter: each convenience parameter expands to the predicate the table states", "[cert_filter]") {
+    using Given = std::vector<std::pair<std::string, std::string>>;
+    const auto one = [](const std::string& name, const std::string& value) {
+        const Given g = {{name, value}};
+        return cert::expand_convenience(g);
+    };
+    struct Row {
+        const char* name;
+        const char* value;
+        const char* key;
+        cert::Op op;
+        const char* expect;
+    };
+    const Row rows[] = {
+        {"issuer", "Example CA", "x509.issuer_name", cert::Op::contains, "Example CA"},
+        {"subject", "leaf", "x509.subject_name", cert::Op::contains, "leaf"},
+        {"san", "example.com", "x509.san", cert::Op::contains, "example.com"},
+        {"sig_alg", "sha1", "x509.sig_alg.name", cert::Op::contains, "sha1"},
+        {"key_alg", "rsa", "x509.key.alg", cert::Op::contains, "rsa"},
+        {"key_bits_below", "2048", "x509.key.bits", cert::Op::lt, "2048"},
+        {"expires_within_days", "30", "x509.expires_in_days", cert::Op::lt, "31"},
+        {"age_over_days", "365", "x509.age_days", cert::Op::gt, "365"},
+        {"validity_over_days", "398", "x509.validity_days", cert::Op::gt, "398"},
+        {"ca", "TRUE", "x509.ext.basic_constraints.ca", cert::Op::eq, "true"},
+        {"self_signed", "false", "x509.self_signed", cert::Op::eq, "false"},
+        {"eku", "serverAuth", "x509.ext.eku", cert::Op::eq, "1.3.6.1.5.5.7.3.1"},
+        {"eku", "1.3.6.1.5.5.7.3.3", "x509.ext.eku", cert::Op::eq, "1.3.6.1.5.5.7.3.3"},
+        {"fingerprint", "AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF:01", "x509.sha1", cert::Op::eq,
+         "abcdef0123456789abcdef0123456789abcdef01"},
+        {"fingerprint", "00000000000000000000000000000001", "x509.md5", cert::Op::eq, "00000000000000000000000000000001"},
+        {"serial", "00:a1:b2", "x509.serial", cert::Op::eq, "A1B2"},
+        {"serial", "0000", "x509.serial", cert::Op::eq, "0"},
+        {"kind", "X509", "kind", cert::Op::eq, "x509"},
+        {"key_present", "true", "key.association", cert::Op::eq, "present"},
+        {"key_present", "false", "key.association", cert::Op::eq, "none"},
+        {"key_present", "unknown", "key.association", cert::Op::eq, "unknown"},
+    };
+    for (const auto& r : rows) {
+        INFO(r.name << "=" << r.value);
+        const auto p = one(r.name, r.value);
+        REQUIRE(p.error.empty());
+        REQUIRE(p.predicates.size() == 1);
+        CHECK(p.predicates[0].key == r.key);
+        CHECK(p.predicates[0].op == r.op);
+        CHECK(p.predicates[0].value == r.expect);
+    }
+    CHECK(one("fingerprint", std::string(64, 'a')).predicates[0].key == "x509.sha256");
+    // every parameter of the table is exercised above
+    for (const auto& c : cert::kConvenience)
+        CHECK(std::ranges::any_of(rows, [&](const Row& r) { return std::string_view(r.name) == c.name; }));
+    // every key a convenience parameter targets is a key of the table
+    for (const auto& c : cert::kConvenience)
+        CHECK(cert::find_key(c.key) != nullptr);
+
+    // unparseable values are refused, not ignored
+    CHECK(one("key_bits_below", "many").error == "bad_value");
+    CHECK(one("key_bits_below", "-5").error == "bad_value");
+    CHECK(one("expires_within_days", "").error == "bad_value");
+    CHECK(one("ca", "maybe").error == "bad_value");
+    CHECK(one("eku", "not an oid").error == "bad_value");
+    CHECK(one("fingerprint", "abc").error == "bad_value");
+    CHECK(one("serial", "xyz").error == "bad_value");
+    CHECK(one("kind", "ssh").error == "bad_value");
+    CHECK(one("key_present", "perhaps").error == "bad_value");
+    CHECK(one("issuer", std::string(2000, 'x')).error == "bad_value");
+
+    // table order, whatever the order given; an unknown parameter is ignored by this table
+    const Given mixed = {{"serial", "5"}, {"issuer", "x"}, {"unknown_param", "y"}, {"ca", "true"}};
+    const auto m = cert::expand_convenience(mixed);
+    REQUIRE(m.predicates.size() == 3);
+    CHECK(m.predicates[0].key == "x509.issuer_name");
+    CHECK(m.predicates[1].key == "x509.ext.basic_constraints.ca");
+    CHECK(m.predicates[2].key == "x509.serial");
+}
+
+TEST_CASE("cert_filter: a convenience filter and its predicate select the same objects over the corpus",
+          "[cert_filter]") {
+    const Bytes der = from_hex(corpus::kRsaLeafHex);
+    const auto rec = decode(corpus::kRsaLeafHex, 1767225600);
+    const auto run = [&](const cert::FilterParse& p) {
+        REQUIRE(p.error.empty());
+        return cert::matches_all(p.predicates, rec, {der.data(), der.size()}, an_occurrence());
+    };
+    using Given = std::vector<std::pair<std::string, std::string>>;
+    CHECK(run(cert::expand_convenience(Given{{"expires_within_days", "4000"}})));
+    CHECK_FALSE(run(cert::expand_convenience(Given{{"expires_within_days", "30"}})));
+    CHECK(run(cert::expand_convenience(Given{{"age_over_days", "100"}})));
+    CHECK_FALSE(run(cert::expand_convenience(Given{{"age_over_days", "400"}})));
+    CHECK(run(cert::expand_convenience(Given{{"key_bits_below", "4096"}, {"sig_alg", "sha256"}, {"ca", "false"}})));
+    CHECK_FALSE(run(cert::expand_convenience(Given{{"key_bits_below", "2048"}})));
+    CHECK(run(cert::expand_convenience(Given{{"eku", "clientAuth"}, {"san", "*.example.com"}})));
+    CHECK(run(cert::expand_convenience(Given{{"fingerprint", "c739fbd24e0cbcbe0c25c29c4876233b74d33371"}})));
+    CHECK(run(cert::expand_convenience(Given{{"serial", "a1b2c3d4e5f6"}})));
+    CHECK(run(cert::expand_convenience(Given{{"self_signed", "false"}, {"kind", "x509"}})));
+    CHECK_FALSE(run(cert::expand_convenience(Given{{"key_present", "true"}}))); // no key association was read
+    CHECK(run(cert::expand_convenience(Given{{"validity_over_days", "3000"}})));
+    CHECK(run(cert::expand_convenience(Given{{"issuer", "Example RSA CA"}, {"subject", "leaf.example.com"}})));
+}

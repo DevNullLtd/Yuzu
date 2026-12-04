@@ -308,8 +308,13 @@ struct Structure {
     return b.subspan(t.content_off, t.content_len);
 }
 
+/// The longest dotted OID text this reader produces; a longer OID is refused, so a row that names one is
+/// bounded.
+inline constexpr std::size_t kMaxOidChars = 256;
+
 /// Dotted-decimal text of an OBJECT IDENTIFIER's content octets. The first sub-identifier must fit 64
-/// bits, later arcs may be any length up to 24 octets. nullopt for an empty, truncated or non-minimal OID.
+/// bits, later arcs may be any length up to 24 octets, and the text may not exceed kMaxOidChars. nullopt
+/// for an empty, truncated, non-minimal or over-long OID.
 [[nodiscard]] inline std::optional<std::string> oid_to_string(std::span<const unsigned char> c) {
     if (c.empty() || (c.back() & 0x80u) != 0)
         return std::nullopt;
@@ -356,6 +361,8 @@ struct Structure {
         while (dec.size() > 1 && dec.front() == '0')
             dec.erase(dec.begin());
         out += "." + dec;
+        if (out.size() > kMaxOidChars)
+            return std::nullopt;
     }
     return out;
 }
