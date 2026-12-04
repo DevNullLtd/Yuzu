@@ -269,6 +269,7 @@ inline constexpr std::string_view implicit_certificate_selection = "implicit_cer
 inline constexpr std::string_view no_system_policy_file = "no_system_policy_file";
 inline constexpr std::string_view ipsec_policy_format = "ipsec_policy_format";
 inline constexpr std::string_view profiles_not_readable = "profiles_not_readable";
+inline constexpr std::string_view winrm_listener_format = "winrm_listener_format";
 inline constexpr std::string_view permission_denied = "permission_denied";
 inline constexpr std::string_view changed = "changed";
 inline constexpr std::string_view source_row_cap = "source_row_cap";
@@ -298,7 +299,7 @@ inline constexpr std::array kProtocolReasons = {
     reason::unsupported_encoding, reason::registry_child_cap, reason::malformed_config, reason::malformed_xml,
     reason::block_ref_cap, reason::path_unresolved, reason::binary_plist_unsupported, reason::no_fixed_location,
     reason::implicit_certificate_selection, reason::no_system_policy_file, reason::ipsec_policy_format,
-    reason::profiles_not_readable, reason::permission_denied, reason::changed, reason::source_row_cap,
+    reason::profiles_not_readable, reason::winrm_listener_format, reason::permission_denied, reason::changed, reason::source_row_cap,
     reason::binding_unresolved, reason::source_changed, reason::source_work_budget, reason::slice_continues,
     reason::source_failed, reason::no_source_here, bounded_reason::deadline_exceeded,
     bounded_reason::call_in_progress, bounded_reason::abandoned_call_pending};

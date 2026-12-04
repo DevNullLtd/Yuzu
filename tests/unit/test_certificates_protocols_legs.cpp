@@ -248,9 +248,9 @@ TEST_CASE("protocols legs: each OS plan lists every source in a fixed order and 
     CHECK(win_ids.back() == "win.apache");
     CHECK(ids(plan_linux()) == ids(plan_linux()));
     CHECK(f.calls.empty());
-    // The list of sources that still need a spike is exactly these four ids, in this order.
+    // The list of sources that still need a spike is exactly these three ids, in this order.
     CHECK(std::vector<std::string_view>(kUnverifiedSources.begin(), kUnverifiedSources.end()) ==
-          std::vector<std::string_view>{"win.winrm", "win.ipsec", "mac.profiles", "mac.managed_prefs"});
+          std::vector<std::string_view>{"win.ipsec", "mac.profiles", "mac.managed_prefs"});
     // ...and each name on the list is a source that exists: a rename must not leave a marker that marks nothing
     for (const auto id : kUnverifiedSources) {
         std::size_t found = 0;
@@ -1358,13 +1358,15 @@ TEST_CASE("protocols legs: a parser that ends its source at a state bound stops 
     CHECK(g.rows.empty()); // the line after the include was never read, and no default row was claimed
 }
 
-TEST_CASE("protocols legs: the WinRM leg asks only for the value a parser reads", "[protocols][legs]") {
+TEST_CASE("protocols legs: WinRM is unsupported with its closed reason and makes no boundary call", "[protocols][legs]") {
     Fake f;
     f.regs["SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WSMAN\\Listener"] = reg_children({child("*+HTTP")});
     const auto g = collect(find(plan_windows(), "win.winrm"), f);
-    REQUIRE(f.reg_value_names.size() == 1);
-    CHECK(f.reg_value_names[0] == std::vector<std::string>{"CertificateThumbprint"}); // no `Port`: nothing reads it
-    CHECK(g.rows.size() == 1);
+    CHECK(g.end.state == CoverageState::unsupported);
+    CHECK(g.end.reason == reason::winrm_listener_format);
+    CHECK(g.rows.empty());
+    CHECK(f.calls.empty()); // nothing is read for a layout nobody has seen
+    CHECK(find(plan_windows(), "win.winrm").source_kind == "unsupported");
 }
 
 TEST_CASE("protocols legs: glob_match treats a `[` with no closing `]` as a literal character", "[protocols][legs]") {

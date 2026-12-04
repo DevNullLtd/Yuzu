@@ -2,7 +2,7 @@
 
 // protocols_parsers_servers.hpp -- pure parsers for the common servers' TLS settings and certificate
 // bindings: nginx and Apache configuration (nested blocks, include), IIS applicationHost.config
-// (libxml2), and the Windows HTTP.sys, RDP, WinRM and SQL Server registry records. Strings and
+// (libxml2), and the Windows HTTP.sys, RDP and SQL Server registry records. Strings and
 // registry records in, rows out through the Emitter; no I/O, no retained row list beyond one
 // server block's pending certificate bindings (each already built and bounded).
 //
@@ -535,7 +535,7 @@ inline bool finish_apache_conf(const FileCtx& f, const ApacheState& st, Emitter&
 }
 
 // ---------------------------------------------------------------------------
-// Windows registry records: HTTP.sys, RDP, WinRM, SQL Server
+// Windows registry records: HTTP.sys, RDP, SQL Server
 // ---------------------------------------------------------------------------
 
 /// What the IIS join needs of an HTTP.sys binding: its endpoint (the child name), certificate hash
@@ -666,39 +666,6 @@ inline bool parse_rdp(const FileCtx& f, const yuzu::agent::win::RegKeyValues& ke
     FileCtx where = f;
     where.path = f.path + "\\SSLCertificateSHA1Hash";
     return out.emit(detail::hash_binding(where, Role::server, "store=Remote Desktop", "rdp-tcp", hash, "Remote Desktop"));
-}
-
-/// WinRM listeners: each child of `...\WSMAN\Listener` is one listener named `<address>+<transport>`
-/// (`*+HTTPS`). UNVERIFIED (kUnverifiedSources): the value name `CertificateThumbprint` is from
-/// documentation and still needs its spike on a Windows host. A listener deleted since it was listed is not
-/// there; a refused one keeps its name-derived `transport` row but has no binding, and the source is
-/// inaccessible; an https listener with no thumbprint is a binding with ref_kind none.
-inline bool parse_winrm_listeners(const FileCtx& f, std::span<const yuzu::agent::win::RegKeyValues> children,
-                                  Emitter& out) {
-    for (const auto& k : children) {
-        const auto state = detail::child_state(k);
-        if (state == detail::ChildState::gone)
-            continue;
-        const auto plus = k.child.rfind('+');
-        const auto transport = plus == std::string::npos ? std::string{} : lower_ascii(k.child.substr(plus + 1));
-        FileCtx where = f;
-        where.path = f.path + "\\" + k.child;
-        const std::string scope = "listener=" + k.child;
-        if (!out.emit(make_setting(where, Role::server, Origin::explicit_, 0, scope, "transport",
-                                   transport.empty() ? "unknown" : transport)))
-            return false;
-        if (transport != "https")
-            continue;
-        const auto hash = state == detail::ChildState::refused ? detail::RegSha1{detail::RegState::unreadable, {}}
-                                                               : detail::reg_sha1(k, "CertificateThumbprint");
-        if (hash.state == detail::RegState::unreadable) {
-            out.end().note(CoverageState::inaccessible, reason::unreadable);
-            continue;
-        }
-        if (!out.emit(detail::hash_binding(where, Role::server, "store=My;" + scope, k.child, hash)))
-            return false;
-    }
-    return true;
 }
 
 /// An instance key under `SOFTWARE\Microsoft\Microsoft SQL Server` that may be put into a registry

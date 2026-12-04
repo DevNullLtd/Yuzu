@@ -99,10 +99,6 @@ inline constexpr std::size_t kMaxOversizeReads = 4;    ///< files over kMaxConfi
 /// before the action that reads them ships; a source on this list stays unproven until a capture is committed
 /// as a fixture a test loads, or the source ends `unsupported` with its reason and an issue. What each spike
 /// must still prove:
-///   win.winrm         (lab Windows, a seeded HTTPS listener) that the listeners are the children of
-///                     HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\WSMAN\Listener named
-///                     `<address>+<transport>`; that the certificate is the value `CertificateThumbprint`
-///                     and which type it has (REG_SZ text or REG_BINARY: reg_sha1 takes both)
 ///   win.ipsec         (lab Windows, a seeded connection-security rule) where the rules are stored
 ///                     (documented as ConnectionSecurityRules under SharedAccess\Parameters\FirewallPolicy),
 ///                     whether their values are a text form stable across builds, and whether it names the
@@ -122,8 +118,7 @@ inline constexpr std::size_t kMaxOversizeReads = 4;    ///< files over kMaxConfi
 /// capture behind its fixtures, and the four here are the ones whose own format or read is unproven. It has no
 /// per-source flag, so nothing can read a source as verified for want of an entry; its exact content is pinned
 /// by test_certificates_protocols_legs.cpp.
-inline constexpr std::array<std::string_view, 4> kUnverifiedSources = {"win.winrm", "win.ipsec", "mac.profiles",
-                                                                       "mac.managed_prefs"};
+inline constexpr std::array<std::string_view, 3> kUnverifiedSources = {"win.ipsec", "mac.profiles", "mac.managed_prefs"};
 
 // ---------------------------------------------------------------------------
 // The injected boundaries
@@ -1212,14 +1207,6 @@ inline SourceSpec rdp() {
     });
 }
 
-inline SourceSpec winrm() {
-    return registry_source("win.winrm", "schannel:winrm", [](Src& s) {
-        const std::string key = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WSMAN\\Listener";
-        if (const auto kids = children_of(s, key, sv_list({"CertificateThumbprint"})))
-            (void)parse_winrm_listeners(s.ctx(key), *kids, s.out());
-    });
-}
-
 inline SourceSpec sqlserver() {
     return registry_source("win.sqlserver", "schannel:sqlserver", [](Src& s) {
         // The one host-derived subkey: instance names are the child names of the SQL Server key, taken
@@ -1297,7 +1284,9 @@ inline SourceSpec mac_managed_prefs() {
         p.push_back(httpsys());
         p.push_back(iis());
         p.push_back(rdp());
-        p.push_back(winrm());
+        // The registry layout of a WinRM listener (its key name and certificate value) is unproven on a real host, so
+        // the source is unsupported rather than read from documentation.
+        p.push_back(unsupported_source("win.winrm", Family::tls, "schannel:winrm", reason::winrm_listener_format));
         p.push_back(sqlserver());
         p.push_back(file_source("win.wlan", Family::tls, "wlansvc",
                                 {"%ProgramData%\\Microsoft\\Wlansvc\\Profiles\\Interfaces\\*\\*.xml"}, eap_xml_parse(),

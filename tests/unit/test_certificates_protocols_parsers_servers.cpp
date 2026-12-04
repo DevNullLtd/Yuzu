@@ -1,11 +1,11 @@
 /**
  * test_certificates_protocols_parsers_servers.cpp -- the certificates plugin's common-server parsers: nginx and
  * Apache configuration (nested blocks, include), IIS applicationHost.config joined to HTTP.sys
- * records, and the HTTP.sys, RDP, WinRM and SQL Server registry records. Portable, no I/O.
+ * records, and the HTTP.sys, RDP and SQL Server registry records. Portable, no I/O.
  *
  * Fixture provenance: CONSTRUCTED from the vendors' documentation (nginx ngx_http_ssl_module, Apache
  * mod_ssl, IIS configuration reference, HTTP.sys SslBindingInfo, Terminal Server and SQL Server
- * configuration values); none is a capture. The WinRM value names are UNVERIFIED until their spike.
+ * configuration values); none is a capture.
  */
 #include <catch2/catch_test_macros.hpp>
 
@@ -639,7 +639,7 @@ TEST_CASE("protocols servers: HTTP.sys records become sha1 bindings carrying the
     CHECK(B(r.rows[1]).ref_kind == RefKind::none); // a hash that is not 20 bytes is not a reference
 }
 
-TEST_CASE("protocols servers: RDP, WinRM and SQL Server records", "[protocols][servers]") {
+TEST_CASE("protocols servers: RDP and SQL Server records", "[protocols][servers]") {
     const auto rdp = run([&](Emitter& out) {
         REQUIRE(parse_rdp(ctx("win.rdp", "schannel:rdp", "SYSTEM\\x\\RDP-Tcp"),
                           key("", {dword("SecurityLayer", 2), dword("UserAuthentication", 1), bin("SSLCertificateSHA1Hash", sha1_bytes())}), out));
@@ -650,18 +650,6 @@ TEST_CASE("protocols servers: RDP, WinRM and SQL Server records", "[protocols][s
     CHECK(S(rdp.rows[2]).value == "yes");
     CHECK(B(rdp.rows[3]).ref == kSha1Hex);
     CHECK(B(rdp.rows[3]).scope == "store=Remote Desktop");
-
-    const auto winrm = run([&](Emitter& out) {
-        REQUIRE(parse_winrm_listeners(
-            ctx("win.winrm", "schannel:winrm", "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WSMAN\\Listener"),
-            std::vector<win::RegKeyValues>{key("*+HTTP", {}), key("*+HTTPS", {sz("CertificateThumbprint", "A0 A1:a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3")})},
-            out));
-    });
-    REQUIRE(winrm.rows.size() == 3);
-    CHECK(S(winrm.rows[0]).value == "http");
-    CHECK(S(winrm.rows[1]).value == "https");
-    CHECK(B(winrm.rows[2]).ref == kSha1Hex);
-    CHECK(B(winrm.rows[2]).implementation == "schannel:winrm");
 
     const auto sql = run([&](Emitter& out) {
         REQUIRE(parse_sql_server(ctx("win.sqlserver", "schannel:sqlserver", "SOFTWARE\\x\\MSSQL16.MSSQLSERVER\\MSSQLServer\\SuperSocketNetLib"),
@@ -739,26 +727,6 @@ TEST_CASE("protocols servers: a value or key that could not be read is never a d
     REQUIRE(s2.rows.size() == 1); // both absent: the default row and no binding
     CHECK(S(s2.rows[0]).origin == Origin::default_);
     CHECK(s2.end.state == CoverageState::complete);
-
-    // WinRM: a refused listener keeps its name-derived transport row but has no binding; a refused thumbprint
-    // value likewise; a listener deleted since it was listed (2) is not there at all.
-    const auto wf = ctx("win.winrm", "schannel:winrm", "SOFTWARE\\x\\Listener");
-    const auto w = run([&](Emitter& out) {
-        REQUIRE(parse_winrm_listeners(wf, std::vector<win::RegKeyValues>{child_err("*+HTTPS", ACCESS_DENIED),
-                                                                         key("1.2.3.4+HTTPS", {failed("CertificateThumbprint", ACCESS_DENIED)}),
-                                                                         child_err("*+HTTP", NOT_FOUND),
-                                                                         key("5.6.7.8+HTTPS", {failed("CertificateThumbprint", NOT_FOUND)})},
-                                      out));
-    });
-    REQUIRE(w.rows.size() == 4); // transport, transport, transport and the absent-thumbprint binding
-    CHECK(S(w.rows[0]).scope == "listener=*+HTTPS");
-    CHECK(S(w.rows[1]).scope == "listener=1.2.3.4+HTTPS");
-    CHECK(S(w.rows[2]).scope == "listener=5.6.7.8+HTTPS");
-    CHECK(B(w.rows[3]).ref_kind == RefKind::none); // absent thumbprint: a listener with no certificate configured
-    CHECK(B(w.rows[3]).resolve == Resolve::not_attempted);
-    CHECK(bindings(w) == 1);
-    CHECK(w.end.state == CoverageState::inaccessible);
-    CHECK(w.end.reason == reason::unreadable);
 
     // HTTP.sys: a refused record has no row; a record whose hash value failed has none; a wrong hash is unresolvable.
     const auto hs_children = std::vector<win::RegKeyValues>{
