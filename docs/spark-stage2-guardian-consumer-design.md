@@ -187,8 +187,15 @@ history:
     to the worker's first check, below the 180 s stall deadline, and not to `start()`. Consequence for
     R5.7 (g)(5) and the `prefer_spark` flip: a host with a system bus but no systemd never advertises
     `service`, and Guardian does NOT reclassify its rules Unsupported (the mechanism is not boot-inert, so
-    the rule stays supported); at the flip such a rule is supported-but-faulted, a refused arm is logged,
-    and it is dormant while `prefer_spark` is false.
+    the rule stays supported); the watch is ACCEPTED, not refused, and reads faulted (`system bus lost`)
+    until a systemd1 owner appears (a refusal happens only after the worker has died). At the flip
+    such a rule arms and stays faulted instead of being classified Unsupported (the UP-3 class); that is
+    dormant while `prefer_spark` is false.
+    Three readers treat `ServiceUnknown` (the bus daemon's answer for a destination with no owner)
+    three ways: `guardian_state_reader.cpp` reads it as Unknown, the Spark Service mechanism reads it as
+    a bus fault, and the legacy `guard_systemd.cpp` still reads it as Absent (pre-existing, a follow-up
+    with no ruling yet). The difference matters at the flip: the legacy guard would report a unit
+    absent on a bus whose systemd1 owner has gone, where the Spark path stays faulted.
 ---
 
 # Spark Stage 2 — Guardian as the first SparkEngine consumer

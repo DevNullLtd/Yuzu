@@ -415,11 +415,10 @@ public:
     /// capability from one that is not. `inert_` is ENTIRELY boot-time, and that alone is
     /// `.boot_inert`. It has one reason (#4685): the mechanism could not start, because the
     /// system bus could not be opened (the container case) or the wake eventfd could not be
-    /// created. `.inert` is the union of that
-    /// and the three runtime causes (#8985): the poll thread died (`worker_dead_`), the system
-    /// bus was lost or has no org.freedesktop.systemd1 owner and no reconnect has yet passed
-    /// the owner probe (`backend_down_`), or the poll thread has been inside one pass past the
-    /// stall deadline (`pulse_`). A runtime cause NEVER sets `.boot_inert`: Guardian arms
+    /// created. `.inert` is the union of that and the three runtime causes (#8985): the poll
+    /// thread died (`worker_dead_`), the system bus was lost or has no org.freedesktop.systemd1
+    /// owner and no reconnect has yet passed the owner probe (`backend_down_`), or the poll
+    /// thread has been inside one pass past the stall deadline (`pulse_`). A runtime cause NEVER sets `.boot_inert`: Guardian arms
     /// against `!boot_inert`, and a runtime cause must not read as a bind failure.
     [[nodiscard]] SparkMechanismStats stats() const override {
         const bool boot = inert_.load(std::memory_order_acquire);
@@ -1191,10 +1190,11 @@ private:
                         // answered the bus-level owner probe (the same one run() makes as its
                         // first act) with an owner for org.freedesktop.systemd1, and no re-arm in
                         // this pass reported a transport failure. A bus with no systemd1 owner
-                        // never gets here: it is refused at the probe, like a failed open. This is the only place
-                        // `backend_down_` clears and the only place the reconnect is logged;
-                        // clearing it at the provisional `bus_ok_ = true` above would read healthy
-                        // while the re-arm pass can still find the new connection dead.
+                        // never gets here: it is refused at the probe, like a failed open. This
+                        // is the only place `backend_down_` clears and the only place the
+                        // reconnect is logged; clearing it at the provisional `bus_ok_ = true`
+                        // above would read healthy while the re-arm pass can still find the new
+                        // connection dead.
                         backend_down_.store(false, std::memory_order_release);
                         reopen_failure_logged_ = false;
                         fault_all(false, "recovered", faults); // only now seen to survive the re-arm pass
@@ -1301,12 +1301,12 @@ private:
     /// The mechanism could not start: the system bus never opened at start(), or its eventfd
     /// could not be created: permanent for this instance, and the ONLY reason (#8985). A bus
     /// that opened but has no org.freedesktop.systemd1 owner is NOT this flag: the worker finds
-    /// that out and retries, so it is `backend_down_`. THE
-    /// COMMON CASE IS A CONTAINER: Dockerfile.agent ships libsystemd0, but a container
-    /// has no system bus, so every containerized Linux agent lands here. Atomic so
-    /// stats() (const, heartbeat thread) can publish it without mu_ — otherwise the
-    /// mechanism stays REGISTERED and the fleet reads a service capability that can
-    /// never watch anything (governance Gate-3 cross-platform / Gate-6 sre).
+    /// that out and retries, so it is `backend_down_`. THE COMMON CASE IS A CONTAINER:
+    /// Dockerfile.agent ships libsystemd0, but a container has no system bus, so every
+    /// containerized Linux agent lands here. Atomic so stats() (const, heartbeat thread) can
+    /// publish it without mu_; otherwise the mechanism stays REGISTERED and the fleet reads a
+    /// service capability that can never watch anything (governance Gate-3 cross-platform /
+    /// Gate-6 sre).
     std::atomic<bool> inert_{false};
     /// The poll thread terminated on an error and will not run again (#8985). Reset in start()
     /// before the thread exists and in stop() after the join.
