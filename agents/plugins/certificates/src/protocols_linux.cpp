@@ -33,6 +33,7 @@ Boundaries make_os_boundaries(std::chrono::steady_clock::time_point deadline) {
     b.list_dir = [ops, mounts](const std::string& dir, std::size_t max) {
         return list_config_dir(*ops, dir, max, mounts, read_chunk_call);
     };
+    b.read_cert_file = make_cert_file_reader(mounts, deadline);
     b.out_of_time = [deadline] { return steady_now() >= deadline; };
     return b;
 }

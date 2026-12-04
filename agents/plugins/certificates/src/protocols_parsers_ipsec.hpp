@@ -447,7 +447,7 @@ inline bool eap_walk(xmlNodePtr n, const FileCtx& f, Emitter& out, int depth) {
             }
         } else if (xml_is(c, "TrustedRootCA")) {
             const auto sha1 = normalize_thumbprint(xml_text(c));
-            if (sha1 && !out.emit(sha1_binding(f, Role::client, "store=Root;eap", "-", *sha1, Use::trust_anchor)))
+            if (sha1 && !out.emit(sha1_binding(f, Role::client, "store=Root;eap", "-", *sha1, Use::trust_anchor, "Root")))
                 return false;
         } else if (!eap_walk(c, f, out, depth + 1)) {
             return false;

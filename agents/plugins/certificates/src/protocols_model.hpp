@@ -57,7 +57,13 @@ enum class Family { tls, ssh, ipsec };
 enum class Role { client, server, both, unknown };
 enum class Origin { explicit_, default_, unknown };
 enum class RefKind { sha1, path, none };
-enum class Resolve { unsupported_ref, not_attempted };
+/// What the action's resolver found when it read the certificate a binding names. `unsupported_ref`: the
+/// reference was cut by make_binding (a URI form, a PIN). `not_attempted`: nothing resolved it (a parser leaves
+/// it, a binding with no reference keeps it). The rest are the resolver's answers (protocols_action.hpp).
+enum class Resolve {
+    unsupported_ref, not_attempted, resolved, not_found, unreadable, not_a_certificate, multiple_certificates,
+    link_not_followed, refused_path, over_object_bound
+};
 enum class Use { presented, trust_anchor };
 
 [[nodiscard]] constexpr std::string_view token(Family f) {
@@ -112,9 +118,33 @@ enum class Use { presented, trust_anchor };
         return "unsupported_ref";
     case Resolve::not_attempted:
         return "not_attempted";
+    case Resolve::resolved:
+        return "resolved";
+    case Resolve::not_found:
+        return "not_found";
+    case Resolve::unreadable:
+        return "unreadable";
+    case Resolve::not_a_certificate:
+        return "not_a_certificate";
+    case Resolve::multiple_certificates:
+        return "multiple_certificates";
+    case Resolve::link_not_followed:
+        return "link_not_followed";
+    case Resolve::refused_path:
+        return "refused_path";
+    case Resolve::over_object_bound:
+        return "over_object_bound";
     }
     return "not_attempted";
 }
+
+/// EVERY `resolve` token a binding row can carry: the one table the definition, the README and the tests are
+/// pinned to.
+inline constexpr std::array kResolveTokens = {
+    token(Resolve::unsupported_ref), token(Resolve::not_attempted), token(Resolve::resolved),
+    token(Resolve::not_found), token(Resolve::unreadable), token(Resolve::not_a_certificate),
+    token(Resolve::multiple_certificates), token(Resolve::link_not_followed), token(Resolve::refused_path),
+    token(Resolve::over_object_bound)};
 
 [[nodiscard]] constexpr std::string_view token(Use u) {
     switch (u) {
@@ -148,7 +178,7 @@ struct Setting {
 
 /// `binding|family|implementation|role|source_id|locator|scope|endpoint|ref_kind|ref|cert_id|resolve|use`
 /// cert_id and resolve are filled by the action's resolver, which reads the referenced certificate; a
-/// parser leaves `-` and not_attempted.
+/// parser leaves `-` and not_attempted. `store` and `ref` are all the resolver needs of the parser.
 struct Binding {
     Family family = Family::tls;
     std::string implementation;
@@ -162,6 +192,9 @@ struct Binding {
     std::string cert_id = "-";
     Resolve resolve = Resolve::not_attempted;
     Use use = Use::presented; ///< presented, or trust_anchor for a CA a service trusts to verify its peers
+    /// The system store a sha1 reference is looked up in (HTTP.sys SslCertStoreName, `Remote Desktop` for RDP,
+    /// `Root` for an EAP trusted root); empty is the machine MY store. Not a column: only the resolver reads it.
+    std::string store;
 };
 
 using Row = std::variant<Setting, Binding>;
@@ -239,6 +272,7 @@ inline constexpr std::string_view profiles_not_readable = "profiles_not_readable
 inline constexpr std::string_view permission_denied = "permission_denied";
 inline constexpr std::string_view changed = "changed";
 inline constexpr std::string_view source_row_cap = "source_row_cap";
+inline constexpr std::string_view binding_unresolved = "binding_unresolved";
 } // namespace reason
 
 /// The three bounded-call causes (yuzu::agent::bounded_cause): a source that stopped because the agent-core
@@ -260,7 +294,7 @@ inline constexpr std::array kProtocolReasons = {
     reason::block_ref_cap, reason::path_unresolved, reason::binary_plist_unsupported, reason::no_fixed_location,
     reason::implicit_certificate_selection, reason::no_system_policy_file, reason::ipsec_policy_format,
     reason::profiles_not_readable, reason::permission_denied, reason::changed, reason::source_row_cap,
-    bounded_reason::deadline_exceeded,
+    reason::binding_unresolved, bounded_reason::deadline_exceeded,
     bounded_reason::call_in_progress, bounded_reason::abandoned_call_pending};
 
 [[nodiscard]] constexpr bool known_reason(std::string_view r) {

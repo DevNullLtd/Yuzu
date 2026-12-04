@@ -585,17 +585,21 @@ struct HttpSysRecord {
 
 namespace detail {
 inline Binding sha1_binding(const FileCtx& f, Role role, std::string scope, std::string endpoint, const std::string& sha1,
-                            Use use = Use::presented) {
-    return make_binding(f, role, 0, std::move(scope), std::move(endpoint), sha1.empty() ? RefKind::none : RefKind::sha1,
-                        sha1.empty() ? "-" : sha1, use);
+                            Use use = Use::presented, std::string store = {}) {
+    auto b = make_binding(f, role, 0, std::move(scope), std::move(endpoint), sha1.empty() ? RefKind::none : RefKind::sha1,
+                          sha1.empty() ? "-" : sha1, use);
+    b.store = std::move(store);
+    return b;
 }
 
 /// A binding for a registry-held thumbprint: a SHA-1 is a sha1 reference, an absent hash is ref_kind none (no
 /// certificate is configured), and a value that is not a SHA-1 is ref_kind none with resolve unsupported_ref.
 /// An unreadable hash has NO binding: the caller notes it and emits nothing (a no-certificate binding would
 /// claim there is none).
-inline Binding hash_binding(const FileCtx& f, Role role, std::string scope, std::string endpoint, const RegSha1& h) {
-    auto b = sha1_binding(f, role, std::move(scope), std::move(endpoint), h.state == RegState::value ? h.hex : std::string{});
+inline Binding hash_binding(const FileCtx& f, Role role, std::string scope, std::string endpoint, const RegSha1& h,
+                            std::string store = {}) {
+    auto b = sha1_binding(f, role, std::move(scope), std::move(endpoint), h.state == RegState::value ? h.hex : std::string{},
+                          Use::presented, std::move(store));
     if (h.state == RegState::invalid)
         b.resolve = Resolve::unsupported_ref;
     return b;
@@ -614,7 +618,7 @@ inline bool parse_httpsys(const FileCtx& f, std::span<const HttpSysRecord> recor
         }
         auto b = detail::sha1_binding(f, Role::server, "store=" + (r.store.empty() ? "-" : r.store) + ";appid=" +
                                                            (r.app_id.empty() ? "-" : r.app_id),
-                                      r.endpoint, r.sha1);
+                                      r.endpoint, r.sha1, Use::presented, r.store);
         if (r.hash_invalid)
             b.resolve = Resolve::unsupported_ref;
         if (!out.emit(std::move(b)))
@@ -661,7 +665,7 @@ inline bool parse_rdp(const FileCtx& f, const yuzu::agent::win::RegKeyValues& ke
         return true; // RDP generates its own certificate
     FileCtx where = f;
     where.path = f.path + "\\SSLCertificateSHA1Hash";
-    return out.emit(detail::hash_binding(where, Role::server, "store=Remote Desktop", "rdp-tcp", hash));
+    return out.emit(detail::hash_binding(where, Role::server, "store=Remote Desktop", "rdp-tcp", hash, "Remote Desktop"));
 }
 
 /// WinRM listeners: each child of `...\WSMAN\Listener` is one listener named `<address>+<transport>`
@@ -884,7 +888,8 @@ inline bool parse_iis_application_host(std::string_view xml, const FileCtx& f, s
                 out.end().note(CoverageState::inaccessible, reason::unreadable);
                 continue;
             }
-            auto row = detail::sha1_binding(f, Role::server, scope, info, rec ? rec->sha1 : std::string{});
+            auto row = detail::sha1_binding(f, Role::server, scope, info, rec ? rec->sha1 : std::string{}, Use::presented,
+                                            rec ? rec->store : std::string{});
             if (rec != nullptr && rec->hash_invalid)
                 row.resolve = Resolve::unsupported_ref;
             row.locator = locator_of(f, static_cast<std::size_t>(xmlGetLineNo(b)));

@@ -55,11 +55,13 @@
 #include "protocols_parsers_ssh.hpp"
 #include "protocols_parsers_tls.hpp"
 
+#include <cert_rows.hpp>
 #include <fs_read.hpp>
 #include <fs_walk.hpp>
 #include <network_fstype.hpp>
 
 #include <yuzu/agent/bounded_status.hpp>
+#include <yuzu/agent/win_cert_store_read.hpp>
 #include <yuzu/agent/win_registry_read.hpp>
 
 #include <sshd_config_lex.hpp>
@@ -83,6 +85,7 @@
 namespace yuzu::certificates_protocols {
 
 inline constexpr std::size_t kMaxConfigBytes = 8 * 1024 * 1024; ///< one config file; the boundary enforces it
+inline constexpr std::size_t kMaxObjectBytes = yuzu::shared::cert::kMaxObjectBytes; ///< one certificate file a binding names
 inline constexpr std::size_t kMaxIncludeDepth = 4;
 inline constexpr std::size_t kMaxListEntries = 256; ///< names one listing returns
 inline constexpr std::size_t kMaxSourceFiles = 64;  ///< files one source reads
@@ -169,10 +172,21 @@ using ListDirFn = std::function<ListResult(const std::string& dir, std::size_t m
 
 using ReadRegFn = std::function<yuzu::agent::win::RegRead(const yuzu::agent::win::RegRequest&)>;
 
+/// Reads ONE certificate file into the caller-owned `out` (at most kMaxObjectBytes, judged by the reader's
+/// budget before the bytes are held; on any status but ok `out` holds nothing). The path has been judged by
+/// path_refused already. The caller wipes `out`: a certificate file can hold a private key block.
+using ReadCertFileFn = std::function<ReadStatus(const std::string& path, std::string& out)>;
+/// Finds the certificate with SHA-1 thumbprint `sha1` in the machine system store `store`: one bounded
+/// agent-core call that answers the SHA-256 identity only. Bound on Windows only.
+using FindCertFn = std::function<yuzu::agent::win::CertStoreFind(const std::string& store,
+                                                                 const std::array<std::uint8_t, 20>& sha1)>;
+
 struct Boundaries {
     ReadFileFn read_file;
     ListDirFn list_dir;
     ReadRegFn read_reg;
+    ReadCertFileFn read_cert_file; ///< unbound in a unit test that never resolves a reference
+    FindCertFn find_cert;          ///< unbound off Windows
     std::function<bool()> out_of_time;
     /// Windows directories the shell resolved (empty elsewhere): `%windir%`, `%ProgramData%`,
     /// `%ProgramFiles%` in a source's path.
@@ -348,6 +362,13 @@ struct SourceSpec {
     return p == pattern.size();
 }
 
+/// True when a path a config names is never handed to a reader: a `..` component, a secret-store spelling
+/// (names_secret) or, on Windows, a data stream (names_stream). The one refusal rule an include and a
+/// certificate reference share.
+[[nodiscard]] inline bool path_refused(std::string_view path, bool macos, bool windows) {
+    return has_dotdot_component(path) || names_secret(path, macos || windows) || (windows && names_stream(path));
+}
+
 namespace detail {
 
 [[nodiscard]] inline bool has_wild(std::string_view s) { return s.find_first_of("*?[") != std::string_view::npos; }
@@ -381,13 +402,13 @@ using RefusedMounts = std::optional<std::vector<std::string>>;
     return yuzu::shared::network_mount_points(text, /*strict=*/true);
 }
 
-/// One regular file, read whole through `reader` up to kMaxConfigBytes, every chunk against `deadline`;
+/// One regular file, read whole through `reader` up to `max_bytes` (kMaxConfigBytes for a config file), every chunk against `deadline`;
 /// the assembled bytes of a read that did not complete are wiped, never returned (the reader's per-chunk
 /// copies are not wiped here). Answers
 /// mount_table_unreadable, with no call, when the mount table could not be read.
 [[nodiscard]] inline FileRead read_config_file(const std::string& path, const RefusedMounts& refused_mounts,
                                                std::chrono::steady_clock::time_point deadline, const ReaderFn& reader,
-                                               const Clock& now) {
+                                               const Clock& now, std::size_t max_bytes = kMaxConfigBytes) {
     namespace fr = yuzu::shared::fs_read;
     FileRead out;
     if (!refused_mounts) { // no mount table, no call: the reader would judge the path against an empty host
@@ -401,12 +422,12 @@ using RefusedMounts = std::optional<std::vector<std::string>>;
         return std::move(c.chunk);
     };
     fr::ReadBudget budget;
-    budget.max_bytes = kMaxConfigBytes + 1; // one byte more than allowed: its arrival is the proof of over-size
+    budget.max_bytes = max_bytes + 1; // one byte more than allowed: its arrival is the proof of over-size
     budget.deadline = deadline;
     auto r = fr::read_bounded(chunk, 0, budget, now);
     switch (r.stop) {
     case fr::ReadStop::complete:
-        if (r.bytes.size() > kMaxConfigBytes) {
+        if (r.bytes.size() > max_bytes) {
             out.status = ReadStatus::over_bound;
         } else {
             out.status = ReadStatus::ok;
@@ -556,7 +577,7 @@ public:
     /// component, names a secret store (names_secret) or, on Windows, a data stream (names_stream); the
     /// source then ends partial with include_path_refused.
     [[nodiscard]] bool refuses(std::string_view path) {
-        if (!has_dotdot_component(path) && !names_secret(path, macos_ || windows_) && !(windows_ && names_stream(path)))
+        if (!path_refused(path, macos_, windows_))
             return false;
         end_.note(CoverageState::partial, reason::include_path_refused);
         return true;
@@ -1411,6 +1432,11 @@ inline SourceSpec mac_managed_prefs() {
 /// decisions above make. Defined once, in protocols_reader.cpp, for every OS.
 [[nodiscard]] ReaderCall read_chunk_call(const std::string& path, const std::vector<std::string>& refused_mounts,
                                          std::uint64_t offset, std::size_t max_bytes);
+
+/// The certificate-file read the shells bind (protocols_reader.cpp): one file of at most kMaxObjectBytes through
+/// read_chunk_call into the caller's buffer, every chunk against `deadline`.
+[[nodiscard]] ReadCertFileFn make_cert_file_reader(const RefusedMounts& refused_mounts,
+                                                   std::chrono::steady_clock::time_point deadline);
 
 /// The steady clock, for the shells: the pure functions above take it as a parameter.
 [[nodiscard]] inline std::chrono::steady_clock::time_point steady_now() { return std::chrono::steady_clock::now(); }
