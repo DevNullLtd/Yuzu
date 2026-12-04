@@ -363,6 +363,24 @@ TEST_CASE("protocols servers: the default ssl_protocols row is decided from the 
     CHECK(S(a_none.rows[0]).scope == "global");
 }
 
+TEST_CASE("protocols servers: a relative Apache Include resolves against the ServerRoot in force at its line",
+          "[protocols][servers]") {
+    const std::map<std::string, std::string> files = {
+        {"/etc/httpd/first.conf", "SSLCipherSuite HIGH\n"}, {"/new/root/second.conf", "SSLCipherSuite MEDIUM\n"}};
+    std::vector<std::string> asked;
+    ApacheState st;
+    st.server_root = "/etc/httpd"; // the leg's seed
+    const auto inc = files_inc(files, &asked);
+    const auto r = run([&](Emitter& out) {
+        REQUIRE(parse_apache_conf("Include first.conf\nServerRoot \"/new/root\"\nInclude second.conf\nIncludeOptional /abs/x.conf\n",
+                                  ctx("linux.apache", "apache", "/etc/httpd/conf/httpd.conf"), st, out, inc));
+    });
+    CHECK(asked == std::vector<std::string>{"/etc/httpd/first.conf", "/new/root/second.conf", "/abs/x.conf"});
+    REQUIRE(r.rows.size() == 2);
+    CHECK(S(r.rows[0]).value == "HIGH");
+    CHECK(S(r.rows[1]).value == "MEDIUM"); // read under the new root: the policy does not vanish
+}
+
 TEST_CASE("protocols servers: Apache scopes VirtualHosts, follows Include and keeps the minus and plus forms",
           "[protocols][servers]") {
     const std::string conf =
@@ -383,7 +401,7 @@ TEST_CASE("protocols servers: Apache scopes VirtualHosts, follows Include and ke
         "  SSLEngine on\n"
         "  SSLCertificateFile /x.pem\n"
         "</VirtualHost>\n";
-    const std::map<std::string, std::string> files = {{"conf.d/ssl.conf", "SSLHonorCipherOrder on\nSSLCipherSuite HIGH:!aNULL\n"}};
+    const std::map<std::string, std::string> files = {{"/etc/httpd/conf.d/ssl.conf", "SSLHonorCipherOrder on\nSSLCipherSuite HIGH:!aNULL\n"}};
     ApacheState st;
     const auto f = ctx("linux.apache", "apache", "/etc/httpd/conf/httpd.conf");
     const auto inc = files_inc(files);
@@ -396,7 +414,7 @@ TEST_CASE("protocols servers: Apache scopes VirtualHosts, follows Include and ke
     CHECK(S(r.rows[0]).scope == "global");
     CHECK(S(r.rows[0]).value == "all -SSLv3");
     CHECK(S(r.rows[1]).key == "sslhonorcipherorder");
-    CHECK(S(r.rows[1]).locator == "conf.d/ssl.conf:1");
+    CHECK(S(r.rows[1]).locator == "/etc/httpd/conf.d/ssl.conf:1");
     CHECK(S(r.rows[3]).scope == "vhost:1");
     CHECK(S(r.rows[3]).value == "+TLSv1 +TLSv1.1 +TLSv1.2");
     CHECK(B(r.rows[4]).scope == "vhost:1");
