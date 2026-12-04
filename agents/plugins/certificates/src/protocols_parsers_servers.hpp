@@ -361,14 +361,14 @@ inline bool parse_nginx_conf(std::string_view text, const FileCtx& f, NginxState
 /// After every file of an nginx source, when the parse ran to its end: a block still open is malformed,
 /// never a complete source; and a level (http, stream, mail) whose TLS server blocks relied on an inherited
 /// ssl_protocols that the whole source never set there gets ONE default row at that level, the same as any
-/// other key a source does not set. Decided here, not at the block's close, because the directive applies
+/// other key a source does not set (and, as any, only while the source ended complete). Decided here, not at the block's close, because the directive applies
 /// wherever it sits: after the block, or in a later file.
 inline bool finish_nginx_conf(const FileCtx& f, const NginxState& st, Emitter& out) {
     if (!st.blocks.empty())
         out.end().partial(reason::malformed_config);
     for (const auto& [level, facts] : st.levels)
         if (facts.tls_server_without_protocols && !facts.protocols_set &&
-            !out.emit(make_default(f, Role::server, level, "ssl_protocols", kImplementationDefault)))
+            !emit_default_if_complete(out, f, Role::server, level, "ssl_protocols", kImplementationDefault))
             return false;
     return true;
 }
@@ -523,12 +523,13 @@ inline bool parse_apache_conf(std::string_view text, const FileCtx& f, ApacheSta
 
 /// After every file of an Apache source, when the parse ran to its end: a section still open is malformed;
 /// and TLS VirtualHosts that relied on an inherited SSLProtocol the whole source never set globally give ONE
-/// default row at scope `global` (decided here because the directive applies wherever it sits).
+/// default row at scope `global` while the source ended complete (decided here because the directive applies
+/// wherever it sits).
 inline bool finish_apache_conf(const FileCtx& f, const ApacheState& st, Emitter& out) {
     if (!st.sections.empty())
         out.end().partial(reason::malformed_config);
     if (st.vhost_without_protocols && !st.global_protocols_set)
-        return out.emit(make_default(f, Role::server, "global", "sslprotocol", kImplementationDefault));
+        return emit_default_if_complete(out, f, Role::server, "global", "sslprotocol", kImplementationDefault);
     return true;
 }
 

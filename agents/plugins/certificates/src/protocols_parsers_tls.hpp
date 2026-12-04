@@ -331,7 +331,6 @@ struct OpensslState {
     /// Names of the section headers passed while nothing named them (at most kMaxOpensslPassedSections): the
     /// chain is read in one pass, so a section whose header comes BEFORE the line that names it was skipped.
     std::set<std::string> passed_sections;
-    bool layout_unsupported = false; ///< the chain named a passed section: no default row can be trusted
 };
 
 /// Section headers remembered as passed; beyond this the source is partial, config_over_parse_bound.
@@ -387,7 +386,6 @@ inline bool parse_openssl_cnf(std::string_view text, const FileCtx& f, OpensslSt
         const auto names_passed = [&] {
             if (!st.passed_sections.contains(std::string(kv->value)))
                 return;
-            st.layout_unsupported = true;
             out.end().partial(reason::unsupported_layout);
         };
         if (kv->key == "openssl_conf" && cur.empty()) {
@@ -420,12 +418,13 @@ inline bool parse_openssl_cnf(std::string_view text, const FileCtx& f, OpensslSt
 }
 
 /// After every file of an openssl.cnf source: a minimum protocol the configuration never sets is the
-/// library's own default, said as one default row. Not for a layout the single pass could not read: the
-/// setting may be in a section it skipped, so no default is claimed.
+/// library's own default, said as one default row, only while the source ended complete
+/// (emit_default_if_complete): a layout the single pass could not read, or an include not read, may hide the
+/// setting, so no default is claimed.
 inline bool finish_openssl_cnf(const FileCtx& f, const OpensslState& st, Emitter& out) {
-    if (st.layout_unsupported || st.seen_keys.contains("minprotocol") || st.seen_keys.contains("tls.minprotocol"))
+    if (st.seen_keys.contains("minprotocol") || st.seen_keys.contains("tls.minprotocol"))
         return true;
-    return out.emit(make_default(f, Role::both, "ssl_conf", "minprotocol", kImplementationDefault));
+    return emit_default_if_complete(out, f, Role::both, "ssl_conf", "minprotocol", kImplementationDefault);
 }
 
 // ---------------------------------------------------------------------------
@@ -511,8 +510,9 @@ enum class JavaSource { file, fragment };
 
 /// A Java properties file with line continuations: the allow-listed keys with the continuation
 /// joined (the key is emitted in its documented lowercase spelling), a comment line never continued. A whole
-/// file that never sets jdk.tls.disabledAlgorithms gets one default row; a fragment never does. An `include`
-/// line is not followed: it ends the source partial with include_unsupported.
+/// file that never sets jdk.tls.disabledAlgorithms gets one default row while the source ended complete
+/// (emit_default_if_complete); a fragment never does. An `include` line is not followed: it ends the source
+/// partial with include_unsupported, and no default follows.
 inline bool parse_java_security(std::string_view text, const FileCtx& f, Emitter& out, JavaSource which = JavaSource::file) {
     bool saw_tls = false;
     const bool ok = for_each_logical_line(text, [&](std::size_t no, std::string_view raw) {
@@ -532,8 +532,8 @@ inline bool parse_java_security(std::string_view text, const FileCtx& f, Emitter
     if (!ok)
         return false;
     if (!saw_tls && which == JavaSource::file)
-        return out.emit(make_default(f, Role::both, "java.security", "jdk.tls.disabledalgorithms",
-                                     kImplementationDefault));
+        return emit_default_if_complete(out, f, Role::both, "java.security", "jdk.tls.disabledalgorithms",
+                                        kImplementationDefault);
     return true;
 }
 

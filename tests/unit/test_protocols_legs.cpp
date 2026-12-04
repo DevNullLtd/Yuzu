@@ -862,6 +862,112 @@ TEST_CASE("protocols legs: a UTF-8 mark is stripped, UTF-16 or binary text is re
     CHECK(mg.end.state == CoverageState::complete);
 }
 
+namespace {
+/// Whether any collected row is a default (origin `default`): a claim that a source does not set a key.
+bool has_default(const Got& g) {
+    return std::any_of(g.rows.begin(), g.rows.end(), [](const std::string& r) { return r.find("|default|") != std::string::npos; });
+}
+} // namespace
+
+TEST_CASE("protocols legs: a default row is claimed only for a source that was read whole", "[protocols][legs]") {
+    // `broken` ends the source in `state` for `why` and must yield no default row (that part of the source may
+    // set the key); `whole` is the same source fully read, and must still yield one.
+    const auto check = [](std::string_view id, std::span<const SourceSpec> plan, Fake& broken, CoverageState state,
+                          std::string_view why, Fake& whole) {
+        INFO(id << ": " << why);
+        const auto b = collect(find(plan, id), broken);
+        CHECK(b.end.state == state);
+        CHECK(b.end.reason == why);
+        CHECK_FALSE(has_default(b));
+        const auto w = collect(find(plan, id), whole);
+        CHECK(w.end.state == CoverageState::complete);
+        CHECK(has_default(w));
+    };
+    const auto utf16 = [](std::string_view ascii) {
+        std::string t = "\xFF\xFE";
+        for (const char c : ascii) {
+            t += c;
+            t += '\0';
+        }
+        return t;
+    };
+
+    // sshd_config: a root-only drop-in the agent cannot read may set Ciphers; so may one refused as UTF-16.
+    const auto sshd = [](const std::string& dropin) {
+        Fake f;
+        f.files["/etc/ssh/sshd_config"] = "Include /etc/ssh/sshd_config.d/*.conf\n";
+        f.dirs["/etc/ssh/sshd_config.d"] = {"50-hardening.conf"};
+        f.files["/etc/ssh/sshd_config.d/50-hardening.conf"] = dropin;
+        return f;
+    };
+    Fake ssh_unreadable = sshd("Ciphers aes256-gcm@openssh.com\n");
+    ssh_unreadable.file_status["/etc/ssh/sshd_config.d/50-hardening.conf"] = ReadStatus::unreadable;
+    Fake ssh_whole = sshd("MACs hmac-sha2-256\n");
+    check("linux.sshd", plan_linux(), ssh_unreadable, CoverageState::inaccessible, reason::unreadable, ssh_whole);
+    Fake ssh_utf16 = sshd(utf16("Ciphers aes256-ctr\n"));
+    check("linux.sshd", plan_linux(), ssh_utf16, CoverageState::partial, reason::unsupported_encoding, ssh_whole);
+
+    // nginx: an include the agent cannot read may set ssl_protocols for the TLS server beside it.
+    const auto nginx = [] {
+        Fake f;
+        f.files["/etc/nginx/nginx.conf"] = "http {\n include inc.conf;\n server { listen 443 ssl; }\n}\n";
+        f.files["/etc/nginx/inc.conf"] = "# nothing\n";
+        return f;
+    };
+    Fake nginx_broken = nginx();
+    nginx_broken.file_status["/etc/nginx/inc.conf"] = ReadStatus::unreadable;
+    Fake nginx_whole = nginx();
+    check("linux.nginx", plan_linux(), nginx_broken, CoverageState::inaccessible, reason::unreadable, nginx_whole);
+
+    // Apache: the same for SSLProtocol.
+    const auto apache = [] {
+        Fake f;
+        f.files["/etc/apache2/apache2.conf"] = "Include extra.conf\n<VirtualHost *:443>\nSSLEngine on\n</VirtualHost>\n";
+        f.files["/etc/apache2/extra.conf"] = "# nothing\n";
+        return f;
+    };
+    Fake apache_broken = apache();
+    apache_broken.file_status["/etc/apache2/extra.conf"] = ReadStatus::unreadable;
+    Fake apache_whole = apache();
+    check("linux.apache", plan_linux(), apache_broken, CoverageState::inaccessible, reason::unreadable, apache_whole);
+
+    // openssl.cnf: an unread `.include` may set MinProtocol.
+    const auto openssl = [] {
+        Fake f;
+        f.files["/etc/ssl/openssl.cnf"] = ".include extra.cnf\n";
+        f.files["/etc/ssl/extra.cnf"] = "[x]\nfoo = bar\n";
+        return f;
+    };
+    Fake openssl_broken = openssl();
+    openssl_broken.file_status["/etc/ssl/extra.cnf"] = ReadStatus::unreadable;
+    Fake openssl_whole = openssl();
+    check("linux.openssl", plan_linux(), openssl_broken, CoverageState::inaccessible, reason::unreadable, openssl_whole);
+
+    // java.security: an `include` line is not followed.
+    const auto java = [](const std::string& text) {
+        Fake f;
+        f.subdirs["/usr/lib/jvm"] = {"jdk-17"};
+        f.files["/usr/lib/jvm/jdk-17/conf/security/java.security"] = text;
+        return f;
+    };
+    Fake java_broken = java("include more.security\n");
+    Fake java_whole = java("# nothing\n");
+    check("linux.java", plan_linux(), java_broken, CoverageState::partial, reason::include_unsupported, java_whole);
+
+    // OpenVPN: a `config` line is not followed, and a line with an unterminated quote is dropped.
+    const auto ovpn = [](const std::string& text) {
+        Fake f;
+        f.dirs["/etc/openvpn"] = {"a.conf"};
+        f.files["/etc/openvpn/a.conf"] = text;
+        return f;
+    };
+    Fake ovpn_whole = ovpn("client\nremote vpn.example.com 1194\n");
+    Fake ovpn_config = ovpn("client\nconfig other.ovpn\n");
+    check("linux.openvpn", plan_linux(), ovpn_config, CoverageState::partial, reason::include_unsupported, ovpn_whole);
+    Fake ovpn_quote = ovpn("client\ncipher \"AES-256-GCM\n");
+    check("linux.openvpn", plan_linux(), ovpn_quote, CoverageState::partial, reason::malformed_config, ovpn_whole);
+}
+
 TEST_CASE("protocols legs: the crypto-policies java back-end is a fragment and gets no default row", "[protocols][legs]") {
     Fake f;
     f.files["/etc/crypto-policies/back-ends/java.config"] = "jdk.certpath.disabledAlgorithms=MD2\n";

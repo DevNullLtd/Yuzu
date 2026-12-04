@@ -246,9 +246,10 @@ inline Role openvpn_role(std::string_view text) {
 /// names (relative to the config file's directory: the directory part of `f.path`, whose last component the
 /// leg replaces with the profile's ordinal so that the profile's name reaches no locator). Inline blocks (`<key>`, `<cert>`, `<tls-auth>`,
 /// `<secret>`) are skipped unread; `key`, `tls-auth`, `tls-crypt`, `pkcs12`, `auth-user-pass` and every
-/// other directive are dropped. A file with no tls-version-min gets one default row, unless a block was left
-/// open (the rest of the file was skipped, so what it set is unknown). A block never closed, and a line the
-/// splitter refuses (an unterminated quote), each end the source partial with malformed_config.
+/// other directive are dropped. A file with no tls-version-min gets one default row, but only while the source
+/// ended complete (emit_default_if_complete): a block left open, a refused line or a `config` line leaves what
+/// the file set unknown. A block never closed, and a line the splitter refuses (an unterminated quote), each
+/// end the source partial with malformed_config.
 inline bool parse_openvpn_conf(std::string_view text, const FileCtx& f, Emitter& out) {
     const Role role = detail::openvpn_role(text);
     const std::string dir = detail::dirname_of(f.path);
@@ -298,7 +299,7 @@ inline bool parse_openvpn_conf(std::string_view text, const FileCtx& f, Emitter&
         return true;
     }
     if (!saw_min)
-        return out.emit(make_default(f, role, "config", "tls-version-min", kImplementationDefault));
+        return emit_default_if_complete(out, f, role, "config", "tls-version-min", kImplementationDefault);
     return true;
 }
 

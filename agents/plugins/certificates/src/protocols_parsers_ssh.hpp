@@ -124,12 +124,13 @@ inline bool parse_ssh_config(std::string_view text, const FileCtx& f, SshState& 
 }
 
 /// After every file of an ssh source: each main algorithm list the global scope never set is the
-/// implementation's own default, said as one default row (never a guessed list).
+/// implementation's own default, said as one default row (never a guessed list), while the source ended
+/// complete (emit_default_if_complete).
 inline bool finish_ssh_config(const FileCtx& f, const SshState& st, Emitter& out) {
     const Role role = st.dialect == SshDialect::server ? Role::server : Role::client;
     for (const auto key : kSshDefaultedKeys)
         if (!st.seen_global.contains(std::string(key)) &&
-            !out.emit(make_default(f, role, "global", std::string(key), kImplementationDefault)))
+            !emit_default_if_complete(out, f, role, "global", std::string(key), kImplementationDefault))
             return false;
     return true;
 }

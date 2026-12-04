@@ -6,7 +6,8 @@
 //
 // A proto row is evidence scoped to its SOURCE, never a device-wide claim: a key a source does not
 // set is one row with origin `default` and value `os_default` or `implementation_default`, never a
-// guessed protocol list. Proto and binding rows of one server block share source_id and scope. A binding
+// guessed protocol list; a default inferred from a file is emitted only for a source read whole
+// (emit_default_if_complete). Proto and binding rows of one server block share source_id and scope. A binding
 // row is a certificate a service NAMES, and its `use` says which way: presented (the service shows it to
 // its peers) or trust_anchor (the service trusts it to verify the certificates others show); a trust
 // anchor is never the certificate a server presents.
@@ -522,6 +523,18 @@ namespace detail {
 [[nodiscard]] inline Setting make_default(const FileCtx& f, Role role, std::string scope, std::string key,
                                           std::string_view value) {
     return make_setting(f, role, Origin::default_, 0, std::move(scope), std::move(key), std::string(value));
+}
+
+/// A key a FILE source does not set, said as one default row. That is an inference from absence, so it holds
+/// only while the source has ended complete so far: with a file anywhere in it unread (an include the agent
+/// cannot open, a link or mount refused, a missing or UTF-16 file, a cut listing, an over-bound value), the key
+/// may be set in the part not read. Then nothing is emitted and the answer is true (not a stop). Every default
+/// inferred from a whole file goes through here; a default that is the answer of one registry read does not.
+[[nodiscard]] inline bool emit_default_if_complete(Emitter& out, const FileCtx& f, Role role, std::string scope,
+                                                   std::string key, std::string_view value) {
+    if (out.end().interrupted || out.end().state != CoverageState::complete)
+        return true;
+    return out.emit(make_default(f, role, std::move(scope), std::move(key), value));
 }
 
 namespace detail {
