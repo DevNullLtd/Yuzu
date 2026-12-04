@@ -355,15 +355,16 @@ std::optional<ResultSet> get_ok(ResultSetStore& s, const std::string& id) {
     return *r;
 }
 
-// A certificates-shaped definition: the result_schema declares the plain pipe-row columns.
+// A definition whose result_schema declares plain pipe-row columns. The plugin is one outside the Forensics
+// tier: a Forensics plugin (certificates among them) cannot seed a result set on a real server.
 std::string make_cert_instruction(InstructionStore& s) {
     InstructionDefinition def;
-    def.name = "Certificates list";
+    def.name = "OS version";
     def.version = "1.0";
-    def.plugin = "certificates";
-    def.action = "list";
+    def.plugin = "os_info";
+    def.action = "version";
     def.type = "question";
-    def.description = "list certificates";
+    def.description = "os version rows";
     def.result_schema =
         R"([{"name":"subject","type":"string"},{"name":"issuer","type":"string"},{"name":"thumbprint","type":"string"}])";
     def.enabled = true;
@@ -1138,7 +1139,7 @@ TEST_CASE("from-instruction-result: a column matcher is bound to the declared co
     auto stored = nlohmann::json::parse(row->matcher);
     CHECK(stored["declared_columns"] ==
           nlohmann::json::array({"subject", "issuer", "thumbprint"}));
-    CHECK(stored["plugin"] == "certificates");
+    CHECK(stored["plugin"] == "os_info");
     CHECK(stored["column"] == "issuer");
 
     // A column the definition does not declare: stored unchanged.
