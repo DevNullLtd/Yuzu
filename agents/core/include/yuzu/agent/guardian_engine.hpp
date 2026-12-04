@@ -1024,11 +1024,13 @@ public:
     /// last_rearm_degrade_message_for_test above. `level` distinguishes the two
     /// Unsupported causes #4685 asks the log to tell apart: Warn for a mechanism that IS
     /// registered but refused to bind at start() (boot-inert - never emitted for a merely
-    /// runtime-degraded episode, which stays armable and never reaches this branch at
-    /// all), Info for a spark type with no mechanism registered on this host at all (the
-    /// routine cross-platform gap). `level == None` (the default) means no Unsupported
-    /// classification has logged yet this run. Locked, returned by value - same rationale
-    /// as the sibling accessors above. No production caller.
+    /// runtime-degraded episode, which stays armable, nor for a dead Service worker, whose
+    /// rule stays in the supported set (a new arm attempt is refused by watch() and logged);
+    /// neither reaches this branch at all), Info for a spark type with no mechanism
+    /// registered on this host at all (the routine cross-platform gap). `level == None` (the
+    /// default) means no Unsupported classification has logged yet this run. Locked,
+    /// returned by value - same rationale as the sibling accessors above. No production
+    /// caller.
     enum class UnsupportedLogLevel { None, Info, Warn };
     struct UnsupportedLogRecord {
         UnsupportedLogLevel level{UnsupportedLogLevel::None};

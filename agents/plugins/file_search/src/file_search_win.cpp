@@ -1,13 +1,19 @@
 /**
  * file_search_win.cpp -- the Windows shell of the file_search plugin: the one volume that holds the root, the
- * leg of the searched unit over confined_fs, the facts of a matched file with the two ioctls, the name rule,
- * the cursor key and the worker environment, bound to the neutral shell through file_search_os.hpp. It binds
- * Win32 and NT calls to the pure rules of file_search_win_rules.hpp and DECIDES NOTHING itself: every
- * classification, status reading and mapping is a function there, unit-tested on every OS. Self-gated to
- * Windows (empty elsewhere, where file_search_posix.cpp binds the same names).
+ * leg of the searched unit over confined_fs, the facts of a matched file with the two ioctls, the NTFS reads
+ * bound to the volume, the name rule, the cursor key and the worker environment, bound to the neutral shell
+ * through file_search_os.hpp. It binds Win32 and NT calls to the pure rules of file_search_win_rules.hpp and
+ * DECIDES NOTHING itself: every classification, status reading and mapping is a function there, unit-tested on
+ * every OS. Self-gated to Windows (empty elsewhere, where file_search_posix.cpp binds the same names).
  *
- * WALK AND EXTENTS ONLY. No NTFS metadata enumeration. A Windows walk never crosses a volume: a mount point
- * is a reparse entry and is skipped, so the plan holds ONE unit, the volume of the root.
+ * ONE VOLUME, TWO SOURCES. A Windows search never crosses a volume (to the walk a mount point is a reparse entry
+ * and is skipped; the file records are one volume's), so the plan holds ONE unit, the volume of the root. It is
+ * walked unless the one rule (enum_source_token) picks the NTFS file records for it. This TU spells agent
+ * core's three NTFS reads once each (the volume's facts, inside the volume query; a page of records and the
+ * names of a batch of ids, on the slice's worker), each by the volume GUID name, and decides nothing about
+ * their answers (file_search_ntfs_source.hpp does). Agent core opens the volume and sends those control codes;
+ * this TU does neither. A match from the records gets its facts and extents from the same leg facts as a
+ * walk's match, which also answers kNoteDatalessFolder when a folder on its way is one the walk never lists.
  *
  * ONE OF TWO WINDOWS LEGS. The WinFs of this file is file_search's own leg of the walker seam: it binds
  * agent-core confined_fs, which a shared leaf in agents/shared may not include, and it carries the cloud rules
@@ -42,7 +48,12 @@
  * abandoned and the volume reads stalled until the call returns (the driver's abandon path). A recall-on-open
  * folder named on the ROOT PATH is opened (never listed) because no listing precedes a root hop and a handle does
  * not report that bit; opening was measured harmless for a recall-on-data-access folder, a recall-on-open one
- * was not measured.
+ * was not measured. THE NTFS SOURCE keeps these outcomes with one stated difference: agent core's names read
+ * opens the parent folder of a matched, locally present file by id (attributes only, as itself, never listed)
+ * with no recall check, a recall-marked or offline cloud folder included (#8755). A matched record that is itself
+ * marked is never passed to it, and the facts of a match go only through the hops above, which refuse such a
+ * folder. Those hops have no listing before them either, so a recall-on-open folder on a resolved path is not
+ * seen.
  *
  * THE TWO IOCTLS, both on the attribute-only handle, once per matched file whose decision says `ioctl`:
  * FSCTL_GET_EXTERNAL_BACKING first (a CompactOS/WOF file lists as a plain file and its retrieval pointers
@@ -69,6 +80,7 @@
 #include <win_thread_error_mode.hpp>
 
 #include <yuzu/agent/confined_fs.hpp>
+#include <yuzu/agent/win_ntfs_enum.hpp>
 
 #include <winioctl.h> // after <windows.h>: the control codes and the retrieval-pointer structures
 
@@ -188,11 +200,17 @@ struct VolumeFacts {
     std::string fs_name;
     bool info_ok{false};
     DWORD serial{0};
+    std::string_view source; // enum_source_token: empty is the walk
 };
+
+/// The bound of the whole volume query, and of the NTFS volume facts asked inside it.
+constexpr std::chrono::milliseconds kVolumeQueryDeadline{5'000};
+constexpr std::chrono::milliseconds kNtfsFactsDeadline{4'000};
+static_assert(kNtfsFactsDeadline < kVolumeQueryDeadline, "the facts read must end inside the query that asks it");
 
 /// Asks the OS about `volume` (`C:` or `Volume{guid}`). Never the process-wide error mode: a thread-scoped
 /// guard holds for the whole closure.
-[[nodiscard]] VolumeFacts query_volume(const std::string& volume) {
+[[nodiscard]] VolumeFacts query_volume(const std::string& volume, bool root_is_volume_root) {
     const yuzu::win::ThreadErrorModeGuard errors(SEM_FAILCRITICALERRORS);
     VolumeFacts v;
     const std::string root_utf8 = wr::volume_root_path(volume);
@@ -219,6 +237,10 @@ struct VolumeFacts {
             v.serial = serial;
             v.fs_name = yuzu::win::from_wide(fs_name);
         }
+    }
+    if (wr::ntfs_source_candidate(v.drive_type, v.fs_name, root_is_volume_root)) {
+        const auto facts = yuzu::agent::win::read_ntfs_volume(wr::ntfs_volume_name(v.guid_path), kNtfsFactsDeadline);
+        v.source = wr::enum_source_token(v.drive_type, v.fs_name, root_is_volume_root, facts);
     }
     return v;
 }
@@ -260,8 +282,8 @@ std::optional<yuzu::shared::MountTable> os_read_mounts(const std::string& root) 
     if (!label)
         return std::nullopt;
     const auto ran = driver_detail::bounded_blockable_query<VolumeFacts>(
-        g_blocked_queries, label->volume, std::chrono::seconds{5}, &run_bounded_volume_query,
-        [volume = label->volume] { return query_volume(volume); });
+        g_blocked_queries, label->volume, kVolumeQueryDeadline, &run_bounded_volume_query,
+        [volume = label->volume, whole = label->components.empty()] { return query_volume(volume, whole); });
     if (!ran)
         return std::nullopt;
     const VolumeFacts& v = *ran;
@@ -269,7 +291,7 @@ std::optional<yuzu::shared::MountTable> os_read_mounts(const std::string& root) 
     e.mount_point = "/" + label->volume;
     e.root = v.has_guid ? v.guid_path : "-";
     e.fstype = wr::fstype_token(v.drive_type, v.fs_name, v.has_guid, v.info_ok);
-    e.source = e.root;
+    e.source = v.source.empty() ? e.root : std::string(v.source); // the plan reads kNtfsEnumSource, nothing else
     e.dev_major = 0;
     e.dev_minor = v.serial;
     yuzu::shared::MountTable table;
@@ -392,8 +414,17 @@ public:
             return f;
         }
         const Acquired a = acquire(dir);
-        if (a.failure)
+        if (a.failure) {
+            // A folder on the way that the walk would never list, said apart: for a match from the file
+            // records the driver reports that folder's gap instead of the match.
+            if (a.failure->list == fsw::ListError::dataless) {
+                f.extents.state = ExtentsState::unsupported;
+                f.extents.note = wr::kNoteDatalessFolder;
+            }
             return f;
+        }
+        if (entry.type == fsw::DirEntry::Type::dir)
+            return f; // asked about the hops alone (the file records' source): nothing is opened for a folder
         const cfs::OpenFileResult opened = cfs::open_file_attributes_at(a.handle, entry.name, volume_->identity());
         if (!opened.h.valid())
             return f;
@@ -635,6 +666,23 @@ UnitLeg os_make_leg(const Unit& unit) {
     };
     leg.root_state = [fs](const std::string&) { return fs->root_state(); };
     return leg;
+}
+
+// ---- the NTFS reads of one unit ----
+
+/// The two reads of file_search_ntfs_source.hpp, bound to the unit's volume by its GUID name (the unit's root
+/// field), which a re-pointed drive letter cannot move. A name that is not one is refused by agent core, which
+/// the source reads as a failed read. No system call here: each runs when the slice calls it, on its worker.
+NtfsOps os_ntfs_ops(const Unit& unit) {
+    const std::string volume = wr::ntfs_volume_name(unit.root_field);
+    NtfsOps ops;
+    ops.page = [volume](std::uint64_t start_frn, std::chrono::milliseconds deadline) {
+        return yuzu::agent::win::read_usn_enum_page(volume, start_frn, deadline);
+    };
+    ops.names = [volume](const std::vector<yuzu::agent::win::NtfsFileId>& ids, std::chrono::milliseconds deadline) {
+        return yuzu::agent::win::read_file_names_by_id(volume, ids, deadline);
+    };
+    return ops;
 }
 
 // ---- the user directories of a unit ----
