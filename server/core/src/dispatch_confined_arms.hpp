@@ -407,10 +407,12 @@ struct ConfinedDispatchOutcome {
     /// reference is a caller error, neither is an authorization verdict). Of the
     /// five hand-copied legacy cascades, mcp_server.cpp, command_routes.cpp and
     /// server.cpp's legacy forward run an authorize dry run before dispatching,
-    /// so there a denial the dry run can judge is only a race; mcp_server.cpp,
-    /// command_routes.cpp and workflow_routes.cpp's legacy execute read this field
+    /// so there a denial the dry run can judge is only a race; mcp_server.cpp's
+    /// execute_instruction and workflow_routes.cpp's legacy execute read this field
     /// for the secret refusals the dry run cannot see (it evaluates no parameters),
-    /// worded by `describe_dispatch_denial`. workflow_routes.cpp re-decides its route
+    /// worded by `describe_dispatch_denial`. command_routes.cpp reads none: it builds the
+    /// command itself and answers the denial from that build step, through the same
+    /// wording, before any outcome exists. workflow_routes.cpp re-decides its route
     /// gate and the definition's approval mode after its execution row, #7110.
     /// dashboard_routes.cpp runs no dry run, so all five of
     /// its readers check this field before their cascade: the execute console,

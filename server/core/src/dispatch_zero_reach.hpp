@@ -94,10 +94,12 @@
 //   - denied (#7114): the classifier reads it first. Of the five legacy cascades,
 //     dashboard_routes.cpp checks `outcome.denied` (the exec console, the Echo re-enable and
 //     purge arms, and the echo-execute and echo.status scan arms) because it runs no pre-send
-//     dry run. mcp_server.cpp (`execute_instruction`), command_routes.cpp (`/api/command`) and
-//     workflow_routes.cpp (the legacy execute) read it too, for the refusals the dry run cannot
-//     see (ADR-3011); the first two run a dry run, so any other reason there is only a race.
-//     server.cpp's legacy forward reads none. See `ConfinedDispatchOutcome::denied`.
+//     dry run. mcp_server.cpp (`execute_instruction`) and workflow_routes.cpp (the legacy
+//     execute) read it too, for the refusals the dry run cannot see (ADR-3011); the first runs a
+//     dry run, so any other reason there is only a race. command_routes.cpp (`/api/command`) and
+//     server.cpp's legacy forward read none: `/api/command` builds the command itself and answers
+//     its denial from that build step, through the same wording. See
+//     `ConfinedDispatchOutcome::denied`.
 
 #include "dispatch_confined_arms.hpp"
 #include "dispatch_denial.hpp" // DispatchDenialClass, dispatch_denial_class, denial_http_status
