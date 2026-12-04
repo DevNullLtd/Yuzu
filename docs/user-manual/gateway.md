@@ -2065,7 +2065,7 @@ gets no `.orig`. What the start script then does depends on how the gateway is s
   value into the file. The render creates `<file>` under the container's umask, which
   leaves it readable by every account (`0644`): create it first as an empty file owned
   by the gateway's user with mode `0600` (the render keeps an existing file's mode), or
-  keep the directory itself at `0700`. That pre-start check reads only the
+  keep the directory itself at `0700`. The entrypoint's check reads only the
   variable, never your file: a literal `-setcookie` in a plain file is not checked
   before the VM starts, and only the gateway's in-VM check refuses a weak one, after
   distribution is already listening. If you must keep a literal, make it meet the same
@@ -2079,8 +2079,10 @@ gets no `.orig`. What the start script then does depends on how the gateway is s
   from the environment, as in the shipped file. Edit the `.orig` copy afterwards, and
   only as `yuzu-gw`, for example
   `sudoedit -u yuzu-gw /opt/yuzu_gw/custom/vm.args.orig`: a change to the file itself
-  is overwritten at the next boot. The unit's pre-start check reads `YUZU_GW_COOKIE` from
-  the environment in the same way, whatever the file holds.
+  is overwritten at the next boot. The unit's pre-start check applies the same rule
+  to `YUZU_GW_COOKIE` in the environment, with no dev/CI override, and never reads the
+  file: keep `-setcookie ${YUZU_GW_COOKIE:-}` in the `.orig` copy, and if you write a
+  literal there instead, it must meet the same rule and equal `YUZU_GW_COOKIE`.
 - *Either.* If `<file>.src` sits beside the file, the start script renders it into
   `<file>` at every boot, whatever `RELX_REPLACE_OS_VARS` says, and the directory must
   be writable. That keeps a literal cookie out of the file you keep.
@@ -2120,8 +2122,9 @@ so add the line `VMARGS_PATH=/opt/yuzu_gw/custom/vm.args` there (or set
 run `sudo systemctl restart yuzu-gateway`. `VMARGS_PATH` is only a path, so a drop-in
 is fine for it, but never put `YUZU_GW_COOKIE` in a drop-in: drop-ins are
 world-readable. `YUZU_GW_COOKIE` belongs in `/etc/yuzu/gateway.env` (`root:yuzu-gw`,
-mode `0640`). In a container, mount the file as a secret readable only by the
-gateway's user. Keep the file out of version control.
+mode `0640`). In a container, mount the `.src` copy as a secret readable only by the
+gateway's user, into a directory that user can write (see the container bullet above).
+Keep the file out of version control.
 
 An upgrade never updates that file, so it also misses flags a later release adds. If
 you see more CPU during reconnect bursts, `+MHsbct 8` is the flag tied to it; the
