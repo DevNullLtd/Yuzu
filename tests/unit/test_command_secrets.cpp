@@ -9,7 +9,10 @@
 
 #include "agent.pb.h"
 
+#include <yuzu/plugin.h>
+
 #include "command_secrets.hpp"
+#include "local_dispatcher.hpp"
 
 using yuzu::agent::CommandSecrets;
 using yuzu::agent::ScopedCommandSecrets;
@@ -45,6 +48,32 @@ TEST_CASE("command secrets: the value is reachable only inside a scope, for that
         CHECK(seen == nullptr);
     }
     CHECK(current_command_secret("example", "k") == nullptr);
+}
+
+TEST_CASE("command secrets: yuzu_ctx_get_secret answers the exact value to the dispatched plugin only",
+          "[command_secrets]") {
+    yuzu::agent::StandalonePluginContext example("example", {});
+    yuzu::agent::StandalonePluginContext other("status", {});
+    const auto bag = bag_with("it_a", "s3cret-value");
+
+    // No scope: NULL, as before delivery existed.
+    CHECK(yuzu_ctx_get_secret(example.get(), "it_a") == nullptr);
+    {
+        ScopedCommandSecrets scope("example", bag);
+        const char* got = yuzu_ctx_get_secret(example.get(), "it_a");
+        REQUIRE(got != nullptr);
+        CHECK(std::string(got) == "s3cret-value");
+        CHECK(yuzu_ctx_get_secret(example.get(), "nope") == nullptr);
+        CHECK(yuzu_ctx_get_secret(example.get(), nullptr) == nullptr);
+        CHECK(yuzu_ctx_get_secret(nullptr, "it_a") == nullptr);
+        // A context named for another plugin gets NULL: to no other plugin.
+        CHECK(yuzu_ctx_get_secret(other.get(), "it_a") == nullptr);
+        // Another thread sees nothing.
+        const char* seen = "unset";
+        std::thread([&] { seen = yuzu_ctx_get_secret(example.get(), "it_a"); }).join();
+        CHECK(seen == nullptr);
+    }
+    CHECK(yuzu_ctx_get_secret(example.get(), "it_a") == nullptr);
 }
 
 TEST_CASE("command secrets: a nested scope restores the previous one on exit", "[command_secrets]") {
