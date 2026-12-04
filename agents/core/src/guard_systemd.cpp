@@ -399,7 +399,7 @@ void SystemdServiceGuard::run() try {
         } else {
             // A named-but-transient error (AccessDenied/NoReply/TimedOut/…), a bare
             // transport failure, or ServiceUnknown (the systemd1 destination has no
-            // owner) — none proves the unit is gone, so reopen rather than fabricate a
+            // owner): none proves the unit is gone, so reopen rather than fabricate a
             // false Absent drift (fjarvis #2 / UP-4, #8985).
             spdlog::warn("Guardian SystemdServiceGuard[{}]: LoadUnit '{}' transient error "
                          "(name='{}', {}) — reopening, no false Absent",
@@ -437,7 +437,7 @@ void SystemdServiceGuard::run() try {
             st = SystemdState::Absent; // unit object genuinely removed/unknown — absent
         } else {
             // Named-but-transient (AccessDenied/NoReply/TimedOut/…), a bare transport
-            // failure, or ServiceUnknown (systemd1 has no owner) — reopen, never a false
+            // failure, or ServiceUnknown (systemd1 has no owner): reopen, never a false
             // "stopped" (fjarvis #2 / UP-4, #8985).
             spdlog::warn("Guardian SystemdServiceGuard[{}]: ActiveState read transient error "
                          "(name='{}', {}) — reopening, no false drift",
