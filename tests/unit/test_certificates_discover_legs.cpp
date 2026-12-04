@@ -1031,6 +1031,7 @@ TEST_CASE("discover windows profile plan: a profile path that is not a plain abs
     CHECK(steps[0].status.reason == "unreadable_directory");
 }
 
+#if !defined(_WIN32) // real_leg() and walk_all() are the POSIX harness
 TEST_CASE("discover file leg: the profile owner and one key answer reach every occurrence of a blob file",
           "[certificates_discover_legs]") {
     yuzu::test::TempDir tmp("yuzu_test_certdiscover_");
@@ -1075,6 +1076,7 @@ TEST_CASE("discover file leg: the profile owner and one key answer reach every o
     CHECK(prop_of(pem_walk.items[0].occ, "key.association")->value == "unknown");
     CHECK(pem_walk.items[0].occ.user.empty());
 }
+#endif // !_WIN32
 
 // ---- the macOS keychain mappings ----
 
