@@ -89,8 +89,9 @@ is false. The flag is never derived from the revocation checker's certificate ar
 
 Delivery happens only over a direct, identity-bound agent stream. These are refused, counted,
 logged and audited (`yuzu_server_secret_delivery_refused_total`, plus one aggregate
-`command.dispatch_withheld` audit row per dispatch, `reason=secret_route_refused agents=N`),
-never queued and never sent:
+`command.dispatch_withheld` audit row per dispatch, `reason=secret_route_refused agents=N`;
+that row is best effort, so a failed audit write is logged and the refusal and the counter stand
+without it, where `plugin_secret.deliver` fails closed), never queued and never sent:
 
 - a gateway-routed agent (the gateway terminates TLS and proxies the stream, so the server cannot
   see the agent's certificate): reason `gateway_route`;
