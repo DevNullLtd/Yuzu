@@ -606,6 +606,51 @@ TEST_CASE("protocols legs: a private-key directive is never followed and a dot-d
     CHECK_FALSE(has_dotdot_component("/a/b..c/d"));
 }
 
+TEST_CASE("protocols legs: an include that names a secret store is refused before any call, on every component",
+          "[protocols][legs]") {
+    Fake f;
+    f.files["/etc/nginx/nginx.conf"] =
+        "http {\n include /etc/ipsec.secrets;\n include /etc/nginx/server.key;\n include /etc/ssl/private/x.conf;\n"
+        " include /etc/swanctl/private/x.conf;\n include /etc/ssl/private/*.conf;\n include /etc/ssl/private/sub/y.conf;\n"
+        " include /etc/swanctl/private/*;\n include keys.key/y.conf;\n}\n";
+    auto g = collect(find(plan_linux(), "linux.nginx"), f);
+    CHECK(f.calls == std::vector<std::string>{"read /etc/nginx/nginx.conf"}); // no read, no listing, no typing
+    CHECK(g.end.state == CoverageState::partial);
+    CHECK(g.end.reason == reason::include_path_refused);
+
+    // the plan's own paths and look-alikes are not refused
+    CHECK_FALSE(names_secret("/etc/ssl/openssl.cnf", false));
+    CHECK_FALSE(names_secret("/etc/ssl/privateer/x", false));
+    CHECK_FALSE(names_secret("/etc/ssh/ssh_config.d/key.conf", false));
+    CHECK_FALSE(names_secret("/etc/swanctl/conf.d/private.conf", false));
+    CHECK_FALSE(names_secret("/etc/ssl/Private/x", false)); // a case-sensitive volume: another directory
+    CHECK(names_secret("/etc/ssl/Private/x", true));
+
+    // macOS: the /private/etc form, the Homebrew prefix and a case-folded spelling; each include on its own,
+    // so that every one is proved refused (and none merely dropped as unsupported)
+    for (const char* inc : {"/private/etc/ssl/private/a.conf", "/opt/homebrew/etc/swanctl/private/b.conf",
+                            "/etc/SSL/Private/c.conf", "/etc/swanctl/PRIVATE/d.conf", "/etc/ssh/IPSEC.SECRETS"}) {
+        Fake m;
+        m.files["/private/etc/ssh/sshd_config"] = std::string("Include ") + inc + "\n";
+        const auto h = collect(find(plan_macos(), "mac.sshd"), m);
+        INFO(inc);
+        CHECK(m.calls == std::vector<std::string>{"read /private/etc/ssh/sshd_config"});
+        CHECK(h.end.state == CoverageState::partial);
+        CHECK(h.end.reason == reason::include_path_refused);
+    }
+
+    // Windows: case-insensitive, both separators
+    for (const char* inc : {"D:\\keys\\ipsec.SECRETS", "D:/Swanctl/Private/x.conf", "D:/x/SSL/PRIVATE/y.conf", "D:/k/host.KEY"}) {
+        Fake w;
+        w.files["C:\\ProgramData\\ssh\\sshd_config"] = std::string("Include ") + inc + "\n";
+        const auto h = collect(find(plan_windows(), "win.sshd"), w);
+        INFO(inc);
+        CHECK(w.calls == std::vector<std::string>{"read C:\\ProgramData\\ssh\\sshd_config"});
+        CHECK(h.end.state == CoverageState::partial);
+        CHECK(h.end.reason == reason::include_path_refused);
+    }
+}
+
 TEST_CASE("protocols legs: include matches are read in byte order and rows are in the same order on every run",
           "[protocols][legs]") {
     Fake f;

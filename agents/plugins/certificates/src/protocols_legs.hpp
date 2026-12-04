@@ -176,6 +176,28 @@ struct SourceSpec {
     return false;
 }
 
+/// True when any component of the path names a secret store the report never opens: `ipsec.secrets`, any
+/// `*.key` file, and a `private` directory under `swanctl` or `ssl` (so `/etc/swanctl/private`,
+/// `/etc/ssl/private` and their `/private/etc` and Homebrew forms all match). Every component is judged,
+/// not only the leaf; `fold_case` compares ASCII case-insensitively (macOS and Windows volumes).
+[[nodiscard]] inline bool names_secret(std::string_view path, bool fold_case) {
+    std::string prev;
+    std::size_t i = 0;
+    while (i <= path.size()) {
+        const auto j = path.find_first_of("/\\", i);
+        const auto raw = path.substr(i, j == std::string_view::npos ? std::string_view::npos : j - i);
+        const auto part = fold_case ? lower_ascii(raw) : std::string(raw);
+        if (part == "ipsec.secrets" || part.ends_with(".key") || (part == "private" && (prev == "swanctl" || prev == "ssl")))
+            return true;
+        if (!part.empty() && part != ".")
+            prev = part;
+        if (j == std::string_view::npos)
+            break;
+        i = j + 1;
+    }
+    return false;
+}
+
 /// fnmatch for one path component: `*`, `?` and `[set]` (with `!` or `^` negation and ranges). A name
 /// starting with `.` matches only a pattern that starts with `.`.
 [[nodiscard]] inline bool glob_match(std::string_view pattern, std::string_view name) {
@@ -427,6 +449,16 @@ public:
         return FileCtx{spec_.id, impl.value_or(spec_.implementation), family.value_or(spec_.family), std::move(path)};
     }
 
+    /// A path a config names is host data. It is refused, with no boundary call, when it has a `..`
+    /// component or names a secret store (names_secret); the source then ends partial with
+    /// include_path_refused.
+    [[nodiscard]] bool refuses(std::string_view path) {
+        if (!has_dotdot_component(path) && !names_secret(path, macos_ || windows_))
+            return false;
+        end_.note(CoverageState::partial, reason::include_path_refused);
+        return true;
+    }
+
     /// Asked before every boundary call: false once the clock ran out or a sink refused a row.
     [[nodiscard]] bool alive() {
         if (end_.interrupted)
@@ -463,10 +495,8 @@ public:
     bool with_file(std::string path, F&& use, bool named = false) {
         if (files_dead_ || !alive())
             return false;
-        if (has_dotdot_component(path)) {
-            end_.note(CoverageState::partial, reason::include_path_refused);
+        if (refuses(path))
             return true;
-        }
         if (files_read_ >= kMaxSourceFiles) {
             end_.partial(reason::include_files);
             return true;
@@ -522,10 +552,8 @@ public:
                                                                bool want_dirs = false) {
         if (files_dead_ || !alive())
             return std::nullopt;
-        if (has_dotdot_component(dir)) {
-            end_.note(CoverageState::partial, reason::include_path_refused);
+        if (refuses(dir))
             return std::nullopt;
-        }
         const auto r = b_.list_dir(macos_ ? macos_private_alias(dir) : dir, kMaxListEntries);
         switch (r.status) {
         case ListStatus::absent:
