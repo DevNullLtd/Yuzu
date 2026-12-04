@@ -81,8 +81,8 @@ namespace st = ::yuzu::shared::sealed_token;
 
 // ---- vocabulary ----
 
-inline constexpr std::array<std::string_view, 7> kSourceKinds = {"machine", "user",       "service", "policy",
-                                                                 "enterprise", "trust", "file"};
+inline constexpr std::array<std::string_view, 6> kSourceKinds = {"machine", "user",       "service",
+                                                                 "policy",  "enterprise", "trust"};
 
 /// The states of a coverage row, and every reason a shell may give one. Closed: a token not in these tables
 /// is a defect (tests/unit/test_certificates_discover*.cpp pin each shell's reasons to the table).

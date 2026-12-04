@@ -241,7 +241,7 @@ TEST_CASE("discover request: parameters, convenience filters and the closed refu
     const auto c = request_of({{"issuer", "y"}});
     CHECK(a.query_hash == b.query_hash);
     CHECK(a.query_hash != c.query_hash);
-    CHECK(a.query_hash != request_of({{"issuer", "x"}, {"source_kinds", "file"}}).query_hash);
+    CHECK(a.query_hash != request_of({{"issuer", "x"}, {"source_kinds", "trust"}}).query_hash);
     CHECK(a.query_hash != request_of({{"issuer", "x"}, {"as_of", "1"}}).query_hash);
     // two different requests never share a hash, so a cursor issued for one is bad_cursor under the other:
     // a decoded comma in an `in` element is not a second element, a decoded newline is not a second predicate
