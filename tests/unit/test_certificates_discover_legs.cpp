@@ -947,6 +947,12 @@ TEST_CASE("discover windows mapping: a store the system says is not there is com
     CHECK(win::open_status(5).reason == "permission_denied");
     CHECK(win::open_status(1168).reason == "open_failed");
     CHECK(win::open_status(0).reason == "open_failed");
+    // CryptoAPI's HRESULT spelling of the same codes (measured: a per-user SmartCardRoot store answers 0x80070005)
+    CHECK(win::open_status(0x80070005u).state == "inaccessible");
+    CHECK(win::open_status(0x80070005u).reason == "permission_denied");
+    CHECK(win::open_status(0x80070002u).state == "complete");
+    CHECK(win::open_status(0x80070002u).reason == "absent");
+    CHECK(win::open_status(0x80004005u).reason == "open_failed"); // another facility is not a Win32 code
     // through the driver: a source whose open answers 2 ends complete, with the reason shown, never partial
     cd::Source s;
     s.id = "win:CurrentUser\\SmartCardRoot";

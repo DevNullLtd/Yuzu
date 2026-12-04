@@ -260,8 +260,12 @@ struct StoreIdentity {
 }
 
 /// What a failed store open or enumeration is, as a coverage status. ERROR_FILE_NOT_FOUND (2) from the
-/// existing-only open is the system saying the store is not there: complete, absent. 5 is a refusal.
+/// existing-only open, or from the enumeration of a location with no stores, is the system saying there is
+/// nothing there: complete, absent. 5 is a refusal. CryptoAPI answers some opens (a per-user SmartCardRoot
+/// store, measured on Windows 11) as the HRESULT of the same code (0x80070005), which is read as the code.
 [[nodiscard]] inline cd::SourceStatus open_status(std::uint32_t win_error) {
+    if ((win_error & 0xFFFF0000u) == 0x80070000u) // HRESULT_FROM_WIN32
+        win_error &= 0xFFFFu;
     if (win_error == 2)
         return {"complete", "absent"};
     return {"inaccessible", win_error == 5 ? "permission_denied" : "open_failed"};

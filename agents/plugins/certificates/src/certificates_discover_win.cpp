@@ -71,11 +71,6 @@ SourceStatus bounded_failure(yuzu::agent::BoundedStatus status) {
     return {"inaccessible", std::string(yuzu::agent::bounded_cause(status))};
 }
 
-/// A failed enumeration of store names (a failed store OPEN is yuzu::certificates_win::open_status).
-SourceStatus os_failure(std::uint32_t win_error) {
-    return {"inaccessible", win_error == 5 ? "permission_denied" : "open_failed"};
-}
-
 Source store_source(const LocationInfo& loc, const std::string& system_name) {
     const yuzu::certificates_win::StoreIdentity where =
         yuzu::certificates_win::store_identity(loc.location, loc.kind, system_name);
@@ -127,7 +122,8 @@ std::vector<Source> build_platform_plan(const PlatformCtx& ctx) {
             continue;
         }
         if (names.win_error != 0) {
-            plan.push_back(failing_source("win:" + location_name, loc.kind, os_failure(names.win_error)));
+            plan.push_back(
+                failing_source("win:" + location_name, loc.kind, yuzu::certificates_win::open_status(names.win_error)));
             continue;
         }
         if (names.truncated)
