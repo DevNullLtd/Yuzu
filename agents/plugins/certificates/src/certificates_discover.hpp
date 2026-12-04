@@ -509,9 +509,11 @@ inline void add_time_prop(sc::Occurrence& occ, const char* key, const std::optio
 // The unit of one read is ONE FILE: the walk resumes from `position`, stops at the first file that yields an
 // object, and the chunk is that file's objects. The position the driver stores is `<fs1 walker token>|<blocks
 // already delivered>|<file stamp>`: a resume inside a file re-reads it, drops the delivered blocks, and
-// restarts from block 0 (restarted) when the file's stamp moved. A directory that is paged keeps its identity
-// only while unchanged: an entry created below the floor between two pages is not visited and nothing reports
-// a gap (see fs_walk.hpp, PAGED DIRECTORIES).
+// restarts from block 0 (restarted) when the file's stamp moved. A directory is listed whole, at most the
+// walker's default (WalkLimits::max_dir_entries): one over it is skipped whole and reported `partial` with
+// `walk_budget`, and its entries are not read. Paged listing (fs_walk.hpp, PAGED DIRECTORIES) is not used until
+// #9314 lands. Between two slices the walk resumes above the last file it delivered, by name: an entry created
+// below that resume point between two slices is not visited and nothing reports a gap (fs_walk.hpp, NOT DETECTED).
 
 namespace fsw = ::yuzu::shared::fs_walk;
 namespace fsr = ::yuzu::shared::file_search;
@@ -520,7 +522,6 @@ namespace rd = ::yuzu::shared::fs_read;
 inline constexpr std::uint64_t kFileWindowBytes = 16u * 1024 * 1024;
 inline constexpr std::size_t kFileChunkBytes = 1024 * 1024;
 inline constexpr std::size_t kWalkDepth = 2;
-inline constexpr std::size_t kWalkPage = 512;
 
 /// One certificate found in a file: its exact bytes, where its block starts, and its properties.
 struct FileObject {
@@ -698,9 +699,7 @@ inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
         };
         std::optional<Found> found;
         fsw::WalkLimits limits;
-        limits.max_depth = kWalkDepth;
-        limits.paged_dirs = true;
-        limits.max_dir_entries = kWalkPage;
+        limits.max_depth = kWalkDepth; // a directory is listed whole: paged_dirs waits for #9314
         const auto visit = [&](const std::string& dir, const fsw::DirEntry& entry, std::uint64_t) {
             if (entry.type != fsw::DirEntry::Type::file)
                 return false;

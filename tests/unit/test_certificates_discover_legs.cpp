@@ -319,10 +319,10 @@ TEST_CASE("discover file leg: no path with .. is ever handed to the reader or th
         paths.push_back(path);
         return inner_read(path, off, n);
     };
-    const auto inner_list = leg.fs.list_page;
-    leg.fs.list_page = [&](const std::string& dir, const yuzu::shared::fs_walk::ListFloor& f, std::size_t cap) {
+    const auto inner_list = leg.fs.list;
+    leg.fs.list = [&](const std::string& dir, std::size_t cap) {
         paths.push_back(dir);
-        return inner_list(dir, f, cap);
+        return inner_list(dir, cap);
     };
     const auto walked = walk_all(cd::file_reader(root_of(root), std::move(leg)));
     CHECK(walked.items.size() == 2);
@@ -335,11 +335,11 @@ TEST_CASE("discover file leg: no path with .. is ever handed to the reader or th
     }
 }
 
-TEST_CASE("discover file leg: an entry created below the page floor between two pages is not visited, and says nothing",
+TEST_CASE("discover file leg: an entry created below the resume point between two slices is not visited, and says nothing",
           "[certificates_discover_legs]") {
-    // The paged listing guarantees no omission only while the directory keeps its identity (fs_walk.hpp, PAGED
-    // DIRECTORIES). This pins the stated limit: a name inserted below the floor after its page was read is
-    // missed, and no gap reports it. The README and ADR-3010 D8 do not claim otherwise.
+    // The walk resumes by name (fs_walk.hpp, NOT DETECTED), whole directories at a time. This pins the stated
+    // limit: a name inserted below the resume point after the first slice is missed, and no gap reports it. The
+    // README and ADR-3010 D8 do not claim otherwise.
     yuzu::test::TempDir tmp("yuzu_test_certdiscover_");
     fs::create_directories(tmp.path / "certs");
     const fs::path root = fs::canonical(tmp.path / "certs");
@@ -351,7 +351,7 @@ TEST_CASE("discover file leg: an entry created below the page floor between two 
     REQUIRE(first.ok);
     REQUIRE(first.items.size() == 1);
     CHECK(fs::path(first.items[0].occ.store_or_path).filename() == "b.pem");
-    write_file(root / "a.pem", pem("CERTIFICATE", c)); // sorts below the floor (b.pem)
+    write_file(root / "a.pem", pem("CERTIFICATE", c)); // sorts below the resume point (b.pem)
     std::vector<std::string> later;
     std::string position = first.end_position;
     for (int guard = 0; guard < 10; ++guard) {
@@ -364,7 +364,7 @@ TEST_CASE("discover file leg: an entry created below the page floor between two 
             break;
         position = next.end_position;
     }
-    CHECK(later == std::vector<std::string>{"d.pem"}); // a.pem is below the floor: missed
+    CHECK(later == std::vector<std::string>{"d.pem"}); // a.pem is below the resume point: missed
 }
 
 TEST_CASE("discover file leg: a resume inside a file drops the delivered blocks, and a changed file restarts from its start",
@@ -622,6 +622,43 @@ TEST_CASE("discover certificate files: a DER key file is not a certificate and t
     const auto one = cd::parse_cert_file("c.der", der);
     REQUIRE(one.objects.size() == 1);
     CHECK(one.objects[0].offset == 0);
+}
+
+TEST_CASE("discover file leg: a directory over the listing cap is skipped whole and reported partial, never paged",
+          "[certificates_discover_legs]") {
+    // the listing answers `truncated`, as a directory over the walker's cap does: no entry of it is read, the
+    // source says `partial` with `walk_budget`, and the paged listing is never asked for
+    std::size_t lists = 0, pages = 0, reads = 0;
+    cd::FileLeg leg;
+    leg.fs.list = [&](const std::string&, std::size_t) {
+        ++lists;
+        cd::fsw::ListResult r;
+        r.truncated = true;
+        return r;
+    };
+    leg.fs.list_page = [&](const std::string&, const cd::fsw::ListFloor&, std::size_t) {
+        ++pages;
+        return cd::fsw::ListResult{};
+    };
+    leg.root_state = [](const std::string&) { return cd::fsw::RootState::ok; };
+    leg.read_chunk = [&](const std::string&, std::uint64_t, std::size_t) {
+        ++reads;
+        return cd::rd::Chunk{};
+    };
+    leg.now = [] { return std::chrono::steady_clock::now(); };
+    leg.fs.now = leg.now;
+    const cd::FileRoot root{"test:/certs", "trust", "/certs", "/certs",
+                            [](const std::string& name, std::string& bytes) { return cd::parse_cert_file(name, bytes); }};
+    const cd::Chunk chunk = cd::file_reader(root, leg)("", 256, 1u << 24);
+    CHECK(chunk.ok);
+    CHECK(chunk.items.empty());
+    CHECK(chunk.finished);
+    REQUIRE(chunk.gaps.size() == 1);
+    CHECK(chunk.gaps[0].state == "partial");
+    CHECK(chunk.gaps[0].reason == "walk_budget");
+    CHECK(lists == 1);
+    CHECK(pages == 0);
+    CHECK(reads == 0);
 }
 
 TEST_CASE("discover certificate files: a parser that throws still leaves the buffer wiped", "[certificates_discover_legs]") {
