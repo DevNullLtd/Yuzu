@@ -21,6 +21,8 @@
 #include <array>
 #include <cctype>
 #include <cstdint>
+#include <cstdlib>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -673,6 +675,16 @@ struct XmlDocGuard {
     XmlDocGuard& operator=(XmlDocGuard&&) = delete;
 };
 
+/// A buffer libxml2 allocated (xmlNodeGetContent, xmlGetProp): only xmlFree releases it. The owner is taken
+/// BEFORE any std::string is built from the buffer, so a bad_alloc while copying cannot leak it.
+using XmlBuf = std::unique_ptr<xmlChar, void (*)(void*)>;
+
+/// The text content of a node, trimmed; empty when the node has none.
+[[nodiscard]] inline std::string xml_text(xmlNodePtr n) {
+    const XmlBuf v{xmlNodeGetContent(n), xmlFree};
+    return v ? std::string(trim(reinterpret_cast<const char*>(v.get()))) : std::string{};
+}
+
 /// The same XXE-safe posture as the autoruns and SAML parsers: no network, no entity expansion, a
 /// DOCTYPE refused. A document over kMaxXmlBytes, or one that does not parse, is a coverage reason
 /// and returns a null guard.
@@ -700,12 +712,8 @@ struct XmlDocGuard {
 }
 
 [[nodiscard]] inline std::string xml_attr(xmlNodePtr n, const char* name) {
-    xmlChar* v = xmlGetProp(n, reinterpret_cast<const xmlChar*>(name));
-    if (v == nullptr)
-        return {};
-    std::string out(reinterpret_cast<const char*>(v));
-    xmlFree(v);
-    return out;
+    const XmlBuf v{xmlGetProp(n, reinterpret_cast<const xmlChar*>(name)), xmlFree};
+    return v ? std::string(reinterpret_cast<const char*>(v.get())) : std::string{};
 }
 
 [[nodiscard]] inline bool xml_is(xmlNodePtr n, const char* local) {

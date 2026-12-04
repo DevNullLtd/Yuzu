@@ -359,17 +359,12 @@ inline bool eap_walk(xmlNodePtr n, const FileCtx& f, Emitter& out, int depth) {
             continue;
         if (xml_is(c, "EapMethod")) {
             if (auto* t = xml_child(c, "Type")) {
-                xmlChar* v = xmlNodeGetContent(t);
-                std::string type = v ? reinterpret_cast<const char*>(v) : "";
-                xmlFree(v);
                 if (!out.emit(make_setting(f, Role::client, Origin::explicit_, static_cast<std::size_t>(xmlGetLineNo(t)),
-                                           "eap", "eap_type", std::string(trim(type)))))
+                                           "eap", "eap_type", xml_text(t))))
                     return false;
             }
         } else if (xml_is(c, "TrustedRootCA")) {
-            xmlChar* v = xmlNodeGetContent(c);
-            const auto sha1 = normalize_thumbprint(v ? reinterpret_cast<const char*>(v) : "");
-            xmlFree(v);
+            const auto sha1 = normalize_thumbprint(xml_text(c));
             if (sha1 && !out.emit(sha1_binding(f, Role::client, "store=Root;eap", "-", *sha1)))
                 return false;
         } else if (!eap_walk(c, f, out, depth + 1)) {
@@ -405,13 +400,6 @@ inline constexpr std::array<std::string_view, 7> kPlistKeys = {
     "accepteaptypes",      "tlsminimumversion",  "tlsmaximumversion"};
 
 namespace detail {
-
-[[nodiscard]] inline std::string xml_text(xmlNodePtr n) {
-    xmlChar* v = xmlNodeGetContent(n);
-    std::string out = v ? reinterpret_cast<const char*>(v) : "";
-    xmlFree(v);
-    return std::string(trim(out));
-}
 
 /// A plist scalar, or an array of scalars joined with `,`; nullopt for a dict or anything else.
 inline std::optional<std::string> plist_scalar(xmlNodePtr v) {
