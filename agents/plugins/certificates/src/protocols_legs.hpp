@@ -1044,12 +1044,16 @@ inline SourceSpec sqlserver() {
         if (!instances)
             return;
         for (const auto& inst : *instances) {
-            if (!inst.child.starts_with("MSSQL") || !valid_sql_instance_key(inst.child))
+            if (!inst.child.starts_with("MSSQL"))
                 continue;
+            if (!valid_sql_instance_key(inst.child)) { // an instance key the report will not put into a path
+                s.end().partial(reason::malformed_config);
+                continue;
+            }
             const std::string key = std::string(kSqlRoot) + "\\" + inst.child + "\\MSSQLServer\\SuperSocketNetLib";
             auto r = s.reg(RegRequest{key, sv_list({"Certificate", "ForceEncryption"}), false, false});
-            if (!r)
-                return;
+            if (!r) // already noted by Src::reg; one instance failing does not hide the next (once the registry is
+                continue; // dead or the slice has ended, every later call answers with no OS call)
             if (r->keys.empty())
                 continue;
             if (!parse_sql_server(s.ctx(key), inst.child, r->keys[0], s.out()))

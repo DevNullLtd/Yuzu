@@ -577,6 +577,47 @@ TEST_CASE("protocols legs: the SQL Server instance key is host data taken only t
     CHECK(f.calls[1] == "reg " + key);
     REQUIRE(g.rows.size() == 1);
     CHECK(g.rows[0].find("instance=MSSQL16.MSSQLSERVER|force_encryption|yes") != std::string::npos);
+    // Two names the report will not put into a path were refused, and the source says so.
+    CHECK(g.end.state == CoverageState::partial);
+    CHECK(g.end.reason == reason::malformed_config);
+}
+
+TEST_CASE("protocols legs: a refused SQL Server instance name or key is a coverage reason and the next instance is still read",
+          "[protocols][legs]") {
+    const std::string root = "SOFTWARE\\Microsoft\\Microsoft SQL Server";
+    const auto netlib = [&](const std::string& inst) { return root + "\\" + inst + "\\MSSQLServer\\SuperSocketNetLib"; };
+    // `MSSQL16.#X` (a name with `#`) beside a valid instance: the valid one's rows, and a reason.
+    Fake a;
+    a.regs[root] = reg_children({child("MSSQL16.#X"), child("MSSQL16.OK")});
+    a.regs[netlib("MSSQL16.OK")] = reg_children({child("", {dword("ForceEncryption", 1)})});
+    const auto g = collect(find(plan_windows(), "win.sqlserver"), a);
+    REQUIRE(g.rows.size() == 1);
+    CHECK(g.rows[0].find("instance=MSSQL16.OK|force_encryption|yes") != std::string::npos);
+    CHECK(g.end.state == CoverageState::partial);
+    CHECK(g.end.reason == reason::malformed_config);
+
+    // An instance key the registry refuses (win_error 5) does not hide the next instance.
+    Fake b;
+    b.regs[root] = reg_children({child("MSSQL15.A"), child("MSSQL16.B")});
+    win::RegRead denied;
+    denied.status = Bounded::Completed;
+    denied.win_error = 5;
+    b.regs[netlib("MSSQL15.A")] = denied;
+    b.regs[netlib("MSSQL16.B")] = reg_children({child("", {dword("ForceEncryption", 0)})});
+    const auto h = collect(find(plan_windows(), "win.sqlserver"), b);
+    REQUIRE(h.rows.size() == 1);
+    CHECK(h.rows[0].find("instance=MSSQL16.B|force_encryption|no") != std::string::npos);
+    CHECK(h.end.state == CoverageState::inaccessible);
+    CHECK(h.end.reason == reason::unreadable);
+    CHECK(b.calls == std::vector<std::string>{"reg " + root, "reg " + netlib("MSSQL15.A"), "reg " + netlib("MSSQL16.B")});
+
+    // Once the slice has ended no further instance call is made.
+    Fake c;
+    c.regs[root] = reg_children({child("MSSQL15.A"), child("MSSQL16.B")});
+    c.out_of_time_after = 2; // the root listing and the first instance
+    const auto k = collect(find(plan_windows(), "win.sqlserver"), c);
+    CHECK(k.end.interrupted);
+    CHECK(c.calls.size() == 2);
 }
 
 TEST_CASE("protocols legs: IIS bindings join HTTP.sys through the registry and the file is read at its resolved path",
