@@ -3247,7 +3247,13 @@ static const ToolDef kTools[] = {
      "ZERO AGENTS: a SUCCESS result with agents_reached 0 carries a status to branch on, not "
      "message text: dispatch_denied (the dispatch chokepoint refused the command for you at send "
      "time), invalid_scope, quarantined, plugin_not_found, kill_switched_os and no_targets are "
-     "PERMANENT (retry_after_ms is null; retrying the same request cannot help); "
+     "PERMANENT (retry_after_ms is null; retrying the same request cannot help), with one "
+     "exception: a dispatch_denied whose reason is secret_unavailable (the stored secret the "
+     "action takes could not be read) is transient (retry_after_ms 5000). A dispatch_denied "
+     "that is not a permission verdict also carries a reason key, and its message holds the "
+     "remediation: secret_not_configured (the secret reference names no configured secret, a "
+     "caller mistake), secret_unavailable, and unclassified or ambiguous (the action left the "
+     "catalogue between the check and the send); only secret_unavailable is retryable. "
      "target_resolution_failed, containment_unreadable, route_unreadable, os_gate_unreadable and "
      "no_agents_reached are transient (retry_after_ms 5000). no_targets means nothing you may "
      "dispatch to matched (scope and broadcast consider only connected agents). A dispatch-authorization denial is a JSON-RPC error whose "
@@ -3287,7 +3293,7 @@ static const ToolDef kTools[] = {
      R"j({"oneOf":[)j"
      R"j({"type":"object","properties":{"command_id":{"type":"string"},"execution_id":{"type":"string"},"agents_reached":{"type":"integer","minimum":1},"definition_id":{"type":"string"},"plugin":{"type":"string"},"action":{"type":"string"},"audit_persisted":{"const":false}},"required":["command_id","execution_id","agents_reached","definition_id","plugin","action"],"additionalProperties":false},)j"
      R"j({"type":"object","properties":{"status":{"const":"pending_approval"},"approval_id":{"type":"string"},"approval_mode":{"type":"string"},"definition_id":{"type":"string"},"audit_persisted":{"const":false}},"required":["status","approval_id","approval_mode","definition_id"],"additionalProperties":false},)j"
-     R"j({"type":"object","properties":{"status":{"enum":["dispatch_denied","invalid_scope","containment_unreadable","route_unreadable","os_gate_unreadable","quarantined","plugin_not_found","kill_switched_os","no_agents_reached","no_targets","target_resolution_failed"]},"command_id":{"type":"string"},"execution_id":{"type":"string"},"agents_reached":{"const":0},"definition_id":{"type":"string"},"plugin":{"type":"string"},"action":{"type":"string"},"message":{"type":"string"},"retry_after_ms":{"type":["integer","null"]},"agents_quarantined":{"type":"integer","minimum":0},"agents_unknown_plugin":{"type":"integer","minimum":0},"agents_kill_switched_os":{"type":"integer","minimum":0},"audit_persisted":{"const":false}},"required":["status","command_id","execution_id","agents_reached","definition_id","plugin","action","message","retry_after_ms","agents_quarantined","agents_unknown_plugin","agents_kill_switched_os"],"additionalProperties":false})j"
+     R"j({"type":"object","properties":{"status":{"enum":["dispatch_denied","invalid_scope","containment_unreadable","route_unreadable","os_gate_unreadable","quarantined","plugin_not_found","kill_switched_os","no_agents_reached","no_targets","target_resolution_failed"]},"reason":{"enum":["unclassified","ambiguous","secret_not_configured","secret_unavailable"]},"command_id":{"type":"string"},"execution_id":{"type":"string"},"agents_reached":{"const":0},"definition_id":{"type":"string"},"plugin":{"type":"string"},"action":{"type":"string"},"message":{"type":"string"},"retry_after_ms":{"type":["integer","null"]},"agents_quarantined":{"type":"integer","minimum":0},"agents_unknown_plugin":{"type":"integer","minimum":0},"agents_kill_switched_os":{"type":"integer","minimum":0},"audit_persisted":{"const":false}},"required":["status","command_id","execution_id","agents_reached","definition_id","plugin","action","message","retry_after_ms","agents_quarantined","agents_unknown_plugin","agents_kill_switched_os"],"additionalProperties":false})j"
      R"j(]})j"},
 
     // ── Live-query bundle (ADR-0011) — MCP/REST parity for /api/v1/bundles ─────
