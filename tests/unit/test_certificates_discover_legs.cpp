@@ -1075,3 +1075,61 @@ TEST_CASE("discover file leg: the profile owner and one key answer reach every o
     CHECK(prop_of(pem_walk.items[0].occ, "key.association")->value == "unknown");
     CHECK(pem_walk.items[0].occ.user.empty());
 }
+
+// ---- the macOS keychain mappings ----
+
+TEST_CASE("discover macos mapping: a keychain certificate carries its label, dates and key answer",
+          "[certificates_discover_legs]") {
+    namespace ya = yuzu::agent;
+    ya::KeychainItem it;
+    it.id = std::string(64, 'a');
+    it.der = {1, 2, 3};
+    it.der_len = 3;
+    it.dup_index = 1;
+    it.label = "My Cert";
+    it.created = 1735689600;  // 2025-01-01T00:00:00Z
+    it.modified = 1767225600; // 2026-01-01T00:00:00Z
+    it.key_association = ya::KeychainKeyAssociation::present;
+    const auto k = cd::keychain_item(it, "machine", "mac:/Library/Keychains/System.keychain",
+                                     "/Library/Keychains/System.keychain");
+    CHECK(k.id == it.id);
+    CHECK(k.dup_index == 1);
+    CHECK(k.occ.alias == "My Cert");
+    CHECK(k.occ.store_id == "/Library/Keychains/System.keychain");
+    CHECK(k.occ.discriminator == "1");
+    CHECK(prop_of(k.occ, "mac.label")->value == "My Cert");
+    CHECK(prop_of(k.occ, "occ.added")->value == "2025-01-01T00:00:00Z");
+    CHECK(prop_of(k.occ, "occ.modified")->value == "2026-01-01T00:00:00Z");
+    CHECK(prop_of(k.occ, "occ.added")->type == sc::FieldType::time);
+    CHECK(count_props(k.occ, "key.association") == 1);
+    CHECK(prop_of(k.occ, "key.association")->value == "present");
+    // the other two answers, and a keychain item with no dates or label
+    it.key_association = ya::KeychainKeyAssociation::none;
+    it.created.reset();
+    it.modified.reset();
+    it.label.clear();
+    const auto none = cd::keychain_item(it, "trust", "mac:x", "/x");
+    CHECK(prop_of(none.occ, "key.association")->value == "none");
+    CHECK(prop_of(none.occ, "occ.added") == nullptr);
+    CHECK(prop_of(none.occ, "occ.modified") == nullptr);
+    CHECK(prop_of(none.occ, "mac.label") == nullptr);
+    CHECK(none.occ.source_kind == "trust");
+    it.key_association = ya::KeychainKeyAssociation::unknown;
+    CHECK(prop_of(cd::keychain_item(it, "machine", "mac:x", "/x").occ, "key.association")->value == "unknown");
+}
+
+TEST_CASE("discover macos mapping: a trust-settings certificate carries one property per constraint",
+          "[certificates_discover_legs]") {
+    namespace ya = yuzu::agent;
+    ya::TrustSettingsItem it;
+    it.id = std::string(64, 'b');
+    it.der = {9};
+    it.der_len = 1;
+    it.constraints = {"result=trustRoot;policy=ssl", "trusted_for_all"};
+    const auto k = cd::trust_item(it, "admin", "mac:trust:admin");
+    CHECK(k.occ.source_kind == "trust");
+    CHECK(k.occ.store_id == "TrustSettings\\admin");
+    CHECK(k.occ.store_or_path == "TrustSettings\\admin");
+    CHECK(count_props(k.occ, "mac.trust.admin") == 2);
+    CHECK(k.occ.props[0].value == "result=trustRoot;policy=ssl");
+}

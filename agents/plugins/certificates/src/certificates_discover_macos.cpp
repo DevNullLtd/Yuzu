@@ -45,13 +45,6 @@ Source failing_source(std::string id, std::string kind, SourceStatus status) {
     return s;
 }
 
-void time_prop(sc::Occurrence& occ, const char* key, const std::optional<std::int64_t>& secs) {
-    if (!secs)
-        return;
-    const std::string t = sc::der::rfc3339_from_epoch(*secs);
-    occ.props.push_back({key, sc::FieldType::time, t, t.size(), false});
-}
-
 Source keychain_source(const std::string& path, const std::string& kind) {
     Source s;
     s.id = "mac:" + path;
@@ -72,30 +65,8 @@ Source keychain_source(const std::string& path, const std::string& kind) {
         page.more = read.more;
         if (read.capped)
             page.gaps.push_back({"partial", "walk_budget"});
-        for (const ya::KeychainItem& it : read.items) {
-            KeyedItem k;
-            k.id = it.id;
-            k.der.assign(it.der.begin(), it.der.end());
-            k.der_len = it.der_len;
-            k.over_object_bound = it.over_object_bound;
-            k.dup_index = it.dup_index;
-            k.occ.source_kind = kind;
-            k.occ.source_id = id;
-            k.occ.store_id = path;
-            k.occ.store_or_path = path;
-            k.occ.alias = it.label;
-            k.occ.discriminator = std::to_string(it.dup_index);
-            if (!it.label.empty())
-                k.occ.props.push_back({"mac.label", sc::FieldType::text, it.label, it.label.size(), false});
-            time_prop(k.occ, "occ.added", it.created);
-            time_prop(k.occ, "occ.modified", it.modified);
-            const char* association = it.key_association == ya::KeychainKeyAssociation::present
-                                          ? "present"
-                                          : (it.key_association == ya::KeychainKeyAssociation::none ? "none" : "unknown");
-            for (auto& p : key_answer(association))
-                k.occ.props.push_back(std::move(p));
-            page.items.push_back(std::move(k));
-        }
+        for (const ya::KeychainItem& it : read.items)
+            page.items.push_back(keychain_item(it, kind, id, path));
         return page;
     });
     return s;
@@ -123,24 +94,11 @@ Source trust_source(ya::TrustDomain domain) {
         if (read.capped)
             page.gaps.push_back({"partial", "walk_budget"});
         for (const ya::TrustSettingsItem& it : read.items) {
-            KeyedItem k;
-            k.id = it.id;
-            k.der.assign(it.der.begin(), it.der.end());
-            k.der_len = it.der_len;
-            k.over_object_bound = it.over_object_bound;
-            k.dup_index = it.dup_index;
-            k.occ.source_kind = "trust";
-            k.occ.source_id = id;
-            k.occ.store_id = "TrustSettings\\" + name;
-            k.occ.store_or_path = k.occ.store_id;
-            k.occ.discriminator = std::to_string(it.dup_index);
-            for (const std::string& c : it.constraints)
-                k.occ.props.push_back({"mac.trust." + name, sc::FieldType::text, c, c.size(), false});
+            page.items.push_back(trust_item(it, name, id));
             if (it.settings_unreadable)
                 page.gaps.push_back({"partial", "read_failed"});
             if (it.constraint_over_bound)
                 page.gaps.push_back({"partial", "prop_over_bound"});
-            page.items.push_back(std::move(k));
         }
         return page;
     });

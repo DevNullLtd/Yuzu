@@ -55,6 +55,8 @@
 #include <sealed_token.hpp>
 #include <sha256.hpp>
 
+#include <yuzu/agent/keychain_read.hpp>
+
 #include "certificates_p11kit.hpp"
 
 #include <openssl/crypto.h>
@@ -396,6 +398,70 @@ using PageFn = std::function<KeyedPage(const std::string& floor_id, std::size_t 
         chunk.end_position = p.items.empty() ? floor : p.items.back().id;
         return chunk;
     };
+}
+
+// ---- the macOS keychain mappings (pure: the shell reads the OS and hands over these plain structs) ----
+
+namespace ya = ::yuzu::agent;
+
+[[nodiscard]] inline std::string_view key_association_name(ya::KeychainKeyAssociation a) noexcept {
+    switch (a) {
+    case ya::KeychainKeyAssociation::present: return "present";
+    case ya::KeychainKeyAssociation::none: return "none";
+    case ya::KeychainKeyAssociation::unknown: break;
+    }
+    return "unknown";
+}
+
+inline void add_time_prop(sc::Occurrence& occ, const char* key, const std::optional<std::int64_t>& secs) {
+    if (!secs)
+        return;
+    const std::string t = sc::der::rfc3339_from_epoch(*secs);
+    occ.props.push_back({key, sc::FieldType::time, t, t.size(), false});
+}
+
+/// One certificate of a keychain page as a keyed item: the label, the item's dates (`occ.added`,
+/// `occ.modified`) and the key answer of its own page.
+[[nodiscard]] inline KeyedItem keychain_item(const ya::KeychainItem& it, const std::string& kind,
+                                             const std::string& source_id, const std::string& path) {
+    KeyedItem k;
+    k.id = it.id;
+    k.der.assign(it.der.begin(), it.der.end());
+    k.der_len = it.der_len;
+    k.over_object_bound = it.over_object_bound;
+    k.dup_index = it.dup_index;
+    k.occ.source_kind = kind;
+    k.occ.source_id = source_id;
+    k.occ.store_id = path;
+    k.occ.store_or_path = path;
+    k.occ.alias = it.label;
+    k.occ.discriminator = std::to_string(it.dup_index);
+    if (!it.label.empty())
+        k.occ.props.push_back({"mac.label", sc::FieldType::text, it.label, it.label.size(), false});
+    add_time_prop(k.occ, "occ.added", it.created);
+    add_time_prop(k.occ, "occ.modified", it.modified);
+    for (auto& p : key_answer(key_association_name(it.key_association)))
+        k.occ.props.push_back(std::move(p));
+    return k;
+}
+
+/// One certificate with trust settings: a `mac.trust.<domain>` property per constraint dictionary.
+[[nodiscard]] inline KeyedItem trust_item(const ya::TrustSettingsItem& it, const std::string& domain,
+                                          const std::string& source_id) {
+    KeyedItem k;
+    k.id = it.id;
+    k.der.assign(it.der.begin(), it.der.end());
+    k.der_len = it.der_len;
+    k.over_object_bound = it.over_object_bound;
+    k.dup_index = it.dup_index;
+    k.occ.source_kind = "trust";
+    k.occ.source_id = source_id;
+    k.occ.store_id = "TrustSettings\\" + domain;
+    k.occ.store_or_path = k.occ.store_id;
+    k.occ.discriminator = std::to_string(it.dup_index);
+    for (const std::string& c : it.constraints)
+        k.occ.props.push_back({"mac.trust." + domain, sc::FieldType::text, c, c.size(), false});
+    return k;
 }
 
 // ---- a list with no floor ----
