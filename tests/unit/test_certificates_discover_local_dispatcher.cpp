@@ -216,7 +216,7 @@ TEST_CASE("certificates plugin: an invalid request or a forged cursor is refused
     plugin->descriptor->shutdown(ctx.get());
 }
 
-TEST_CASE("certificates plugin: discover on the build host ends with coverage rows and a trailer, over every slice",
+TEST_CASE("certificates plugin: discover on the build host answers with coverage rows and a trailer, and a cursor resumes it",
           "[certificates_discover][dispatcher]") {
     auto plugin = load_plugin();
     if (!plugin) {
@@ -226,10 +226,14 @@ TEST_CASE("certificates plugin: discover on the build host ends with coverage ro
     yuzu::agent::StandalonePluginContext ctx("certificates", {});
     REQUIRE(plugin->descriptor->init(ctx.get()) == 0);
 
+    // The real plan reads this host's own stores, so what it costs depends on the host: at most TWO slices run,
+    // the first and one resumed by its cursor (a host with few certificates ends in the first). The cursor loop
+    // to the end, the paging and the replay are proved over fake sources in test_certificates_discover.cpp.
+    constexpr std::size_t kMaxSlices = 2;
     std::string cursor;
     std::size_t slices = 0, certs = 0, coverage = 0;
     std::vector<std::string> trailers;
-    for (; slices < 40; ++slices) {
+    for (; slices < kMaxSlices; ++slices) {
         std::vector<std::pair<std::string, std::string>> params;
         if (!cursor.empty())
             params.emplace_back("cursor", cursor);
@@ -246,6 +250,8 @@ TEST_CASE("certificates plugin: discover on the build host ends with coverage ro
         REQUIRE(t.size() == 7);
         if (t[1] == "busy") { // a loaded host: the same cursor is returned, nothing was read
             CHECK(t[2] == "device_busy");
+            CHECK(t[6] == "coverage=partial");
+            plugin->descriptor->shutdown(ctx.get());
             return;
         }
         REQUIRE(t[1] == "ok");
@@ -273,19 +279,17 @@ TEST_CASE("certificates plugin: discover on the build host ends with coverage ro
         if (cursor.empty())
             break;
     }
-    CHECK(slices < 40); // the cursor loop ends
     CHECK(coverage >= 1);
-    // a clean read has a trailer without a cursor row at the end
-    const auto last = columns(trailers.back());
-    CHECK(last[1] == "ok");
+    CHECK(std::ranges::all_of(trailers, [](const std::string& t) { return columns(t)[1] == "ok"; }));
+    const bool finished = cursor.empty();
 #if defined(__APPLE__)
     CHECK(certs > 40); // SystemRootCertificates.keychain alone holds well over that
-    // the shell's fixed rows: the user trust domain and other users' login keychains are named, not read
-    // (re-run one slice to look at its coverage rows)
 #elif defined(__linux__)
     // a minimal CI image may hold no trust roots at all: every root is still answered by a coverage row
-    CHECK(coverage >= 17);
+    if (finished)
+        CHECK(coverage >= 17);
 #endif
+    (void)finished;
     plugin->descriptor->shutdown(ctx.get());
 }
 
@@ -298,8 +302,11 @@ TEST_CASE("certificates plugin: a filter that matches nothing returns coverage a
     }
     yuzu::agent::StandalonePluginContext ctx("certificates", {});
     REQUIRE(plugin->descriptor->init(ctx.get()) == 0);
+    // at most two slices (see the case above): the first and one resumed by its cursor
+    constexpr int kMaxSlices = 2;
     std::string cursor;
-    for (int i = 0; i < 40; ++i) {
+    std::size_t coverage_rows = 0;
+    for (int i = 0; i < kMaxSlices; ++i) {
         std::vector<std::pair<std::string, std::string>> params = {{"where", "x509.subject_name eq CN=no-such-certificate-yuzu-test"}};
         if (!cursor.empty())
             params.emplace_back("cursor", cursor);
@@ -307,17 +314,20 @@ TEST_CASE("certificates plugin: a filter that matches nothing returns coverage a
         CHECK(r.rc == 0);
         const auto rows = captured_rows(r.captured);
         REQUIRE_FALSE(rows.empty());
-        if (columns(rows.back())[1] == "busy")
+        if (columns(rows.back())[1] == "busy") {
+            plugin->descriptor->shutdown(ctx.get());
             return;
+        }
         CHECK(std::ranges::none_of(rows, [](const std::string& s) { return s.starts_with("cert|") || s.starts_with("occ|"); }));
+        coverage_rows += static_cast<std::size_t>(
+            std::ranges::count_if(rows, [](const std::string& s) { return s.starts_with("coverage|"); }));
         cursor.clear();
         for (const auto& row : rows)
             if (row.starts_with("cursor|"))
                 cursor = row.substr(7);
-        if (cursor.empty()) {
-            CHECK(std::ranges::any_of(rows, [](const std::string& s) { return s.starts_with("coverage|"); }));
+        if (cursor.empty())
             break;
-        }
     }
+    CHECK(coverage_rows >= 1); // every source the slices entered is named, whether or not it held a match
     plugin->descriptor->shutdown(ctx.get());
 }
