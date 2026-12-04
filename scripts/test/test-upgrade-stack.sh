@@ -260,6 +260,12 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
+# A signal to the whole process group also kills the `tee` above, and bash
+# then reports the killed foreground child ("Terminated") into that dead pipe:
+# with the default SIGPIPE action the shell dies right there, before the EXIT
+# trap runs. A no-op handler (not '' — an ignored signal would be inherited
+# by every child) turns that write into a plain EPIPE error instead.
+trap ':' PIPE
 
 phase "Phase 2 — Upgrade Test (${OLD_VERSION} -> ${NEW_VERSION})"
 info "RUN_ID=$RUN_ID  PROJECT=$PROJECT_NAME  TEST_DIR=$TEST_DIR"

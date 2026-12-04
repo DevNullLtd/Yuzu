@@ -166,6 +166,13 @@ _ghcr_auth_begin_inner() {
     # output goes over a pipe to base64, and the JSON over a redirect.
     local entry="{}" b64=""
     if [[ $want -eq 1 ]]; then
+        # docker splits user:pass at the first ':'.
+        if [[ "${GHCR_USERNAME:-ghcr-token}" == *:* ]]; then
+            _ghcr_auth_cleanup_dir
+            _ghcr_auth_fail $want "GHCR_USERNAME must not contain ':'"; return
+        fi
+        # A pasted token can carry a trailing CR/LF; it is never part of one.
+        while [[ "$tok" == *$'\r' || "$tok" == *$'\n' ]]; do tok="${tok%?}"; done
         b64=$(printf '%s:%s' "${GHCR_USERNAME:-ghcr-token}" "$tok" | base64 | tr -d '\n') || b64=""
         if [[ -z "$b64" ]]; then
             _ghcr_auth_cleanup_dir
@@ -186,6 +193,9 @@ _ghcr_auth_begin_inner() {
         _ghcr_auth_fail $want "could not write the throwaway config.json"; return
     fi
     entry="" b64="" want_json="" got=""
+    # Set the mode as soon as the credential is on disk, so a signal during
+    # the probes below still gets it scrubbed by the caller's EXIT trap.
+    if [[ $want -eq 1 ]]; then GHCR_AUTH_MODE=token; else GHCR_AUTH_MODE=anonymous; fi
 
     export DOCKER_CONFIG="$GHCR_AUTH_DIR"
     [[ -n "$host" ]] && export DOCKER_HOST="$host"
@@ -202,10 +212,8 @@ _ghcr_auth_begin_inner() {
     fi
 
     if [[ $want -eq 1 ]]; then
-        GHCR_AUTH_MODE=token
         echo "ghcr-auth: pulling through a throwaway DOCKER_CONFIG with $registry credentials from GHCR_TOKEN"
     else
-        GHCR_AUTH_MODE=anonymous
         echo "ghcr-auth: pulling through a throwaway DOCKER_CONFIG (anonymous, no credential store)"
     fi
     return 0
@@ -224,7 +232,11 @@ ghcr_auth_scrub() {
 
 # ghcr_auth_end: remove the throwaway config.
 ghcr_auth_end() {
+    local d="$GHCR_AUTH_DIR"
     _ghcr_auth_cleanup_dir
+    if [[ -n "$d" && -e "$d" ]]; then
+        echo "ghcr-auth: warning: could not remove $d; it may hold a ghcr.io credential, delete it by hand" >&2
+    fi
 }
 
 # ghcr_auth_log_offset LOGFILE: the log's current size, so a later hint reads
@@ -245,7 +257,10 @@ ghcr_auth_pull_hint() {
                      "read:packages scope and access to the package, and has not expired." >&2
             fi ;;
         anonymous)
-            if grep -Eqi 'denied|unauthorized|forbidden' <<<"$text"; then
+            if grep -Eqi 'toomanyrequests|too many requests|rate limit' <<<"$text"; then
+                echo "hint: ghcr.io rate-limited the anonymous pull; GHCR_TOKEN (read:packages) lifts the" \
+                     "anonymous limit (.claude/skills/test/SKILL.md, Phase 2, \"Registry credentials\")." >&2
+            elif grep -Eqi 'denied|unauthorized|forbidden' <<<"$text"; then
                 echo "hint: the anonymous pull was refused; if the image is private, set GHCR_TOKEN to a" \
                      "token with read:packages (.claude/skills/test/SKILL.md, Phase 2," \
                      "\"Registry credentials\")." >&2

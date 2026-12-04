@@ -21,9 +21,6 @@
 #   - the pull hint reads only what the step logged, and fits the mode.
 # The Phase 2 wiring checks at the end are best-effort source-text checks.
 #
-# Not covered: a config.json write that fails after mktemp (ENOSPC); the
-# helper reads the file back and fails closed, but no case forces the fault.
-#
 # Run:  bash tests/shell/test_ghcr_auth.sh
 # The check() bodies are eval-ed strings, so single-quoted $-expressions are
 # intended (SC2016), and some variables are read only inside them (SC2034).
@@ -172,6 +169,31 @@ for f in "engine STUB_ENGINE_SWITCH=1 different.engine" \
     check "without token: no leftover dir" '! leftovers'
 done
 
+echo "case: config.json write fails or is short (ENOSPC stand-in)"
+# A printf FUNCTION shadows the builtin inside the helper: the config write
+# (the only printf with a '%s\n' format and a redirect) writes a truncated
+# body, the way a full disk would.
+for m in tok anon; do
+    d="$TMP/short_$m"; mkdir -p "$d"; : > "$d/argv.log"
+    extra=(); [[ $m == tok ]] && extra=(GHCR_TOKEN="$TOKEN")
+    env -i PATH="$STUBBIN:/usr/bin:/bin" HOME="$FAKEHOME" TMPDIR="$TMP" STUB_LOG="$d" "${extra[@]}" \
+        bash -c '
+            . "$1"
+            printf() { if [[ "$1" == "%s\n" && "$2" == "{\"auths\""* ]]; then builtin printf "{\"au"; else builtin printf "$@"; fi; }
+            rc=0; ghcr_auth_begin || rc=$?
+            echo "$rc|${DOCKER_CONFIG-<unset>}|$GHCR_AUTH_DIR" > "$STUB_LOG/res"
+        ' _ "$HELPER" > "$d/out" 2>&1 || true
+done
+check "short write, token: fails closed, nothing exported, no dir" '[[ "$(cat "$TMP/short_tok/res")" == "1|<unset>|" ]] && ! leftovers'
+check "short write, no token: falls back, nothing exported, no dir" '[[ "$(cat "$TMP/short_anon/res")" == "0|<unset>|" ]] && grep -q "could not write" "$TMP/short_anon/out" && ! leftovers'
+check "short write: docker never saw the throwaway config" '! grep -q "compose version" "$TMP/short_tok/argv.log"'
+
+echo "case: GHCR_USERNAME with ':' and a token with a trailing CR"
+run_case colon GHCR_TOKEN="$TOKEN" GHCR_USERNAME=a:b
+check "username with ':' refused with a token" '[[ "$(cat "$TMP/colon/rc")" == 1 ]] && grep -q "must not contain" "$TMP/colon/out"'
+run_case cr GHCR_TOKEN="$TOKEN"$'\r'
+check "trailing CR stripped from the token" '[[ "$(cat "$TMP/cr/config.json")" == "{\"auths\":{\"ghcr.io\":{\"auth\":\"$TOKEN_B64\"}}}" ]]'
+
 echo "case: caller already set DOCKER_CONFIG (relative) and DOCKER_HOST"
 ( cd "$FAKEHOME" && run_case preset GHCR_TOKEN="$TOKEN" DOCKER_CONFIG=custom DOCKER_HOST=tcp://preset:2375 )
 D="$TMP/preset"
@@ -194,12 +216,14 @@ printf 'error getting credentials - err: exit status 1, out: `User interaction i
 check "keychain hint on the fallback path" '[[ "$(hint "" "$TMP/h.log" "$off")" == *keychain* ]]'
 printf 'Error response from daemon: denied: denied\n' > "$TMP/d.log"
 check "token mode: a denial names read:packages" '[[ "$(hint token "$TMP/d.log" 0)" == *read:packages* ]]'
+printf 'toomanyrequests: retry later\n' > "$TMP/r.log"
+check "anonymous mode: a rate limit suggests GHCR_TOKEN" '[[ "$(hint anonymous "$TMP/r.log" 0)" == *"rate-limited"* ]]'
 check "anonymous mode: a denial suggests GHCR_TOKEN" '[[ "$(hint anonymous "$TMP/d.log" 0)" == *GHCR_TOKEN* ]]'
 
 # --- the REAL cleanup() and trap lines from test-upgrade-stack.sh ----------
 sed -n '/^cleanup() {/,/^}/p' "$PHASE2" > "$TMP/cleanup.sh"
-grep -E "^trap (cleanup EXIT|'exit 1[0-9]+' (INT|TERM|HUP))$" "$PHASE2" > "$TMP/traps.sh" || true
-check "extracted cleanup() and its four trap lines" '[[ -s "$TMP/cleanup.sh" && $(wc -l < "$TMP/traps.sh") -eq 4 ]]'
+grep -E "^trap (cleanup EXIT|'exit 1[0-9]+' (INT|TERM|HUP)|':' PIPE)$" "$PHASE2" > "$TMP/traps.sh" || true
+check "extracted cleanup() and its five trap lines" '[[ -s "$TMP/cleanup.sh" && $(wc -l < "$TMP/traps.sh") -eq 5 ]]'
 
 # sig_case NAME HOW: start a Phase 2-shaped harness (output through a tee
 # process substitution, the real cleanup() and traps) in its own process
@@ -246,8 +270,14 @@ sig_case() {
 echo "case: signals against the real cleanup()"
 sig_case hup group-HUP
 sig_case term group-TERM
-sig_case dint double-INT
-check "double-INT: the second Ctrl-C did not cut teardown short" '[[ -e "$TMP/sig_dint/down_done" ]]'
+if [[ "$(trap -p INT)" == "trap -- '' SIGINT" ]]; then
+    # Launched in the background by a non-interactive shell: SIGINT was
+    # ignored on entry and no child shell can trap it, so the case cannot run.
+    printf '  [skip] double-INT: SIGINT is ignored in this test process (background launch)\n'
+else
+    sig_case dint double-INT
+    check "double-INT: the second Ctrl-C did not cut teardown short" '[[ -e "$TMP/sig_dint/down_done" ]]'
+fi
 
 echo "case: Phase 2 wiring (best-effort source-text checks)"
 first_begin=$(grep -n '^if ! ghcr_auth_begin' "$PHASE2" | head -1 | cut -d: -f1)
