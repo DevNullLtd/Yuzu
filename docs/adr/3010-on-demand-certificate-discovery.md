@@ -138,7 +138,8 @@ operating system.
   and the walker's directory listings (the trust roots, and `/Library/Keychains` on macOS). A shared
   bounded profile and HKEY_USERS reader in agent-core is a follow-up, not part of this decision.
 - A property over its bound on any occurrence, whichever shell produced it, makes its source `partial`
-  with reason `prop_over_bound`; an object that does not walk as a certificate is not delivered (D9).
+  with reason `prop_over_bound`; an object neither reader reads as a certificate through its validity
+  period is not delivered (D9).
 
 Streaming delivery of objects over 4 MiB and of properties over 64 KiB is a follow-up.
 
@@ -169,9 +170,16 @@ disagree give decode `failed` with note `walk_mismatch`, and the rows read are s
 two hand-kept tables (algorithm names, named curves), each checked against libcrypto by a unit test. To
 reverse the choice, re-base the typed fields on libcrypto's structures and keep the walk for spans.
 
-A block that a PEM label or a store frames as a certificate but that does not walk as one (framed, and
-complete or stopped only by the record cap) is not delivered: no row and no byte of it leaves the device, its
-buffer is wiped, and its source is `partial` with reason `unreadable_file`.
+A certificate is read as one however its walk ends once the walk has read its opening through the validity
+period (version, serial, signature algorithm, issuer, validity), or stopped only for the record cap. A
+malformed certificate (a bad extension, a nested length that overruns) is therefore delivered as a `cert` row
+with decode `failed`, the notes `walk_incomplete` and `walk_stopped:<where>`, the fields read and its exact
+bytes, and so is a BER certificate the definite-length walk cannot frame when libcrypto parses it as X.509
+(`d2i_X509` accepts no key structure). A block that a PEM label or a store frames as a certificate but that
+neither reader reads that way (a private key body, a request, a CRL, a foreign DER: every key encoding stops
+before the validity period) is not delivered: no row and no byte of it leaves the device, its buffer is wiped,
+and its source is `partial` with reason `unreadable_file`. The test is one predicate
+(`CertWalk::certificate_shaped`) to reverse.
 
 ## Consequences
 
