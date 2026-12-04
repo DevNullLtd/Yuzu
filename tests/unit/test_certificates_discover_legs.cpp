@@ -25,6 +25,7 @@
 #include <yuzu/agent/file_content_read.hpp>
 
 #include <fs_walk_posix.hpp>
+#include <fs_walk_win.hpp> // the pure FILETIME helpers compile on every OS
 
 #include "cert_corpus_fixtures.hpp"
 #include "test_helpers.hpp"
@@ -622,6 +623,57 @@ TEST_CASE("discover certificate files: a DER key file is not a certificate and t
     const auto one = cd::parse_cert_file("c.der", der);
     REQUIRE(one.objects.size() == 1);
     CHECK(one.objects[0].offset == 0);
+}
+
+TEST_CASE("discover file leg: file.birth comes from the creation time the read stamp carries, on every OS",
+          "[certificates_discover_legs]") {
+    // an injected listing, read and stamp (no temp tree, no OS call), so the Windows run executes the row logic
+    // the real-host case above reaches only on a POSIX host
+    const std::string text = pem("CERTIFICATE", raw_of(corpus::kRsaLeafHex));
+    const auto birth_of = [&](std::optional<std::int64_t> reported) {
+        cd::FileLeg leg;
+        leg.fs.list = [](const std::string&, std::size_t) {
+            cd::fsw::ListResult r;
+            cd::fsw::DirEntry e;
+            e.name = "leaf.pem";
+            e.type = cd::fsw::DirEntry::Type::file;
+            r.entries.push_back(std::move(e));
+            return r;
+        };
+        leg.root_state = [](const std::string&) { return cd::fsw::RootState::ok; };
+        leg.read_chunk = [&](const std::string&, std::uint64_t, std::size_t) {
+            cd::rd::Chunk c;
+            c.status = cd::rd::ReadStatus::ok;
+            c.bytes = text;
+            c.eof = true;
+            c.stamp.size = text.size();
+            c.stamp.birth_s = reported;
+            return c;
+        };
+        leg.now = [] { return std::chrono::steady_clock::now(); };
+        leg.fs.now = leg.now;
+        const cd::FileRoot root{"test:/certs", "trust", "/certs", "/certs",
+                                [](const std::string& name, std::string& bytes) { return cd::parse_cert_file(name, bytes); }};
+        const cd::Chunk chunk = cd::file_reader(root, leg)("", 256, 1u << 24);
+        REQUIRE(chunk.items.size() == 1);
+        std::vector<std::string> out;
+        for (const auto& p : chunk.items[0].occ.props)
+            if (p.key == "file.birth")
+                out.push_back(p.value);
+        return out;
+    };
+    CHECK(birth_of(1600000000) == std::vector<std::string>{"2020-09-13T12:26:40Z"});
+    CHECK(birth_of(std::nullopt).empty()); // no creation time reported: no row, and no stand-in
+}
+
+TEST_CASE("discover windows creation time: a FILETIME is whole Unix seconds and a zero one is no creation time",
+          "[certificates_discover_legs]") {
+    namespace fsw = yuzu::shared::fs_walk;
+    constexpr std::uint64_t kUnixEpoch = 116444736000000000ULL; // 1970-01-01 as a FILETIME
+    CHECK(fsw::birth_seconds_from_filetime(kUnixEpoch + 16000000000000000ULL) == std::optional<std::int64_t>{1600000000});
+    CHECK(fsw::birth_seconds_from_filetime(kUnixEpoch) == std::optional<std::int64_t>{0}); // the epoch is a time
+    CHECK(fsw::birth_seconds_from_filetime(kUnixEpoch + 9999999) == std::optional<std::int64_t>{0}); // rounded down
+    CHECK_FALSE(fsw::birth_seconds_from_filetime(0).has_value()); // a volume that keeps none: absent, never 1601
 }
 
 TEST_CASE("discover file leg: a directory over the listing cap is skipped whole and reported partial, never paged",
