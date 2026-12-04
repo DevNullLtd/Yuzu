@@ -998,62 +998,70 @@ struct SourceRun {
                         ended = true;
                         break;
                     }
-                    sc::ObjectRecord rec;
-                    if (item.over_object_bound) {
-                        rec.id = item.id;
-                        rec.decode = sc::DecodeStatus::skipped;
-                        rec.notes.push_back("over_object_bound");
-                        if (run.status.state == "complete")
-                            run.status = {"partial", "over_object_bound"};
-                        ++gaps;
-                    } else {
-                        rec = env.decode({item.bytes.data(), item.bytes.size()}, req.as_of);
-                        if (!rec.walked_as_certificate) {
-                            // framed as a certificate by a label or a store, but it does not walk as one (a
-                            // PKCS#8 body, a foreign DER): no row of it and none of its bytes leave the device,
-                            // and the buffer is wiped. The source reports the gap; the position moves on.
-                            OPENSSL_cleanse(item.bytes.data(), item.bytes.size());
-                            item.bytes.clear();
+                    try { // one object that cannot be decoded or written must not fail every slice that reads it
+                        sc::ObjectRecord rec;
+                        if (item.over_object_bound) {
+                            rec.id = item.id;
+                            rec.decode = sc::DecodeStatus::skipped;
+                            rec.notes.push_back("over_object_bound");
                             if (run.status.state == "complete")
-                                run.status = {"partial", "unreadable_file"};
+                                run.status = {"partial", "over_object_bound"};
                             ++gaps;
-                            continue;
-                        }
-                        if (!req.predicates.empty() &&
-                            !sc::matches_all(req.predicates, rec, {item.bytes.data(), item.bytes.size()}, item.occ))
-                            continue; // examined, not matched: no rows, and the position moves past it
-                    }
-                    const std::string occ_hex = sc::occ_id(rec.id, item.occ);
-                    const auto occ_bytes = detail::occ_raw(occ_hex);
-                    const bool resuming = !detail::all_zero(pending) && pending == occ_bytes;
-                    const std::size_t first_row = resuming ? pending_row : 0;
-                    const bool identity = resuming || !seen_ids.contains(rec.id);
-                    std::size_t stopped_at = 0;
-                    const bool whole = sc::for_each_row(
-                        rec, {item.bytes.data(), item.bytes.size()}, item.occ, identity, first_row,
-                        [&](std::size_t index, std::string_view row) {
-                            if (!budget.charge(row.size() + 1)) {
-                                stopped_at = index;
-                                return false;
+                        } else {
+                            rec = env.decode({item.bytes.data(), item.bytes.size()}, req.as_of);
+                            if (!rec.walked_as_certificate) {
+                                // framed as a certificate by a label or a store, but it does not walk as one (a
+                                // PKCS#8 body, a foreign DER): no row of it and none of its bytes leave the device,
+                                // and the buffer is wiped. The source reports the gap; the position moves on.
+                                OPENSSL_cleanse(item.bytes.data(), item.bytes.size());
+                                item.bytes.clear();
+                                if (run.status.state == "complete")
+                                    run.status = {"partial", "unreadable_file"};
+                                ++gaps;
+                                continue;
                             }
-                            write(row);
-                            return true;
-                        });
-                    if (!whole) { // the slice is full inside this object's group
-                        next.source_index = static_cast<std::uint32_t>(si);
-                        next.position = item.position_before;
-                        next.pending_occ = occ_bytes;
-                        next.pending_row = static_cast<std::uint32_t>(stopped_at);
-                        run.continues = true;
-                        ended = true;
-                        break;
+                            if (!req.predicates.empty() &&
+                                !sc::matches_all(req.predicates, rec, {item.bytes.data(), item.bytes.size()}, item.occ))
+                                continue; // examined, not matched: no rows, and the position moves past it
+                        }
+                        const std::string occ_hex = sc::occ_id(rec.id, item.occ);
+                        const auto occ_bytes = detail::occ_raw(occ_hex);
+                        const bool resuming = !detail::all_zero(pending) && pending == occ_bytes;
+                        const std::size_t first_row = resuming ? pending_row : 0;
+                        const bool identity = resuming || !seen_ids.contains(rec.id);
+                        std::size_t stopped_at = 0;
+                        const bool whole = sc::for_each_row(
+                            rec, {item.bytes.data(), item.bytes.size()}, item.occ, identity, first_row,
+                            [&](std::size_t index, std::string_view row) {
+                                if (!budget.charge(row.size() + 1)) {
+                                    stopped_at = index;
+                                    return false;
+                                }
+                                write(row);
+                                return true;
+                            });
+                        if (!whole) { // the slice is full inside this object's group
+                            next.source_index = static_cast<std::uint32_t>(si);
+                            next.position = item.position_before;
+                            next.pending_occ = occ_bytes;
+                            next.pending_row = static_cast<std::uint32_t>(stopped_at);
+                            run.continues = true;
+                            ended = true;
+                            break;
+                        }
+                        if (resuming) {
+                            pending = {};
+                            pending_row = 0;
+                        }
+                        seen_ids.insert(rec.id);
+                        ++run.objects;
+                    } catch (...) {
+                        OPENSSL_cleanse(item.bytes.data(), item.bytes.size());
+                        item.bytes.clear();
+                        if (run.status.state == "complete")
+                            run.status = {"partial", "read_failed"};
+                        ++gaps; // the source reports it, the position moves past it, and the slice goes on
                     }
-                    if (resuming) {
-                        pending = {};
-                        pending_row = 0;
-                    }
-                    seen_ids.insert(rec.id);
-                    ++run.objects;
                 }
                 if (ended)
                     break;

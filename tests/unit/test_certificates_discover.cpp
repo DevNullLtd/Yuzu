@@ -26,6 +26,7 @@
 #include <algorithm>
 #include <map>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -913,6 +914,45 @@ TEST_CASE("discover slices: a busy device answers busy with the cursor it was gi
     // a busy answer read nothing, so it never claims the search complete: not with a cursor, not without
     CHECK(busy.trailer().ends_with("|coverage=partial"));
     CHECK(busy_first.trailer().ends_with("|coverage=partial"));
+}
+
+TEST_CASE("discover slices: an object that cannot be decoded is one gap, and the slices after it go on",
+          "[certificates_discover]") {
+    FakeStore a;
+    for (int i = 0; i < 40; ++i)
+        a.certs.push_back("cert-" + std::to_string(i));
+    a.certs.push_back("poison");
+    std::vector<cd::Source> plan = {keyed("win:A", "machine", a), keyed("win:B", "machine", a)};
+    const std::string poison_id = sc::object_id(bytes_of("poison"));
+    const auto req = request_of();
+    // small slices, so the cursor passes the poisoned object: a replay must not meet it again
+    auto env = env_for(req, &plan, 24u << 10, 8u << 10);
+    env.decode = [&](std::span<const unsigned char> bytes, std::optional<std::int64_t> as_of) {
+        if (std::string(bytes.begin(), bytes.end()) == "poison")
+            throw std::runtime_error("a decoder fault on one object");
+        return fake_decode(bytes, as_of);
+    };
+    const auto answers = run_all(env, {}, 200);
+    REQUIRE(answers.size() < 200); // finished: no slice repeated for ever
+    std::set<std::string> ids;
+    std::map<std::string, std::set<std::string>> states; // every coverage row a source had, over the slices
+    for (const auto& ans : answers) {
+        CHECK(ans.result.exit_code == 0);
+        for (const auto& r : ans.rows) {
+            const auto c = col(r);
+            if (r.starts_with("cert|") && c[1].size() == 64)
+                ids.insert(c[1]);
+            if (r.starts_with("coverage|"))
+                states[c[1]].insert(c[3] + "/" + c[4]);
+        }
+    }
+    CHECK(ids.size() == 40);               // every other object of both sources, once each
+    CHECK(ids.count(poison_id) == 0);       // the poisoned one is in no row
+    // each source reports it, and the trailer never claims the sweep complete
+    CHECK(states["win:A"].count("partial/read_failed") == 1);
+    CHECK(states["win:B"].count("partial/read_failed") == 1);
+    CHECK(answers.back().trailer().ends_with("|coverage=partial"));
+    CHECK(answers.back().trailer().starts_with("discover|ok|-|seq="));
 }
 
 TEST_CASE("discover slices: a deadline ends the slice between two objects with a cursor, and a slice with no time reads nothing new",
