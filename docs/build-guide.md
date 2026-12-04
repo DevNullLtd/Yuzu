@@ -138,7 +138,8 @@ the anonymous rate limit, set the optional **`GHCR_TOKEN`** in the environment t
 that needs only the `read:packages` scope, ideally a classic PAT with just that scope. `GHCR_TOKEN="$(gh
 auth token)"` also works after `gh auth refresh -h github.com -s read:packages`, but it is gh's whole OAuth
 token (`repo`, `workflow`, ...), and it stays set in whatever shell or session you export it in, so set it
-per run and never in a shell profile or `.claude/settings*.json`. Details: `.claude/skills/test/SKILL.md`
+per run, from a command or an owner-only file rather than typed literally (a literal lands in shell history or
+the session transcript), and never in a shell profile or `.claude/settings*.json`. Details: `.claude/skills/test/SKILL.md`
 Phase 2, "Registry credentials".
 
 Tests require `-Dbuild_tests=true`. vcpkg installs Catch2 (the default-on `tests` feature, see "Dependency features") only on `x64 | arm64`; the ARM64 cross-compile CI job intentionally skips tests.

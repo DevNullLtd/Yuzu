@@ -14,14 +14,14 @@
 # Usage (sourced):
 #   . scripts/test/_ghcr_auth.sh
 #   ghcr_auth_begin || exit 1        # returns 1 only when GHCR_TOKEN is set
-#   trap 'trap "" INT TERM HUP PIPE; ghcr_auth_scrub; ...; ghcr_auth_end' EXIT
+#   trap 'trap ":" INT TERM HUP PIPE; ghcr_auth_scrub; ...; ghcr_auth_end' EXIT
 #   off=$(ghcr_auth_log_offset "$LOG_FILE"); docker compose pull ... \
 #       || ghcr_auth_pull_hint "$LOG_FILE" "$off"
 #
 # Contract (tests/shell/test_ghcr_auth.sh pins it):
 #   - Always: a `mktemp -d` directory (mode 0700) becomes DOCKER_CONFIG for the
-#     rest of the calling process. Its config.json (mode 0600, checked after
-#     the write) names no credential store and holds an "auths" entry for
+#     rest of the calling process. Its config.json (mode 0600 from umask 077;
+#     its content is read back and compared after the write) names no credential store and holds an "auths" entry for
 #     ghcr.io: with NO auth entry at all the docker CLI falls back to the
 #     platform default store (osxkeychain on macOS) and the problem returns.
 #     The engine endpoint of the user's current context is carried over as
@@ -39,8 +39,9 @@
 #     base64("user:token"), written straight into the throwaway config.json.
 #     There is NO `docker login`: on macOS it auto-detects the keychain helper
 #     to SAVE the credential and fails the same way. The token is copied into
-#     a local and unset from the environment before any command runs, so no
-#     child process inherits it; it is expanded only in the printf builtin,
+#     a local and unset from the environment before any command here runs
+#     (the caller should drop its export earlier still, see
+#     test-upgrade-stack.sh, so nothing it starts first inherits it); it is expanded only in the printf builtin,
 #     whose output goes over a pipe to `base64` and over a redirect into the
 #     file, so it is never in any argv; xtrace is suspended while it is in
 #     scope. Any setup failure returns 1 (fail closed). The user's own
@@ -48,9 +49,11 @@
 #   - ghcr_auth_scrub replaces the credential with an anonymous entry (the
 #     directory stays usable for teardown); ghcr_auth_end removes the
 #     directory. Both are idempotent and safe when begin did nothing. The
-#     caller's EXIT trap must ignore INT/TERM/HUP/PIPE and scrub before it
-#     does anything else (see test-upgrade-stack.sh cleanup), or a signal to
-#     the process group can kill it first. Residual: SIGKILL, or
+#     caller's EXIT trap must first replace the INT/TERM/HUP/PIPE handlers
+#     with no-ops (`:`, never '' — an ignored signal is inherited by the
+#     teardown's `docker compose`, which then cannot be interrupted) and scrub
+#     before it does anything else (see test-upgrade-stack.sh cleanup), or a
+#     signal to the process group can kill it first. Residual: SIGKILL, or
 #     a crash of the shell, skips every trap and leaves the 0700 directory in
 #     ${TMPDIR:-/tmp} as yuzu-ghcr-auth.*; with GHCR_TOKEN it holds the base64
 #     credential. Delete it by hand.
@@ -60,10 +63,14 @@
 GHCR_AUTH_DIR=""
 GHCR_AUTH_MODE=""   # "" (user's config) | anonymous | token
 
-# _ghcr_auth_cleanup_dir — remove GHCR_AUTH_DIR if it is ours.
+# _ghcr_auth_cleanup_dir — remove GHCR_AUTH_DIR if it is ours; warn if it
+# survives (it may hold a credential).
 _ghcr_auth_cleanup_dir() {
     if [[ -n "$GHCR_AUTH_DIR" && -d "$GHCR_AUTH_DIR" ]]; then
-        rm -rf -- "$GHCR_AUTH_DIR"
+        rm -rf -- "$GHCR_AUTH_DIR" 2>/dev/null
+        if [[ -e "$GHCR_AUTH_DIR" ]]; then
+            echo "ghcr-auth: warning: could not remove $GHCR_AUTH_DIR; it may hold a ghcr.io credential, delete it by hand" >&2
+        fi
     fi
     GHCR_AUTH_DIR=""
     GHCR_AUTH_MODE=""
@@ -182,6 +189,9 @@ _ghcr_auth_begin_inner() {
     fi
     local cfg="$GHCR_AUTH_DIR/config.json" want_json wrote=0 got=""
     want_json="{\"auths\":{\"$registry\":$entry}}"
+    # Set the mode BEFORE the credential can be on disk, so a signal from
+    # here on gets it scrubbed by the caller's EXIT trap.
+    if [[ $want -eq 1 ]]; then GHCR_AUTH_MODE=token; else GHCR_AUTH_MODE=anonymous; fi
     (umask 077 && printf '%s\n' "$want_json" > "$cfg") && wrote=1
     # Read it back (`$(<f)` runs no command, so the credential reaches no
     # argv) and never hand docker a config without the auths entry (ENOSPC,
@@ -193,9 +203,6 @@ _ghcr_auth_begin_inner() {
         _ghcr_auth_fail $want "could not write the throwaway config.json"; return
     fi
     entry="" b64="" want_json="" got=""
-    # Set the mode as soon as the credential is on disk, so a signal during
-    # the probes below still gets it scrubbed by the caller's EXIT trap.
-    if [[ $want -eq 1 ]]; then GHCR_AUTH_MODE=token; else GHCR_AUTH_MODE=anonymous; fi
 
     export DOCKER_CONFIG="$GHCR_AUTH_DIR"
     [[ -n "$host" ]] && export DOCKER_HOST="$host"
@@ -232,11 +239,7 @@ ghcr_auth_scrub() {
 
 # ghcr_auth_end: remove the throwaway config.
 ghcr_auth_end() {
-    local d="$GHCR_AUTH_DIR"
     _ghcr_auth_cleanup_dir
-    if [[ -n "$d" && -e "$d" ]]; then
-        echo "ghcr-auth: warning: could not remove $d; it may hold a ghcr.io credential, delete it by hand" >&2
-    fi
 }
 
 # ghcr_auth_log_offset LOGFILE: the log's current size, so a later hint reads

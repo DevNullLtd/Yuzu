@@ -71,11 +71,16 @@ case "$1 ${2:-}" in
     fi ;;
   "compose version")
     [[ "${STUB_NO_COMPOSE:-0}" == 1 ]] && exit 1
+    if [[ "${STUB_COMPOSE_SLEEP:-0}" != 0 ]]; then
+      echo "$cfg" > "$STUB_LOG/dir"     # lets sig_case signal mid-probe
+      sleep "$STUB_COMPOSE_SLEEP"
+    fi
     echo "Docker Compose version stub" ;;
   login*) echo "login called" >> "$STUB_LOG/login_called"; exit 1 ;;
   *)
     if [[ "$1" == compose && "$*" == *" down "* ]]; then
       echo down > "$STUB_LOG/down_started"
+      cp "$cfg/config.json" "$STUB_LOG/cfg_at_down" 2>/dev/null || true
       sleep "${STUB_DOWN_SLEEP:-0}"
       echo down > "$STUB_LOG/down_done"
     fi ;;
@@ -96,7 +101,9 @@ run_case() {
             . "$1"
             rc=0
             ghcr_auth_begin || rc=$?
+            xf=$-
             { set +x; } 2>/dev/null
+            echo "$xf" > "$STUB_LOG/xflags"
             echo "$rc" > "$STUB_LOG/rc"
             echo "$GHCR_AUTH_DIR" > "$STUB_LOG/dir"
             echo "$GHCR_AUTH_MODE" > "$STUB_LOG/mode"
@@ -125,6 +132,7 @@ check "token never in any docker argv" '! grep -qF "$TOKEN" "$D/argv.log"'
 check "base64 credential never in any docker argv" '! grep -qF "$TOKEN_B64" "$D/argv.log"'
 check "no docker login is ever run" '[[ ! -e "$D/login_called" ]] && ! grep -q "^login" "$D/argv.log"'
 check "no docker child saw GHCR_TOKEN in its environment" '[[ ! -e "$D/env_token" ]]'
+check "xtrace is back on after ghcr_auth_begin" '[[ "$(cat "$D/xflags")" == *x* ]]'
 check "token and credential absent from stdout/stderr under set -x" '! grep -qF "$TOKEN" "$D/out" && ! grep -qF "$TOKEN_B64" "$D/out"'
 check "config.json is base64(ghcr-token:token), no credsStore" '[[ "$(cat "$D/config.json")" == "{\"auths\":{\"ghcr.io\":{\"auth\":\"$TOKEN_B64\"}}}" ]]'
 check "throwaway dir mode 700, config.json 600" '[[ "$(cat "$D/dir_mode")/$(cat "$D/cfg_mode")" == 700/600 ]]'
@@ -176,7 +184,7 @@ echo "case: config.json write fails or is short (ENOSPC stand-in)"
 for m in tok anon; do
     d="$TMP/short_$m"; mkdir -p "$d"; : > "$d/argv.log"
     extra=(); [[ $m == tok ]] && extra=(GHCR_TOKEN="$TOKEN")
-    env -i PATH="$STUBBIN:/usr/bin:/bin" HOME="$FAKEHOME" TMPDIR="$TMP" STUB_LOG="$d" "${extra[@]}" \
+    env -i PATH="$STUBBIN:/usr/bin:/bin" HOME="$FAKEHOME" TMPDIR="$TMP" STUB_LOG="$d" ${extra[@]+"${extra[@]}"} \
         bash -c '
             . "$1"
             printf() { if [[ "$1" == "%s\n" && "$2" == "{\"auths\""* ]]; then builtin printf "{\"au"; else builtin printf "$@"; fi; }
@@ -187,6 +195,22 @@ done
 check "short write, token: fails closed, nothing exported, no dir" '[[ "$(cat "$TMP/short_tok/res")" == "1|<unset>|" ]] && ! leftovers'
 check "short write, no token: falls back, nothing exported, no dir" '[[ "$(cat "$TMP/short_anon/res")" == "0|<unset>|" ]] && grep -q "could not write" "$TMP/short_anon/out" && ! leftovers'
 check "short write: docker never saw the throwaway config" '! grep -q "compose version" "$TMP/short_tok/argv.log"'
+
+echo "case: the throwaway dir cannot be removed"
+if [[ "$(id -u)" -eq 0 ]]; then
+    printf '  [skip] survivor warning: root ignores directory permissions\n'
+else
+    d="$TMP/survive"; mkdir -p "$d"; : > "$d/argv.log"
+    env -i PATH="$STUBBIN:/usr/bin:/bin" HOME="$FAKEHOME" TMPDIR="$TMP" STUB_LOG="$d" \
+        bash -c '
+            . "$1"
+            ghcr_auth_begin >/dev/null 2>&1
+            dir=$GHCR_AUTH_DIR; chmod 500 "$dir"
+            ghcr_auth_end
+            chmod 700 "$dir"; rm -rf "$dir"
+        ' _ "$HELPER" > "$d/out" 2>&1 || true
+    check "a surviving dir is reported, not silently forgotten" 'grep -q "could not remove" "$d/out"'
+fi
 
 echo "case: GHCR_USERNAME with ':' and a token with a trailing CR"
 run_case colon GHCR_TOKEN="$TOKEN" GHCR_USERNAME=a:b
@@ -222,7 +246,7 @@ check "anonymous mode: a denial suggests GHCR_TOKEN" '[[ "$(hint anonymous "$TMP
 
 # --- the REAL cleanup() and trap lines from test-upgrade-stack.sh ----------
 sed -n '/^cleanup() {/,/^}/p' "$PHASE2" > "$TMP/cleanup.sh"
-grep -E "^trap (cleanup EXIT|'exit 1[0-9]+' (INT|TERM|HUP)|':' PIPE)$" "$PHASE2" > "$TMP/traps.sh" || true
+grep -E "^trap (cleanup EXIT|'trap \":\" INT TERM HUP; exit 1[0-9]+' (INT|TERM|HUP)|':' PIPE)$" "$PHASE2" > "$TMP/traps.sh" || true
 check "extracted cleanup() and its five trap lines" '[[ -s "$TMP/cleanup.sh" && $(wc -l < "$TMP/traps.sh") -eq 5 ]]'
 
 # sig_case NAME HOW: start a Phase 2-shaped harness (output through a tee
@@ -230,11 +254,11 @@ check "extracted cleanup() and its five trap lines" '[[ -s "$TMP/cleanup.sh" && 
 # group, then signal it the way an ssh drop, a harness cancel or an
 # impatient operator would.
 sig_case() {
-    local name="$1" how="$2" d="$TMP/sig_$1" down_sleep="${3:-1}"
+    local name="$1" how="$2" d="$TMP/sig_$1" down_sleep="${3:-1}" compose_sleep="${4:-0}"
     mkdir -p "$d"; : > "$d/argv.log"
     set -m
     env -i PATH="$STUBBIN:/usr/bin:/bin" HOME="$FAKEHOME" TMPDIR="$TMP" STUB_LOG="$d" \
-        GHCR_TOKEN="$TOKEN" STUB_DOWN_SLEEP="$down_sleep" \
+        GHCR_TOKEN="$TOKEN" STUB_DOWN_SLEEP="$down_sleep" STUB_COMPOSE_SLEEP="$compose_sleep" \
         bash -c '
             . "$1"
             exec > >(tee -a "$STUB_LOG/console.log") 2>&1
@@ -275,6 +299,10 @@ sig_case() {
 echo "case: signals against the real cleanup()"
 sig_case hup group-HUP
 sig_case term group-TERM
+# HUP while begin is still in its `docker compose version` probe (stub sleeps
+# 30 s): the credential is already on disk, so the scrub must still run.
+sig_case probe group-HUP 0 30
+check "HUP mid-probe: credential scrubbed before teardown" '[[ -s "$TMP/sig_probe/cfg_at_down" ]] && ! grep -qF "$TOKEN_B64" "$TMP/sig_probe/cfg_at_down"'
 if [[ "$(trap -p INT)" == "trap -- '' SIGINT" ]]; then
     # Launched in the background by a non-interactive shell: SIGINT was
     # ignored on entry and no child shell can trap it, so the case cannot run.
@@ -291,6 +319,10 @@ fi
 echo "case: Phase 2 wiring (best-effort source-text checks)"
 first_begin=$(grep -n '^if ! ghcr_auth_begin' "$PHASE2" | head -1 | cut -d: -f1)
 first_pull=$(grep -n 'pull >> "\$LOG_FILE"' "$PHASE2" | head -1 | cut -d: -f1)
+unexport=$(grep -n '^\[\[ -n "\${GHCR_TOKEN+set}" \]\] && export -n GHCR_TOKEN$' "$PHASE2" | head -1 | cut -d: -f1 || true)
+first_tee=$(grep -n 'exec > >(tee' "$PHASE2" | head -1 | cut -d: -f1 || true)
+first_probe=$(grep -n '^if ! docker_available' "$PHASE2" | head -1 | cut -d: -f1 || true)
+check "GHCR_TOKEN's export is dropped before docker_available and the tee" '[[ -n "$unexport" && $unexport -lt $first_probe && $unexport -lt $first_tee ]]'
 check "ghcr_auth_begin runs before the first pull" '[[ -n "$first_begin" && -n "$first_pull" && $first_begin -lt $first_pull ]]'
 check "cleanup() first sets no-op INT/TERM/HUP/PIPE handlers, then scrubs" '[[ "$(sed -n 2p "$TMP/cleanup.sh" | tr -d " ")" == "trap'"':'"'INTTERMHUPPIPE" && "$(sed -n 3p "$TMP/cleanup.sh" | tr -d " ")" == ghcr_auth_scrub ]]'
 check "cleanup() ends with ghcr_auth_end" '[[ "$(tail -2 "$TMP/cleanup.sh" | head -1 | tr -d " ")" == ghcr_auth_end ]]'

@@ -112,6 +112,10 @@ fi
 # (ghcr_auth_begin / _end / _log_offset / _pull_hint).
 # shellcheck source=scripts/test/_ghcr_auth.sh
 . "$HERE/_ghcr_auth.sh"
+# Keep GHCR_TOKEN as a shell variable for ghcr_auth_begin (which unsets it)
+# but drop its export now, so nothing Phase 2 starts first (docker_available,
+# gh, the tee below) inherits it.
+[[ -n "${GHCR_TOKEN+set}" ]] && export -n GHCR_TOKEN
 
 # The api_token_count helper decides whether a token list is EMPTY or UNREADABLE,
 # and fixtures-verify reads "empty" as a PASS on a cutover edge. If that helper is
@@ -261,9 +265,11 @@ cleanup() {
 trap cleanup EXIT
 # Turn INT/TERM/HUP into a normal exit so the EXIT trap above runs and the
 # throwaway docker config (a plaintext credential with GHCR_TOKEN) is removed.
-trap 'exit 130' INT
-trap 'exit 143' TERM
-trap 'exit 129' HUP
+# Each handler first neutralises all three, so a second signal arriving
+# before cleanup()'s own first line cannot `exit` out of the EXIT trap.
+trap 'trap ":" INT TERM HUP; exit 130' INT
+trap 'trap ":" INT TERM HUP; exit 143' TERM
+trap 'trap ":" INT TERM HUP; exit 129' HUP
 # A signal to the whole process group also kills the `tee` above, and bash
 # then reports the killed foreground child ("Terminated") into that dead pipe:
 # with the default SIGPIPE action the shell dies right there, before the EXIT
@@ -283,8 +289,8 @@ info "compose: $HERE/docker-compose.upgrade-test.yml"
 # only warns and falls back to the user's config; with it, it fails here.
 # See _ghcr_auth.sh.
 if ! ghcr_auth_begin; then
-    fl "ghcr.io credentials from GHCR_TOKEN could not be set up"
-    record_gate "FAIL" "$(($(elapsed_ms "$GATE_START") / 1000))" "ghcr.io credentials from GHCR_TOKEN could not be set up"
+    fl "throwaway docker config could not be set up (GHCR_TOKEN set, so fail closed); cause in the ghcr-auth line above"
+    record_gate "FAIL" "$(($(elapsed_ms "$GATE_START") / 1000))" "throwaway docker config could not be set up (GHCR_TOKEN set, fail closed): see the ghcr-auth line in upgrade.log"
     exit 1
 fi
 

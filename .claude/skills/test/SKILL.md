@@ -42,7 +42,7 @@ The skill runs on both **Linux** (CI, WSL2) and **macOS** (operator dev box). Th
 **What skips on macOS without a running Docker daemon:**
 - Phase 1 docker-image-build → SKIP (operator can build locally only what they need)
 - Phase 2 upgrade-test → SKIP via `test-upgrade-stack.sh`'s `docker_available` early-out, gate row records SKIP with operator-readable note
-- Phase 2 with docker running but the keychain unreadable (any non-Terminal session) → still pulls: every Phase 2 docker call goes through a throwaway config with no credential store (see "Registry credentials" under Phase 2)
+- Phase 2 with docker running but the keychain unreadable (any non-Terminal session) → normally still pulls: Phase 2's compose calls go through a throwaway config with no credential store; if that config cannot be built (a `ghcr-auth: warning`) and `GHCR_TOKEN` is unset, it falls back to your own config and the keychain failure returns (see "Registry credentials" under Phase 2)
 - Phase 6 sanitizers → still dispatches to the `yuzu-bigtam-linux` self-hosted pool, unaffected by local Docker availability
 
 Everything else (Phase 0 preflight, Phase 0b tooling, Phase 1 C++ + Erlang build, Phase 5 unit/EUnit/dialyzer, Phase 7a perf, Phase 8 teardown) runs natively on macOS. Phase 4 (native stack) and the live-stack Phase 5 gates (integration, e2e, synthetic-UAT, puppeteer, browser-smoke, and the CT real-upstream gate) need a native `yuzu-server`, which macOS no longer builds (ADR-0035 step 3), so on macOS they fail loudly until step 5: run them on the Linux stack. Phase 7b coverage is Linux-only: on macOS the gate refuses with a WARN row (#6187).
@@ -402,9 +402,9 @@ limit. Set it in the environment that launches `/test` (optional
 `GHCR_USERNAME`, default `ghcr-token`; ghcr.io accepts any username with a
 token). Its credential is written straight into the throwaway `config.json`
 as `base64(user:token)`: there is no `docker login` (on macOS it would try to
-SAVE into the keychain and fail the same way). The helper copies the token
-into a local and unsets `GHCR_TOKEN` before any command runs, so no Phase 2
-child process inherits it; the token is expanded only by the `printf`
+SAVE into the keychain and fail the same way). `test-upgrade-stack.sh` drops the
+variable's export before it starts anything, and the helper copies the token
+into a local and unsets it, so no Phase 2 child process inherits it; the token is expanded only by the `printf`
 builtin into a pipe and a file, never into an argv; xtrace is suspended
 while it is in scope; it is never written to the log or the test-runs DB.
 The EXIT trap scrubs the credential first and removes the directory last.
@@ -420,9 +420,12 @@ hands over gh's whole OAuth token (`repo`, `workflow`, ...), not a
 read-only one. Phase 2 can only scrub its own process: the variable stays
 set in the shell or Claude Code session you exported it in, and every tool
 that session runs inherits it, so prefer setting it per run
-(`GHCR_TOKEN=... bash scripts/test/test-upgrade-stack.sh ...` or around
-`/test`) over launching a whole session with it, and never in a shell
-profile, `.claude/settings.json`, or `settings.local.json` (gitignored, but
+(`GHCR_TOKEN="$(<~/.config/yuzu/ghcr-read-token)" bash
+scripts/test/test-upgrade-stack.sh ...`, or the same around `/test`) over
+launching a whole session with it. Take the value from a command or an
+owner-only (0600) file, never type it literally: a literal lands in your
+shell history or the Claude Code transcript, both plaintext at rest. Never
+set it in a shell profile, `.claude/settings.json`, or `settings.local.json` (gitignored, but
 plaintext at rest). A SIGKILL skips every trap and leaves the directory, with
 the credential in it, under `${TMPDIR:-/tmp}/yuzu-ghcr-auth.*`; delete it by
 hand. Tests: `bash tests/shell/test_ghcr_auth.sh`.
