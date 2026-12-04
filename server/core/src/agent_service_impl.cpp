@@ -1655,9 +1655,18 @@ grpc::Status AgentServiceImpl::Subscribe(
     // can tear this long-lived stream down if the cert is later revoked (the gate
     // above only runs once, at establishment). Only captured when a revocation
     // checker is wired (CA active) so a non-PKI deployment stores nothing.
-    registry_.set_stream(agent_id, stream, context,
-                         revocation_checker_ ? extract_peer_cert_pem(*context) : std::string{});
-    registry_.map_session(session_id, agent_id);
+    const auto attached = registry_.set_stream(
+        agent_id, stream, context,
+        revocation_checker_ ? extract_peer_cert_pem(*context) : std::string{}, session_id);
+    // Every way out of this frame, unwinding included, detaches this stream: detach_stream clears
+    // it by identity and returns only once no send is still using it. The call after the read loop
+    // makes this one a repeat, which is safe.
+    struct DetachOnExit {
+        AgentRegistry& registry;
+        const std::shared_ptr<AgentSession>& session;
+        const AgentCommandStream* stream;
+        ~DetachOnExit() { registry.detach_stream(session, stream); }
+    } const detach_on_exit{registry_, attached, stream};
     // HA WS-5 #5685 follow-up: the arrival mirror of the departure mirror below. Hygiene only (it
     // drops a previous session's plugin list); the verdict is confirmed against the directory row.
     mirror_arrival_to_presence(
@@ -1980,9 +1989,10 @@ grpc::Status AgentServiceImpl::Subscribe(
         }
     }
 
-    // Agent disconnected — use session-aware cleanup so a stale Subscribe
-    // handler doesn't clobber a newer connection from the same agent_id.
-    registry_.clear_stream_if_session(agent_id, session_id);
+    // Agent disconnected — detach this handler's own stream (waiting for a write still using it),
+    // then use session-aware removal so a stale Subscribe handler doesn't clobber a newer
+    // connection from the same agent_id.
+    registry_.detach_stream(attached, stream);
     const bool removed_current_session = registry_.remove_agent_if_session(agent_id, session_id);
     // HA WS-5 (ADR-2002 §7a): mirror the departure into durable presence
     // (session clear, row kept for the roster, #5678) via the helper both

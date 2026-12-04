@@ -1382,18 +1382,20 @@ function swClose(x) {
   if (box && box.id) swShut(box);
 }
 /* Sync now: pick the devices (this device / a scope expression or group / the whole fleet), confirm
-   the count, POST /api/v1/hardware/sync. Two shared-dialog steps; the server enforces every bound. */
+   the count, POST /api/v1/hardware/sync. Two shared-dialog steps; the server enforces every bound.
+   A group or whole-fleet run carries confirm: true because the route requires it. */
 function swSyncDone(r) {
   var d = r.data && r.data.data, msg, skip = [];
   if (!r.ok || !d) {
     if (typeof showToast === 'function') showToast(r.message || ('Sync request failed (' + r.status + ')'), 'error');
     return;
   }
-  msg = 'Sync requested for ' + d.agents_reached + ' device' + (d.agents_reached === 1 ? '' : 's');
+  msg = (d.joined ? 'A sync of these devices is already running; nothing new was sent. That run asked '
+                  : 'Sync requested for ') + d.agents_reached + ' device' + (d.agents_reached === 1 ? '' : 's');
   if (d.skipped_offline) skip.push(d.skipped_offline + ' not connected to this server');
   if (d.skipped_version) skip.push(d.skipped_version + ' on an agent older than 0.13.1');
   if (skip.length) msg += ' (skipped: ' + skip.join(', ') + ')';
-  if (typeof showToast === 'function') showToast(msg, d.agents_reached ? 'success' : 'warning');
+  if (typeof showToast === 'function') showToast(msg, d.agents_reached && !d.joined ? 'success' : 'warning');
 }
 function swSync() {
   var D = window.YuzuDialog;
@@ -1407,8 +1409,8 @@ function swSync() {
     title: 'Sync now',
     body: 'Ask devices to re-send their installed-software inventory now instead of waiting for the daily sync. ' +
           'This server asks the devices connected to it. Devices not connected to this server (including one ' +
-          'attached to another server) and agents older than 0.13.1 are skipped, and one request reaches at ' +
-          'most 500 devices.',
+          'attached to another server) and agents older than 0.13.1 are skipped. There is no device limit; ' +
+          'a large run is paced.',
     fields: [
       { name: 'kind', label: 'Which devices', type: 'select', options: opts },
       { name: 'expr', label: 'Scope expression or group', type: 'text', maxlength: 1024,
@@ -1437,8 +1439,8 @@ function swSync() {
     if (!v) return null;
     var e = v.expr.trim(), body = { source: 'installed_software' }, what;
     if (v.kind === 'device') { body.scope = id; what = '1 device (' + host + ') will be asked to re-send its software inventory.'; }
-    else if (v.kind === 'fleet') { body.scope = '__all__'; what = 'Every device connected to this server that you can reach will be asked to re-send its software inventory.'; }
-    else if (e.indexOf('group:') === 0) { body.scope = e; what = 'Every device in ' + e + ' that is connected to this server will be asked to re-send its software inventory.'; }
+    else if (v.kind === 'fleet') { body.scope = '__all__'; body.confirm = true; what = 'Every device connected to this server that you can reach will be asked to re-send its software inventory.'; }
+    else if (e.indexOf('group:') === 0) { body.scope = e; body.confirm = true; what = 'Every device in ' + e + ' that is connected to this server will be asked to re-send its software inventory.'; }
     else {
       body.scope_expression = e;
       what = (count === null ? 'The devices matching this scope' : count + ' device' + (count === 1 ? ' matches' : 's match') + ' this scope and') +
