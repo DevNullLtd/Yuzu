@@ -1408,7 +1408,7 @@ int main(int argc, char* argv[]) {
             return EXIT_FAILURE;
         }
         if (!yuzu::server::is_valid_clickhouse_identifier(cfg.clickhouse_table, true)) {
-            std::cerr << "Invalid --clickhouse-table: use letters, digits, underscore and dot "
+            std::cerr << "Invalid --clickhouse-table: use letters, digits, underscore and at most one interior dot "
                          "only\n";
             return EXIT_FAILURE;
         }

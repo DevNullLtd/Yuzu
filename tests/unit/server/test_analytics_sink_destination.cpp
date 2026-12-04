@@ -476,3 +476,17 @@ TEST_CASE("httplib falls back to another host for an origin it cannot parse; the
     httplib::Client good("http://[::ffff:a00:1]:8123");
     CHECK(client_matches_target(good.host(), good.port(), "::ffff:a00:1", 8123));
 }
+
+TEST_CASE("ClickHouseSink::send: a client not pointed at the judged host is declined and counted",
+          "[analytics_sink][security]") {
+    yuzu::MetricsRegistry m;
+    // Built by hand, bypassing the parser: httplib cannot parse this origin and would fall back to
+    // the whole text as a host on port 80, while the judged host is the IPv6 literal.
+    ClickHouseTarget t{"http", "::ffff:10.0.0.1", 8123, "http://[::ffff:10.0.0.1]:8123"};
+    auto sink = make_clickhouse_sink(t, "yuzu", "yuzu_events", "", "",
+                                     ClickHouseSinkOptions{&m, {}, {}});
+    auto ev = one_event();
+    CHECK_FALSE(sink->send(ev));
+    CHECK(counter_line(m, "destination_mismatch") == "1");
+    CHECK(counter_line(m, "destination_refused") == "absent");
+}
