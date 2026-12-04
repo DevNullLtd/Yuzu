@@ -1,0 +1,246 @@
+// win_cert_store_read.cpp -- bounded reads of the Windows system certificate stores: the CryptoAPI
+// calls. The paging decisions are in yuzu/agent/win_cert_store_read.hpp (detail::page_cert_store), which
+// also says why this lives in agent-core and what the properties rule is.
+//
+// No key API is called here: not CryptAcquireCertificatePrivateKey, not CryptAcquireContext, not
+// NCryptOpenKey, not any call that opens or exports a key. A property is read with
+// CertGetCertificateContextProperty after its id passes cert_prop_readable.
+
+#include <yuzu/agent/win_cert_store_read.hpp>
+
+#include "win_bounded_run.hpp"
+
+#ifdef _WIN32
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <wincrypt.h>
+
+#include "win_str.hpp" // yuzu::win::to_wide, from_wide (agents/shared)
+
+#endif
+
+namespace yuzu::agent::win {
+
+namespace {
+
+// Process-wide: one read of each kind in flight, each in a slot of its own.
+SingleFlightSlot& g_cert_names_slot = detail::new_slot();
+SingleFlightSlot& g_cert_page_slot = detail::new_slot();
+
+#ifdef _WIN32
+
+// The refusal table and the flattened property are by the SDK's own symbols.
+static_assert(prop_id::kKeyProvHandle == CERT_KEY_PROV_HANDLE_PROP_ID);
+static_assert(prop_id::kKeyProvInfo == CERT_KEY_PROV_INFO_PROP_ID);
+static_assert(prop_id::kKeyContext == CERT_KEY_CONTEXT_PROP_ID);
+static_assert(prop_id::kKeySpec == CERT_KEY_SPEC_PROP_ID);
+static_assert(prop_id::kSmartCardData == CERT_SMART_CARD_DATA_PROP_ID);
+static_assert(prop_id::kFortezzaData == CERT_FORTEZZA_DATA_PROP_ID);
+static_assert(prop_id::kSmartCardRootInfo == CERT_SMART_CARD_ROOT_INFO_PROP_ID);
+static_assert(prop_id::kNcryptKeyHandle == CERT_NCRYPT_KEY_HANDLE_PROP_ID);
+static_assert(prop_id::kHcryptProvOrNcryptKeyHandle == CERT_HCRYPTPROV_OR_NCRYPT_KEY_HANDLE_PROP_ID);
+static_assert(prop_id::kScardPinId == CERT_SCARD_PIN_ID_PROP_ID);
+static_assert(prop_id::kScardPinInfo == CERT_SCARD_PIN_INFO_PROP_ID);
+static_assert(prop_id::kNcryptKeyHandleTransfer == CERT_NCRYPT_KEY_HANDLE_TRANSFER_PROP_ID);
+static_assert(prop_id::kHcryptProvTransfer == CERT_HCRYPTPROV_TRANSFER_PROP_ID);
+
+[[nodiscard]] DWORD location_flag(CertStoreLocation l) noexcept {
+    switch (l) {
+    case CertStoreLocation::LocalMachine: return CERT_SYSTEM_STORE_LOCAL_MACHINE;
+    case CertStoreLocation::LocalMachineGroupPolicy: return CERT_SYSTEM_STORE_LOCAL_MACHINE_GROUP_POLICY;
+    case CertStoreLocation::LocalMachineEnterprise: return CERT_SYSTEM_STORE_LOCAL_MACHINE_ENTERPRISE;
+    case CertStoreLocation::Services: return CERT_SYSTEM_STORE_SERVICES;
+    case CertStoreLocation::Users: return CERT_SYSTEM_STORE_USERS;
+    case CertStoreLocation::CurrentUser: return CERT_SYSTEM_STORE_CURRENT_USER;
+    case CertStoreLocation::CurrentUserGroupPolicy: return CERT_SYSTEM_STORE_CURRENT_USER_GROUP_POLICY;
+    case CertStoreLocation::CurrentService: return CERT_SYSTEM_STORE_CURRENT_SERVICE;
+    }
+    return CERT_SYSTEM_STORE_LOCAL_MACHINE;
+}
+
+struct NameSink {
+    CertStoreNames* out = nullptr;
+};
+
+BOOL WINAPI collect_store_name(const void* system_store, DWORD /*flags*/, PCERT_SYSTEM_STORE_INFO /*info*/,
+                               void* /*reserved*/, void* arg) {
+    auto* sink = static_cast<NameSink*>(arg);
+    if (sink->out->names.size() >= kMaxCertStoreNames) {
+        sink->out->truncated = true;
+        return FALSE; // stop the enumeration
+    }
+    sink->out->names.push_back(yuzu::win::from_wide(static_cast<const wchar_t*>(system_store)));
+    return TRUE;
+}
+
+CertStoreNames read_names_raw(CertStoreLocation location) {
+    CertStoreNames out;
+    out.status = BoundedStatus::Completed;
+    NameSink sink{&out};
+    SetLastError(0);
+    if (!CertEnumSystemStore(location_flag(location), nullptr, &sink, collect_store_name) && !out.truncated)
+        out.win_error = static_cast<std::uint32_t>(GetLastError());
+    return out;
+}
+
+/// One open store handle and the context of the pass in progress; the worker owns both.
+struct OpenStore {
+    HCERTSTORE handle = nullptr;
+    PCCERT_CONTEXT current = nullptr;
+    std::uint32_t enum_error = 0;
+
+    OpenStore() = default;
+    OpenStore(const OpenStore&) = delete;
+    OpenStore& operator=(const OpenStore&) = delete;
+    ~OpenStore() {
+        if (current)
+            CertFreeCertificateContext(current);
+        if (handle)
+            CertCloseStore(handle, 0);
+    }
+
+    void rewind() {
+        if (current)
+            CertFreeCertificateContext(current);
+        current = nullptr;
+    }
+    std::optional<std::span<const std::uint8_t>> next() {
+        current = CertEnumCertificatesInStore(handle, current); // frees the previous context
+        if (current == nullptr) {
+            const DWORD err = GetLastError();
+            if (err != CRYPT_E_NOT_FOUND && enum_error == 0)
+                enum_error = static_cast<std::uint32_t>(err); // a real fault, not the end of the store
+            return std::nullopt;
+        }
+        return std::span<const std::uint8_t>(current->pbCertEncoded, current->cbCertEncoded);
+    }
+
+    /// CERT_KEY_PROV_INFO_PROP_ID is read once and flattened; its presence is the key association.
+    void read_key_prov_info(CertStoreItem& item) const {
+        DWORD cb = 0;
+        if (!CertGetCertificateContextProperty(current, CERT_KEY_PROV_INFO_PROP_ID, nullptr, &cb) || cb == 0 ||
+            cb > kMaxCertPropBytes)
+            return;
+        std::vector<std::uint8_t> buf(cb);
+        if (!CertGetCertificateContextProperty(current, CERT_KEY_PROV_INFO_PROP_ID, buf.data(), &cb) ||
+            cb < sizeof(CRYPT_KEY_PROV_INFO))
+            return;
+        const auto* info = reinterpret_cast<const CRYPT_KEY_PROV_INFO*>(buf.data());
+        // the strings point into `buf`
+        item.key_provider = yuzu::win::from_wide(info->pwszProvName);
+        item.key_container = yuzu::win::from_wide(info->pwszContainerName);
+        item.key_type = info->dwProvType;
+        item.key_spec = info->dwKeySpec;
+    }
+
+    void read_props(CertStoreItem& item) const {
+        DWORD id = 0;
+        std::size_t seen = 0;
+        while ((id = CertEnumCertificateContextProperties(current, id)) != 0) {
+            if (id == CERT_KEY_PROV_INFO_PROP_ID) {
+                item.key_prov_info_present = true;
+                read_key_prov_info(item);
+                continue;
+            }
+            if (!cert_prop_readable(id))
+                continue; // a key handle, a transfer or smart-card data: never sized, never copied
+            if (++seen > kMaxCertProps) {
+                item.props_cut = true;
+                break;
+            }
+            DWORD cb = 0;
+            if (!CertGetCertificateContextProperty(current, id, nullptr, &cb))
+                continue;
+            CertStoreProp prop;
+            prop.id = id;
+            prop.real_len = cb;
+            if (cb > kMaxCertPropBytes) {
+                prop.over_bound = true;
+            } else if (cb != 0) {
+                prop.bytes.resize(cb);
+                if (!CertGetCertificateContextProperty(current, id, prop.bytes.data(), &cb))
+                    continue;
+                prop.bytes.resize(cb);
+                prop.real_len = cb;
+            }
+            item.props.push_back(std::move(prop));
+        }
+    }
+};
+
+CertStorePage read_page_raw(CertStoreLocation location, const std::string& store_name, const std::string& floor_id,
+                            std::size_t max_items, std::size_t max_bytes) {
+    OpenStore store;
+    CertStoreOps ops;
+    store.handle = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0,
+                                 location_flag(location) | CERT_STORE_READONLY_FLAG | CERT_STORE_OPEN_EXISTING_FLAG,
+                                 yuzu::win::to_wide(store_name).c_str());
+    if (store.handle == nullptr)
+        ops.open_error = static_cast<std::uint32_t>(GetLastError());
+    ops.next = [&store] { return store.next(); };
+    ops.rewind = [&store] { store.rewind(); };
+    ops.read_props = [&store](CertStoreItem& item) { store.read_props(item); };
+    CertStorePage page = detail::page_cert_store(ops, floor_id, max_items, max_bytes);
+    if (store.enum_error != 0) { // a failed enumeration is an error, never a short page
+        page = CertStorePage{};
+        page.status = BoundedStatus::Completed;
+        page.win_error = store.enum_error;
+    }
+    return page;
+}
+
+#else
+
+CertStoreNames read_names_raw(CertStoreLocation) {
+    CertStoreNames out;
+    out.status = BoundedStatus::Completed;
+    out.win_error = 120; // ERROR_CALL_NOT_IMPLEMENTED: no certificate stores on this OS
+    return out;
+}
+
+CertStorePage read_page_raw(CertStoreLocation, const std::string&, const std::string&, std::size_t, std::size_t) {
+    CertStorePage out;
+    out.status = BoundedStatus::Completed;
+    out.win_error = 120;
+    return out;
+}
+
+#endif
+
+} // namespace
+
+// The driver is instantiated here so every byte the detached thread runs is agent-core text.
+
+CertStoreNames read_cert_store_names(CertStoreLocation location, std::chrono::milliseconds deadline) {
+    return detail::run_bounded_read<CertStoreNames>(g_cert_names_slot, deadline, "cert_store_names",
+                                                    [location] { return read_names_raw(location); });
+}
+
+CertStorePage read_cert_store_page(CertStoreLocation location, const std::string& store_name,
+                                   const std::string& floor_id, std::size_t max_items, std::size_t max_bytes,
+                                   std::chrono::milliseconds deadline) {
+    // The worker owns copies of the request: it can outlive this call.
+    return detail::run_bounded_read<CertStorePage>(
+        g_cert_page_slot, deadline, "cert_store_page",
+        [location, store = store_name, floor = floor_id, max_items, max_bytes] {
+            return read_page_raw(location, store, floor, max_items, max_bytes);
+        });
+}
+
+CertStoreNames read_cert_store_names_for_test(std::chrono::milliseconds deadline,
+                                              const std::function<CertStoreNames()>& reader) {
+    return detail::run_bounded_read<CertStoreNames>(g_cert_names_slot, deadline, "cert_store_names", reader);
+}
+
+CertStorePage read_cert_store_page_for_test(std::chrono::milliseconds deadline,
+                                            const std::function<CertStorePage()>& reader) {
+    return detail::run_bounded_read<CertStorePage>(g_cert_page_slot, deadline, "cert_store_page", reader);
+}
+
+} // namespace yuzu::agent::win
