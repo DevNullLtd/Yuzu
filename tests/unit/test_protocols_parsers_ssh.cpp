@@ -231,6 +231,28 @@ TEST_CASE("protocols ssh: trustedusercakeys, hostcertificate and hostkey are ref
     CHECK(bindings[3]->use == Use::trust_anchor);
 }
 
+TEST_CASE("protocols ssh: a PKCS#11 URI named by HostKey, HostCertificate or TrustedUserCAKeys is cut to its scheme",
+          "[protocols][ssh]") {
+    const std::string pin = "pkcs11:token=x;object=y?pin-value=S3CRET&pin-source=file:pin";
+    for (const char* keyword : {"HostKey", "HostCertificate", "TrustedUserCAKeys"})
+        for (const std::string& value : {pin, "\" " + pin + "\"", "'" + pin + "'"}) {
+            INFO(keyword << " " << value);
+            const auto r = run_ssh(std::string(keyword) + " " + value + "\n", SshDialect::server);
+            std::size_t bindings = 0;
+            for (const auto& row : r.rows) {
+                const auto text = format_row(row);
+                for (const auto* needle : {"pin-value", "pin-source", "S3CRET", "?"})
+                    CHECK(text.find(needle) == std::string::npos);
+                if (const auto* b = std::get_if<Binding>(&row)) {
+                    ++bindings;
+                    CHECK(b->ref == "pkcs11:");
+                    CHECK(b->resolve == Resolve::unsupported_ref);
+                }
+            }
+            CHECK(bindings == 1);
+        }
+}
+
 TEST_CASE("protocols ssh: an unterminated quote is a coverage reason and the line is skipped", "[protocols][ssh]") {
     const auto r = run_ssh("Ciphers \"aes256-ctr\nMACs hmac-sha2-256\n", SshDialect::server);
     CHECK(r.end.state == CoverageState::partial);

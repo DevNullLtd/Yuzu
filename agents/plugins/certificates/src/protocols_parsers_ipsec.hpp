@@ -137,7 +137,10 @@ inline bool parse_swanctl_conf(std::string_view text, const FileCtx& f, SwanctlS
         const bool remote = lower_ascii(st.path.back()).starts_with("remote");
         if ((kv->key == "certs" && local) || (kv->key == "cacerts" && remote)) {
             const std::string dir = st.root + (kv->key == "certs" ? "/x509" : "/x509ca");
-            for (const auto& file : detail::split_commas(kv->value))
+            // A value opaque_ref cuts is ONE reference: split at its commas, the tail of a PIN would read as a path.
+            const auto files = detail::opaque_ref(kv->value) ? std::vector<std::string>{std::string(kv->value)}
+                                                             : detail::split_commas(kv->value);
+            for (const auto& file : files)
                 if (!out.emit(detail::path_binding(f, Role::both, no, scope, "-", dir, file,
                                                    kv->key == "certs" ? Use::presented : Use::trust_anchor)))
                     return false;

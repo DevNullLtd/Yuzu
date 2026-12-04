@@ -31,6 +31,7 @@
 #include <cctype>
 #include <cstddef>
 #include <functional>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -455,10 +456,55 @@ using IncludeFn = std::function<bool(std::string_view pattern, const IncludePars
     return s;
 }
 
+namespace detail {
+/// The scheme of a URI-form reference (`pkcs11:`, `engine:`, `data:`, `store:`, `blob://`, `keystore://`):
+/// two or more scheme characters (RFC 3986: a letter, then letters, digits, `+`, `-` or `.`) and a `:`. One
+/// letter and a `:` is a Windows drive, not a scheme. It is read past leading blanks, control bytes and quote
+/// characters, which a quoted value (`" pkcs11:..."`) keeps and a reader strips. Empty when the reference is
+/// not URI-form.
+[[nodiscard]] inline std::string_view uri_scheme(std::string_view r) {
+    std::size_t skip = 0;
+    while (skip < r.size() && (static_cast<unsigned char>(r[skip]) <= ' ' || r[skip] == 0x7f || r[skip] == '"' || r[skip] == '\''))
+        ++skip;
+    r.remove_prefix(skip);
+    if (r.empty() || std::isalpha(static_cast<unsigned char>(r[0])) == 0)
+        return {};
+    std::size_t i = 1;
+    while (i < r.size() && (std::isalnum(static_cast<unsigned char>(r[i])) != 0 || r[i] == '+' || r[i] == '-' || r[i] == '.'))
+        ++i;
+    return i >= 2 && i < r.size() && r[i] == ':' ? r.substr(0, i) : std::string_view{};
+}
+
+/// What a row may show of a certificate reference that can carry a secret: nullopt when the reference may
+/// be shown as written, else the only text of it that may be. A URI-form reference is cut to its scheme
+/// (`pkcs11:`): the rest can carry a PIN (pin-value, pin-source) or inline key material (`data:`), and no read
+/// can follow it anyway. A reference that is not URI-form but names a PIN (a URI behind other text) is `-`.
+[[nodiscard]] inline std::optional<std::string> opaque_ref(std::string_view ref) {
+    if (const auto scheme = uri_scheme(ref); !scheme.empty())
+        return std::string(scheme) + ":";
+    const auto names = [&](std::string_view lower_needle) {
+        return std::search(ref.begin(), ref.end(), lower_needle.begin(), lower_needle.end(), [](char a, char b) {
+                   return std::tolower(static_cast<unsigned char>(a)) == b;
+               }) != ref.end();
+    };
+    if (names("pin-value") || names("pin-source"))
+        return std::string("-");
+    return std::nullopt;
+}
+} // namespace detail
+
+/// EVERY binding passes here, so no call site can show a reference in full that opaque_ref cuts: the cut
+/// reference replaces the text (its buffer wiped first, then released with its capacity) and the binding's
+/// resolve is `unsupported_ref`.
 [[nodiscard]] inline Binding make_binding(const FileCtx& f, Role role, std::size_t line, std::string scope,
                                           std::string endpoint, RefKind kind, std::string ref,
                                           Use use = Use::presented) {
     Binding b;
+    if (auto cut = detail::opaque_ref(ref)) {
+        detail::wipe(ref);
+        ref.swap(*cut);
+        b.resolve = Resolve::unsupported_ref;
+    }
     b.family = f.family;
     b.implementation = std::string(f.implementation);
     b.role = role;

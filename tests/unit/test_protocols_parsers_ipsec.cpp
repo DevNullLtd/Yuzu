@@ -375,6 +375,111 @@ TEST_CASE("protocols ipsec: a URI-form certificate reference is never copied pas
     CHECK(ref_of({}, "[inline]").resolve == Resolve::unsupported_ref);
 }
 
+TEST_CASE("protocols ipsec: a PKCS#11 PIN reaches no row, whichever parser or spelling carries the reference",
+          "[protocols][ipsec]") {
+    // One binding, its reference cut to `pkcs11:` and unresolvable, and nothing of the PIN, the PIN source, the
+    // query or the tail of a comma-split value in any formatted row.
+    const auto check = [](const Run& r, std::string_view where) {
+        INFO(where);
+        std::size_t bindings = 0;
+        for (const auto& row : r.rows)
+            if (const auto* b = std::get_if<Binding>(&row)) {
+                ++bindings;
+                CHECK(b->ref == "pkcs11:");
+                CHECK(b->resolve == Resolve::unsupported_ref);
+            }
+        CHECK(bindings == 1);
+        const auto all = everything(r);
+        for (const auto* needle : {"pin-value", "pin-source", "S3CRET", "TAIL99", "?"})
+            CHECK(all.find(needle) == std::string::npos);
+    };
+    const std::string pin = "pkcs11:token=x;object=y;pin-value=S3CRET";
+
+    // ipsec.conf: no `/` and no certificate suffix takes the nickname branch, which never reached path_binding.
+    const auto leftcert = [&](const std::string& value) {
+        return run([&](Emitter& out) {
+            REQUIRE(parse_ipsec_conf("conn a\n  leftcert=" + value + "\n", ctx("linux.strongswan", "strongswan", Family::ipsec, "/etc/ipsec.conf"),
+                                     out, nullptr));
+        });
+    };
+    check(leftcert("pkcs11:token=x;object=y?pin-value=S3CRET&pin-source=file:pin"), "ipsec.conf leftcert nickname form");
+    check(leftcert("pkcs11:token=x?module-path=/usr/lib/p.so&pin-value=S3CRET"), "ipsec.conf leftcert path form");
+
+    // A quoted value keeps its leading blank (the unquote strips only the double quotes), so it has no scheme
+    // at its first byte: through every parser that reads a quoted reference.
+    struct Spelling {
+        const char* label;
+        const char* open;
+        const char* close;
+        const char* lead;
+    };
+    for (const auto& sp : {Spelling{"leading space", "\"", "\"", " "}, Spelling{"single quote", "'", "'", ""},
+                           Spelling{"tab", "\"", "\"", "\t"}, Spelling{"space inside single quotes", "'", "'", " "}}) {
+        const auto v = std::string(sp.open) + sp.lead + pin + sp.close;
+        check(run([&](Emitter& out) {
+                  REQUIRE(parse_wpa_supplicant("network={\n ca_cert=" + v + "\n}\n", ctx("linux.wpa_supplicant", "wpa_supplicant", Family::tls, "/etc/w.conf"), out));
+              }),
+              std::string("wpa_supplicant ca_cert, ") + sp.label);
+        NginxState ns;
+        check(run([&](Emitter& out) {
+                  REQUIRE(parse_nginx_conf("http { ssl_certificate " + v + "; }\n", ctx("linux.nginx", "nginx", Family::tls, "/etc/nginx/nginx.conf"),
+                                           ns, out, nullptr));
+              }),
+              std::string("nginx ssl_certificate, ") + sp.label);
+        ApacheState as;
+        check(run([&](Emitter& out) {
+                  REQUIRE(parse_apache_conf("SSLCertificateFile " + v + "\n", ctx("linux.apache", "apache", Family::tls, "/etc/apache2/apache2.conf"),
+                                            as, out, nullptr));
+              }),
+              std::string("Apache SSLCertificateFile, ") + sp.label);
+        check(run([&](Emitter& out) {
+                  REQUIRE(parse_openvpn_conf("ca " + v + "\n", ctx("linux.openvpn", "openvpn", Family::tls, "/etc/openvpn/a.conf"), out));
+              }),
+              std::string("OpenVPN ca, ") + sp.label);
+    }
+
+    // swanctl: certs and cacerts are comma lists; a PIN with a comma must not leave its tail as a path.
+    for (const char* key : {"certs", "cacerts"}) {
+        SwanctlState st;
+        st.root = "/etc/swanctl";
+        const auto block = std::string(key) == "certs" ? "local" : "remote";
+        check(run([&](Emitter& out) {
+                  REQUIRE(parse_swanctl_conf(std::string("connections {\n corp {\n  ") + block + " {\n   " + key +
+                                                 " = pkcs11:token=x;pin-value=AB,TAIL99\n  }\n }\n}\n",
+                                             ctx("linux.strongswan", "strongswan", Family::ipsec, "/etc/swanctl/swanctl.conf"), st, out, nullptr));
+              }),
+              std::string("swanctl ") + key + " with a comma in the PIN");
+    }
+
+    // A URI behind other text has no scheme to cut at: the reference that names a PIN, folded to ASCII lower
+    // case, is `-` and unresolvable.
+    const auto behind = leftcert("see PKCS11:token=x;PIN-Value=S3CRET");
+    REQUIRE(behind.rows.size() == 1);
+    CHECK(B(behind.rows[0]).ref == "-");
+    CHECK(B(behind.rows[0]).resolve == Resolve::unsupported_ref);
+    CHECK(everything(behind).find("S3CRET") == std::string::npos);
+}
+
+TEST_CASE("protocols ipsec: a reference that names no secret is shown as written", "[protocols][ipsec]") {
+    // The controls of the cut: a rooted path, a Windows drive, an NSS nickname and a thumbprint are unchanged.
+    const FileCtx f{"s", "i", Family::tls, "p"};
+    const std::string thumb = "0123456789abcdef0123456789abcdef01234567";
+    for (const std::string& ref : {std::string("/etc/x.pem"), std::string("C:\\x\\cert.pem"), std::string("Server-Cert"), thumb}) {
+        const auto b = make_binding(f, Role::server, 1, "x", "-", RefKind::path, ref);
+        CHECK(b.ref == ref);
+        CHECK(b.resolve == Resolve::not_attempted);
+    }
+    const auto nick = run([&](Emitter& out) {
+        REQUIRE(parse_ipsec_conf("conn a\n  leftcert=Server-Cert\n", ctx("linux.strongswan", "strongswan", Family::ipsec, "/etc/ipsec.conf"), out, nullptr));
+    });
+    REQUIRE(nick.rows.size() == 1);
+    CHECK(B(nick.rows[0]).ref == "Server-Cert");
+    CHECK(B(nick.rows[0]).resolve == Resolve::unsupported_ref); // a nickname is not a file, as before
+    // A `token:nickname` whose token is one word reads as a scheme and is cut to `token:` (fail-safe: it can
+    // never show a PIN; the nickname is lost).
+    CHECK(make_binding(f, Role::server, 1, "x", "-", RefKind::none, "NSS:Server-Cert").ref == "NSS:");
+}
+
 TEST_CASE("protocols ipsec: every CA directive is a trust anchor and every certificate a presented binding",
           "[protocols][ipsec]") {
     const auto uses = [](const Run& r) {
