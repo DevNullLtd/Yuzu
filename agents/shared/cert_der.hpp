@@ -35,9 +35,9 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
 #include <optional>
 #include <span>
 #include <string>
@@ -466,11 +466,31 @@ struct Time {
     const unsigned d = doy - (153 * mp + 2) / 5 + 1;
     const unsigned m = mp < 10 ? mp + 3 : mp - 9;
     const std::int64_t year = y + (m <= 2);
-    char buf[40];
-    std::snprintf(buf, sizeof buf, "%04lld-%02u-%02uT%02lld:%02lld:%02lldZ", static_cast<long long>(year), m, d,
-                  static_cast<long long>(secs / 3600), static_cast<long long>(secs % 3600 / 60),
-                  static_cast<long long>(secs % 60));
-    return buf;
+    std::string out;
+    const auto put = [&out](std::int64_t v, std::size_t width) { // zero-padded to `width`, a sign counting in it
+        if (v < 0) {
+            out += '-';
+            v = -v;
+            --width;
+        }
+        char digits[24];
+        const auto n = static_cast<std::size_t>(std::to_chars(digits, digits + sizeof digits, v).ptr - digits);
+        out.append(n < width ? width - n : 0, '0');
+        out.append(digits, n);
+    };
+    put(year, 4);
+    out += '-';
+    put(m, 2);
+    out += '-';
+    put(d, 2);
+    out += 'T';
+    put(secs / 3600, 2);
+    out += ':';
+    put(secs % 3600 / 60, 2);
+    out += ':';
+    put(secs % 60, 2);
+    out += 'Z';
+    return out;
 }
 
 /// A UTCTime or GeneralizedTime in the DER form (`...Z`, seconds present). nullopt for any other spelling,
@@ -708,8 +728,7 @@ inline void append_utf8(std::string& out, std::uint32_t cp) {
             if (!out.empty() && out.back() != ':')
                 out += ':';
             char buf[8];
-            std::snprintf(buf, sizeof buf, "%x", g[i]);
-            out += buf;
+            out.append(buf, static_cast<std::size_t>(std::to_chars(buf, buf + sizeof buf, g[i], 16).ptr - buf));
         }
         return out;
     };
