@@ -1,17 +1,26 @@
 /**
- * protocols_linux.cpp -- the file and directory boundaries every OS shares (defined once, here, because
- * this is the one translation unit that names the bounded content reader) and the Linux boundaries of
- * the protocol report. Every decision is in protocols_legs.hpp; this file only binds the real reads.
+ * protocols_linux.cpp -- the one translation unit that names the bounded content reader: it defines the
+ * reader call every OS shares (read_chunk_call) and the Linux boundaries of the protocol report. Every
+ * decision (the status mapping, the mount-table rule, the typing of a directory, the bounds) is in
+ * protocols_legs.hpp; this file only makes the OS calls.
  *
- * FILES. One regular file, read whole through the agent-core bounded content reader
- * (yuzu::agent::read_file_content_chunk, ADR-3008) joined by fs_read::read_bounded: no link followed, no
- * refused or network mount, no cloud placeholder, at most kMaxConfigBytes. The slice deadline is the
- * budget's deadline.
+ * FILES. One file is read whole through the agent-core bounded content reader
+ * (yuzu::agent::read_file_content_chunk, ADR-3008), at most kMaxConfigBytes. The reader reads a regular
+ * file only and follows no link or reparse point; it refuses a path on a refused mount and a file on a
+ * network, FUSE or pseudo filesystem. file_content_read.hpp has its full statement, and the residuals it
+ * cannot close are this report's too:
+ *   - a file swapped for a cloud placeholder between the reader's probe and its data open gets a
+ *     data-capable open (Windows), and one that becomes a placeholder after the data-handle check is read;
+ *   - a hydrated cloud file reads as a plain file, and whether an attribute-only open recalls a file is
+ *     unmeasured (#9317);
+ *   - the refused-mount list is a test of spelling: a mount nothing names is opened, and a hang on one
+ *     holds the reader's one slot until the OS returns (ADR-3008 D7);
+ *   - a read can run one chunk call past the slice deadline (the clock is asked between chunks;
+ *     kFileContentDeadline bounds the call).
  *
- * DIRECTORIES. One level through the shared no-link walker leg (make_fs_ops). That leg reports no
- * not-found cause, so a failed open that is not a refusal reads as `absent`; a permission refusal and a
- * dataless directory read as unreadable, and a path at or under a mount the table calls a network mount
- * is refused before any call.
+ * DIRECTORIES. One level through the shared no-link walker leg (make_fs_ops), after the one-byte typing
+ * call of list_config_dir. The listing runs on the action thread with no deadline on one call, so a dead
+ * mount nothing names can hold it (the same residual); the slice clock is asked only between calls.
  *
  * INTEGRITY OF A READ (#9364: the first consumer states its control). A file is read in up to
  * kMaxConfigBytes / 256 KiB chunk calls, the file opened again for each. The control is

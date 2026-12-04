@@ -9,17 +9,32 @@
 // BOUNDS. One config file is read whole (the boundary's own bound, kMaxConfigBytes) and is a
 // coverage reason (config_over_parse_bound) when larger; includes nest at most kMaxIncludeDepth
 // deep, a listing returns at most kMaxListEntries names and a source reads at most kMaxSourceFiles
-// files, each a coverage reason when hit. Memory held by a leg is the row in hand plus one file
-// buffer per include level; the buffer is wiped before it is released.
+// files, each a coverage reason when hit. A path a config names through an include spends the file
+// bound whether or not it exists; a plan candidate that is not there does not. Memory held by a leg is
+// the row in hand plus one file buffer per include level; the buffer is wiped before it is released.
 //
 // STOP RULES. The leg asks out_of_time() before every boundary call; when it answers true, or the
-// sink answers false, the leg makes no further call and returns `interrupted`.
+// sink answers false, the leg makes no further call and returns `interrupted`. A call in flight is
+// never interrupted: a read can run one chunk call past the slice deadline, and a listing is one walker
+// call on the action thread with no deadline of its own (a dead mount nothing names can hold it). A read
+// the slice clock cuts between chunks interrupts the source with no change of coverage. A bounded call
+// that did not answer ends the source: inaccessible, the call's own cause (deadline_exceeded,
+// call_in_progress or abandoned_call_pending), and no further file or listing call.
 //
-// PATHS. A path a config file names (an include, a certificate) is host data: it is read only
-// through the boundary, a path with a `..` component is refused before any call (the reader and the
-// walker refuse such a path too: they are never handed one), and on macOS it goes through the one
-// alias table macos_private_alias() because the reader follows no link. A private-key directive is
-// never followed (the parsers drop it).
+// MOUNTS. The shells build the boundaries on the host's mount table. A table that cannot be read in
+// full is not an empty host: every read and every listing then answers mount_table_unreadable
+// (inaccessible) with no OS call. The leg compares no path with a mount: the reader judges the spelling
+// and the mount of every path it is handed, for a file by its read and for a directory by the typing call
+// that precedes its listing, and the mount list it is given is a test of spelling.
+//
+// PATHS. A path a config file names (an include, a certificate) is host data: it is read only through
+// the boundary. A path with a `..` component, one that names a secret store (ipsec.secrets, any *.key,
+// a `private` directory under swanctl or ssl) or, on Windows, a `:` past the drive prefix (a data
+// stream: a config may not name one) is refused before any call (partial|include_path_refused). On
+// macOS a path goes through the one alias table macos_private_alias() because the reader follows no
+// link. A listing names every matching entry it does not enter (a link, a mount point, a special file)
+// as a coverage reason (link_not_followed, refused_mount, not_regular). A private-key directive is never
+// followed (the parsers drop it).
 //
 // ORDER. Rows reach the sink in file order; include matches in byte order of the entry name FOR A LISTING
 // THAT WAS NOT CUT: a listing cut at kMaxListEntries holds whichever entries the OS returned first, so its
