@@ -5136,6 +5136,14 @@ TEST_CASE("#5676 layer B: an identical same-generation push is Suppressed while 
         },
         15s));
     REQUIRE(r.settle());
+    // Still NOT recovered before the third dispatch: the drain alone rebuilds nothing (no second
+    // watch on the file key, no new compliant edge). Without this, the two checks after the third
+    // dispatch could be satisfied by a self-heal on drain and the push would prove nothing. Like
+    // the Suppress poll above, this is a point-in-time read after settle(), not a bounded
+    // negative poll.
+    CHECK(r.fm->watch_calls(file_key(path)) == watch_before);
+    CHECK(r.compliant_events(rid) == pre_count);
+    CHECK(r.engine->ack_pending_count_for_test() == 0);
     r.dispatch(bytes);
     REQUIRE(yuzu::test::spin_until([&] { return r.compliant_events(rid) == pre_count + 1; }, 20s));
     REQUIRE(r.settle());
