@@ -4074,11 +4074,11 @@ bool private_bus_name_has_owner(const std::string& address, const char* name) {
 /// reopening through DBUS_SYSTEM_BUS_ADDRESS needs.
 ///
 /// With `with_systemd1` (the default) a second child, the fake org.freedesktop.systemd1 owner,
-/// holds that bus name for as long as the daemon is up: the Service mechanism treats a bus with
-/// no systemd1 owner as not capable (#8985), so a bus meant to look like a systemd host needs an
-/// owner. The fake answers every Manager method call with the error NoSuchUnit, which the
-/// mechanism classifies as unit ABSENCE, exactly as it classified the old ServiceUnknown of an
-/// unowned name. `start_systemd1()`/`stop_systemd1()` start and stop just that child.
+/// holds that bus name for as long as the daemon is up: the Service mechanism reads a bus with
+/// no systemd1 owner as a bus fault and is not capable there (#8985), so a bus meant to look like
+/// a systemd host needs an owner. The fake answers every Manager method call with the error
+/// NoSuchUnit, which the mechanism classifies as unit ABSENCE on a bus that has an owner.
+/// `start_systemd1()`/`stop_systemd1()` start and stop just that child.
 class PrivateBus {
 public:
     PrivateBus(const std::filesystem::path& dir, std::string daemon, bool with_systemd1 = true)

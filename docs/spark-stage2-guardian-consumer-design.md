@@ -143,35 +143,52 @@ history:
     for any other mechanism (R5.7 (g)(5)).
   - 2026-12-03 - #8985 (governance round; no design change): the Linux bus-lost cause clears only when
     the reopen connected, the bus answered a bus-level probe (a `GetId` call in that round; replaced the
-    same day, see the next entry), and the re-arm pass saw no transport failure. A failed open, a failed probe or a
-    re-arm pass that finds the bus dead again now waits for the next retry (30 s in production) instead
-    of retrying at once. Limits added: a flaky bus can flap `service` in and out of the fleet series
-    with no hysteresis (no Service alert, #8988); a pause longer than the stall deadline that is not a
-    suspend (`SIGSTOP`, a container freeze, a virtual machine snapshot) can read as a stalled pass on
-    Linux too; after a worker dies the refusal of new watches starts a moment after the inert reading;
-    that window is exact only for the exception exits, where a watch queued in it is never served and gets
-    no fault either, whereas on the Linux poll() failure exit the queued additions are faulted
-    ("mechanism thread terminating") under the same lock that clears started_; stop() waits for the
-    worker, and a bus daemon that accepts a connection but never authenticates can hold the worker (the
-    reopen probe, and the subscribe() after the swap) and so stop()'s join for about 90 s (the sd-bus
+    same day, see the next entries), and the re-arm pass saw no transport failure. A failed open, a
+    failed probe or a re-arm pass that finds the bus dead again now waits for the next retry (30 s in
+    production) instead of retrying at once. Limits added: a flaky bus can flap `service` in and out of
+    the fleet series with no hysteresis (no Service alert, #8988); a pause longer than the stall deadline
+    that is not a suspend (`SIGSTOP`, a container freeze, a virtual machine snapshot) can read as a
+    stalled pass on Linux too; after a worker dies the refusal of new watches starts a moment after the
+    inert reading; that window is exact only for the exception exits, where a watch queued in it is never
+    served and gets no fault either, whereas on the Linux poll() failure exit the queued additions are
+    faulted ("mechanism thread terminating") under the same lock that clears started_; stop() waits for
+    the worker, and a bus daemon that accepts a connection but never authenticates can hold the worker
+    (the reopen probe, and the subscribe() after the swap) and so stop()'s join for about 90 s (the sd-bus
     connect and authentication timeout, measured, ENOTCONN; below the 180 s stall deadline); an agent
-    not yet upgraded still advertises a dead Service worker. Found by reading, not run: at the `prefer_spark` flip Guardian withdraws the
-    legacy guard before attaching the Spark rule, so a dead worker's refused arm would leave a rule with
-    neither (a flip-gate item; `prefer_spark` is never true in production today).
+    not yet upgraded still advertises a dead Service worker. Found by reading, not run: at the
+    `prefer_spark` flip Guardian withdraws the legacy guard before attaching the Spark rule, so a dead
+    worker's refused arm would leave a rule with neither (a flip-gate item; `prefer_spark` is never true
+    in production today).
   - 2026-12-03 - #8985 (owner ruling, behaviour change): a system bus with no `org.freedesktop.systemd1`
     owner is not capable of serving Service sparks. That round had left it as a stated residual (such a
     bus counted as healthy, every unit read Stopped, and `service` stayed advertised); the residual is
     gone. One bus-level probe, `org.freedesktop.DBus.NameHasOwner("org.freedesktop.systemd1")` sent to
-    the bus daemon (HasOwner, NoOwner or NoAnswer), replaces `GetId`. `start()` runs it on the freshly
-    opened bus before using it: NoOwner or NoAnswer is boot-inert, exactly like a bus that could not be
-    opened, so `boot_inert` is set, `watch()` is refused, `service` is never advertised and Guardian
-    reports the rules Unsupported. The reopen runs the same probe: a reopened bus with no owner is handled
-    like a failed open and stays down, retried every `absent_retry`, with a reason that says which in the
-    once-per-outage info line. The probe is a bus-level call, so the 90 s limit on a daemon that never
-    authenticates now also applies inside `start()`. The check is made once at start: systemd starting
-    after the agent needs an agent restart. Runtime absence of one unit on a bus that has an owner
-    (`ServiceUnknown`, `NoSuchUnit`) is unchanged: it reads Stopped by design. Windows has no bus concept
-    and is untouched.
+    the bus daemon (HasOwner, NoOwner or NoAnswer), replaces `GetId`. As first built, `start()` ran the
+    probe and made NoOwner or NoAnswer boot-inert. That design was REPLACED the same day after review, in
+    the next entry; it is recorded here only so the history stays honest. The reopen runs the same probe:
+    a reopened bus with no owner is handled like a failed open and stays down, retried every
+    `absent_retry`, with a reason that says which in the once-per-outage info line. Runtime absence of
+    one unit on a bus that has an owner (`NoSuchUnit`, `UnknownObject`, `FileNotFound`) is unchanged: it
+    reads Stopped by design. Windows has no bus concept and is untouched.
+  - 2026-12-04 - #8985 (review round on the owner ruling; the start-time boot-inert design is replaced):
+    one negative answer at `start()` (systemd not yet registered at agent boot, a daemon-reexec, a
+    transient error) made the mechanism boot-inert until an agent restart, while the same answer at a
+    reopen was retried; and `start()` made a synchronous bus call (up to about 90 s against a daemon that
+    never authenticates) while holding `teardown_mu_`, `mu_` and the engine's lifecycle lock on the agent's
+    boot path. Now `start()` makes no bus call, as before the ruling, and `boot_inert` has one reason
+    again (the mechanism could not start: the bus did not open or the eventfd failed). The worker makes
+    the owner check as the first act of `run()`, with no lock held, and after every bus loss: no owner or
+    no answer is a bus fault (`backend_down`, so `inert`, never `boot_inert`), logged once per outage and
+    retried every `absent_retry` (30 s in production), so a boot race or a systemd that starts late heals
+    within one retry. A watch queued before the first check resolves is faulted from the moment it arms.
+    A systemd1 owner that disappears on a live connection answers `ServiceUnknown` to the next unit
+    lookup; that is now a bus fault too, not the unit's absence (the legacy `guard_systemd.cpp` still reads
+    `ServiceUnknown` as Absent: a follow-up). The 90 s bound on a daemon that never authenticates applies
+    to the worker's first check, below the 180 s stall deadline, and not to `start()`. Consequence for
+    R5.7 (g)(5) and the `prefer_spark` flip: a host with a system bus but no systemd never advertises
+    `service`, and Guardian does NOT reclassify its rules Unsupported (the mechanism is not boot-inert, so
+    the rule stays supported); at the flip such a rule is supported-but-faulted, a refused arm is logged,
+    and it is dormant while `prefer_spark` is false.
 ---
 
 # Spark Stage 2 — Guardian as the first SparkEngine consumer
@@ -1986,9 +2003,10 @@ consumer of `inert` needs and two further recorded limits.
    `yuzu.spark_mechs` while its worker thread is dead (the Linux poll thread, the Windows SCM thread;
    until the agent restarts), its system bus is lost and no reconnect has yet passed (Linux only: the
    reopen connected, the bus answered the bus-level owner probe with an owner for systemd1 and the re-arm
-   pass saw no transport failure; a reopened bus with no systemd1 owner stays down), or one pass has run
-   past 180 s. A bus with no systemd1 owner at start makes the mechanism boot-inert (the ruling of
-   2026-12-03, see the entry above). No alert reads the Service series (#8988): the shipped
+   pass saw no transport failure), or one pass has run past 180 s. A bus with no systemd1 owner, at the
+   worker's first check or later, is the same bus-lost cause (the ruling of 2026-12-03 as revised on
+   2026-12-04, see the entries at the top): the mechanism is not boot-inert, so Guardian does not
+   reclassify its rules Unsupported. No alert reads the Service series (#8988): the shipped
    `Yuzu*MechanismInert` rules are File and Registry only. A brief single-agent episode can be missed
    by one-minute sampling, and the alert hold applies to the fleet deficit, not to one endpoint.
    Accepted limits: a worker that dies or wedges while parked in its idle wait is not detected;

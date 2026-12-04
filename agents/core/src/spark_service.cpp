@@ -1188,10 +1188,10 @@ private:
                     }
                     if (bus_ok_) {
                         // What this proves (#8985), and no more: the reopen connected, the bus
-                        // answered the bus-level owner probe with an owner for
-                        // org.freedesktop.systemd1, and no re-arm in this pass reported a
-                        // transport failure. A bus with no systemd1 owner never gets here: it is
-                        // refused at the probe, like a failed open. This is the only place
+                        // answered the bus-level owner probe (the same one run() makes as its
+                        // first act) with an owner for org.freedesktop.systemd1, and no re-arm in
+                        // this pass reported a transport failure. A bus with no systemd1 owner
+                        // never gets here: it is refused at the probe, like a failed open. This is the only place
                         // `backend_down_` clears and the only place the reconnect is logged;
                         // clearing it at the provisional `bus_ok_ = true` above would read healthy
                         // while the re-arm pass can still find the new connection dead.
@@ -1298,7 +1298,10 @@ private:
     bool sink_sealed_{false};
     std::deque<Cmd> pending_;
     bool started_{false};
-    /// The system bus never opened at start() — permanent for this instance. THE
+    /// The mechanism could not start: the system bus never opened at start(), or its eventfd
+    /// could not be created: permanent for this instance, and the ONLY reason (#8985). A bus
+    /// that opened but has no org.freedesktop.systemd1 owner is NOT this flag: the worker finds
+    /// that out and retries, so it is `backend_down_`. THE
     /// COMMON CASE IS A CONTAINER: Dockerfile.agent ships libsystemd0, but a container
     /// has no system bus, so every containerized Linux agent lands here. Atomic so
     /// stats() (const, heartbeat thread) can publish it without mu_ — otherwise the
