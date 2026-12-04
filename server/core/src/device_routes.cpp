@@ -9,6 +9,7 @@
 
 #include "authz_model.hpp"            // authz::VisibleSet / authz::in_scope
 #include "live_model.hpp"             // the ONE live-read kind table + parsers (pure; #2146)
+#include "live_outcome.hpp"           // the closed label sets of the two live-card counters
 #include "http_route_sink.hpp"
 #include "rest_a4_envelope_http.hpp"  // detail::a4_denial
 #include "rest_audit.hpp"             // detail::emit_behavioral_audit (Sec-Audit-Failed, #1647)
@@ -18,6 +19,7 @@
 #include <cctype>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -45,6 +47,19 @@ bool matches(const DeviceRow& d, const std::string& q) {
 }
 
 using yuzu::server::live::LiveKind;
+
+// Count one bounded live-card signal. `value` is a member of a closed set the caller built from
+// live_outcome.hpp, never caller text. Observability must never fail a request, and a null
+// registry (no metrics wired) counts nothing.
+void count_live_signal(yuzu::MetricsRegistry* metrics, const char* metric, const char* label,
+                       std::string_view value) noexcept {
+    if (metrics == nullptr)
+        return;
+    try {
+        metrics->counter(metric, {{label, std::string(value)}}).increment();
+    } catch (...) { // NOLINT(bugprone-empty-catch)
+    }
+}
 
 // An htmx out-of-band swap that fills a card count-badge / KPI tile already in the DOM.
 // `cls` matches the placeholder element's class so styling survives the swap.
@@ -514,14 +529,20 @@ void DeviceRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn p
                                                               req, ceiling_probe);
         if (out.admitted()) return true;
         using Result = yuzu::server::live::LiveCeilingDecision::Result;
-        if (out.result == Result::kNoVerdict)
+        if (out.result == Result::kNoVerdict) {
+            // No audit row and no other metric records this refusal: it is server-global
+            // (an unwired ceiling function or a kind with no pair), keyed by nothing the caller
+            // chose, so the counter carries only the surface.
+            count_live_signal(metrics_, yuzu::server::live::kLiveCeilingNoVerdictMetric, "surface",
+                              "dashboard");
             note(res, "Live device query unavailable on this server.");
-        else if (out.refusal == ScopedGateOutcome::Denied)
+        } else if (out.refusal == ScopedGateOutcome::Denied) {
             note(res, "This service token may not read this: the <b>ITServiceOwner</b> role "
                       "does not grant it, so nothing was sent.");
-        else
+        } else {
             note(res, "The service token's authority could not be checked just now, so nothing "
                       "was sent. Try again shortly.");
+        }
         return false;
     };
 
@@ -670,6 +691,12 @@ void DeviceRoutes::register_routes(HttpRouteSink& sink, AuthFn auth_fn, PermFn p
             if (cid.empty() || action.empty()) return false;
             std::string degrade;
             const auto rec = command_record_fn_(cid, &degrade);
+            // Only a degraded read is counted: a miss or a mismatch would signal which command
+            // ids exist. The reason is mapped onto the closed label set.
+            if (!degrade.empty())
+                count_live_signal(metrics_, yuzu::server::live::kLiveRecordLookupDegradedMetric,
+                                  "reason",
+                                  yuzu::server::live::record_lookup_degrade_label(degrade));
             return rec && degrade.empty() && rec->plugin == plugin && rec->action == action;
         };
         const bool primary_bound = record_binds(command_id, lk->plugin, lk->action);

@@ -94,6 +94,7 @@ DeviceRoutes::VisibleSetFn fixed_scope(std::set<std::string> ids) {
 
 // A live-route harness: stub fns + a registered DeviceRoutes over a TestRouteSink.
 struct LiveHarness {
+    yuzu::MetricsRegistry metrics; // declared before `routes`, which borrows it
     yuzu::server::test::TestRouteSink sink;
     DeviceRoutes routes;
 
@@ -119,10 +120,25 @@ struct LiveHarness {
     // Command ids whose read reports a degrade reason AND still hands back the matching record.
     std::set<std::string> record_degraded_bound;
     std::string last_kind;                                   // `kind` of the latest request
+    std::string degrade_reason = "query_failed"; // the reason a degraded record read reports
+    std::string service_scope; // non-empty: the session is a service-scoped token (the ceiling)
+
+    // The two live-card counters, read by label. Reading creates a series at 0, which is fine here.
+    double no_verdict(const std::string& surface = "dashboard") {
+        return metrics.counter("yuzu_server_live_ceiling_no_verdict_total", {{"surface", surface}})
+            .value();
+    }
+    double degraded_count(const std::string& reason) {
+        return metrics
+            .counter("yuzu_server_live_result_record_lookup_degraded_total", {{"reason", reason}})
+            .value();
+    }
 
     LiveHarness() {
-        auto okAuth = [](const httplib::Request&, httplib::Response&) {
-            return std::optional<auth::Session>(auth::Session{});
+        auto okAuth = [this](const httplib::Request&, httplib::Response&) {
+            auth::Session session;
+            session.token_scope_service = service_scope;
+            return std::optional<auth::Session>(std::move(session));
         };
         auto perm = [](const httplib::Request&, httplib::Response&, const std::string&,
                        const std::string&) { return true; };
@@ -154,10 +170,10 @@ struct LiveHarness {
         auto record_lookup = [this](const std::string& cmd,
                                     std::string* degrade) -> std::optional<CommandRecord> {
             if (record_degraded.contains(cmd)) {
-                if (degrade) *degrade = "query_failed";
+                if (degrade) *degrade = degrade_reason;
                 return std::nullopt;
             }
-            if (record_degraded_bound.contains(cmd) && degrade) *degrade = "query_failed";
+            if (record_degraded_bound.contains(cmd) && degrade) *degrade = degrade_reason;
             if (auto o = record_override.find(cmd); o != record_override.end()) return o->second;
             if (auto d = recorded.find(cmd); d != recorded.end()) return d->second;
             const std::string prefix = cmd.substr(0, cmd.find('-'));
@@ -191,6 +207,7 @@ struct LiveHarness {
             return audit_ok; // DexRoutes::AuditFn (aliased by DeviceRoutes) is bool-returning (#1549)
         };
         routes.set_command_record_fn(record_lookup);
+        routes.set_metrics(&metrics);
         routes.register_routes(sink, okAuth, perm, scoped_perm, api, /*visible_set_fn=*/{},
                                /*dex_score_fn=*/{}, dispatch, responses, audit);
     }
@@ -761,6 +778,165 @@ TEST_CASE("device live result: the dispatch record must bind the kind's plugin a
                        "&agent_id=a-1&kind=process_tree&n=1");
         REQUIRE(r);
         CHECK(r->body.find("svchost.exe") != std::string::npos); // control
+    }
+}
+
+// #9221: a service-scoped session whose ceiling reaches NO verdict (an unwired function) is refused
+// with no audit row, so it is counted, by surface only, once per refusal.
+TEST_CASE("device live: a ceiling with no verdict is counted once per refusal on the dashboard "
+          "(#9221)",
+          "[device][routes][live][metrics]") {
+    const std::string run = "/fragments/device/live/run?id=a-1&kind=uptime";
+    const std::string poll = "/fragments/device/live/result?command_id=os_info-test"
+                             "&agent_id=a-1&kind=uptime&n=1";
+    const std::string unavailable = "Live device query unavailable on this server.";
+    SECTION("a service-scoped session with no ceiling function: the run and the poll count once each") {
+        LiveHarness h;
+        h.service_scope = "printers";
+        auto r = h.sink.Get(run);
+        REQUIRE(r);
+        CHECK(r->body.find(unavailable) != std::string::npos);
+        CHECK(h.dispatched == 0);
+        CHECK(h.no_verdict() == 1.0);
+        r = h.sink.Get(poll);
+        REQUIRE(r);
+        CHECK(r->body.find(unavailable) != std::string::npos);
+        CHECK(h.no_verdict() == 2.0);
+        // Only the dashboard series moved, and no degraded-record counter did.
+        CHECK(h.no_verdict("rest") == 0.0);
+        CHECK(h.no_verdict("mcp") == 0.0);
+        CHECK(h.degraded_count("query_failed") == 0.0);
+    }
+    SECTION("control: a session that is not service-scoped never reaches the ceiling") {
+        LiveHarness h;
+        auto r = h.sink.Get(run);
+        REQUIRE(r);
+        CHECK(h.dispatched == 1);
+        r = h.sink.Get(poll);
+        REQUIRE(r);
+        CHECK(r->body.find(unavailable) == std::string::npos);
+        CHECK(h.no_verdict() == 0.0);
+    }
+    SECTION("control: a wired ceiling that admits counts nothing") {
+        LiveHarness h;
+        h.service_scope = "printers";
+        h.routes.set_service_ceiling_fn([](const httplib::Request&, httplib::Response&,
+                                           const auth::Session&, const std::string&,
+                                           const std::string&, live::CeilingWrite) {
+            return ScopedGateOutcome::Admitted;
+        });
+        REQUIRE(h.sink.Get(run));
+        CHECK(h.dispatched == 1);
+        REQUIRE(h.sink.Get(poll));
+        CHECK(h.no_verdict() == 0.0);
+    }
+    SECTION("control: a wired ceiling that refuses is a verdict, not a no-verdict") {
+        LiveHarness h;
+        h.service_scope = "printers";
+        h.routes.set_service_ceiling_fn([](const httplib::Request&, httplib::Response&,
+                                           const auth::Session&, const std::string&,
+                                           const std::string&, live::CeilingWrite) {
+            return ScopedGateOutcome::Denied;
+        });
+        auto r = h.sink.Get(run);
+        REQUIRE(r);
+        CHECK(r->body.find("ITServiceOwner") != std::string::npos);
+        CHECK(h.dispatched == 0);
+        CHECK(h.no_verdict() == 0.0);
+    }
+    SECTION("no registry wired: the refusal is the same and nothing throws") {
+        LiveHarness h;
+        h.service_scope = "printers";
+        h.routes.set_metrics(nullptr);
+        auto r = h.sink.Get(run);
+        REQUIRE(r);
+        CHECK(r->body.find(unavailable) != std::string::npos);
+        CHECK(h.no_verdict() == 0.0);
+    }
+}
+
+// #9221 (G1-6): only a DEGRADED dispatch-record read is counted, by a closed reason. A genuine miss,
+// a mismatch and a legacy record are the fail-closed answer without a signal, since a counter of
+// those would say which command ids exist.
+TEST_CASE("device live result: a degraded dispatch-record read is counted by reason, a miss or a "
+          "mismatch is not (#9221)",
+          "[device][routes][live][metrics]") {
+    const std::string url = "/fragments/device/live/result?command_id=echo-test"
+                            "&agent_id=a-1&kind=capture_sources&n=1";
+    const auto bound = CommandRecord{.plugin = "echo", .action = "status"};
+    const auto seed = [](LiveHarness& h) {
+        h.fake_rows = {{"a-1", 1, "config|process_enabled|true\nconfig|process_rows|7654321", ""}};
+    };
+    const auto all_reasons = {"pool_exhausted", "query_failed", "tracker_unavailable", "other"};
+    // The total across the four reasons, so one stray increment under any label is seen.
+    const auto total = [&](LiveHarness& h) {
+        double t = 0;
+        for (const auto* r : all_reasons) t += h.degraded_count(r);
+        return t;
+    };
+    SECTION("a degraded read that finds nothing counts query_failed once") {
+        LiveHarness h;
+        seed(h);
+        h.record_degraded.insert("echo-test");
+        REQUIRE(h.sink.Get(url));
+        CHECK(h.degraded_count("query_failed") == 1.0);
+        CHECK(total(h) == 1.0);
+        CHECK(h.no_verdict() == 0.0);
+    }
+    SECTION("a degraded read that still hands back the BOUND record counts once") {
+        LiveHarness h;
+        seed(h);
+        h.record_override["echo-test"] = bound;
+        h.record_degraded_bound.insert("echo-test");
+        REQUIRE(h.sink.Get(url));
+        CHECK(h.degraded_count("query_failed") == 1.0);
+        CHECK(total(h) == 1.0);
+    }
+    SECTION("each reason lands on its own label, and an unexpected text on other") {
+        for (const std::string reason :
+             {"pool_exhausted", "query_failed", "tracker_unavailable", "other", "disk on fire"}) {
+            LiveHarness h;
+            seed(h);
+            h.degrade_reason = reason;
+            h.record_degraded.insert("echo-test");
+            REQUIRE(h.sink.Get(url));
+            const std::string label =
+                reason == "disk on fire" ? std::string("other") : reason;
+            INFO(reason);
+            CHECK(h.degraded_count(label) == 1.0);
+            CHECK(total(h) == 1.0);
+        }
+    }
+    SECTION("controls: a bound record, a miss, a mismatch and a legacy record count nothing") {
+        LiveHarness h;
+        seed(h);
+        h.record_override["echo-test"] = bound;
+        REQUIRE(h.sink.Get(url));
+        h.record_override["echo-test"] = std::nullopt; // a genuine miss
+        REQUIRE(h.sink.Get(url));
+        h.record_override["echo-test"] = CommandRecord{.plugin = "echo", .action = "sql"};
+        REQUIRE(h.sink.Get(url));
+        h.record_override["echo-test"] = CommandRecord{.plugin = "processes", .action = "status"};
+        REQUIRE(h.sink.Get(url));
+        h.record_override["echo-test"] = CommandRecord{.plugin = "echo", .action = ""};
+        REQUIRE(h.sink.Get(url));
+        CHECK(total(h) == 0.0);
+    }
+    SECTION("an unwired record seam is not a degraded read and counts nothing") {
+        LiveHarness h;
+        seed(h);
+        h.routes.set_command_record_fn({});
+        REQUIRE(h.sink.Get(url));
+        CHECK(total(h) == 0.0);
+    }
+    SECTION("process_tree: a degraded secondary read counts once, the bound primary counts nothing") {
+        LiveHarness h;
+        h.rows_by_cmd["processes-test"] = {{"a-1", 1, "proc|800|4|svchost.exe|abc|", ""}};
+        h.record_degraded.insert("network_diag-test");
+        REQUIRE(h.sink.Get("/fragments/device/live/result?command_id=processes-test"
+                           "&command_id2=network_diag-test&agent_id=a-1&kind=process_tree&n=1"));
+        CHECK(h.degraded_count("query_failed") == 1.0);
+        CHECK(total(h) == 1.0);
     }
 }
 

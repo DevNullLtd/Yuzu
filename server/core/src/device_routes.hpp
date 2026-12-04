@@ -41,6 +41,7 @@
 /// `device_lens_routes.{hpp,cpp}` — deliberately outside that enforced set, see
 /// that file's own banner for why.
 
+#include <yuzu/metrics.hpp>
 #include <yuzu/server/auth.hpp>
 
 #include "device_api.hpp"      // DeviceApi, DeviceListRow, DeviceDetail, DeviceReadError (ADR-0031 WS-A4)
@@ -334,6 +335,12 @@ public:
     /// ceiling fn above.
     void set_command_record_fn(CommandRecordLookupFn fn) { command_record_fn_ = std::move(fn); }
 
+    /// The metrics registry the "Get live info" card counts two bounded signals on (no per-id
+    /// label, `live_outcome.hpp`): `yuzu_server_live_ceiling_no_verdict_total{surface="dashboard"}`
+    /// and `yuzu_server_live_result_record_lookup_degraded_total{reason}`. Borrowed, may be null
+    /// (no counting); the registry must outlive the routes. Set it BEFORE `register_routes`.
+    void set_metrics(yuzu::MetricsRegistry* metrics) { metrics_ = metrics; }
+
     /// `api` is the store-free `DeviceApi` seam (identity/list data — ADR-0031
     /// WS-A4 wave 2); `visible_set_fn` is this route's OWN confinement filter
     /// over `api->list_devices_basic()`'s unscoped rows; `dex_score_fn` backs the
@@ -366,6 +373,7 @@ private:
     AuditFn audit_fn_;
     live::ServiceCeilingFn service_ceiling_fn_; // see set_service_ceiling_fn
     CommandRecordLookupFn command_record_fn_;   // see set_command_record_fn
+    yuzu::MetricsRegistry* metrics_ = nullptr;  // see set_metrics
 };
 
 } // namespace yuzu::server

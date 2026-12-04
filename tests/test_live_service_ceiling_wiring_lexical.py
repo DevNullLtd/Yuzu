@@ -282,7 +282,7 @@ def self_test(server: str, rest: str, mcp: str, device: str) -> list[str]:
     primary = "record_binds(command_id, lk->plugin, lk->action)"
     secondary = "record_binds(command_id2, lk->plugin2, lk->action2)"
     for needle in (primary, secondary, "command_record_fn_(cid, &degrade)", "rec->action == action",
-                   "rec->plugin == plugin", "degrade.empty()"):
+                   "rec->plugin == plugin", "rec && degrade.empty()"):
         if needle not in device:
             errs.append(f"self-test: {needle} is not in the dashboard source")
             return errs
@@ -297,7 +297,7 @@ def self_test(server: str, rest: str, mcp: str, device: str) -> list[str]:
     expect_fail("a dashboard record verdict that ignores the plugin", device_problems,
                 device.replace("rec->plugin == plugin", "true", 1))
     expect_fail("a dashboard record verdict that ignores a degraded read", device_problems,
-                device.replace("degrade.empty()", "true", 1))
+                device.replace("rec && degrade.empty()", "rec && true", 1))
     ignored = re.sub(r"primary_bound\s*\?\s*(responses_fn_\(command_id, id\))\s*:\s*"
                      r"std::vector<DexAgentResponse>\{\}", r"\1", device, count=1)
     if ignored == device:

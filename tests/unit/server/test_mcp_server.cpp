@@ -14411,6 +14411,11 @@ TEST_CASE("MCP get_device_live: the served description states the lease limits t
     // which has no size pin.
     CHECK(description.size() < 4096);
     CHECK(description.size() + 150 <= 4096);
+    // #9160: process_tree does the same per-image hashing as processes (and joins the connection
+    // table), so the do-not-poll warning names both; hw_processors reads CPU model data and is not named.
+    CHECK(description.find("'processes' and 'process_tree' hash every running executable on the "
+                           "endpoint and COST DEVICE CPU: do not poll them") != std::string::npos);
+    CHECK(description.find("hw_processors") == std::string::npos);
     {
         namespace live = yuzu::server::live;
         CHECK(description.find("kind picks one of " + std::to_string(live::rest_kind_tokens().size()) +
@@ -16210,6 +16215,16 @@ TEST_CASE("MCP get_device_live: an unreadable ceiling is a retryable refusal at 
         CHECK(live_domain_rows(f.ts).empty());
         CHECK(mcp_live_count(f.metrics, "uptime", "not_configured") == 1.0);
         CHECK(mcp_live_count(f.metrics, "uptime", "gate_unreadable") == 0.0);
+        // #9221: the refusal writes no audit row, so the surface-only counter is its trace. Only
+        // the mcp series moves, and a wired ceiling that refuses or cannot read never moves it.
+        const auto no_verdict = [&](const char* surface) {
+            return f.metrics
+                .counter(yuzu::server::live::kLiveCeilingNoVerdictMetric, {{"surface", surface}})
+                .value();
+        };
+        CHECK(no_verdict("mcp") == 1.0);
+        CHECK(no_verdict("rest") == 0.0);
+        CHECK(no_verdict("dashboard") == 0.0);
         CHECK(mcp_lease_returned(f));
     }
     SECTION("the ceiling runs before the lease: a denied service-scoped read is refused (403) even with the global cap at zero; an admitted one meets the cap (429)") {

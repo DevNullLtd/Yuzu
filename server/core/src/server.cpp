@@ -22196,6 +22196,8 @@ private:
         // The "Get live info" cards dispatch as the system, so a service-scoped token is held to the
         // ITServiceOwner ceiling on the same pairs here too (the SAME function REST and MCP hold).
         device_routes_->set_service_ceiling_fn(service_ceiling_fn);
+        // The card's two bounded counters (no-verdict ceiling refusal, degraded record read).
+        device_routes_->set_metrics(&metrics_);
         // The result poll reads a stored row only for a command id whose SERVER dispatch record
         // binds the kind's plugin and action (the record `build_classified_command` writes before
         // any frame is sent). `execution_tracker_` is read per call: it outlives every handler
@@ -22203,8 +22205,10 @@ private:
         // resets the tracker. It is null only when startup was refused (no Postgres pool was
         // built, or `startup_failed_` was already set). The lambda reports that as a degrade so the
         // poll reads nothing;
-        // "tracker_unavailable" is a third degrade reason beyond pool_exhausted and query_failed,
-        // harmless because the route reads only whether the reason is empty.
+        // "tracker_unavailable" is a third degrade reason beyond pool_exhausted and query_failed.
+        // The route maps the reason onto the closed label set of
+        // `yuzu_server_live_result_record_lookup_degraded_total` (live_outcome.hpp), so a new
+        // reason text lands on `other` until it is added there.
         device_routes_->set_command_record_fn(
             [this](const std::string& command_id,
                    std::string* degrade_reason) -> std::optional<CommandRecord> {
