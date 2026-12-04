@@ -5689,6 +5689,13 @@ double rest_live_count(RestGsHarness& h, const std::string& kind, const std::str
                  {{"surface", "rest"}, {"kind", kind}, {"outcome", outcome}})
         .value();
 }
+
+// #9221: the ceiling-no-verdict counter of one surface (the REST route counts under `rest`).
+double ceiling_no_verdict_count(RestGsHarness& h, const std::string& surface) {
+    return h.metrics
+        .counter("yuzu_server_live_ceiling_no_verdict_total", {{"surface", surface}})
+        .value();
+}
 } // namespace
 
 // ── #1788 per-device dispatch confinement on /live ───────────────────────
@@ -6576,6 +6583,22 @@ TEST_CASE("REST dex/devices/{id}/live: every {surface, kind, outcome} series and
             }
     CHECK(text.find("\nyuzu_server_live_in_flight 0") != std::string::npos);
     CHECK(text.find("yuzu_server_live_inflight") == std::string::npos); // the old name is gone
+    // #9221: the two live-card counters, every closed-set label value at 0 and nothing else.
+    const auto series_count = [&](const std::string& name) {
+        std::size_t n = 0;
+        for (std::size_t at = text.find("\n" + name + "{"); at != std::string::npos;
+             at = text.find("\n" + name + "{", at + 1))
+            ++n;
+        return n;
+    };
+    CHECK(series_count("yuzu_server_live_ceiling_no_verdict_total") == 3);
+    for (const char* surface : {"dashboard", "rest", "mcp"})
+        CHECK(text.find(std::string("yuzu_server_live_ceiling_no_verdict_total{surface=\"") +
+                        surface + "\"} 0\n") != std::string::npos);
+    CHECK(series_count("yuzu_server_live_result_record_lookup_degraded_total") == 4);
+    for (const char* reason : {"pool_exhausted", "query_failed", "tracker_unavailable", "other"})
+        CHECK(text.find(std::string("yuzu_server_live_result_record_lookup_degraded_total{reason=\"") +
+                        reason + "\"} 0\n") != std::string::npos);
 }
 
 // ── #1549 review hardening: audit-on-open fail-closed, A4 denials, headers ──
@@ -11900,6 +11923,10 @@ TEST_CASE("REST dex/devices/{id}/live: an unwired ceiling function is a non-retr
         CHECK_FALSE(has_live_row(*h, "uptime")); // the refusal precedes the `requested` row
         CHECK(rest_live_count(*h, "uptime", "not_configured") == 1.0);
         CHECK(rest_live_count(*h, "uptime", "gate_unreadable") == 0.0);
+        // #9221: the same refusal is counted once as a ceiling no-verdict, on the REST surface only.
+        CHECK(ceiling_no_verdict_count(*h, "rest") == 1.0);
+        CHECK(ceiling_no_verdict_count(*h, "dashboard") == 0.0);
+        CHECK(ceiling_no_verdict_count(*h, "mcp") == 0.0);
         CHECK(lease_returned(*h));
     }
     SECTION("control: a session that is not service-scoped never reaches the ceiling, wired or not") {
@@ -11910,6 +11937,7 @@ TEST_CASE("REST dex/devices/{id}/live: an unwired ceiling function is a non-retr
         REQUIRE(res);
         CHECK(res->status == 200);
         CHECK(h->live_dispatches == 1);
+        CHECK(ceiling_no_verdict_count(*h, "rest") == 0.0);
     }
     SECTION("no authenticator: whether the caller is service-scoped cannot be known, so the read is refused, not run without the ceiling") {
         PgPool pool{{.conninfo = db.dsn(), .size = 4}};
@@ -11923,6 +11951,8 @@ TEST_CASE("REST dex/devices/{id}/live: an unwired ceiling function is a non-retr
         CHECK(h->audit_log.empty());
         CHECK(h->ceiling_calls.empty());
         CHECK(rest_live_count(*h, "uptime", "not_configured") == 1.0);
+        // An unwired authenticator is also `not_configured`, but it is not a ceiling no-verdict.
+        CHECK(ceiling_no_verdict_count(*h, "rest") == 0.0);
         CHECK(lease_returned(*h));
     }
 }

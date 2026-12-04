@@ -38,6 +38,11 @@ prefix, so the plugin's own `write_output(` and `read_file_extents(` do not coun
     and a count rule over the one allowed pair: `DeviceIoControl(` occurs nowhere, or exactly twice and only in
     file_search_win.cpp, and then each of the two allowed names occurs exactly once in that file (the plugin's
     capability descriptor may still NAME them in its text: a name is not a call);
+  - the NTFS reads of agent core a search may make, `read_ntfs_volume(`, `read_usn_enum_page(` and
+    `read_file_names_by_id(`: each is named exactly once in scope, in file_search_win.cpp, and there as a
+    call, so a second call, a call in another file and a pointer to one are all named. Agent core opens the
+    volume and sends the control codes for them (tests/test_win_ntfs_enum_lexical.py pins what that file may
+    ask of a volume);
   - the attribute-only file open of confined_fs (agents/core/src/confined_fs_win.cpp, loaded for this one
     check and never for the forbidden list: the primitive itself opens by path and lists directories)
     requests exactly `FILE_READ_ATTRIBUTES | SYNCHRONIZE`, so a handle the leg holds on a matched file has no
@@ -198,6 +203,7 @@ SRC_FORBIDDEN: list[tuple[str, str, str]] = [
      "only the extent query and the external-backing query are control codes a search may spell"),
 ]
 READ_CALL = re.compile(_ID + r"read\(")
+NTFS_READS = ("read_ntfs_volume", "read_usn_enum_page", "read_file_names_by_id")
 WIN_CPP = os.path.join(PLUGIN_SRC, "file_search_win.cpp")
 IOCTL_CALL = re.compile(_ID + r"DeviceIoControl\(")
 IOCTL_NAMES = ("FSCTL_GET_EXTERNAL_BACKING", "FSCTL_GET_RETRIEVAL_POINTERS")
@@ -312,6 +318,12 @@ def source_problems(texts: dict[str, str]) -> list[tuple[str, str]]:
             if have != 1:
                 found.append(("ioctl-name", f"{name} must occur exactly once in {WIN_CPP} while its two DeviceIoControl( "
                               f"calls exist; found {have}{SRC_HINT}"))
+    for name in NTFS_READS:
+        named = {path: n for path, text in sorted(texts.items()) if (n := len(re.findall(_ID + name + r"\b", text)))}
+        if named != {WIN_CPP: 1} or not re.search(_ID + name + r"\(", texts.get(WIN_CPP, "")):
+            found.append(("ntfs-read", f"{name} must be named once, as a call, in {WIN_CPP} and nowhere else in "
+                          f"scope; found {named or 'none'}: it is one of the three agent-core NTFS reads a search "
+                          f"may make, each from one place{SRC_HINT}"))
     writes = [(path, len(FM_FLAGS_WRITE.findall(text)))
               for path, text in sorted(texts.items()) if FM_FLAGS_WRITE.search(text)]
     if writes != [(EXTENTS_LINUX, 1)]:
@@ -700,6 +712,28 @@ def selftest() -> int:
            "ioctl: FSCTL_SET_EXTERNAL_BACKING beside the two allowed calls was NOT detected")
     expect("win-ioctl" in ioctl_ids({WIN_CPP: two + canonical("auto c = FSCTL_GET_REPARSE_POINT;")}),
            "ioctl: FSCTL_GET_REPARSE_POINT beside the two allowed calls was NOT detected")
+
+    # The three NTFS reads: each once, as a call, in file_search_win.cpp.
+    def ntfs_found(replace: dict[str, str]) -> bool:
+        return "ntfs-read" in {r for r, _ in source_problems(dict(src, **replace))}
+
+    win_text = src.get(WIN_CPP, "")
+    for name in NTFS_READS:
+        call = canonical(f"auto r = yuzu::agent::win::{name}(volume, deadline);")
+        real = re.search(_ID + name + r"\(", win_text)
+        expect(real is not None, f"ntfs-read: file_search_win.cpp no longer calls {name} (stale gate)")
+        expect(ntfs_found({WIN_CPP: win_text + call}), f"ntfs-read: a second {name}( call was NOT detected")
+        expect(ntfs_found({driver: src[driver] + call}), f"ntfs-read: a {name}( call in another file was NOT detected")
+        expect(ntfs_found({driver: src[driver] + canonical(f"auto f = &yuzu::agent::win::{name};")}),
+               f"ntfs-read: a pointer to {name} in another file was NOT detected")
+        without = re.sub(_ID + name + r"\(", name + "_gone(", win_text)
+        expect(ntfs_found({WIN_CPP: without}), f"ntfs-read: removing the {name} call was NOT detected")
+        expect(ntfs_found({WIN_CPP: without, driver: src[driver] + call}),
+               f"ntfs-read: moving the {name} call to another file was NOT detected")
+        expect(ntfs_found({WIN_CPP: without + canonical(f"auto f = &yuzu::agent::win::{name};")}),
+               f"ntfs-read: {name} named in file_search_win.cpp without a call was NOT detected")
+        expect(not ntfs_found({driver: src[driver] + canonical(f"// {name}(volume, deadline);")}),
+               f"ntfs-read: a comment spelling {name}( must not count")
 
     # The one bounded header read: exactly once in each OS shell and nowhere else in scope.
     def version_ids(replace: dict[str, str]) -> set[str]:

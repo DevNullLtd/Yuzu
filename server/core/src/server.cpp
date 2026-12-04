@@ -4303,7 +4303,7 @@ public:
         // table/store, so a separate counter family. A pass that deletes
         // exactly the per-pass cap (50,000) is a saturated pass.
         metrics_.describe("yuzu_exec_correlation_reap_total",
-                          "Aged-out dispatch records (command_id -> plugin and execution_id) "
+                          "Aged-out dispatch records (command_id -> plugin, action, execution_id) "
                           "deleted by the clock-guarded retention sweep (HA WS-1(1b))",
                           "counter");
         metrics_.counter("yuzu_exec_correlation_reap_total");
@@ -4404,11 +4404,11 @@ public:
         // log-only, no counter, so a sustained write-side degrade (unlike a
         // reap failure) was invisible to Prometheus.
         metrics_.describe("yuzu_exec_correlation_write_degrade_total",
-                          "Command-dispatch-time command_id -> (plugin, execution_id) record "
-                          "writes that failed (pool exhausted or query error) - these commands' "
-                          "responses are stored as unverified (Forensics-tier) and the executions "
-                          "drawer misses their agent-transition events; dispatch itself is "
-                          "unaffected",
+                          "Command-dispatch-time command_id -> (plugin, action, execution_id) "
+                          "record writes that failed (pool exhausted or query error) - these "
+                          "commands' responses are stored as unverified (Forensics-tier) and "
+                          "the executions drawer misses their agent-transition events; dispatch "
+                          "itself is unaffected",
                           "counter");
         metrics_.counter("yuzu_exec_correlation_write_degrade_total");
         // Distinct from both counters above: this fires on the READ path
@@ -15643,12 +15643,13 @@ private:
         // authorization and the kill switch (a denied dispatch records nothing and sends
         // nothing) and BEFORE any frame is sent (a sub-millisecond loopback agent can reply
         // before any later registration). Both ingest paths label a response with the RECORDED
-        // plugin and stamp the recorded execution id; a response whose command id has no record
-        // (a forged or never-issued id, a failed write, a reaped record) is stored and treated as
-        // unverified, i.e. Forensics-tier (response_provenance.hpp). The plugin is the wire
-        // plugin the agent will be sent (the catalogue's canonical spelling), not the caller's raw
-        // string. One upsert, one attempt, never refused or retried on failure (a failure is
-        // counted: yuzu_exec_correlation_write_degrade_total).
+        // plugin and stamp the recorded execution id (the dashboard live result poll is a third
+        // reader of the record: it reads the plugin AND the action); a response whose command id
+        // has no record (a forged or never-issued id, a failed write, a reaped record) is stored
+        // and treated as unverified, i.e. Forensics-tier (response_provenance.hpp). The plugin is
+        // the wire plugin the agent will be sent (the catalogue's canonical spelling), not the
+        // caller's raw string. One upsert, one attempt, never refused or retried on failure (a
+        // failure is counted: yuzu_exec_correlation_write_degrade_total).
         //
         // Its latency is bounded, but only for the lease acquire and only per call. A single
         // dispatch keeps the tracker's ordinary lease budget (2 s). `record_latch`
@@ -15663,10 +15664,11 @@ private:
         // statement_timeout (30 s) for every caller (a held lock on the table was measured
         // blocking the upsert for 10.04 s before it failed): that residual is once per latched
         // loop, and once per call otherwise. Honest limit: the record proves the server issued
-        // this command id for this plugin; an endpoint it was sent to can still replay that id
-        // on a frame of its own, and the content of a frame is not validated.
+        // this command id for this plugin and action; an endpoint it was sent to can still replay
+        // that id on a frame of its own, and the content of a frame is not validated.
         agent_service_.record_command_dispatch(command_id, finalized->wire().plugin(),
-                                               execution_id, record_latch);
+                                               finalized->wire().action(), execution_id,
+                                               record_latch);
 
         return *finalized;
     }
@@ -15986,8 +15988,8 @@ private:
                                                          .denied = classified.error()};
 
         agent_service_.record_send_time(command_id);
-        // PR 2 / UP2-4: command_id -> (plugin, execution_id) was recorded BEFORE any RPC, inside
-        // build_classified_command above (#4990).
+        // PR 2 / UP2-4: command_id -> (plugin, action, execution_id) was recorded BEFORE any RPC,
+        // inside build_classified_command above (#4990).
 
         if (arm == DispatchArm::None && !broadcast_on_none) {
             // Shared closure: NO TARGET NAMED AT ALL — reach NOBODY, not
@@ -22313,6 +22315,29 @@ private:
         // The "Get live info" cards dispatch as the system, so a service-scoped token is held to the
         // ITServiceOwner ceiling on the same pairs here too (the SAME function REST and MCP hold).
         device_routes_->set_service_ceiling_fn(service_ceiling_fn);
+        // The card's two bounded counters (no-verdict ceiling refusal, degraded record read).
+        device_routes_->set_metrics(&metrics_);
+        // The result poll reads a stored row only for a command id whose SERVER dispatch record
+        // binds the kind's plugin and action (the record `build_classified_command` writes before
+        // any frame is sent). `execution_tracker_` is read per call: it outlives every handler
+        // because stop() joins the web thread (and force-exits on a 15 s wedge) before it
+        // resets the tracker. It is null only when startup was refused (no Postgres pool was
+        // built, or `startup_failed_` was already set). The lambda reports that as a degrade so the
+        // poll reads nothing;
+        // "tracker_unavailable" is a third degrade reason beyond pool_exhausted and query_failed.
+        // The route maps the reason onto the closed label set of
+        // `yuzu_server_live_result_record_lookup_degraded_total` (live_outcome.hpp), so a new
+        // reason text lands on `other` until it is added there.
+        device_routes_->set_command_record_fn(
+            [this](const std::string& command_id,
+                   std::string* degrade_reason) -> std::optional<CommandRecord> {
+                if (!execution_tracker_) {
+                    if (degrade_reason)
+                        *degrade_reason = "tracker_unavailable";
+                    return std::nullopt;
+                }
+                return execution_tracker_->lookup_command_record(command_id, degrade_reason);
+            });
         device_routes_->register_routes(
             *web_server_, auth_fn, perm_fn, scoped_perm_fn, device_api, visible_set_fn,
             dex_score_fn,

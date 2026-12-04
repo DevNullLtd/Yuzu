@@ -20851,9 +20851,30 @@ void RestApiV1::register_routes(
             "Current held per-device live reads (the live_read surface of the shared held-open "
             "budget), across the REST route, the MCP tool and the quarantine release wait",
             "gauge");
+        metrics_registry->describe(
+            live::kLiveCeilingNoVerdictMetric,
+            "Per-device live reads refused because the service-token ceiling reached no verdict "
+            "(the ceiling function is unwired, or the kind has no pair), by surface (dashboard, "
+            "rest or mcp); carries no per-request label",
+            "counter");
+        metrics_registry->describe(
+            live::kLiveRecordLookupDegradedMetric,
+            "Dashboard Get-live-info result polls whose server dispatch-record read degraded and "
+            "so read no stored row, by reason (pool_exhausted, query_failed, tracker_unavailable "
+            "or other); a miss or a mismatch is never counted",
+            "counter");
         // Pre-seed every series of the closed label set to 0 (observability-conventions.md:
         // bounded-label counters exist from boot), so an increase() or absent() rule sees the
         // series before the first read, and so the gauge is 0 rather than absent.
+        try {
+            for (const auto surface : live::kCeilingNoVerdictSurfaces)
+                (void)metrics_registry->counter(live::kLiveCeilingNoVerdictMetric,
+                                                {{"surface", std::string(surface)}});
+            for (const auto reason : live::kRecordLookupDegradeReasons)
+                (void)metrics_registry->counter(live::kLiveRecordLookupDegradedMetric,
+                                                {{"reason", std::string(reason)}});
+        } catch (...) { // NOLINT(bugprone-empty-catch) observability must not fail the route set
+        }
         try {
             for (const auto surface : live::kAllLiveSurfaces) {
                 for (const auto kind_label : live::kAllKindLabels) {
@@ -21011,6 +21032,18 @@ void RestApiV1::register_routes(
                     // misconfiguration, not an outage: the same non-retryable 500 an unwired
                     // scope gate answers. A ceiling that could not be READ stays a retryable 503.
                     outcome = live::LiveOutcome::kNotConfigured;
+                    // `not_configured` also counts an unwired authenticator, so this counter names
+                    // the ceiling cause alone. (The first-decision refusal writes no audit row; the
+                    // rare re-decision refusal after the `requested` row does write a failure row.)
+                    // Surface only: nothing the caller chose is a label.
+                    if (metrics_registry != nullptr) {
+                        try {
+                            metrics_registry
+                                ->counter(live::kLiveCeilingNoVerdictMetric, {{"surface", "rest"}})
+                                .increment();
+                        } catch (...) { // NOLINT(bugprone-empty-catch) observability must not fail
+                        }
+                    }
                     res.status = 500;
                     res.set_content(detail::error_json_a4(500, "service-token ceiling not configured", cid),
                                     "application/json");

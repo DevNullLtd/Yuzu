@@ -11,6 +11,8 @@
  *                          the catch-all answers without allocating outside its own guarded calls.
  *   os_read_mounts         the mount table at or under a root and the mounts that contain it.
  *   os_make_leg            one filesystem leg for a unit. Called on the slice's worker.
+ *   os_ntfs_ops            the NTFS file-record reads bound to a unit's volume, called on the slice's worker for
+ *                          a unit whose source is the file records. Empty off Windows, where no unit is one.
  *   os_draw_cursor_key     fills the 32-byte cursor key from the system's random source; false if it cannot.
  *   os_in_worker_environment  runs `body` inside the worker thread's environment (priority class, error mode,
  *                          dataless, cloud-files view or capability scope); the environment lasts exactly as
@@ -28,6 +30,7 @@
 #pragma once
 
 #include "file_search_legs.hpp"
+#include "file_search_ntfs_source.hpp"
 #include "file_search_request.hpp"
 #include "file_search_rows.hpp"
 #include "file_search_volumes.hpp"
@@ -85,6 +88,7 @@ extern const std::string_view kExceptionProvenance;
 
 [[nodiscard]] std::optional<yuzu::shared::MountTable> os_read_mounts(const std::string& root);
 [[nodiscard]] UnitLeg os_make_leg(const Unit& unit);
+[[nodiscard]] NtfsOps os_ntfs_ops(const Unit& unit);
 [[nodiscard]] bool os_draw_cursor_key(CursorKey& key) noexcept;
 void os_in_worker_environment(const std::function<void()>& body);
 [[nodiscard]] fsr::NameSemantics os_name_semantics();
