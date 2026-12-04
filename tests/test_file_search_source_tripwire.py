@@ -59,7 +59,11 @@ prefix, so the plugin's own `write_output(` and `read_file_extents(` do not coun
     Windows body) and `extract_binary_version(` never, so a body that parses without the second read and the
     stamp question cannot be added;
   - the extents request is built as `m->fm_flags = want.flags;` and that is the ONLY assignment to
-    `fm_flags` in scope (the value is the pure builder's, which is flags 0).
+    `fm_flags` in scope (the value is the pure builder's, which is flags 0);
+  - the package probe (package_files) has ONE `fstatat` call, with `AT_SYMLINK_NOFOLLOW`, and the plugin
+    reads ONE link's text, one `readlinkat` call on the root descriptor for the merged-usr alias: each by
+    exact spelling, once, in file_search_posix.cpp; no other `fstatat*`, `readlink` or `readlinkat` call is
+    spelled anywhere in scope. No read rule above is relaxed for either.
 
 PART 2, the cover. `ApprovalManager::covers_continuation` lets one spent ticket cover every later slice of
 a read. Its one production caller is the MCP `execute_instruction` arm, and the flag it sets
@@ -243,6 +247,18 @@ SRC_REQUIRED: list[tuple[str, str, str, str]] = [
 ]
 
 
+# (id, call pattern, file, exact spelling, why). The pattern's one occurrence in the whole scope is that
+# spelling in that file.
+SRC_ONCE: list[tuple[str, str, str, str, str]] = [
+    ("lstat-once", _ID + r"fstatat\w*\(", POSIX_CPP,
+     "::fstatat(parent, name.c_str(), &st, AT_SYMLINK_NOFOLLOW)",
+     "the package probe looks at a name in one place, and never through a link"),
+    ("link-text-once", _ID + r"readlink(?:at)?\(", POSIX_CPP,
+     "::readlinkat(root_.dir.fd(), name.c_str(), text, sizeof text)",
+     "the one link text the plugin reads is the merged-usr alias's, on the root descriptor"),
+]
+
+
 def _scope_files(root: str) -> list[str]:
     out: list[str] = []
     for dirpath, _dirs, files in sorted(os.walk(os.path.join(root, PLUGIN_SRC))):
@@ -301,6 +317,11 @@ def source_problems(texts: dict[str, str]) -> list[tuple[str, str]]:
     if writes != [(EXTENTS_LINUX, 1)]:
         found.append(("fm-flags-write", f"expected exactly one assignment to fm_flags, in {EXTENTS_LINUX}; "
                       f"found {writes or 'none'}: the extent request carries no flags{SRC_HINT}"))
+    for rid, pattern, path, snippet, why in SRC_ONCE:
+        have = {p: n for p, text in sorted(texts.items()) if (n := len(re.findall(pattern, text)))}
+        if have != {path: 1} or canonical(snippet).strip() not in texts[path]:
+            found.append((rid, f"expected exactly one such call, `{snippet}` in {path}; found "
+                          f"{have or 'none'}: {why}{SRC_HINT}"))
     sites = {path: n for path, text in sorted(texts.items()) if (n := len(VERSION_READ_CALL.findall(text)))}
     if sites != VERSION_READ_SITES:
         found.append(("version-read-count", f"expected read_binary_version( exactly once in {POSIX_CPP} and once in "
@@ -590,6 +611,29 @@ def selftest() -> int:
             expect(rid in src_ids(where, spelling), f"{rid}: `{spelling}` appended to {where} was NOT detected")
         expect(rid not in {r for r, _ in source_problems(dict(src, **{driver: src[driver] + canonical("// " + spelling)}))},
                f"{rid}: a comment spelling `{spelling}` must not count")
+
+    # The two once-only calls of the package probe: a second one, one in another file, a re-spelled one and a
+    # deleted one are each named; a comment is not a call.
+    expect(len(SRC_ONCE) == 2, "the once-only list must not shrink silently")
+    for rid, _pattern, path, snippet, _why in SRC_ONCE:
+        needle = canonical(snippet).strip()
+        text = src.get(path, "")
+        expect(needle in text, f"{rid}: the call no longer matches the real source (stale snippet)")
+        for where in (path, driver, shared):
+            expect(rid in src_ids(where, snippet + ";"), f"{rid}: a second call in {where} was NOT detected")
+        expect(rid in {r for r, _ in source_problems(dict(src, **{path: text.replace(needle, "", 1),
+                                                                   driver: src[driver] + canonical(snippet + ";")}))},
+               f"{rid}: the call moved to another file was NOT detected")
+        expect(rid in {r for r, _ in source_problems(dict(src, **{path: text.replace(needle, "", 1)}))},
+               f"{rid}: deleting the call was NOT detected")
+        expect(rid not in src_ids(driver, "// " + snippet), f"{rid}: a comment must not count")
+    lstat = canonical(SRC_ONCE[0][3]).strip()
+    expect("lstat-once" in {r for r, _ in source_problems(dict(src, **{POSIX_CPP: src[POSIX_CPP].replace(
+        lstat, lstat.replace("AT_SYMLINK_NOFOLLOW", "0"), 1)}))},
+           "lstat-once: dropping AT_SYMLINK_NOFOLLOW was NOT detected")
+    for rid, spelling in (("lstat-once", "fstatat64(d, n, &st, 0);"), ("link-text-once", "auto n = readlink(p, b, 4);"),
+                          ("link-text-once", "auto n = ::readlinkat(d, p, b, 4);")):
+        expect(rid in src_ids(driver, spelling), f"{rid}: `{spelling}` was NOT detected")
 
     # The one allowed read( call: moving it, or adding one beside it, is named.
     posix_text = src.get(POSIX_CPP, "")

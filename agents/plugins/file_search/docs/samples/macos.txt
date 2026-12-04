@@ -1,13 +1,17 @@
-captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-11-29 · euid 501 · leg-hash fc585d0c5713
-== action=search root=/private/tmp/yuzu_test_file_search_sample pattern=yuzu-fs-control-* version=>=1.2
-match|/private/tmp/yuzu_test_file_search_sample/n1/yuzu-fs-control-pe.bin|file|0000000001000011:000000003c3f2a41|3072|1795982613|system
-extents|0000000001000011:000000003c3f2a41|ok|1|0:166201376768:3072:-
-version|0000000001000011:000000003c3f2a41|pe_fixed|1.2.3.4|5.6.7.8|Yuzu Fixture|signature=not_checked
-match|/private/tmp/yuzu_test_file_search_sample/yuzu-fs-control-dylib.bin|file|0000000001000011:000000003c3f2a40|16808|1795982613|system
-extents|0000000001000011:000000003c3f2a40|ok|1|0:12442263552:16808:-
-version|0000000001000011:000000003c3f2a40|macho_dylib|1.2.3|-|-|signature=not_checked
-volume|/|apfs|complete|none|extents=collected|entries=7
+captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-12-02 · euid 501 · leg-hash 722a0243aaf8
+== action=search root=/private/tmp/yuzu_test_file_search_sample pattern=yuzu-fs-control-* kinds=both
+match|/private/tmp/yuzu_test_file_search_sample/n1/n2/n3/n4/n5/n6/n7/n8/n9/n10/n11/yuzu-fs-control-d12.bin|file|0000000001000011:000000003d52491e|2|1796246935|system
+extents|0000000001000011:000000003d52491e|ok|1|0:456829878272:2:-
+match|/private/tmp/yuzu_test_file_search_sample/yuzu-fs-control-d1.bin|file|0000000001000011:000000003d52491f|2|1796246935|system
+extents|0000000001000011:000000003d52491f|ok|1|0:456829886464:2:-
+match|/private/tmp/yuzu_test_file_search_sample/yuzu-fs-control-dir|directory|0000000001000011:000000003d524921|-|-|system
+volume|/|apfs|complete|none|extents=collected|entries=17
 coverage|complete|slices=1|prior_gaps=0|consistency=single_pass|load_busy=none|load_unchecked=none
-search|ok|none|macos_nfc_casefold_v1|seq=0|q=4d21e8b1|links_skipped=1
+search|ok|none|macos_nfc_casefold_v1|seq=0|q=f25c9ba4|links_skipped=1
 [result_status] OK / FULL / 
+
+== action=package_files package=tar
+coverage|partial|slices=1|prior_gaps=0|consistency=single_pass|load_busy=none|load_unchecked=all
+search|failed|unsupported|-|seq=0|q=-|links_skipped=0
+[result_status] UNAVAILABLE / UNKNOWN / file_search:unsupported
 
