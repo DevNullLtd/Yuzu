@@ -276,10 +276,9 @@ header value, and the NVD fetch fails as a parse failure. The sign-in provider m
 `Accept-Encoding: identity` on its discovery, key set and token endpoints. When every sign-in fails
 and the log reports `unsupported Content-Encoding`, the provider, or a CDN or proxy in front of it,
 is compressing responses regardless of the request: turn off response compression for those paths,
-or route the server around the compressing layer. The provider's discovery document is fetched once
-per server process, so a corrected provider is picked up for discovery on the next restart; the key
-set is fetched on every sign-in. A directory-sync or NVD peer that compresses is handled the same
-way.
+or route the server around the compressing layer. A successful discovery document is kept for the
+life of the server process and a failed one is retried after about 30 seconds, so no restart is
+needed once compression is off; the key set is fetched on every sign-in. The same remedy applies to a directory-sync or NVD peer that compresses.
 
 A webhook or offload receiver whose answer exceeds 1 MiB is recorded as `connection_failed`, because
 the status line of an over-cap answer is not available. The request was sent once and is not

@@ -120,6 +120,17 @@ TEST_CASE("harden_outbound_client: every request asks for identity, own headers 
     CHECK(lb.seen_accept_encoding() == "identity");
 }
 
+TEST_CASE("control: an unhardened client decodes a br body, so the refusal case is not vacuous",
+          "[outbound_http_client]") {
+    // Without CPPHTTPLIB_BROTLI_SUPPORT nothing decodes and the hardened case below would pass
+    // whether or not the helper does its job. This pins that the build has the decoder.
+    Loopback lb;
+    httplib::Client cli("127.0.0.1", lb.port);
+    auto res = cli.Get("/br");
+    REQUIRE(res);
+    CHECK(res->body == std::string(4096, 'A'));
+}
+
 TEST_CASE("harden_outbound_client: a Content-Encoding: br body is handed back as sent, never decoded",
           "[outbound_http_client]") {
     Loopback lb;
