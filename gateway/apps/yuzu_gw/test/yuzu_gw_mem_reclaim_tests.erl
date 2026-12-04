@@ -114,6 +114,7 @@ server_test_() ->
       fun followup_ms_zero_runs_no_followup/1,
       fun followup_ms_zero_arms_no_turnover/1,
       fun old_state_is_filled_in/1,
+      fun old_state_is_filled_in_on_a_call/1,
       fun turnover_arms_the_settled_pass/1,
       fun small_turnover_arms_nothing/1,
       fun turnover_does_not_rearm_a_pending_followup/1,
@@ -293,6 +294,22 @@ old_state_is_filled_in(Counter) ->
     [?_assert(is_process_alive(Pid)),
      ?_assertMatch(#{peak := 5000, followup := none, followups := 0,
                      turnover_arms := 0, last_wall := W} when is_integer(W), S)].
+
+%% The same on a call before any tick: stats/0 and reclaim_now/0 run on the
+%% filled-in state too.
+old_state_is_filled_in_on_a_call(Counter) ->
+    Pid = start(Counter, #{}),
+    _ = tick(Pid, Counter, 5000),
+    New = [followup, followups, turnover_arms, last_wall],
+    NewOpts = [settle_ticks, settle_fraction, followup_max_ms, turnover_fun],
+    _ = sys:replace_state(Pid, fun(#{opts := O} = St) ->
+                                       maps:without(New, St#{opts := maps:without(NewOpts, O)})
+                               end),
+    S = yuzu_gw_mem_reclaim:stats(),
+    R = yuzu_gw_mem_reclaim:reclaim_now(),
+    [?_assert(is_process_alive(Pid)),
+     ?_assertMatch(#{followup := none, followups := 0, turnover_arms := 0}, S),
+     ?_assertMatch(#{trigger := manual}, R)].
 
 %% A storm the ticks never saw as a drop: the count is the same on both
 %% sides, but 5,000 agents registered in between. No pass at once; the
