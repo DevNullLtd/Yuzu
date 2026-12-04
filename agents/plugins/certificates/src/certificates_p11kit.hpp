@@ -58,18 +58,22 @@ namespace detail {
     return s;
 }
 
-[[nodiscard]] inline std::string unquote(std::string_view v) {
+/// The value of a line without its quotes, as a view of the line (no copy: a value over the property bound is
+/// never built).
+[[nodiscard]] inline std::string_view unquote(std::string_view v) {
     v = trim(v);
     if (v.size() >= 2 && v.front() == '"' && v.back() == '"')
         v = v.substr(1, v.size() - 2);
-    return std::string(v);
+    return v;
 }
 
-[[nodiscard]] inline sc::Prop text_prop(std::string key, std::string value) {
+/// A text property. The size is judged on the view, before any copy: an over-bound value is reported with its
+/// real length and no value.
+[[nodiscard]] inline sc::Prop text_prop(std::string key, std::string_view value) {
     const std::size_t n = value.size();
     if (n > 64u * 1024)
         return {std::move(key), sc::FieldType::text, {}, n, true};
-    return {std::move(key), sc::FieldType::text, std::move(value), n, false};
+    return {std::move(key), sc::FieldType::text, std::string(value), n, false};
 }
 
 [[nodiscard]] inline sc::Prop bool_prop(std::string key, bool v) {
@@ -77,7 +81,7 @@ namespace detail {
 }
 
 /// A distrust-after value: a GeneralizedTime `YYYYMMDDHHMMSSZ` as RFC 3339, else the text as written.
-[[nodiscard]] inline sc::Prop distrust_after_prop(std::string key, const std::string& text) {
+[[nodiscard]] inline sc::Prop distrust_after_prop(std::string key, std::string_view text) {
     const std::vector<unsigned char> raw(text.begin(), text.end());
     if (const auto t = sc::der::parse_time(sc::der::kGenTime, raw))
         return {std::move(key), sc::FieldType::time, t->rfc3339, t->rfc3339.size(), false};
@@ -116,7 +120,7 @@ namespace detail {
             if (colon == std::string_view::npos)
                 continue;
             const std::string_view key = detail::trim(line.substr(0, colon));
-            const std::string value = detail::unquote(line.substr(colon + 1));
+            const std::string_view value = detail::unquote(line.substr(colon + 1));
             if (key == "label") {
                 obj.props.push_back(detail::text_prop("p11kit.label", value));
             } else if (key == "trusted") {
