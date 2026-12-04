@@ -1414,6 +1414,46 @@ class GcovrCase(SandboxCase):
         venv = venv or self.sb.venv
         return sorted(p.name for p in venv.parent.glob(venv.name + ".yuzu-gcovr-old.*"))
 
+    @staticmethod
+    def _sleep_in_group(pgid):
+        """True once a process named `sleep` runs in process group `pgid` (Linux /proc; these cases are Linux-only)."""
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            try:
+                if os.getpgid(int(entry)) == pgid and Path(f"/proc/{entry}/comm").read_text().strip() == "sleep":
+                    return True
+            except (OSError, ValueError):
+                continue                                   # it exited while we looked
+        return False
+
+    def wait_until_stub_sleeps(self, proc, flag, what):
+        """Wait until the stub has written `flag` AND its `sleep` has been exec'd, so a signal sent now reaches it.
+
+        The flag alone is not enough (#9198). The stubs are /bin/sh scripts that write the flag and then run
+        `sleep`; dash (Debian/Ubuntu's sh) CATCHES SIGINT when it runs a script and holds it while it forks a
+        command and waits for it. A SIGINT landing between the flag and the fork is acted on only after that
+        command ends, and the sleep forked after it never received it: the script under test then waits out the
+        whole sleep. On a loaded runner the 50 ms poll can see the flag inside that window. Once `sleep` has
+        exec'd, SIGINT has its default action there (exec resets caught signals) and kills it at once."""
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if flag.exists() and self._sleep_in_group(proc.pid):
+                return
+            time.sleep(0.05)
+        self.fail(f"{what} never started (flag written: {flag.exists()})")
+
+    def communicate_or_report(self, proc, timeout=30):
+        """proc.communicate(), but a timeout fails with the script's output so far, not a bare TimeoutExpired."""
+        import signal
+        try:
+            return proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL)
+        out, err = proc.communicate()
+        self.fail(f"{self.SCRIPT} still running {timeout}s after the signal; its stderr so far:\n{err}"
+                  f"\nits stdout so far:\n{out}")
+
 
 class EnsureGcovrNonLinux(GcovrCase):
     """Runs everywhere (it stubs uname)."""
@@ -1603,13 +1643,9 @@ class EnsureGcovr(GcovrCase):
                                         env=env, cwd=self.sb.neutral, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                         stderr=subprocess.PIPE, text=True, start_new_session=True)
                 try:
-                    for _ in range(200):
-                        if flag.exists():
-                            break
-                        time.sleep(0.05)
-                    self.assertTrue(flag.exists(), "pip never started")
+                    self.wait_until_stub_sleeps(proc, flag, "pip")
                     os.killpg(proc.pid, sig)   # the whole group: the script and the sleeping pip
-                    out, err = proc.communicate(timeout=30)
+                    out, err = self.communicate_or_report(proc)
                 finally:
                     if proc.poll() is None:
                         os.killpg(proc.pid, signal.SIGKILL)
@@ -2280,7 +2316,7 @@ class EnsureGcovr(GcovrCase):
             os.killpg(proc.pid, signal.SIGTERM)
             time.sleep(0.1)
             os.killpg(proc.pid, signal.SIGINT)
-            out, err = proc.communicate(timeout=30)
+            out, err = self.communicate_or_report(proc)
         finally:
             if proc.poll() is None:
                 os.killpg(proc.pid, signal.SIGKILL)
