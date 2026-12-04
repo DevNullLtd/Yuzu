@@ -248,9 +248,9 @@ TEST_CASE("protocols legs: each OS plan lists every source in a fixed order and 
     CHECK(win_ids.back() == "win.apache");
     CHECK(ids(plan_linux()) == ids(plan_linux()));
     CHECK(f.calls.empty());
-    // The list of sources that still need a spike is exactly these two ids, in this order.
+    // The list of sources that still need a spike is exactly this one id.
     CHECK(std::vector<std::string_view>(kUnverifiedSources.begin(), kUnverifiedSources.end()) ==
-          std::vector<std::string_view>{"mac.profiles", "mac.managed_prefs"});
+          std::vector<std::string_view>{"mac.profiles"});
     // ...and each name on the list is a source that exists: a rename must not leave a marker that marks nothing
     for (const auto id : kUnverifiedSources) {
         std::size_t found = 0;
@@ -1092,12 +1092,13 @@ TEST_CASE("protocols legs: a UTF-8 mark is stripped, UTF-16 or binary text is re
     p.files["/etc/ssh/sshd_config"] = "Ciphers aes256-ctr\n";
     CHECK(collect(find(plan_linux(), "linux.sshd"), p).end.state == CoverageState::complete);
 
-    // XML sources are exempt: libxml2 reads a UTF-16 plist (with its mark) itself.
+    // XML sources are exempt: libxml2 reads a UTF-16 profile (with its mark) itself.
     Fake m;
-    m.dirs["/Library/Managed Preferences"] = {"a.plist"};
-    m.files["/Library/Managed Preferences/a.plist"] = utf16le(
-        "<plist><dict><key>TLSMinimumVersion</key><string>1.2</string></dict></plist>");
-    const auto mg = collect(find(plan_macos(), "mac.managed_prefs"), m);
+    const std::string wlan = "C:\\ProgramData\\Microsoft\\Wlansvc\\Profiles\\Interfaces";
+    m.subdirs[wlan] = {"guid"};
+    m.dirs[wlan + "\\guid"] = {"p.xml"};
+    m.files[wlan + "\\guid\\p.xml"] = utf16le("<WLANProfile><EapMethod><Type>13</Type></EapMethod></WLANProfile>");
+    const auto mg = collect(find(plan_windows(), "win.wlan"), m);
     REQUIRE(mg.rows.size() == 1);
     CHECK(mg.end.state == CoverageState::complete);
 }
@@ -1690,7 +1691,7 @@ TEST_CASE("protocols legs: macOS reads a config-named path under /etc, /var or /
     CHECK(std::count(f.calls.begin(), f.calls.end(), "read /etc/ssl/extra.cnf") == 0);
 }
 
-TEST_CASE("protocols legs: mac.profiles makes no call and ends inaccessible, and the managed preferences are read",
+TEST_CASE("protocols legs: mac.profiles makes no call and ends inaccessible, and the managed preferences are unsupported",
           "[protocols][legs]") {
     Fake f;
     const auto g = collect(find(plan_macos(), "mac.profiles"), f);
@@ -1700,16 +1701,17 @@ TEST_CASE("protocols legs: mac.profiles makes no call and ends inaccessible, and
     CHECK(g.rows.empty());
     CHECK(f.calls.empty()); // no runner exists: the source never touches a boundary
 
+    // Managed preferences are binary property lists as an MDM writes them, and nothing here reads one: the source
+    // is unsupported with its closed reason and no file of the directory is listed or opened.
     Fake m;
-    m.dirs["/Library/Managed Preferences"] = {"com.example.plist", "bin.plist", "notes.txt"};
-    m.files["/Library/Managed Preferences/com.example.plist"] =
-        "<plist><dict><key>TLSMinimumVersion</key><string>1.2</string></dict></plist>";
-    m.files["/Library/Managed Preferences/bin.plist"] = "bplist00\x01\x02";
+    m.dirs["/Library/Managed Preferences"] = {"com.example.plist"};
+    m.files["/Library/Managed Preferences/com.example.plist"] = "bplist00\x01\x02";
     const auto h = collect(find(plan_macos(), "mac.managed_prefs"), m);
-    CHECK(h.end.state == CoverageState::partial);
+    CHECK(h.end.state == CoverageState::unsupported);
     CHECK(h.end.reason == reason::binary_plist_unsupported);
-    REQUIRE(h.rows.size() == 1);
-    CHECK(h.rows[0].find("|com.example|") != std::string::npos);
+    CHECK(h.rows.empty());
+    CHECK(m.calls.empty());
+    CHECK(find(plan_macos(), "mac.managed_prefs").source_kind == "unsupported");
 }
 
 TEST_CASE("protocols legs: a parser that throws propagates out of the file read",

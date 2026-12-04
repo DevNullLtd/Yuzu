@@ -2,8 +2,7 @@
 
 // protocols_parsers_ipsec.hpp -- pure parsers for IPsec, IKE, VPN and 802.1X configuration:
 // swanctl.conf (strongSwan), ipsec.conf (strongSwan and Libreswan), OpenVPN, NetworkManager keyfiles,
-// wpa_supplicant, the Windows WLAN and wired profile XML, and the macOS configuration-profile and
-// managed-preference plists (XML form). Strings in, rows out through the Emitter; no I/O.
+// wpa_supplicant and the Windows WLAN and wired profile XML. Strings in, rows out through the Emitter; no I/O.
 //
 // SECRETS. These files hold pre-shared keys, passwords, private keys and Wi-Fi key material. Every
 // parser copies only the keys of its constexpr allow-list into the model and drops every other line
@@ -470,105 +469,6 @@ inline bool parse_eap_profile_xml(std::string_view xml, const FileCtx& f, Emitte
         return true;
     }
     return detail::eap_walk(root, f, out, 0);
-}
-
-// ---------------------------------------------------------------------------
-// macOS configuration profiles and managed preferences (XML plist) -- UNVERIFIED
-// ---------------------------------------------------------------------------
-
-/// Keys of a profile payload or managed-preference plist that carry protocol policy.
-inline constexpr std::array<std::string_view, 7> kPlistKeys = {
-    "encryptionalgorithm", "integrityalgorithm", "diffiehellmangroup", "authenticationmethod",
-    "accepteaptypes",      "tlsminimumversion",  "tlsmaximumversion"};
-
-namespace detail {
-
-/// A plist scalar, or an array of scalars joined with `,`; nullopt for a dict or anything else.
-inline std::optional<std::string> plist_scalar(xmlNodePtr v) {
-    if (xml_is(v, "string") || xml_is(v, "integer") || xml_is(v, "real"))
-        return xml_text(v);
-    if (xml_is(v, "true"))
-        return "true";
-    if (xml_is(v, "false"))
-        return "false";
-    if (!xml_is(v, "array"))
-        return std::nullopt;
-    std::string out;
-    for (auto* e = xmlFirstElementChild(v); e != nullptr; e = xmlNextElementSibling(e)) {
-        const auto s = plist_scalar(e);
-        if (!s || xml_is(e, "array"))
-            return std::nullopt;
-        out += (out.empty() ? "" : ",") + *s;
-    }
-    return out;
-}
-
-/// How deep a plist is walked; same rule as kMaxEapDepth.
-inline constexpr int kMaxPlistDepth = 32;
-
-inline bool plist_walk(xmlNodePtr n, const FileCtx& f, std::string scope, Emitter& out, int depth);
-
-inline bool plist_dict(xmlNodePtr dict, const FileCtx& f, std::string scope, Emitter& out, int depth) {
-    for (auto* k = xmlFirstElementChild(dict); k != nullptr; k = xmlNextElementSibling(k)) // PayloadType first
-        if (xml_is(k, "key") && xml_text(k) == "PayloadType")
-            if (auto* v = xmlNextElementSibling(k); xml_is(v, "string"))
-                scope = xml_text(v);
-    for (auto* k = xmlFirstElementChild(dict); k != nullptr; k = xmlNextElementSibling(k)) {
-        if (!xml_is(k, "key"))
-            continue;
-        auto* v = xmlNextElementSibling(k);
-        if (v == nullptr)
-            break;
-        const auto key = lower_ascii(xml_text(k));
-        if (allow_listed(kPlistKeys, key)) {
-            if (const auto s = plist_scalar(v)) {
-                auto row = make_setting(f, Role::client, Origin::explicit_, static_cast<std::size_t>(xmlGetLineNo(k)),
-                                        scope, key, *s);
-                row.family = key.starts_with("tls") || key == "accepteaptypes" ? Family::tls : Family::ipsec;
-                if (!out.emit(std::move(row)))
-                    return false;
-            }
-        } else if (!plist_walk(v, f, scope, out, depth + 1)) {
-            return false;
-        }
-        k = v;
-    }
-    return true;
-}
-
-inline bool plist_walk(xmlNodePtr n, const FileCtx& f, std::string scope, Emitter& out, int depth) {
-    if (depth > kMaxPlistDepth) {
-        out.end().partial(reason::config_over_parse_bound);
-        return true;
-    }
-    if (xml_is(n, "dict"))
-        return plist_dict(n, f, std::move(scope), out, depth);
-    if (xml_is(n, "array"))
-        for (auto* e = xmlFirstElementChild(n); e != nullptr; e = xmlNextElementSibling(e))
-            if (!plist_walk(e, f, scope, out, depth + 1))
-                return false;
-    return true;
-}
-
-} // namespace detail
-
-/// An XML plist (`profiles show -output stdout-xml`, or a managed-preference file): the allow-listed
-/// keys wherever they sit, scoped to the enclosing payload's PayloadType (else `default_scope`). A
-/// binary plist is not read here: the leg refuses it first (partial, binary_plist_unsupported). Profile names, identifiers, passwords and
-/// every other key are dropped.
-inline bool parse_plist_tls_keys(std::string_view xml, const FileCtx& f, std::string_view default_scope, Emitter& out) {
-    const auto doc = detail::parse_xml(xml, out.end());
-    if (doc.d == nullptr)
-        return true;
-    auto* root = xmlDocGetRootElement(doc.d);
-    if (!detail::xml_is(root, "plist")) {
-        out.end().partial(reason::malformed_xml);
-        return true;
-    }
-    for (auto* c = xmlFirstElementChild(root); c != nullptr; c = xmlNextElementSibling(c))
-        if (!detail::plist_walk(c, f, std::string(default_scope), out, 0))
-            return false;
-    return true;
 }
 
 } // namespace yuzu::certificates_protocols

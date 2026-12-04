@@ -2462,7 +2462,7 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "bounded content read + no-link walker over the fixed configuration paths of OpenSSL, nginx, Apache, Java, "
          "sshd and ssh, strongSwan and OpenVPN; certificates a binding names are read through the same bounded "
          "reader; no subprocess",
-         "mac.profiles and mac.managed_prefs are not yet read (their coverage rows say why); a link is named "
+         "mac.profiles is not yet read and mac.managed_prefs is unsupported (their coverage rows say why); a link is named "
          "link_not_followed and never read"},
         /* .windows_leg = */
         {YUZU_SUPPORT_CONSTRAINED, 1,

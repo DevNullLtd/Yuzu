@@ -12,7 +12,7 @@ endif
 
 # protocols: the OS shells of the protocol report, each #if-gated inside for its own target (empty
 # elsewhere) so every one is listed unconditionally; protocols_reader.cpp (every OS) holds the bounded
-# content read every shell binds. libxml2 (the one global declaration) parses IIS, WLAN profile and plist XML.
+# content read every shell binds. libxml2 (the one global declaration) parses IIS and WLAN profile XML.
 cert_deps += libxml2_dep
 protocols_sources = files('src/protocols_linux.cpp', 'src/protocols_macos.cpp', 'src/protocols_reader.cpp', 'src/protocols_win.cpp')
 

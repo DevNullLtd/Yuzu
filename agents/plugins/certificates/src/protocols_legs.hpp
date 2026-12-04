@@ -104,16 +104,12 @@ inline constexpr std::size_t kMaxOversizeReads = 4;    ///< files over kMaxConfi
 ///                     payload keys in its output; then the argv runner, its Boundaries entry and the parse of
 ///                     its output are added with its row in docs/agent-spawn-sink-manifest.md. Until then the
 ///                     source makes no call and ends `inaccessible`, reason profiles_not_readable
-///   mac.managed_prefs (lab Mac, the same profile) the keys the profile writes under
-///                     /Library/Managed Preferences, and whether those files are binary plists: the parser
-///                     reads XML plists only, so a `bplist00` file ends the source `partial`, reason
-///                     binary_plist_unsupported
 ///
 /// This list is the record of what still needs a spike, not a mark on every other source: no source has a
-/// capture behind its fixtures, and the two here are the ones whose own format or read is unproven. It has no
+/// capture behind its fixtures, and the one here is the one whose own format or read is unproven. It has no
 /// per-source flag, so nothing can read a source as verified for want of an entry; its exact content is pinned
 /// by test_certificates_protocols_legs.cpp.
-inline constexpr std::array<std::string_view, 2> kUnverifiedSources = {"mac.profiles", "mac.managed_prefs"};
+inline constexpr std::array<std::string_view, 1> kUnverifiedSources = {"mac.profiles"};
 
 // ---------------------------------------------------------------------------
 // The injected boundaries
@@ -1230,7 +1226,7 @@ inline SourceSpec sqlserver() {
 
 } // namespace detail
 
-// --- macOS command and plist sources ------------------------------------------------------
+// --- macOS command source -----------------------------------------------------------------
 
 namespace detail {
 
@@ -1243,20 +1239,6 @@ inline SourceSpec mac_profiles() {
         return SourceEnd{CoverageState::inaccessible, reason::profiles_not_readable, false, 0, 0};
     };
     return spec;
-}
-
-inline SourceSpec mac_managed_prefs() {
-    return file_source(
-        "mac.managed_prefs", Family::tls, "managed_prefs", {"/Library/Managed Preferences/*.plist"},
-        [](Src& s, const std::string& path, std::string_view text) {
-            if (text.starts_with("bplist00")) {
-                s.end().partial(reason::binary_plist_unsupported);
-                return true;
-            }
-            const auto base = path.substr(path.find_last_of('/') + 1);
-            return parse_plist_tls_keys(text, s.ctx(path), base.substr(0, base.rfind('.')), s.out());
-        },
-        true, false, Decode::xml);
 }
 
 } // namespace detail
@@ -1407,7 +1389,10 @@ inline SourceSpec mac_managed_prefs() {
                                 {"/opt/homebrew/etc/openvpn/*.conf", "/usr/local/etc/openvpn/*.conf"}, openvpn_parse(), true, false,
                                 Decode::text, Locator::ordinal));
         p.push_back(mac_profiles());
-        p.push_back(mac_managed_prefs());
+        // An MDM writes managed preferences as binary property lists, and no reader of one is built into this report
+        // (it would be a parser of hostile bytes in the agent on every OS), so the source is unsupported and no file of
+        // /Library/Managed Preferences is opened.
+        p.push_back(unsupported_source("mac.managed_prefs", Family::tls, "managed_prefs", reason::binary_plist_unsupported));
         return p;
     }();
     return plan;

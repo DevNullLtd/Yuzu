@@ -1,10 +1,9 @@
 /**
  * test_certificates_protocols_parsers_ipsec.cpp -- the certificates plugin's IPsec, IKE, VPN and 802.1X parsers:
- * swanctl.conf, ipsec.conf, OpenVPN, NetworkManager keyfiles, wpa_supplicant, WLAN profile XML and the
- * macOS profile plist, each with a secret seeded in its fixture that must reach no row. Portable.
+ * swanctl.conf, ipsec.conf, OpenVPN, NetworkManager keyfiles, wpa_supplicant and WLAN profile XML,
+ * each with a secret seeded in its fixture that must reach no row. Portable.
  *
- * Fixture provenance: CONSTRUCTED from each tool's documentation; none is a capture. The macOS plist
- * parser is UNVERIFIED until captured on a lab Mac.
+ * Fixture provenance: CONSTRUCTED from each tool's documentation; none is a capture.
  */
 #include <catch2/catch_test_macros.hpp>
 
@@ -670,7 +669,7 @@ TEST_CASE("protocols ipsec: a WLAN profile gives its EAP type and TrustedRootCA 
     CHECK(wrong.end.reason == reason::malformed_xml);
 }
 
-TEST_CASE("protocols ipsec: a WLAN profile nested past the walk depth, or a plist past its own, ends partial and walks on",
+TEST_CASE("protocols ipsec: a WLAN profile nested past the walk depth ends partial and walks on",
           "[protocols][ipsec]") {
     const auto nest = [](std::string_view open, std::string_view close, int n) {
         std::string s, e;
@@ -700,59 +699,6 @@ TEST_CASE("protocols ipsec: a WLAN profile nested past the walk depth, or a plis
     });
     CHECK(at.end.state == CoverageState::complete);
     CHECK(at.rows.size() == 1);
-
-    const auto [po, pc] = nest("<array>", "</array>", detail::kMaxPlistDepth + 2);
-    const std::string plist = "<plist><dict><key>deep</key>" + po + pc +
-                              "<key>TLSMinimumVersion</key><string>1.2</string></dict></plist>";
-    const auto p = run([&](Emitter& out) {
-        REQUIRE(parse_plist_tls_keys(plist, ctx("mac.profiles", "profiles", Family::tls, "p"), "profile", out));
-    });
-    CHECK(p.end.state == CoverageState::partial);
-    CHECK(p.end.reason == reason::config_over_parse_bound);
-    REQUIRE(p.rows.size() == 1);
-    CHECK(S(p.rows[0]).value == "1.2");
-}
-
-TEST_CASE("protocols ipsec: a macOS profile plist yields its allow-listed keys under their payload type (unverified)",
-          "[protocols][ipsec]") {
-    const std::string xml =
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-        "<plist version=\"1.0\"><dict>\n"
-        "<key>_computerlevel</key><array><dict>\n"
-        "<key>ProfileDisplayName</key><string>CorpProfile</string>\n"
-        "<key>ProfileItems</key><array>\n"
-        "<dict><key>PayloadType</key><string>com.apple.vpn.managed</string><key>VPNType</key><string>IKEv2</string>\n"
-        "<key>IKEv2</key><dict><key>AuthenticationMethod</key><string>Certificate</string>\n"
-        "<key>SharedSecret</key><string>S3CRET-ike</string>\n"
-        "<key>IKESecurityAssociationParameters</key><dict><key>EncryptionAlgorithm</key><string>AES-256</string>\n"
-        "<key>IntegrityAlgorithm</key><string>SHA2-256</string><key>DiffieHellmanGroup</key><integer>14</integer></dict></dict></dict>\n"
-        "<dict><key>PayloadType</key><string>com.apple.wifi.managed</string><key>EAPClientConfiguration</key><dict>\n"
-        "<key>AcceptEAPTypes</key><array><integer>13</integer><integer>25</integer></array><key>TLSMinimumVersion</key><string>1.2</string>\n"
-        "<key>UserPassword</key><string>S3CRET-pw</string></dict></dict>\n"
-        "</array></dict></array></dict></plist>\n";
-    const auto r = run([&](Emitter& out) {
-        REQUIRE(parse_plist_tls_keys(xml, ctx("mac.profiles", "profiles", Family::tls, "profiles show"), "profile", out));
-    });
-    REQUIRE(r.rows.size() == 6);
-    CHECK(S(r.rows[0]).key == "authenticationmethod");
-    CHECK(S(r.rows[0]).scope == "com.apple.vpn.managed");
-    CHECK(S(r.rows[0]).family == Family::ipsec);
-    CHECK(S(r.rows[3]).value == "14");
-    CHECK(S(r.rows[4]).key == "accepteaptypes");
-    CHECK(S(r.rows[4]).value == "13,25");
-    CHECK(S(r.rows[4]).family == Family::tls);
-    CHECK(S(r.rows[4]).scope == "com.apple.wifi.managed");
-    CHECK(S(r.rows[5]).value == "1.2");
-    CHECK(everything(r).find(kSecret) == std::string::npos);
-    CHECK(everything(r).find("CorpProfile") == std::string::npos);
-
-    // A managed-preference plist with no payload type uses the caller's scope.
-    const auto mp = run([&](Emitter& out) {
-        REQUIRE(parse_plist_tls_keys("<plist><dict><key>TLSMinimumVersion</key><string>1.2</string></dict></plist>",
-                                     ctx("mac.managed_prefs", "managed_prefs", Family::tls, "/Library/Managed Preferences/x.plist"), "x", out));
-    });
-    REQUIRE(mp.rows.size() == 1);
-    CHECK(S(mp.rows[0]).scope == "x");
 }
 
 TEST_CASE("protocols ipsec: an include a parser has no function for is a coverage reason, never silence", "[protocols][ipsec]") {
