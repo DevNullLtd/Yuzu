@@ -2,7 +2,7 @@
 
 Range: `origin/dev..HEAD` (branch `feat/agent-secret-delivery`)
 
-Recorded by: the author of the commits in this range (git log)
+Recorded by: Doomgoose
 
 ## Summary
 
