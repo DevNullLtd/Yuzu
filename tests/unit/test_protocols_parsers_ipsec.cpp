@@ -262,6 +262,55 @@ TEST_CASE("protocols ipsec: the NetworkManager canonicaliser wipes and drops eve
     CHECK(keep_value == "/etc/ca.pem");
 }
 
+TEST_CASE("protocols ipsec: a URI-form certificate reference is never copied past its scheme", "[protocols][ipsec]") {
+    const std::string pin = "pkcs11:token=x;object=y;pin-value=S3CRET-pin";
+    const auto only = [&](const Run& r) -> const Binding& {
+        REQUIRE(r.rows.size() >= 1);
+        return B(r.rows[0]);
+    };
+    // Every parser that reaches path_binding, with the pkcs11 URI (and a store: form) as the reference.
+    NginxState ns;
+    const auto ng = run([&](Emitter& out) {
+        REQUIRE(parse_nginx_conf("http { ssl_certificate " + pin + "; }\n", ctx("linux.nginx", "nginx", Family::tls, "/etc/nginx/nginx.conf"),
+                                 ns, out, nullptr));
+    });
+    ApacheState as;
+    const auto ap = run([&](Emitter& out) {
+        REQUIRE(parse_apache_conf("SSLCertificateFile \"" + pin + "\"\n", ctx("linux.apache", "apache", Family::tls, "/etc/apache2/apache2.conf"),
+                                  as, out, nullptr));
+    });
+    const auto nm = run([&](Emitter& out) {
+        REQUIRE(parse_nm_keyfile("[802-1x]\nclient-cert=" + pin + "\n", ctx("linux.networkmanager", "networkmanager", Family::tls, "/etc/NM/a"), out));
+    });
+    const auto wpa = run([&](Emitter& out) {
+        REQUIRE(parse_wpa_supplicant("network={\n client_cert=\"" + pin + "\"\n}\n", ctx("linux.wpa_supplicant", "wpa_supplicant", Family::tls, "/etc/w.conf"), out));
+    });
+    const auto vpn = run([&](Emitter& out) {
+        REQUIRE(parse_openvpn_conf("cert \"" + pin + "\"\n", ctx("linux.openvpn", "openvpn", Family::tls, "/etc/openvpn/a.conf"), out));
+    });
+    for (const auto* r : {&ng, &ap, &nm, &wpa, &vpn}) {
+        CHECK(everything(*r).find("pin-value") == std::string::npos);
+        CHECK(everything(*r).find("S3CRET") == std::string::npos);
+        CHECK(only(*r).ref == "pkcs11:");
+        CHECK(only(*r).resolve == Resolve::unsupported_ref);
+    }
+
+    // A form the old prefix list missed, and an inline literal, are cut the same way.
+    CHECK(detail::path_binding(FileCtx{"s", "i", Family::tls, "p"}, Role::server, 1, "x", "-", {}, "store:pkcs11:pin-value=S3CRET").ref == "store:");
+    CHECK(detail::path_binding(FileCtx{"s", "i", Family::tls, "p"}, Role::server, 1, "x", "-", {}, "data:;base64,S3CRET").ref == "data:");
+    // A Windows drive, a rooted path, a relative path, a variable and [inline] are not URIs.
+    const auto ref_of = [](std::string_view root, std::string_view ref) {
+        return detail::path_binding(FileCtx{"s", "i", Family::tls, "p"}, Role::server, 1, "x", "-", root, ref);
+    };
+    CHECK(ref_of({}, "C:\\x\\cert.pem").ref == "C:\\x\\cert.pem");
+    CHECK(ref_of({}, "C:\\x\\cert.pem").resolve == Resolve::not_attempted);
+    CHECK(ref_of({}, "/etc/x.pem").ref == "/etc/x.pem");
+    CHECK(ref_of("/etc/nginx", "certs/a:b.pem").ref == "/etc/nginx/certs/a:b.pem"); // a `/` ends any scheme
+    CHECK(ref_of({}, "$ssl_cert").ref == "$ssl_cert");
+    CHECK(ref_of({}, "$ssl_cert").resolve == Resolve::unsupported_ref);
+    CHECK(ref_of({}, "[inline]").resolve == Resolve::unsupported_ref);
+}
+
 TEST_CASE("protocols ipsec: every CA directive is a trust anchor and every certificate a presented binding",
           "[protocols][ipsec]") {
     const auto uses = [](const Run& r) {

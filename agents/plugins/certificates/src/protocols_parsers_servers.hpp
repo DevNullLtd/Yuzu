@@ -115,18 +115,28 @@ namespace detail {
     return out;
 }
 
-/// A reference no read can follow: a variable, an inline literal, an engine key or a token or store URI.
-[[nodiscard]] inline bool is_unreadable_ref(std::string_view r) {
-    return r.empty() || r[0] == '$' || r.starts_with("data:") || r.starts_with("engine:") || r.starts_with("pkcs11:") ||
-           r.starts_with("blob://") || r.starts_with("keystore://") || r.starts_with("hash://") || r == "[inline]";
+/// The scheme of a URI-form reference (`pkcs11:`, `engine:`, `data:`, `store:`, `blob://`, `keystore://`):
+/// two or more scheme characters (RFC 3986: a letter, then letters, digits, `+`, `-` or `.`) and a `:`. One
+/// letter and a `:` is a Windows drive, not a scheme. Empty when the reference is not URI-form.
+[[nodiscard]] inline std::string_view uri_scheme(std::string_view r) {
+    if (r.empty() || std::isalpha(static_cast<unsigned char>(r[0])) == 0)
+        return {};
+    std::size_t i = 1;
+    while (i < r.size() && (std::isalnum(static_cast<unsigned char>(r[i])) != 0 || r[i] == '+' || r[i] == '-' || r[i] == '.'))
+        ++i;
+    return i >= 2 && i < r.size() && r[i] == ':' ? r.substr(0, i) : std::string_view{};
 }
 
 [[nodiscard]] inline Binding path_binding(const FileCtx& f, Role role, std::size_t line, std::string scope,
                                           std::string endpoint, std::string_view root, std::string_view ref,
                                           Use use = Use::presented) {
-    const bool unreadable = is_unreadable_ref(ref);
-    auto b = make_binding(f, role, line, std::move(scope), std::move(endpoint), RefKind::path,
-                          unreadable ? std::string(ref) : join_ref(root, ref), use);
+    // A URI-form reference is never copied past its scheme: the rest can carry a PIN (a pkcs11: URI's
+    // pin-value) or inline key material (data:), and no read can follow it anyway. A `$variable`, an empty
+    // value and `[inline]` stay as written.
+    const auto scheme = uri_scheme(ref);
+    const bool unreadable = !scheme.empty() || ref.empty() || ref[0] == '$' || ref == "[inline]";
+    std::string shown = !scheme.empty() ? std::string(scheme) + ":" : unreadable ? std::string(ref) : join_ref(root, ref);
+    auto b = make_binding(f, role, line, std::move(scope), std::move(endpoint), RefKind::path, std::move(shown), use);
     if (unreadable)
         b.resolve = Resolve::unsupported_ref;
     return b;
