@@ -113,10 +113,10 @@ spec:
           OS: byte for byte on Linux; on macOS normalised to NFC and case-folded whatever the
           volume's own rule; on Windows upper-cased by the system's Unicode case mapping. On the
           NTFS file records the pattern is matched against the one name a file record carries: when it
-          matches, every name of the file is listed, but a file is not found through another of its
-          hard-link names when the record's own name does not match (about 0.8 % of files on one
-          measured system volume), so a complete answer with no row is not proof that no file has a
-          matching name.
+          matches, every resolvable name of the file is listed, but a file is not found through another of
+          its hard-link names when the record's own name does not match (about 0.8 % of files on one
+          measured system volume), so a complete answer, empty or not, does not list a file whose only
+          matching name is a hard link other than its record's own name.
         validation:
           maxLength: 128
       kinds:
