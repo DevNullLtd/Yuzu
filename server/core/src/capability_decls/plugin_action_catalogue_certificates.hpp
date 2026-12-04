@@ -14,6 +14,17 @@
 ///
 /// `list` and `details` read one store or keychain; `delete` removes a certificate from a
 /// system/user store or keychain.
+///
+/// STORED-ROW read tier: EVERY row is `StoredRowTier::ForensicsRead`. A certificate's subject,
+/// issuer, thumbprint and store are device inventory a non-administrator has no need to read
+/// back, and the response store records the plugin, not the action, so the tier is per plugin:
+/// `derive_forensics_plugin_set` refuses a plugin whose rows disagree. The results of every
+/// certificates action are withheld from a reader without a global `Forensics:Read`, exactly
+/// like the stored rows of a plugin on the `Forensics` securable (the same set, the same SQL
+/// exclusion, the same `response.forensics.read` audit row). Results stored before the flag was
+/// set are read under it too. Dispatch stays on the row's own securable and gate, so none of this
+/// changes who can launch an action. There is no second read tier and no second permission
+/// check; `tests/test_file_search_read_tier_tripwire.py` pins the flag to this fragment.
 namespace yuzu::server::capdecls {
 
 namespace detail {
@@ -28,6 +39,7 @@ inline constexpr std::array<CommandCapability, 3> kPluginActionCatalogueCertific
         .operation = authz::Operation::Read,
         .risk_tier = authz::RiskTier::Low,
         .execute_gate = ExecuteGate::None,
+        .stored_rows = StoredRowTier::ForensicsRead,
     },
     {
         .plugin = "certificates",
@@ -38,6 +50,7 @@ inline constexpr std::array<CommandCapability, 3> kPluginActionCatalogueCertific
         .operation = authz::Operation::Read,
         .risk_tier = authz::RiskTier::Low,
         .execute_gate = ExecuteGate::None,
+        .stored_rows = StoredRowTier::ForensicsRead,
     },
     {
         .plugin = "certificates",
@@ -51,6 +64,7 @@ inline constexpr std::array<CommandCapability, 3> kPluginActionCatalogueCertific
         .operation = authz::Operation::Delete,
         .risk_tier = authz::RiskTier::High,
         .execute_gate = ExecuteGate::AdminOrApproval,
+        .stored_rows = StoredRowTier::ForensicsRead,
     },
 }};
 
@@ -59,6 +73,20 @@ inline constexpr std::array<CommandCapability, 3> kPluginActionCatalogueCertific
 // silent runtime gap. See ExecuteGate's doc comment in command_capability.hpp.
 static_assert(::yuzu::server::detail::all_gates_specified(kPluginActionCatalogueCertificates),
               "every row in kPluginActionCatalogueCertificates must author .execute_gate");
+
+// One tier for the whole plugin: a row that drops the flag would put that action's stored output
+// in the ordinary tier while the plugin sits in the Forensics set, and the boot derivation would
+// refuse the catalogue. Failing here names the row before any server runs.
+[[nodiscard]] constexpr bool
+all_rows_forensics_read(std::span<const CommandCapability> rows) noexcept {
+    for (const auto& row : rows) {
+        if (row.stored_rows != StoredRowTier::ForensicsRead)
+            return false;
+    }
+    return true;
+}
+static_assert(all_rows_forensics_read(kPluginActionCatalogueCertificates),
+              "every certificates row must carry .stored_rows = StoredRowTier::ForensicsRead");
 
 } // namespace detail
 

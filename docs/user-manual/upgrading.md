@@ -11,6 +11,16 @@ A statement elsewhere on this page that a rollback, a mixed fleet or an in-place
 
 Running `dev` between releases? Some entries below describe changes on `dev` that are not in a release yet. For what a `git pull` of `dev` changed, run the repository script `python3 scripts/whats-new.py` (`--versions` for the version bumps, rebuild notes and Docker image bumps); see `changelog.d/README.md`.
 
+## Behaviour change: the results of every certificates action are read only with global `Forensics:Read`
+
+This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build, and this page is not a procedure for a rolling or mixed-version upgrade.
+
+**What changed.** The `certificates` plugin (`list`, `details`, `delete` and the new `discover`) joins the Forensics read tier through the stored-row flag on its catalogue rows, as `file_search` already does. After this build, the stored results of every certificates action, the ones already stored included, are served only to a caller who holds a global `Forensics:Read` in addition to `Response:Read`. With RBAC off, which is how it ships, that is an Administrator only. Dispatch is unchanged: who may run each action, and under which gate, is exactly as before.
+
+**Who is affected.** A reader of stored certificates results who holds `Response:Read` but not `Forensics:Read` (a Viewer, an Operator, or an integration whose token carries only those). Their reads of those rows return nothing and no error, so an empty certificates result no longer proves that no certificate was found. A caller that dispatches an action and waits on the live answer is not affected by the stored-row rule.
+
+**What to do.** Give the readers that need these results a role that holds `Forensics:Read` (`ForensicsAnalyst` is the read-only one). Every read that serves these rows writes a `response.forensics.read` audit row.
+
 ## Behaviour change: a command send that an agent does not accept is cancelled after a deadline
 
 This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build, and this page is not a procedure for a rolling or mixed-version upgrade.
@@ -3117,7 +3127,7 @@ Windows agent registered by an earlier installer.
 
 This section describes how the new build behaves in a fresh deployment. It is not a procedure for upgrading an existing database: see "Deployment contract (hard cutover)" below.
 
-**What changed.** Rows written by Forensics-tier plugins (`app_usage`, `browser_inventory`, `execution_artifacts`, `file_search`, `privacy_permissions`, `process_introspect`, `remote_access_audit`) are now served only to a caller who holds `Forensics:Read` in addition to `Response:Read`. The set of plugins is derived from the capability catalogue (every plugin with an action on the `Forensics` securable, plus every plugin whose catalogue row carries the stored-row flag, today `file_search`). This applies on every path that reads stored responses: the legacy `/api/responses/{id}` routes, the `/api/v1` response, execution-response and visualization routes, `query_responses` and `aggregate_responses` on MCP, the dashboard results view and its filter options, the executions drawer and page detail, the Hardware Actions-lens result poll, and the agent counts in the management-group previews. To any other caller those rows are absent: counts, truncation flags and filter options are computed over the rows the caller may read, and no error is returned. **An empty or short result therefore no longer implies that no data exists.** A read that serves such rows also writes a `response.forensics.read` audit row.
+**What changed.** Rows written by Forensics-tier plugins (`app_usage`, `browser_inventory`, `certificates`, `execution_artifacts`, `file_search`, `privacy_permissions`, `process_introspect`, `remote_access_audit`) are now served only to a caller who holds `Forensics:Read` in addition to `Response:Read`. The set of plugins is derived from the capability catalogue (every plugin with an action on the `Forensics` securable, plus every plugin whose catalogue row carries the stored-row flag, today `file_search` and `certificates`). This applies on every path that reads stored responses: the legacy `/api/responses/{id}` routes, the `/api/v1` response, execution-response and visualization routes, `query_responses` and `aggregate_responses` on MCP, the dashboard results view and its filter options, the executions drawer and page detail, the Hardware Actions-lens result poll, and the agent counts in the management-group previews. To any other caller those rows are absent: counts, truncation flags and filter options are computed over the rows the caller may read, and no error is returned. **An empty or short result therefore no longer implies that no data exists.** A read that serves such rows also writes a `response.forensics.read` audit row.
 
 The same tier is applied wherever the server reads those rows for a reason other than a direct response read:
 
