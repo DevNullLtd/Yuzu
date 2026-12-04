@@ -1503,8 +1503,8 @@ VM can hand that memory back to the OS. It runs a second pass (the follow-up) on
 the count has settled, because the count falls before the closing connections'
 processes and buffers have gone, and because after a reconnect storm the first pass
 runs in the trough, before the reconnecting agents' handshakes have made their
-garbage. The follow-up runs at the first count reading at least `followup_ms` after
-the first pass ended at which the last `settle_ticks` + 1 readings differ by at most
+garbage. The follow-up runs at the first count reading, at least `followup_ms` after
+the first pass ended, at which the last `settle_ticks` + 1 readings differ by at most
 `settle_fraction` of the highest, and at the latest `followup_max_ms` after the first
 pass (never sooner than `followup_ms`). A drain that stays down settles at once, so
 its follow-up comes at the first reading at least `followup_ms` after the first pass
@@ -1525,9 +1525,9 @@ the last pass, and no follow-up is already pending, the follow-up is armed as ab
 without a first pass (the storm's garbage is still being made), timed from that
 reading; it logs `gateway memory reclaim: N agents registered since the last
 reading (M connected); follow-up pass armed`. When the gateway starts, a ramp that
-brings at least `min_drop` agents, and at least a quarter of those already connected,
-in one reading arms one such pass too; on a slow ramp it may run at `followup_max_ms`
-while agents are still connecting. `followup_ms` `0` turns this trigger off along
+brings at least `min_drop` agents in one reading, and at least `drop_fraction` (a quarter) of the agents connected
+after that reading, arms one such pass too; if agents are still arriving when it arms,
+it runs at `followup_max_ms` instead. `followup_ms` `0` turns this trigger off along
 with the follow-up. The count is one scan of the agent table per reading, so a very
 small `interval_ms` costs CPU on a large fleet.
 

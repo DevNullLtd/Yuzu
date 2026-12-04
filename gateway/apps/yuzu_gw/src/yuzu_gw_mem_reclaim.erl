@@ -77,9 +77,9 @@
 %%% This is an optional optimisation under a one_for_one supervisor with a
 %%% restart intensity shared by the whole gateway, so nothing in it raises: a
 %%% count_fun that raises or returns a non-integer skips the tick (the peak is
-%%% kept, `count_errors' is incremented), a turnover_fun that does counts 0,
+%%% kept, `count_errors' is incremented), a turnover_fun that raises or returns a non-integer counts 0,
 %%% and an invalid configuration value (including a timer value above
-%%% ?MAX_TIMER_MS, which erlang:send_after would refuse) is replaced by its
+%%% ?MAX_TIMER_MS, a portable ceiling below send_after's own limit) is replaced by its
 %%% default with a warning. A state map from an older build of this module
 %%% (a hot code load) is filled in with the keys it lacks.
 %%%
@@ -98,8 +98,10 @@
 -endif.
 
 -define(REGISTRY_TABLE, yuzu_gw_agents).
-%% The longest timer accepted (about 49.7 days): erlang:send_after raises
-%% badarg past its own limit, so every timer key is held below this one.
+%% The longest timer accepted (about 49.7 days), a conservative portable
+%% ceiling: erlang:send_after raises badarg past its own limit, which on
+%% 64-bit OTP 28 is far higher (2^40 ms accepted, 2^50 refused). Every timer
+%% key is held at most this.
 -define(MAX_TIMER_MS, 16#FFFFFFFF).
 
 -type opts() :: #{enabled => boolean(),
