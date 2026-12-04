@@ -26,7 +26,10 @@
 #include "cert_corpus_fixtures.hpp"
 
 #include <algorithm>
+#include <initializer_list>
+#include <iterator>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace cert = yuzu::shared::cert;
@@ -75,6 +78,85 @@ std::string bytes_at(const Bytes& b, cert::Span s) {
 }
 
 using Values = std::vector<std::string>;
+
+// ---- a synthetic certificate of chosen extensions, SANs and subject attributes (an Ed25519 key, no real
+// signature: the walk never verifies one) ----
+
+Bytes cat(std::initializer_list<Bytes> parts) {
+    Bytes out;
+    for (const Bytes& p : parts)
+        out.insert(out.end(), p.begin(), p.end());
+    return out;
+}
+
+Bytes tlv(unsigned char tag, const Bytes& content) {
+    Bytes out{tag};
+    if (content.size() < 128) {
+        out.push_back(static_cast<unsigned char>(content.size()));
+    } else {
+        Bytes len;
+        for (std::size_t n = content.size(); n != 0; n >>= 8)
+            len.insert(len.begin(), static_cast<unsigned char>(n & 0xFF));
+        out.push_back(static_cast<unsigned char>(0x80 | len.size()));
+        out.insert(out.end(), len.begin(), len.end());
+    }
+    out.insert(out.end(), content.begin(), content.end());
+    return out;
+}
+
+Bytes oid_of(std::initializer_list<unsigned char> content) {
+    return tlv(0x06, Bytes(content));
+}
+
+/// One RDN attribute: commonName = "x".
+Bytes cn_attr() {
+    return tlv(0x30, cat({oid_of({0x55, 0x04, 0x03}), tlv(0x0C, Bytes{'x'})}));
+}
+
+/// One extension with an unknown OID (2.5.29.99) and a one-byte value: 10 bytes.
+Bytes plain_ext() {
+    return tlv(0x30, cat({oid_of({0x55, 0x1D, 0x63}), tlv(0x04, Bytes{0})}));
+}
+
+/// A subjectAltName extension of `n` dNSName "a" entries (3 bytes each).
+Bytes san_ext(std::size_t n) {
+    Bytes names;
+    for (std::size_t i = 0; i < n; ++i)
+        names.insert(names.end(), {0x82, 0x01, 'a'});
+    return tlv(0x30, cat({oid_of({0x55, 0x1D, 0x11}), tlv(0x04, tlv(0x30, names))}));
+}
+
+Bytes synthetic_cert(const Bytes& extensions, const Bytes& subject_attrs = cn_attr()) {
+    const Bytes ed25519 = oid_of({0x2B, 0x65, 0x70});
+    const Bytes sigalg = tlv(0x30, ed25519);
+    const Bytes issuer = tlv(0x30, tlv(0x31, cn_attr()));
+    const Bytes subject = tlv(0x30, tlv(0x31, subject_attrs)); // one RDN, however many attributes
+    const Bytes time = tlv(0x17, Bytes{'2', '5', '0', '1', '0', '1', '0', '0', '0', '0', '0', '0', 'Z'});
+    Bytes key{0x00};
+    key.resize(33, 0x11);
+    const Bytes spki = tlv(0x30, cat({sigalg, tlv(0x03, key)}));
+    Bytes tbs_content = cat({tlv(0xA0, tlv(0x02, Bytes{2})), tlv(0x02, Bytes{1}), sigalg, issuer,
+                             tlv(0x30, cat({time, time})), subject, spki});
+    if (!extensions.empty()) {
+        const Bytes wrapped = tlv(0xA3, tlv(0x30, extensions));
+        tbs_content.insert(tbs_content.end(), wrapped.begin(), wrapped.end());
+    }
+    Bytes sig{0x00};
+    sig.resize(65, 0x22);
+    return tlv(0x30, cat({tlv(0x30, tbs_content), sigalg, tlv(0x03, sig)}));
+}
+
+std::size_t records_of(const cert::CertWalk& w) {
+    return w.fields.size() + w.names.size() + w.sans.size() + w.exts.size();
+}
+
+Bytes repeated(const Bytes& one, std::size_t n) {
+    Bytes out;
+    out.reserve(one.size() * n);
+    for (std::size_t i = 0; i < n; ++i)
+        out.insert(out.end(), one.begin(), one.end());
+    return out;
+}
 
 } // namespace
 
@@ -675,4 +757,56 @@ TEST_CASE("cert_der: names render as RFC 4514, multi-valued RDNs joined by plus,
     CHECK(dn.empty());
     const Bytes not_a_set{0x30, 0x02, 0x04, 0x00}; // an RDN that is not a SET
     CHECK_FALSE(der::walk_name(sp(not_a_set), *der::read(sp(not_a_set), 0, 4), "issuer", nullptr, dn));
+}
+
+TEST_CASE("cert_der: many extensions are walked in linear time and a repeated one is noted once", "[cert_der]") {
+    {
+        const auto b = synthetic_cert(plain_ext());
+        const auto w = cert::walk_certificate(sp(b));
+        REQUIRE(w.complete); // the builder itself is a certificate the walk accepts
+        CHECK(w.exts.size() == 1);
+        CHECK(std::ranges::find(w.notes, "duplicate_extension") == w.notes.end());
+    }
+    {
+        // 30,000 extensions with one OID: every one is kept in order and the repeat is noted once. The
+        // repeat check is a set insert; a scan of the earlier records is quadratic (on a 65,536-extension
+        // object, two billion string compares) and would not finish in this suite's budget.
+        const auto b = synthetic_cert(repeated(plain_ext(), 30000));
+        const auto w = cert::walk_certificate(sp(b));
+        REQUIRE(w.complete);
+        CHECK(w.exts.size() == 30000);
+        CHECK(std::ranges::count(w.notes, "duplicate_extension") == 1);
+        CHECK(w.exts.back().order == 29999);
+    }
+}
+
+TEST_CASE("cert_der: one budget caps the records of a walk, and the walk keeps what it read", "[cert_der]") {
+    const auto expect_capped = [](const Bytes& b, std::string_view what) {
+        INFO(what);
+        const auto w = cert::walk_certificate(sp(b));
+        CHECK(w.framed);
+        CHECK_FALSE(w.complete);
+        CHECK(w.error == "record_cap");
+        CHECK(std::ranges::count(w.notes, "walk_stopped:record_cap") == 1);
+        CHECK(records_of(w) <= der::kMaxWalkRecords);
+        CHECK(records_of(w) > der::kMaxWalkRecords - 8); // it ran to the cap, not to the first doubt
+        CHECK(w.object_len == b.size());                 // the object is framed whole: its bytes go out whole
+        return w;
+    };
+    // extension records: 70,000 one-byte extensions (700 KB)
+    const auto by_ext = expect_capped(synthetic_cert(repeated(plain_ext(), 70000)), "extension records");
+    CHECK(by_ext.exts.size() > 60000);
+    // alternative names: a two-byte GeneralName costs a san record and a field record
+    const auto by_san = expect_capped(synthetic_cert(san_ext(100000)), "alternative names");
+    CHECK(by_san.sans.size() > 30000);
+    CHECK(by_san.sans.size() < 40000);
+    // name attributes: one multi-valued RDN of 70,000 attributes
+    const auto by_name = expect_capped(synthetic_cert({}, repeated(cn_attr(), 70000)), "name attributes");
+    CHECK(by_name.names.size() > 60000);
+    // below the cap nothing changes: 1,000 SANs are all kept, in order
+    const auto b = synthetic_cert(san_ext(1000));
+    const auto w = cert::walk_certificate(sp(b));
+    REQUIRE(w.complete);
+    CHECK(w.sans.size() == 1000);
+    CHECK(w.notes.empty());
 }

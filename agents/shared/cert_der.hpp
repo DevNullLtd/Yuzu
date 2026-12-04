@@ -42,6 +42,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -124,6 +125,26 @@ struct San {
 namespace der {
 
 inline constexpr std::size_t kMaxDepth = 32;
+
+/// The most records (fields, name attributes, alternative names and extension records, counted together) one
+/// walk keeps. The input is bounded by the caller, but a record costs several times the bytes it came from (a
+/// two-byte GeneralName is two heap-backed records), so the input alone does not bound the model. Past this
+/// the walk stops with the note `walk_stopped:record_cap` and the object is still delivered with what was read.
+inline constexpr std::size_t kMaxWalkRecords = 65536;
+
+struct RecordBudget {
+    std::size_t used = 0;
+    bool capped = false;
+    /// One record's room; false (and `capped`) once the budget is spent.
+    [[nodiscard]] bool take() noexcept {
+        if (used >= kMaxWalkRecords) {
+            capped = true;
+            return false;
+        }
+        ++used;
+        return true;
+    }
+};
 
 inline constexpr unsigned kUniversal = 0;
 inline constexpr unsigned kContext = 2;
@@ -739,9 +760,10 @@ inline void append_utf8(std::string& out, std::uint32_t cp) {
 
 /// Walks one Name (a SEQUENCE OF RDN) and renders it as RFC 4514 (RDNs last to first, multi-valued RDNs
 /// joined by `+`, a type with no short name and every non-string value as `type=#hex-of-the-value`). When
-/// `out` is given, appends one NameAttr per attribute in order. false when the structure does not read.
+/// `out` is given, appends one NameAttr per attribute in order. false when the structure does not read, or
+/// when `budget` (the walk's record budget; nullptr is unbounded) has no room for another attribute.
 [[nodiscard]] inline bool walk_name(std::span<const unsigned char> b, const Tlv& name, std::string_view which,
-                                    std::vector<NameAttr>* out, std::string& dn) {
+                                    std::vector<NameAttr>* out, std::string& dn, RecordBudget* budget = nullptr) {
     dn.clear();
     if (!name.is_universal(kSequence) || !name.constructed)
         return false;
@@ -763,6 +785,8 @@ inline void append_utf8(std::string& out, std::uint32_t cp) {
             const auto type = pr.next();
             const auto value = pr.next();
             if (!type || !value || !type->is_universal(kOid) || !pr.empty())
+                return false;
+            if (budget && !budget->take())
                 return false;
             const auto oid = oid_to_string(content_of(b, *type));
             if (!oid)
@@ -898,8 +922,11 @@ struct Builder {
     std::span<const unsigned char> b;
     std::vector<Field>* fields{nullptr};
     std::vector<San>* sans{nullptr};
+    d::RecordBudget budget; ///< shared by every record of the walk; a spent budget makes add() a no-op
 
     void add(std::string key, FieldType t, std::string value, std::optional<Span> sp = std::nullopt) {
+        if (!budget.take())
+            return;
         fields->push_back({std::move(key), t, std::move(value), sp});
     }
     void add_content(std::string key, FieldType t, std::string value, const d::Tlv& tlv) {
@@ -992,8 +1019,11 @@ struct GName {
         const auto g = general_name(bd.b, *t);
         if (!g)
             return false;
-        if (!san_which.empty() && bd.sans)
+        if (!san_which.empty() && bd.sans) {
+            if (!bd.budget.take())
+                return false;
             bd.sans->push_back({std::string(san_which), index, g->type, g->value, g->span});
+        }
         if (!key.empty())
             bd.add(std::string(key), FieldType::text, g->value, g->span);
         ++index;
@@ -1843,6 +1873,10 @@ inline void walk_spki(Builder& bd, CertWalk& w, const d::Tlv& spki) {
     CertWalk w;
     detail::Builder bd{bytes, &w.fields, &w.sans};
     const auto fail = [&](std::string where) {
+        if (bd.budget.capped) { // a spent record budget is the reason, whatever structure it then broke
+            where = "record_cap";
+            detail::note_once(w, "walk_stopped:record_cap");
+        }
         w.error = std::move(where);
         return w;
     };
@@ -1904,7 +1938,7 @@ inline void walk_spki(Builder& bd, CertWalk& w, const d::Tlv& spki) {
     detail::algid_fields(bd, *tbs_algid, "x509.tbs_sig_alg", "x509.tbs_sig_alg.params", "x509.tbs_sig_alg");
 
     const auto issuer = tr.next();
-    if (!issuer || !d::walk_name(obj, *issuer, "issuer", &w.names, w.issuer))
+    if (!issuer || !d::walk_name(obj, *issuer, "issuer", &w.names, w.issuer, &bd.budget))
         return fail("issuer");
     bd.add_content("x509.issuer_name", FieldType::text, w.issuer, *issuer);
 
@@ -1920,7 +1954,7 @@ inline void walk_spki(Builder& bd, CertWalk& w, const d::Tlv& spki) {
     detail::walk_time(bd, *na, "x509.not_after", w.not_after, w.not_after_epoch);
 
     const auto subject = tr.next();
-    if (!subject || !d::walk_name(obj, *subject, "subject", &w.names, w.subject))
+    if (!subject || !d::walk_name(obj, *subject, "subject", &w.names, w.subject, &bd.budget))
         return fail("subject");
     bd.add_content("x509.subject_name", FieldType::text, w.subject, *subject);
     w.self_issued = std::ranges::equal(d::content_of(obj, *issuer), d::content_of(obj, *subject));
@@ -1956,6 +1990,7 @@ inline void walk_spki(Builder& bd, CertWalk& w, const d::Tlv& spki) {
             return fail("extensions");
         d::Reader er = d::Reader::children(obj, *seq);
         std::size_t order = 0;
+        std::unordered_set<std::string> seen_oids; // O(1) per extension: a scan of the earlier ones is quadratic
         while (!er.empty()) {
             const auto ext = er.next();
             if (!ext || !ext->is_universal(d::kSequence) || !ext->constructed)
@@ -1974,17 +2009,20 @@ inline void walk_spki(Builder& bd, CertWalk& w, const d::Tlv& spki) {
             const auto value = ir.next();
             if (!value || !value->is_universal(d::kOctetString) || value->constructed || !ir.empty())
                 return fail("extension_value");
+            if (!bd.budget.take())
+                return fail("extension");
             ExtRecord rec;
             rec.order = order++;
             rec.oid = *oid;
             rec.critical = critical;
             rec.value = value->content();
-            for (const ExtRecord& earlier : w.exts)
-                if (earlier.oid == rec.oid)
-                    detail::note_once(w, "duplicate_extension");
+            if (!seen_oids.insert(rec.oid).second)
+                detail::note_once(w, "duplicate_extension");
             const auto decoded = detail::decode_extension(bd, rec.oid, value->content_off, value->end());
             rec.decode = !decoded ? DecodeStatus::raw : (*decoded ? DecodeStatus::ok : DecodeStatus::failed);
             w.exts.push_back(std::move(rec));
+            if (bd.budget.capped) // the typed decode of this extension ran out of record room: stop here
+                return fail("extension");
         }
         if (er.failed())
             return fail("extensions");
@@ -2012,6 +2050,8 @@ inline void walk_spki(Builder& bd, CertWalk& w, const d::Tlv& spki) {
         k.update(obj.data() + spki->off, spki->end() - spki->off);
         bd.add("x509.spki_sha256", FieldType::text, k.hex_digest(), std::nullopt);
     }
+    if (bd.budget.capped) // a decoder ran out of record room on the last extension or a field
+        return fail("record_cap");
     w.complete = st.ok;
     if (!st.ok)
         w.error = "malformed_structure";
