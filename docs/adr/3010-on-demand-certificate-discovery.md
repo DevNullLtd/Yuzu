@@ -123,12 +123,21 @@ operating system.
 
 ### D7. Bounds
 
-- An object over 4 MiB (`kMaxObjectBytes`) is the most the agent holds in memory to hash and
-  decode. It is reported with decode `skipped`, note `over_object_bound`, no `bytes` rows, and
+- An object over 4 MiB (`kMaxObjectBytes`) is the most the agent decodes and keeps after hashing it. It is
+  reported with decode `skipped`, note `over_object_bound`, no `bytes` rows, and
   makes its source's coverage `partial`. An object up to that size is delivered with its exact bytes,
   as the content reader read them: discover adds no control against a torn read beyond the reader's own
   stamp check (#9364), so a file over one 1 MiB chunk can be spliced by a rewrite the stamp cannot see,
   and the `id` and the `bytes` rows then describe the spliced read.
+- The bounds limit what is reported, not the transient memory of a read. A reader holds the object it is
+  hashing before the bound is judged: a Linux file is read in 1 MiB chunks into a window of at most 16 MiB
+  and its PEM body is stripped and decoded from that window; a macOS query returns its whole result from
+  Security.framework before the 20,000-item cap truncates it, and each certificate is hashed in place in
+  the buffer Security.framework made. An over-bound object is hashed, identified and dropped, never
+  decoded or delivered. Where a count or byte cap can be enforced before a copy it is (the Windows page
+  copies no more contexts than its first pass counted, the trust-settings page has a byte budget, and a
+  p11-kit value over 64 KiB is measured before it is copied); where it cannot, the peak is a small multiple
+  of the read window.
 - One walk keeps at most 65,536 records (`kMaxWalkRecords`: fields, name attributes, alternative
   names and extension records counted together), because a record costs several times the bytes it
   came from. Past it the walk stops with note `walk_stopped:record_cap`, decode is `failed`, and the
