@@ -482,6 +482,7 @@ namespace detail {
     if (!agrees)
         note("walk_mismatch");
     rec.decode = (accepted && agrees && w.framed && w.complete) ? sc::DecodeStatus::ok : sc::DecodeStatus::failed;
+    rec.walked_as_certificate = w.certificate_shaped();
 
     // the common columns
     rec.subject = w.subject;

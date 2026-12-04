@@ -413,6 +413,49 @@ TEST_CASE("discover file leg: driven through a slice, the rows of a real certifi
     CHECK(exts == 14);
 }
 
+TEST_CASE("discover file leg: a CERTIFICATE block over a key body gives no row and none of its bytes",
+          "[certificates_discover_legs]") {
+    // a PKCS#8-shaped DER under a CERTIFICATE label frames as one object but does not walk as a certificate:
+    // with the real decoder no occ, cert, field or bytes row of it leaves the device, and the source is partial
+    const std::string key_der = std::string("\x30\x14\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x70\x04\x08\x04\x06KEYKEY", 22);
+    yuzu::test::TempDir tmp("yuzu_test_certdiscover_");
+    fs::create_directories(tmp.path / "certs");
+    const fs::path root = fs::canonical(tmp.path / "certs");
+    write_file(root / "a_key.pem", pem("CERTIFICATE", key_der));
+    write_file(root / "b_leaf.pem", pem("CERTIFICATE", raw_of(corpus::kRsaLeafHex)));
+    std::vector<cd::Source> plan(1);
+    plan[0].id = "test:root";
+    plan[0].kind = "trust";
+    plan[0].read = cd::file_reader(root_of(root), real_leg());
+    const cd::Request req = cd::parse_request([](std::string_view) { return std::string{}; });
+    cd::SliceEnv env;
+    env.request = &req;
+    env.make_plan = [&] { return plan; };
+    env.key = [] {
+        yuzu::shared::sealed_token::Key k{};
+        k.fill(0x33);
+        return k;
+    }();
+    env.decode = [](std::span<const unsigned char> b, std::optional<std::int64_t> as_of) {
+        return yuzu::certificates_x509::decode_x509(b, as_of);
+    };
+    std::vector<std::string> rows;
+    const auto result = cd::run_slice(env, [&](std::string_view r) { rows.emplace_back(r); });
+    CHECK(result.exit_code == 0);
+    REQUIRE_FALSE(rows.empty());
+    CHECK(rows.back().ends_with("|coverage=partial")); // the unreadable block is a gap, never a clean sweep
+    std::size_t certs = 0, coverage_partial = 0;
+    const std::string key_hex = sc::der::hex({reinterpret_cast<const unsigned char*>(key_der.data()), key_der.size()});
+    for (const auto& r : rows) {
+        if (r.starts_with("cert|")) ++certs;
+        if (r.starts_with("coverage|") && r.find("|partial|unreadable_file|") != std::string::npos) ++coverage_partial;
+        CHECK(r.find(key_hex) == std::string::npos);                    // not as bytes, not as a field
+        CHECK(r.find(object_id_of(key_der)) == std::string::npos);      // not even its identity
+    }
+    CHECK(certs == 1);            // the real certificate after it is delivered
+    CHECK(coverage_partial == 1);
+}
+
 #endif // !_WIN32
 
 TEST_CASE("discover certificate files: a DER key file is not a certificate and a key block's body is wiped",

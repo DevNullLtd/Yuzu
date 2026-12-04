@@ -1008,6 +1008,17 @@ struct SourceRun {
                         ++gaps;
                     } else {
                         rec = env.decode({item.bytes.data(), item.bytes.size()}, req.as_of);
+                        if (!rec.walked_as_certificate) {
+                            // framed as a certificate by a label or a store, but it does not walk as one (a
+                            // PKCS#8 body, a foreign DER): no row of it and none of its bytes leave the device,
+                            // and the buffer is wiped. The source reports the gap; the position moves on.
+                            OPENSSL_cleanse(item.bytes.data(), item.bytes.size());
+                            item.bytes.clear();
+                            if (run.status.state == "complete")
+                                run.status = {"partial", "unreadable_file"};
+                            ++gaps;
+                            continue;
+                        }
                         if (!req.predicates.empty() &&
                             !sc::matches_all(req.predicates, rec, {item.bytes.data(), item.bytes.size()}, item.occ))
                             continue; // examined, not matched: no rows, and the position moves past it

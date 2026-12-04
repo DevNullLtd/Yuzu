@@ -1827,6 +1827,11 @@ struct CertWalk {
     std::string key_alg_name, sig_alg_name; // oid_name of the two, the dotted OID when unknown
     std::optional<std::size_t> key_bits;
     bool self_issued{false};                        // the issuer Name and the subject Name are the same bytes
+
+    /// The bytes read as a certificate: one SEQUENCE the walk completed, or one it stopped on only for the
+    /// record cap. Anything else (a PKCS#8 body, a truncated or foreign DER) is not a certificate, whatever
+    /// label framed it.
+    [[nodiscard]] bool certificate_shaped() const noexcept { return framed && (complete || error == "record_cap"); }
 };
 
 namespace detail {
