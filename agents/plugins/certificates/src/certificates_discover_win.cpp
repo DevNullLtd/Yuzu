@@ -155,12 +155,14 @@ std::vector<Source> build_platform_plan(const PlatformCtx& ctx) {
     FileLeg leg;
     leg.fs = fsw::make_fs_ops(fsw::live_drive_class);
     // A directory is absent only when an attribute-level, no-reparse open of it says so; every other failure to
-    // list it (a refusal, a cloud placeholder, a fault) reads as inaccessible, never as a clean absent root.
+    // list it (a refusal, a cloud placeholder, a fault, a volume that is not fixed) reads as inaccessible, never
+    // as a clean absent root. The probe is made only on a fixed volume, the walker's own rule for every open: a
+    // profile path on a network drive that is down would block this open on the action thread.
     leg.root_state = [fs = leg.fs](const std::string& path) {
         if (!fs.list(path, 1).error)
             return fsw::RootState::ok;
         const auto wide = fsw::native_path_from_walk(path);
-        if (wide) {
+        if (wide && fsw::volume_is_fixed(path, fsw::live_drive_class)) {
             const auto probe = yuzu::win::open_dir_no_reparse(fsw::win_detail::to_wstring(*wide));
             if (probe.status == yuzu::win::NoReparseOpen::absent)
                 return fsw::RootState::not_found;
