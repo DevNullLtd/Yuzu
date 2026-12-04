@@ -3,7 +3,7 @@ cert_deps = [yuzu_sdk_dep, yuzu_agent_core_dep, spdlog_dep]
 if host_machine.system() == 'windows'
   cert_deps += cxx.find_library('crypt32')
 else
-  # Linux/macOS: in-process libcrypto X509 parse (certificates_x509.hpp,
+  # Linux/macOS: in-process libcrypto X509 parse (cert_x509.hpp,
   # WP-B) replaces the `openssl x509` subprocess entirely on Linux and backs
   # the macOS SecItem DER decode below -- same shape as
   # agents/plugins/procfetch/meson.build's non-Windows openssl dependency.

@@ -13,10 +13,10 @@
  * Platform implementations:
  *   Windows — CryptoAPI (CertOpenStore, CertEnumCertificatesInStore, etc.)
  *   Linux   — PEM files in /etc/ssl/certs/ parsed in-process via libcrypto
- *             (certificates_x509.hpp) -- no subprocess.
+ *             (cert_x509.hpp) -- no subprocess.
  *   macOS   — System.keychain / SystemRootCertificates.keychain read via a
  *             bounded, in-process SecItem query in agent-core
- *             (yuzu/agent/keychain_read.hpp; certificates_x509.hpp's DER
+ *             (yuzu/agent/keychain_read.hpp; cert_x509.hpp's DER
  *             parse backs the result); the login keychain still reads
  *             via a `security find-certificate` subprocess routed through
  *             the per-user launchd/Aqua session, as a pre-split argv
@@ -112,7 +112,7 @@ using namespace yuzu::certificates_linux;
 // SystemRootCertificates.keychain SecItem read's DER decode; the macOS
 // login-keychain path stays on the PEM-block parse in
 // certificates_macos_parsers.hpp / parse_pem_block_macos below, untouched.
-#include "certificates_x509.hpp"
+#include "cert_x509.hpp"
 #endif
 
 // The pure parse/validate/classify/verdict helpers this file shares with
@@ -131,7 +131,7 @@ namespace {
 // is_safe_path() (a shell-metacharacter allowlist guarding the filename this
 // file used to interpolate into an `openssl x509 -in "<path>"` command
 // line) and run_command() (the popen-or-bounded-subprocess wrapper that ran
-// that command) are DELETED as of WP-B: certificates_x509.hpp's in-process
+// that command) are DELETED as of WP-B: cert_x509.hpp's in-process
 // libcrypto parse and native std::ifstream file I/O (see
 // read_linux_cert_record() below) never build a shell command line from a
 // filesystem path, so there is nothing left for either to guard.
@@ -219,7 +219,7 @@ void mark_result_partial(yuzu::CommandContext& ctx, std::string_view provenance,
 #if defined(__linux__) || defined(__APPLE__)
 // Adopt a certificates_x509::CertFields (the pure libcrypto parse result)
 // into this file's own CertRecord shape, setting `store` from the caller --
-// certificates_x509.hpp never knows which keychain/directory a certificate
+// cert_x509.hpp never knows which keychain/directory a certificate
 // came from, only the plugin's platform-specific read sites do. Shared by
 // the Linux PEM-file path (read_linux_cert_record) and the macOS SecItem
 // System/root path (list/details_cert_macos) so both adopt CertFields into
@@ -2236,7 +2236,7 @@ bool delete_cert_macos(yuzu::CommandContext& ctx, std::string_view thumbprint,
 // Windows enumerates/deletes via CryptoAPI natively (rung 1). Linux (WP-B)
 // enumerates PEM files from /etc/ssl/certs via native filesystem I/O and
 // parses every field (subject/issuer/dates/serial/thumbprint/key usage)
-// in-process via libcrypto (certificates_x509.hpp) — no subprocess of any
+// in-process via libcrypto (cert_x509.hpp) — no subprocess of any
 // kind, rung 1 for list/details/delete alike; the openssl-subprocess
 // mechanism this replaced, and the /bin/sh -c governed-shell rung it used
 // to run under, are gone. macOS list/details are a genuine HYBRID: reading

@@ -2,7 +2,7 @@
 ## Enumerates and manages certificates in system stores.
 ## Windows: CryptoAPI (MY, ROOT, CA, Trust stores)
 ## Linux: PEM files in /etc/ssl/certs/ parsed in-process via libcrypto
-##        (certificates_x509.hpp); no subprocess
+##        (cert_x509.hpp); no subprocess
 ## macOS: System.keychain and SystemRootCertificates.keychain read in-process
 ##        via SecItemCopyMatching, plus the current console user's login
 ##        keychain (store=login/all) via a bounded pre-split argv `launchctl

@@ -1,6 +1,6 @@
 #pragma once
 
-// certificates_x509.hpp -- pure, in-process X.509 certificate parsing via
+// cert_x509.hpp -- pure, in-process X.509 certificate parsing via
 // libcrypto (OpenSSL). No filesystem access, no subprocess execution: every
 // function here operates only on already-in-memory PEM/DER bytes handed in
 // by the caller. certificates_plugin.cpp owns all the I/O (the Linux PEM

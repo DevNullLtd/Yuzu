@@ -1,10 +1,10 @@
 /**
- * test_certificates_x509.cpp -- fixture vectors for certificates_x509.hpp
+ * test_certificates_x509.cpp -- fixture vectors for cert_x509.hpp
  * (WP-B), the pure libcrypto PEM/DER parse header that replaces the Linux
  * `openssl x509` subprocess and backs the macOS SecItem DER decode path.
  *
  * Every vector here runs against an in-memory PEM/DER string -- no
- * filesystem, no subprocess, no keychain -- because certificates_x509.hpp is
+ * filesystem, no subprocess, no keychain -- because cert_x509.hpp is
  * pure by design (BIO_new_mem_buf / d2i_X509 over caller-supplied bytes
  * only).
  *
@@ -38,12 +38,12 @@
  * output on all 11 certificate vectors, zero mismatches. That comparison
  * shells out to openssl and so deliberately does NOT live in this suite (unit
  * tests here spawn no processes); re-run it out-of-tree when changing any
- * extractor in certificates_x509.hpp.
+ * extractor in cert_x509.hpp.
  */
 
 #include <catch2/catch_test_macros.hpp>
 
-#include <certificates_x509.hpp>
+#include <cert_x509.hpp>
 
 #include "certificates_pem_fixtures.hpp" // kRealSystemDefaultCertPem, kExpiredCertPem (shared with test_certificates_linux_store.cpp)
 
@@ -178,7 +178,7 @@ Lg1OZkFTvQv7GtkrThE3Zw2DFsJOWHJW5plU/VDvrXb4yCzL3rsGv6+8mqVJNO2t
 )";
 
 // ── Synthetic: serial value ZERO -- the i2a_ASN1_INTEGER vs. ────────────────
-// ASN1_INTEGER_to_BN+BN_bn2hex divergence pin (see certificates_x509.hpp's
+// ASN1_INTEGER_to_BN+BN_bn2hex divergence pin (see cert_x509.hpp's
 // own extract_serial() comment: this is the ONE serial value the two APIs
 // render differently -- i2a prints the single content byte 0x00 as "00",
 // BN_bn2hex's zero-magnitude BIGNUM prints as "0").
@@ -373,7 +373,7 @@ constexpr const char* kBundleC_Thumbprint = "6CD0A1291C8830BF9DDE35655082B063DBE
 
 std::vector<unsigned char> pem_to_der(const std::string& pem) {
     // Minimal PEM->DER for parse_der_cert() vectors: strip the header/footer
-    // markers and base64-decode the body. certificates_x509.hpp's own
+    // markers and base64-decode the body. cert_x509.hpp's own
     // parse_der_cert() never does this (its caller, the macOS SecItem path,
     // always hands it DER straight from SecCertificateCopyData) -- this
     // helper exists purely so the DER vectors below can be authored as PEM
@@ -489,7 +489,7 @@ TEST_CASE("parse_pem_certs: serial value zero pins i2a_ASN1_INTEGER over BN_bn2h
     REQUIRE(certs.size() == 1);
     // i2a_ASN1_INTEGER prints the single content byte 0x00 as "00" -- the
     // divergent case from ASN1_INTEGER_to_BN+BN_bn2hex, whose zero-magnitude
-    // BIGNUM would print as bare "0" instead. See certificates_x509.hpp's
+    // BIGNUM would print as bare "0" instead. See cert_x509.hpp's
     // extract_serial() comment.
     CHECK(certs[0].serial == "00");
 }
