@@ -472,16 +472,26 @@ bool for_each_line(std::string_view text, F&& f) {
     return true;
 }
 
+/// How for_each_logical_line treats a line that starts with a comment mark. `joined`: a trailing backslash
+/// joins the next line even from a comment (Apache, openssl.cnf). `standalone`: java.util.Properties, where a
+/// comment line starting a logical line (first non-blank `#` or `!`) is never continued, so the property
+/// after it is kept.
+enum class LogicalComments { joined, standalone };
+
 /// One logical line: physical lines joined across a trailing backslash (a continuation's leading
 /// blanks dropped), as java.security and many other formats do. f(first_line_number, logical_line).
 template <class F>
-bool for_each_logical_line(std::string_view text, F&& f) {
+bool for_each_logical_line(std::string_view text, F&& f, LogicalComments comments = LogicalComments::joined) {
     std::string acc;
     std::size_t first = 0;
     bool open = false;
     const bool ok = for_each_line(text, [&](std::size_t no, std::string_view line) {
         if (!open)
             first = no;
+        const bool comment = comments == LogicalComments::standalone && !open &&
+                             (trim(line).starts_with('#') || trim(line).starts_with('!'));
+        if (comment)
+            return f(no, line);
         const bool cont = !line.empty() && line.back() == '\\';
         if (cont)
             line.remove_suffix(1);

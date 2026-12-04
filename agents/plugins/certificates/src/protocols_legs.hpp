@@ -938,7 +938,7 @@ inline FileParse crypto_policies_parse() {
         if (name == "nss.config")
             return parse_crypto_policy_nss(text, s.ctx(path), s.out());
         if (name == "java.config")
-            return parse_java_security(text, s.ctx(path), s.out());
+            return parse_java_security(text, s.ctx(path), s.out(), JavaSource::fragment);
         if (name == "openssh.config" || name == "opensshserver.config") {
             SshState st;
             st.dialect = name == "openssh.config" ? SshDialect::client : SshDialect::server;

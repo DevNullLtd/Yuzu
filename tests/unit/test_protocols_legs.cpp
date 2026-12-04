@@ -860,6 +860,15 @@ TEST_CASE("protocols legs: a UTF-8 mark is stripped, UTF-16 or binary text is re
     CHECK(mg.end.state == CoverageState::complete);
 }
 
+TEST_CASE("protocols legs: the crypto-policies java back-end is a fragment and gets no default row", "[protocols][legs]") {
+    Fake f;
+    f.files["/etc/crypto-policies/back-ends/java.config"] = "jdk.certpath.disabledAlgorithms=MD2\n";
+    const auto g = collect(find(plan_linux(), "linux.crypto_policies"), f);
+    REQUIRE(g.rows.size() == 1);
+    CHECK(g.rows[0].find("|jdk.certpath.disabledalgorithms|MD2") != std::string::npos);
+    CHECK(g.rows[0].find("|default|") == std::string::npos);
+}
+
 TEST_CASE("protocols legs: glob_match treats a `[` with no closing `]` as a literal character", "[protocols][legs]") {
     CHECK(glob_match("a[b", "a[b"));
     CHECK_FALSE(glob_match("a[b", "ab"));

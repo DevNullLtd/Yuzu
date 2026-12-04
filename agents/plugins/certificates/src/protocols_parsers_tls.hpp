@@ -492,11 +492,15 @@ inline constexpr std::array<std::string_view, 4> kJavaKeys = {
     "jdk.tls.disabledalgorithms", "jdk.tls.legacyalgorithms", "jdk.certpath.disabledalgorithms",
     "jdk.jar.disabledalgorithms"};
 
+/// Whether a java.security text is the whole configuration (`file`) or one fragment of it (`fragment`, a
+/// crypto-policies back-end): only a whole file can say the key was never set.
+enum class JavaSource { file, fragment };
+
 /// A Java properties file with line continuations: the allow-listed keys with the continuation
-/// joined (the key is emitted in its documented lowercase spelling). A file that never sets
-/// jdk.tls.disabledAlgorithms gets one default row. An `include` line is not followed: it ends the source
-/// partial with include_unsupported.
-inline bool parse_java_security(std::string_view text, const FileCtx& f, Emitter& out) {
+/// joined (the key is emitted in its documented lowercase spelling), a comment line never continued. A whole
+/// file that never sets jdk.tls.disabledAlgorithms gets one default row; a fragment never does. An `include`
+/// line is not followed: it ends the source partial with include_unsupported.
+inline bool parse_java_security(std::string_view text, const FileCtx& f, Emitter& out, JavaSource which = JavaSource::file) {
     bool saw_tls = false;
     const bool ok = for_each_logical_line(text, [&](std::size_t no, std::string_view raw) {
         const auto first = trim(raw);
@@ -511,10 +515,10 @@ inline bool parse_java_security(std::string_view text, const FileCtx& f, Emitter
             saw_tls = true;
         return out.emit(make_setting(f, Role::both, Origin::explicit_, no, "java.security", kv->key,
                                      std::string(kv->value)));
-    });
+    }, LogicalComments::standalone);
     if (!ok)
         return false;
-    if (!saw_tls)
+    if (!saw_tls && which == JavaSource::file)
         return out.emit(make_default(f, Role::both, "java.security", "jdk.tls.disabledalgorithms",
                                      kImplementationDefault));
     return true;

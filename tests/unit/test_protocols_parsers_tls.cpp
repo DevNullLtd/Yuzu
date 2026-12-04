@@ -623,6 +623,44 @@ TEST_CASE("protocols tls: java.security joins continuation lines and keeps four 
     CHECK(as_setting(none.rows[0]).origin == Origin::default_);
 }
 
+TEST_CASE("protocols tls: a java.security comment ending in a backslash does not swallow the next property",
+          "[protocols][tls]") {
+    const auto f = ctx("linux.java", "java", "/usr/lib/jvm/x/conf/security/java.security");
+    const auto r = run([&](Emitter& out) {
+        REQUIRE(parse_java_security("# a comment that ends in a backslash \\\n"
+                                    "jdk.tls.disabledAlgorithms=SSLv3\n"
+                                    "! a bang comment ends in one too \\\n"
+                                    "jdk.certpath.disabledAlgorithms=MD2\n",
+                                    f, out));
+    });
+    REQUIRE(r.rows.size() == 2); // both properties kept, and no false default row for the tls key
+    CHECK(as_setting(r.rows[0]).origin == Origin::explicit_);
+    CHECK(as_setting(r.rows[0]).value == "SSLv3");
+    CHECK(as_setting(r.rows[0]).locator.ends_with("java.security:2"));
+    CHECK(as_setting(r.rows[1]).key == "jdk.certpath.disabledalgorithms");
+
+    // A backslash at the end of a PROPERTY line still joins, and a `#` line inside that continuation is value.
+    const auto j = run([&](Emitter& out) {
+        REQUIRE(parse_java_security("jdk.tls.disabledAlgorithms=SSLv3, \\\n    TLSv1\n", f, out));
+    });
+    REQUIRE(j.rows.size() == 1);
+    CHECK(as_setting(j.rows[0]).value == "SSLv3, TLSv1");
+}
+
+TEST_CASE("protocols tls: a java.security fragment adds no default row, a whole file does", "[protocols][tls]") {
+    const auto f = ctx("linux.crypto_policies", "java", "/etc/crypto-policies/back-ends/java.config");
+    const auto frag = run([&](Emitter& out) {
+        REQUIRE(parse_java_security("jdk.certpath.disabledAlgorithms=MD2\n", f, out, JavaSource::fragment));
+    });
+    REQUIRE(frag.rows.size() == 1);
+    CHECK(as_setting(frag.rows[0]).origin == Origin::explicit_);
+    const auto empty = run([&](Emitter& out) { REQUIRE(parse_java_security("", f, out, JavaSource::fragment)); });
+    CHECK(empty.rows.empty());
+    const auto whole = run([&](Emitter& out) { REQUIRE(parse_java_security("", f, out, JavaSource::file)); });
+    REQUIRE(whole.rows.size() == 1);
+    CHECK(as_setting(whole.rows[0]).origin == Origin::default_);
+}
+
 TEST_CASE("protocols tls: every row names its source and role", "[protocols][tls]") {
     OpensslState st;
     const auto f = ctx("linux.openssl", "openssl", "/etc/ssl/openssl.cnf");
