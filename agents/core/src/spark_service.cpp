@@ -552,32 +552,32 @@ private:
 
 
     ResolveResult resolve_path(sd_bus* bus, UnitWatch& uw) {
-        sd_bus_error err = SD_BUS_ERROR_NULL;
-        sd_bus_message* reply = nullptr;
+        ScopedBusError err;
+        std::unique_ptr<sd_bus_message, decltype(&sd_bus_message_unref)> reply{
+            nullptr, &sd_bus_message_unref};
+        sd_bus_message* raw_reply = nullptr;
         ResolveResult res = ResolveResult::BusError; // fail-safe default (cpp-safety Gate-8)
-        int r = sd_bus_call_method(bus, kDest, kMgrPath, kMgrIface, "LoadUnit", &err, &reply, "s",
-                                   uw.unit.c_str());
+        int r = sd_bus_call_method(bus, kDest, kMgrPath, kMgrIface, "LoadUnit", &err.err,
+                                   &raw_reply, "s", uw.unit.c_str());
+        reply.reset(raw_reply);
         if (r >= 0 && reply) {
             const char* p = nullptr;
-            if (sd_bus_message_read(reply, "o", &p) >= 0 && p && *p) {
+            if (sd_bus_message_read(reply.get(), "o", &p) >= 0 && p && *p) {
                 uw.path = p;
                 res = ResolveResult::Resolved;
             } else {
                 res = ResolveResult::NotFound;
             }
-        } else if (!is_destination_ownerless(err.name) &&
-                   systemd_error_name_is_absence(err.name ? err.name : "")) {
+        } else if (!is_destination_ownerless(err.err.name) &&
+                   systemd_error_name_is_absence(err.err.name ? err.err.name : "")) {
             res = ResolveResult::NotFound; // unit-level absence on a bus that HAS an owner
         } else {
             spdlog::warn("spark_service: LoadUnit '{}' transient error (name='{}', {}) — "
                          "reopening, no false Stopped",
-                         ::yuzu::log_key_token(uw.unit), err.name ? err.name : "(none)",
-                         err.message ? err.message : err_str(r < 0 ? -r : 0));
+                         ::yuzu::log_key_token(uw.unit), err.err.name ? err.err.name : "(none)",
+                         err.err.message ? err.err.message : err_str(r < 0 ? -r : 0));
             res = ResolveResult::BusError;
         }
-        if (reply)
-            sd_bus_message_unref(reply);
-        sd_bus_error_free(&err);
         return res;
     }
 
@@ -588,24 +588,23 @@ private:
     std::optional<SystemdState> read_state(sd_bus* bus, UnitWatch& uw) {
         if (uw.path.empty())
             return SystemdState::Absent;
-        sd_bus_error err = SD_BUS_ERROR_NULL;
-        char* s = nullptr;
+        ScopedBusError err;
+        std::unique_ptr<char, decltype(&free)> s{nullptr, &free};
+        char* raw_s = nullptr;
         std::optional<SystemdState> st;
         int r = sd_bus_get_property_string(bus, kDest, uw.path.c_str(), kUnitIface, "ActiveState",
-                                           &err, &s);
+                                           &err.err, &raw_s);
+        s.reset(raw_s);
         if (r >= 0 && s) {
-            st = parse_active_state(s);
-        } else if (!is_destination_ownerless(err.name) &&
-                   systemd_error_name_is_absence(err.name ? err.name : "")) {
+            st = parse_active_state(s.get());
+        } else if (!is_destination_ownerless(err.err.name) &&
+                   systemd_error_name_is_absence(err.err.name ? err.err.name : "")) {
             st = SystemdState::Absent;
         } else {
             spdlog::warn("spark_service: ActiveState read transient error for '{}' (name='{}') — "
                          "reopening, no false drift",
-                         ::yuzu::log_key_token(uw.unit), err.name ? err.name : "(none)");
+                         ::yuzu::log_key_token(uw.unit), err.err.name ? err.err.name : "(none)");
         }
-        if (s)
-            free(s);
-        sd_bus_error_free(&err);
         return st;
     }
 
@@ -798,18 +797,17 @@ private:
         // nothing for real Notification coverage if the daemon was never told
         // to emit unit signals to this connection in the first place.
         auto subscribe = [&] {
-            sd_bus_error err = SD_BUS_ERROR_NULL;
-            sd_bus_message* reply = nullptr;
-            subscribed_ =
-                sd_bus_call_method(bus, kDest, kMgrPath, kMgrIface, "Subscribe", &err, &reply, "") >=
-                0;
+            ScopedBusError err;
+            std::unique_ptr<sd_bus_message, decltype(&sd_bus_message_unref)> reply{
+                nullptr, &sd_bus_message_unref};
+            sd_bus_message* raw_reply = nullptr;
+            subscribed_ = sd_bus_call_method(bus, kDest, kMgrPath, kMgrIface, "Subscribe",
+                                             &err.err, &raw_reply, "") >= 0;
+            reply.reset(raw_reply);
             if (!subscribed_)
                 spdlog::warn("spark_service: Subscribe failed ({}) — falling back to bounded "
                              "reconcile only",
-                             err.message ? err.message : "(none)");
-            if (reply)
-                sd_bus_message_unref(reply);
-            sd_bus_error_free(&err);
+                             err.err.message ? err.err.message : "(none)");
         };
         // The worker's first act (#8985): is systemd on this bus? start() made no call. A
         // negative answer (no owner yet at agent boot, a daemon-reexec, a transient error) is a
