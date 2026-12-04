@@ -25,6 +25,7 @@ namespace win = yuzu::agent::win;
 struct Fake {
     std::map<std::string, std::string> files;
     std::map<std::string, ReadStatus> file_status;
+    std::map<std::string, yuzu::agent::BoundedStatus> file_answer; ///< how an `unanswered` read's call ended
     std::map<std::string, std::vector<std::string>> dirs;    ///< files under a directory
     std::map<std::string, std::vector<std::string>> subdirs; ///< directories under a directory
     std::map<std::string, ListStatus> dir_status;
@@ -44,6 +45,8 @@ struct Fake {
             FileRead r;
             if (const auto s = file_status.find(path); s != file_status.end()) {
                 r.status = s->second;
+                if (const auto a = file_answer.find(path); a != file_answer.end())
+                    r.answer = a->second;
                 return r;
             }
             const auto it = files.find(path);
@@ -166,6 +169,7 @@ struct FakeReader {
     fr::ReadStatus status = fr::ReadStatus::ok;
     Bounded call = Bounded::Completed;
     bool endless = false; ///< never reaches end of file
+    std::size_t ok_calls = 0; ///< calls answered from `bytes` before `status` and `call` apply
     std::vector<std::string> paths;
     std::vector<std::vector<std::string>> mounts_seen;
     std::vector<std::pair<std::uint64_t, std::size_t>> asked;
@@ -177,13 +181,14 @@ struct FakeReader {
             mounts_seen.push_back(mounts);
             asked.emplace_back(offset, max);
             ReaderCall c;
-            c.call = call;
-            if (call != Bounded::Completed) {
+            const bool degraded = asked.size() > ok_calls;
+            c.call = degraded ? call : Bounded::Completed;
+            if (c.call != Bounded::Completed) {
                 c.chunk.status = fr::ReadStatus::unanswered; // what chunk_of makes of a call that did not complete
                 return c;
             }
-            c.chunk.status = status;
-            if (status != fr::ReadStatus::ok)
+            c.chunk.status = degraded ? status : fr::ReadStatus::ok;
+            if (c.chunk.status != fr::ReadStatus::ok)
                 return c;
             c.chunk.stamp.size = bytes.size();
             if (endless) {
@@ -294,6 +299,41 @@ TEST_CASE("protocols legs: an absent file is complete with reason absent, an unr
     g = collect(find(plan_linux(), "linux.nginx"), d);
     CHECK(g.end.state == CoverageState::inaccessible);
     CHECK(g.end.reason == reason::mount_table_unreadable);
+}
+
+TEST_CASE("protocols legs: a read the bounded call did not answer ends the source with the call's own cause",
+          "[protocols][legs]") {
+    const std::pair<Bounded, std::string_view> causes[] = {{Bounded::TimedOut, "deadline_exceeded"},
+                                                           {Bounded::Busy, "call_in_progress"},
+                                                           {Bounded::Abandoned, "abandoned_call_pending"}};
+    for (const auto& [how, token] : causes) {
+        Fake f;
+        f.files["/etc/ssh/sshd_config"] = "Include a.conf b.conf c.conf\n";
+        f.files["/etc/ssh/a.conf"] = "Ciphers a\n";
+        f.files["/etc/ssh/b.conf"] = "MACs b\n";
+        f.files["/etc/ssh/c.conf"] = "KexAlgorithms c\n";
+        f.file_status["/etc/ssh/b.conf"] = ReadStatus::unanswered; // the second of three includes
+        f.file_answer["/etc/ssh/b.conf"] = how;
+        const auto g = collect(find(plan_linux(), "linux.sshd"), f);
+        INFO(token);
+        CHECK(g.end.state == CoverageState::inaccessible);
+        CHECK(g.end.reason == token);
+        CHECK_FALSE(g.end.interrupted);
+        CHECK(f.calls == std::vector<std::string>{"read /etc/ssh/sshd_config", "read /etc/ssh/a.conf", "read /etc/ssh/b.conf"});
+        REQUIRE(g.rows.size() == 1);
+        CHECK(g.rows[0].find("|ciphers|a") != std::string::npos);
+    }
+
+    // no later file or listing call of any kind, from another source's include either
+    Fake d;
+    d.files["/etc/nginx/nginx.conf"] = nginx_with_include("a.conf") + nginx_with_include("conf.d/*.conf");
+    d.file_status["/etc/nginx/a.conf"] = ReadStatus::unanswered;
+    d.file_answer["/etc/nginx/a.conf"] = Bounded::Busy;
+    d.dirs["/etc/nginx/conf.d"] = {"x.conf"};
+    d.files["/etc/nginx/conf.d/x.conf"] = "http { }\n";
+    const auto g = collect(find(plan_linux(), "linux.nginx"), d);
+    CHECK(g.end.reason == "call_in_progress");
+    CHECK(d.calls == std::vector<std::string>{"read /etc/nginx/nginx.conf", "read /etc/nginx/a.conf"});
 }
 
 TEST_CASE("protocols legs: crypto-policies absent everywhere is not attempted with its own reason", "[protocols][legs]") {
@@ -617,9 +657,22 @@ TEST_CASE("protocols legs: a file read maps every reader answer to one leg statu
         CHECK(got.status == leg);
         CHECK(got.text.empty());
     }
-    FakeReader unanswered;
-    unanswered.call = Bounded::TimedOut;
-    CHECK(read(unanswered).status == ReadStatus::unreadable);
+    // a call that did not complete keeps how it ended, whichever chunk it was
+    for (const auto how : {Bounded::TimedOut, Bounded::Busy, Bounded::Abandoned, Bounded::Rejected}) {
+        FakeReader first;
+        first.call = how;
+        got = read(first);
+        CHECK(got.status == ReadStatus::unanswered);
+        CHECK(got.answer == how);
+        FakeReader later; // 600 KiB: the third 256 KiB chunk is the one that is not answered
+        later.bytes.assign(600 * 1024, 'x');
+        later.call = how;
+        later.ok_calls = 2;
+        got = read(later);
+        CHECK(got.status == ReadStatus::unanswered);
+        CHECK(got.answer == how);
+        CHECK(got.text.empty());
+    }
 
     // over the bound: by the byte budget, and by a file that ends one byte past it
     FakeReader endless;

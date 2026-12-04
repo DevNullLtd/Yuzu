@@ -74,11 +74,13 @@ inline constexpr std::array<std::string_view, 4> kUnverifiedSources = {"win.winr
 // The injected boundaries
 // ---------------------------------------------------------------------------
 
-enum class ReadStatus { ok, absent, unreadable, refused_mount, mount_table_unreadable, over_bound };
+/// `unanswered`: the bounded call did not complete (FileRead::answer says how); the source stops.
+enum class ReadStatus { ok, absent, unreadable, refused_mount, mount_table_unreadable, over_bound, unanswered };
 
 struct FileRead {
     ReadStatus status = ReadStatus::unreadable;
     std::string text;
+    yuzu::agent::BoundedStatus answer = yuzu::agent::BoundedStatus::Completed; ///< meaningful for `unanswered`
 };
 /// Reads one regular file whole, up to kMaxConfigBytes, following no link.
 using ReadFileFn = std::function<FileRead(const std::string& path)>;
@@ -263,8 +265,11 @@ using RefusedMounts = std::optional<std::vector<std::string>>;
         out.status = ReadStatus::mount_table_unreadable;
         return out;
     }
+    yuzu::agent::BoundedStatus last_call = yuzu::agent::BoundedStatus::Completed;
     const fr::ReadChunkFn chunk = [&](std::uint64_t offset, std::size_t max_bytes) {
-        return reader(path, *refused_mounts, offset, max_bytes).chunk;
+        auto c = reader(path, *refused_mounts, offset, max_bytes);
+        last_call = c.call;
+        return std::move(c.chunk);
     };
     fr::ReadBudget budget;
     budget.max_bytes = kMaxConfigBytes + 1; // one byte more than allowed: its arrival is the proof of over-size
@@ -285,7 +290,11 @@ using RefusedMounts = std::optional<std::vector<std::string>>;
     case fr::ReadStop::failed:
         out.status = r.status == fr::ReadStatus::not_found       ? ReadStatus::absent
                      : r.status == fr::ReadStatus::mount_refused ? ReadStatus::refused_mount
-                                                                 : ReadStatus::unreadable;
+                     : r.status == fr::ReadStatus::unanswered && last_call != yuzu::agent::BoundedStatus::Completed
+                         ? ReadStatus::unanswered
+                         : ReadStatus::unreadable;
+        if (out.status == ReadStatus::unanswered)
+            out.answer = last_call;
         break;
     case fr::ReadStop::budget_time:
     case fr::ReadStop::stopped:
@@ -391,10 +400,12 @@ public:
 
     /// One file, held for the duration of `use(path, text)`: the dot-dot, file-count and clock checks
     /// run first and make no call when they refuse; the text is wiped when `use` returns. Returns false
-    /// when the collection must stop. An absent file is not an error (callers name their candidates).
+    /// when the collection must stop. An absent file is not an error (callers name their candidates). A
+    /// read the bounded call did not answer ends the source: inaccessible, the call's own cause, and no
+    /// further file call.
     template <class F>
     bool with_file(std::string path, F&& use) {
-        if (!alive())
+        if (files_dead_ || !alive())
             return false;
         if (has_dotdot_component(path)) {
             end_.note(CoverageState::partial, reason::include_path_refused);
@@ -424,6 +435,10 @@ public:
         case ReadStatus::over_bound:
             end_.note(CoverageState::partial, reason::config_over_parse_bound);
             return true;
+        case ReadStatus::unanswered:
+            files_dead_ = true; // a dead mount or a held slot answers the next file the same way
+            end_.note(CoverageState::inaccessible, yuzu::agent::bounded_cause(fr.answer));
+            return false;
         case ReadStatus::ok:
             break;
         }
@@ -440,7 +455,7 @@ public:
     /// failed (the reason is noted). A truncated listing is a coverage reason.
     [[nodiscard]] std::optional<std::vector<std::string>> list(const std::string& dir, std::string_view leaf,
                                                                bool want_dirs = false) {
-        if (!alive())
+        if (files_dead_ || !alive())
             return std::nullopt;
         if (has_dotdot_component(dir)) {
             end_.note(CoverageState::partial, reason::include_path_refused);
@@ -583,7 +598,7 @@ private:
     bool macos_, windows_;
     ParseEnd end_;
     std::size_t rows_ = 0, files_read_ = 0, live_ = 0, peak_ = 0, depth_ = 0;
-    bool present_ = false, reg_dead_ = false;
+    bool present_ = false, reg_dead_ = false, files_dead_ = false;
     RowSink counting_;
     Emitter out_;
 };
