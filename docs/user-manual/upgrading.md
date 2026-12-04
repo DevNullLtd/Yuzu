@@ -11,6 +11,18 @@ A statement elsewhere on this page that a rollback, a mixed fleet or an in-place
 
 Running `dev` between releases? Some entries below describe changes on `dev` that are not in a release yet. For what a `git pull` of `dev` changed, run the repository script `python3 scripts/whats-new.py` (`--versions` for the version bumps, rebuild notes and Docker image bumps); see `changelog.d/README.md`.
 
+## New: a plugin secret reaches a plugin only with the command that names it, over a directly connected agent's own certificate (#9310)
+
+This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build, and this page is not a procedure for a rolling or mixed-version upgrade.
+
+A plugin secret you configure (`PUT /api/v1/plugin-config/<plugin>/<key>/secret`) can now reach the plugin that needs it: `yuzu_ctx_get_secret` used to answer nothing on every agent. An action that takes a secret names, in a request parameter, the KEY of a secret configured for its own plugin; the server reads that secret when the command is dispatched, sends it with that one command, and the agent keeps it only until the plugin call returns. Nothing is pushed at enrolment or refresh, and no agent keeps a store of secrets. The model, its limits and the checklist for a second plugin are in `docs/adr/3011-agent-secret-delivery.md`.
+
+**In short.** Affected: any plugin action that declares a secret (today only the reference action `example.secret_check`) and the operators who dispatch it. To do: nothing in advance. A secret is delivered only to a directly connected agent whose Subscribe stream presented that agent's own enrolled certificate. These are refused, not sent, and counted in `yuzu_server_secret_delivery_refused_total{reason}`: a gateway-routed agent and an agent reached through the HA directory (`gateway_route`), and an agent on a plaintext listener, on a certificate-less or legacy session, with a certificate naming a different agent or from a foreign authority (`unbound_stream`). An agent that predates the field ignores it and its plugin reads nothing. Gateway carriage is not built.
+
+Who may dispatch: an action that takes a secret needs an approval gate (an administrator or an approval), and a dispatch that names a secret is additionally judged under `PluginSecret:Read` instead of the action's own securable. With RBAC on, a role that holds the action's permission but not `PluginSecret:Read` is refused (the seeded `PlatformEngineer` role holds it; `Operator` does not). With RBAC off, that check is not evaluated: the approval gate is the floor. A refusal because the reference is not a configured secret answers 400 with reason `secret_not_configured`; one because the secret could not be read answers 500 with reason `secret_unavailable` (the `YuzuSecretDeliveryUnavailable` alert reads it). Every delivery writes a `plugin_secret.deliver` audit row naming the key, never the value.
+
+A refusal at send time (a gateway-routed or unbound target) reads as the generic "no agents reached" answer on the surfaces that classify zero reach; the counter and the server's warning, which names the agent and command id only, are the signal.
+
 ## Behaviour change: a command send that an agent does not accept is cancelled after a deadline
 
 This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build, and this page is not a procedure for a rolling or mixed-version upgrade.
