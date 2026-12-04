@@ -49,6 +49,19 @@ inline std::vector<std::string> split_commas(std::string_view v) {
     return out;
 }
 
+/// The line without a trailing `#` comment: the `#` ends the line only outside double quotes, as in
+/// strongSwan's settings syntax. Trimmed; a line that is only a comment becomes empty.
+[[nodiscard]] inline std::string_view strip_trailing_comment(std::string_view line) {
+    bool quoted = false;
+    for (std::size_t i = 0; i < line.size(); ++i) {
+        if (line[i] == '"')
+            quoted = !quoted;
+        else if (line[i] == '#' && !quoted)
+            return trim(line.substr(0, i));
+    }
+    return line;
+}
+
 } // namespace detail
 
 // ---------------------------------------------------------------------------
@@ -68,8 +81,9 @@ struct SwanctlState {
 inline bool parse_swanctl_conf(std::string_view text, const FileCtx& f, SwanctlState& st, Emitter& out,
                                const IncludeFn& inc) {
     return for_each_line(text, [&](std::size_t no, std::string_view raw) {
-        const auto line = trim(raw);
-        if (line.empty() || line[0] == '#')
+        // The comment goes first: `home { # note` opens a block, and a value never keeps its trailing comment.
+        const auto line = detail::strip_trailing_comment(trim(raw));
+        if (line.empty())
             return true;
         const bool opens = line.back() == '{';
         if (st.skip_depth > 0) {

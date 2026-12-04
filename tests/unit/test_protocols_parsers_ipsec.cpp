@@ -116,6 +116,37 @@ TEST_CASE("protocols ipsec: swanctl proposals, esp_proposals and certificate fil
     CHECK(everything(r).find(kSecret) == std::string::npos);
 }
 
+TEST_CASE("protocols ipsec: a trailing # comment after a swanctl brace or value does not shift the scope or the value",
+          "[protocols][ipsec]") {
+    SwanctlState st;
+    st.root = "/etc/swanctl";
+    const auto r = run([&](Emitter& out) {
+        REQUIRE(parse_swanctl_conf(
+            "connections { # all of them\n"
+            "  home { # my home gateway\n"
+            "    version = 2 # IKEv2\n"
+            "    proposals = \"aes256#sha256\" # quoted # stays\n"
+            "    local { # me\n"
+            "      certs = host.pem # the cert\n"
+            "    } # end local\n"
+            "  } # end home\n"
+            "} # end connections\n"
+            "secrets { # kept apart\n"
+            "  ike-x { secret = S3CRET } # pass\n"
+            "} # end secrets\n",
+            ctx("linux.strongswan", "strongswan", Family::ipsec, "/etc/swanctl/swanctl.conf"), st, out, nullptr));
+        finish_swanctl_conf(st, out.end());
+    });
+    REQUIRE(r.rows.size() == 3);
+    CHECK(S(r.rows[0]).scope == "connection=home"); // the path stack did not drift
+    CHECK(S(r.rows[0]).value == "2");
+    CHECK(S(r.rows[1]).value == "aes256#sha256");
+    CHECK(B(r.rows[2]).scope == "connection=home");
+    CHECK(B(r.rows[2]).ref == "/etc/swanctl/x509/host.pem");
+    CHECK(r.end.state == CoverageState::complete);
+    CHECK(everything(r).find(kSecret) == std::string::npos);
+}
+
 TEST_CASE("protocols ipsec: swanctl follows include and an unclosed block is malformed", "[protocols][ipsec]") {
     SwanctlState st;
     st.root = "/etc/swanctl";
