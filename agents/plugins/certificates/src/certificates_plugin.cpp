@@ -2469,7 +2469,7 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "bounded registry reads (SCHANNEL, HTTP.sys, RDP, SQL Server), the bounded content read over IIS, WLAN and "
          "dot3 profiles, sshd, OpenVPN and Java, and one bounded system-store find by thumbprint per binding; no "
          "subprocess",
-         "win.winrm, win.ldaps, win.nginx and win.apache are unsupported (closed reasons in their coverage rows); a link is "
+         "win.winrm, win.ipsec, win.ldaps, win.nginx and win.apache are unsupported (closed reasons in their coverage rows); a link is "
          "named link_not_followed and never read"},
     },
     {

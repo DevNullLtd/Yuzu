@@ -99,11 +99,6 @@ inline constexpr std::size_t kMaxOversizeReads = 4;    ///< files over kMaxConfi
 /// before the action that reads them ships; a source on this list stays unproven until a capture is committed
 /// as a fixture a test loads, or the source ends `unsupported` with its reason and an issue. What each spike
 /// must still prove:
-///   win.ipsec         (lab Windows, a seeded connection-security rule) where the rules are stored
-///                     (documented as ConnectionSecurityRules under SharedAccess\Parameters\FirewallPolicy),
-///                     whether their values are a text form stable across builds, and whether it names the
-///                     authentication certificate; until then the source is `unsupported`, reason
-///                     ipsec_policy_format
 ///   mac.profiles      (lab Mac, a profile installed) that `/usr/bin/profiles show -output stdout-xml` run as
 ///                     the root daemon prints the device profiles with no prompt and exits 0, and the real
 ///                     payload keys in its output; then the argv runner, its Boundaries entry and the parse of
@@ -115,10 +110,10 @@ inline constexpr std::size_t kMaxOversizeReads = 4;    ///< files over kMaxConfi
 ///                     binary_plist_unsupported
 ///
 /// This list is the record of what still needs a spike, not a mark on every other source: no source has a
-/// capture behind its fixtures, and the four here are the ones whose own format or read is unproven. It has no
+/// capture behind its fixtures, and the two here are the ones whose own format or read is unproven. It has no
 /// per-source flag, so nothing can read a source as verified for want of an entry; its exact content is pinned
 /// by test_certificates_protocols_legs.cpp.
-inline constexpr std::array<std::string_view, 3> kUnverifiedSources = {"win.ipsec", "mac.profiles", "mac.managed_prefs"};
+inline constexpr std::array<std::string_view, 2> kUnverifiedSources = {"mac.profiles", "mac.managed_prefs"};
 
 // ---------------------------------------------------------------------------
 // The injected boundaries
@@ -1314,6 +1309,11 @@ inline SourceSpec mac_managed_prefs() {
                                  "%ProgramFiles%\\Eclipse Adoptium\\*\\conf\\security\\java.security",
                                  "%ProgramFiles%\\Eclipse Adoptium\\*\\lib\\security\\java.security"},
                                 java_parse(), false, true));
+        // Windows connection-security rules: no capture shows where they are stored or whether their stored text is a
+        // form that holds across builds, and the registry read this report has (read_hklm_values: the named values of a
+        // key, or of each immediate child; never every value of a key) cannot enumerate rules that are stored as values
+        // named per rule. So the source is unsupported rather than parsed from documentation. Reading it needs a bounded
+        // all-values registry read in agent-core first, and the parser after it.
         p.push_back(unsupported_source("win.ipsec", Family::ipsec, "ipsec", reason::ipsec_policy_format));
         p.push_back(unsupported_source("win.ldaps", Family::tls, "ldaps", reason::implicit_certificate_selection));
         p.push_back(unsupported_source("win.nginx", Family::tls, "nginx", reason::no_fixed_location));
