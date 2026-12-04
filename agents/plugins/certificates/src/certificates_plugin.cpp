@@ -2388,8 +2388,7 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "not_attempted"},
         /* .windows_leg = */
         {YUZU_SUPPORT_CONSTRAINED, 1, "CryptoAPI (CertEnumSystemStore, CertEnumCertificatesInStore, bounded)",
-         "the hive-backed stores of a profile whose hive is not loaded are reported not_attempted; only its "
-         "My store is read from disk"},
+         "the stores of a profile whose hive is not loaded are not read and are reported not_attempted"},
     },
     {
         /* .action      = */ "delete",
