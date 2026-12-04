@@ -15,9 +15,11 @@
 #include <sshd_config_lex.hpp>
 
 #include <array>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace yuzu::certificates_protocols {
 
@@ -36,7 +38,11 @@ enum class SshDialect { server, client };
 
 struct SshState {
     SshDialect dialect = SshDialect::server;
-    std::string scope = "global";     ///< `global`, `match:<criteria>` or `host:<patterns>`
+    /// `global`, `match:<n>` or `host:<n>`, n the block's ordinal among the source's Match and Host blocks,
+    /// counted across every included file (a line number restarts in each file, and the criteria or patterns
+    /// are never kept: a `Match exec` line is a command, a `Match User` line names an account).
+    std::string scope = "global";
+    std::size_t blocks_opened = 0;
     std::set<std::string> seen_global; ///< keys set at global scope: the first value wins
     std::set<std::string> seen_scope;  ///< keys set in the current Match or Host block
 };
@@ -54,10 +60,14 @@ namespace detail {
 } // namespace detail
 
 /// One sshd_config or ssh_config text (the main file or an Include). The first value of a keyword in
-/// its scope wins; a later one is skipped, as OpenSSH ignores it.
+/// its scope wins; a later one is skipped, as OpenSSH ignores it. A Match or Host in an included file ends
+/// at the end of that file: the includer's scope, and the keys it has set in it (including those the included
+/// file set before its own first block), are what the includer's next line sees (OpenSSH servconf.c saves the
+/// active state before an Include and restores it after each included file; readconf.c does the same).
 inline bool parse_ssh_config(std::string_view text, const FileCtx& f, SshState& st, Emitter& out, const IncludeFn& inc) {
     const Role role = st.dialect == SshDialect::server ? Role::server : Role::client;
-    return for_each_line(text, [&](std::size_t no, std::string_view raw) {
+    std::optional<std::pair<std::string, std::set<std::string>>> includer; // set at this file's first Match or Host
+    const bool ok = for_each_line(text, [&](std::size_t no, std::string_view raw) {
         bool bad = false;
         const auto line = yuzu::shared::sshd_lex::split_sshd_line(raw, bad);
         if (bad)
@@ -67,10 +77,9 @@ inline bool parse_ssh_config(std::string_view text, const FileCtx& f, SshState& 
         const auto& kw = line->keyword;
         const auto& args = line->args;
         if (kw == "match" || kw == "host") {
-            st.scope.clear();
-            st.scope = (kw == "match" ? "match:" : "host:");
-            for (std::size_t i = 0; i < args.size(); ++i)
-                st.scope += (i ? " " : "") + args[i];
+            if (!includer)
+                includer.emplace(st.scope, st.seen_scope);
+            st.scope = (kw == "match" ? "match:" : "host:") + std::to_string(++st.blocks_opened);
             st.seen_scope.clear();
             return true;
         }
@@ -104,6 +113,11 @@ inline bool parse_ssh_config(std::string_view text, const FileCtx& f, SshState& 
             return true;
         return out.emit(make_setting(f, role, Origin::explicit_, no, st.scope, key, detail::join_args(args)));
     });
+    if (includer) { // this file's blocks end with it
+        st.scope = std::move(includer->first);
+        st.seen_scope = std::move(includer->second);
+    }
+    return ok;
 }
 
 /// After every file of an ssh source: each main algorithm list the global scope never set is the

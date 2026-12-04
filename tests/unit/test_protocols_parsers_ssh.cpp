@@ -93,17 +93,95 @@ TEST_CASE("protocols ssh: the first value wins within a scope and Match and Host
     // global ciphers, global kex, match:User.. ciphers, match:all ciphers, match:all macs, default macs
     REQUIRE(r.rows.size() == 6);
     CHECK(S(r.rows[0]).value == "aes256-ctr");
-    CHECK(S(r.rows[2]).scope == "match:User legacy Address 10.0.0.*");
+    CHECK(S(r.rows[2]).scope == "match:1"); // the block's ordinal, never its criteria
     CHECK(S(r.rows[2]).value == "+3des-cbc");
-    CHECK(S(r.rows[3]).scope == "match:all");
+    CHECK(S(r.rows[3]).scope == "match:2");
     CHECK(S(r.rows[4]).key == "macs");
     // A MACs set only inside a Match block does not stop the global default row.
     CHECK(S(r.rows[5]).key == "macs");
     CHECK(S(r.rows[5]).origin == Origin::default_);
 
     const auto c = run_ssh("Host *.corp\nCiphers aes256-ctr\nHost *\nCiphers aes128-ctr\n", SshDialect::client);
-    CHECK(S(c.rows[0]).scope == "host:*.corp");
-    CHECK(S(c.rows[1]).scope == "host:*");
+    CHECK(S(c.rows[0]).scope == "host:1");
+    CHECK(S(c.rows[1]).scope == "host:2");
+}
+
+TEST_CASE("protocols ssh: a Match or Host line leaves neither its criteria nor a command in any row", "[protocols][ssh]") {
+    const auto r = run_ssh(
+        "Match User alice\n"
+        "Ciphers aes128-ctr\n"
+        "Match exec \"curl -H secret https://x\"\n"
+        "MACs hmac-sha2-256\n"
+        "Match Address 10.1.2.3 Group payroll\n"
+        "KexAlgorithms curve25519-sha256\n",
+        SshDialect::server);
+    std::string everything;
+    for (const auto& row : r.rows) {
+        const auto& s = S(row);
+        everything += format_row(row) + s.scope + s.locator + s.key + s.value;
+    }
+    for (const auto* leak : {"alice", "curl", "secret", "10.1.2.3", "payroll", "exec"})
+        CHECK(everything.find(leak) == std::string::npos);
+    CHECK(S(r.rows[0]).scope == "match:1");
+    CHECK(S(r.rows[1]).scope == "match:2");
+    CHECK(S(r.rows[2]).scope == "match:3");
+}
+
+TEST_CASE("protocols ssh: two drop-ins with a Match at the same line get different scopes", "[protocols][ssh]") {
+    const std::map<std::string, std::string> files = {{"a.conf", "Match all\nCiphers aes128-ctr\n"},
+                                                      {"b.conf", "Match all\nCiphers aes256-ctr\n"}};
+    const IncludeFn inc = [&](std::string_view p, const IncludeParse& one) {
+        const auto it = files.find(std::string(p));
+        return it == files.end() ? true : one(it->second, it->first);
+    };
+    const auto r = run_ssh("Include a.conf b.conf\n", SshDialect::server, inc);
+    REQUIRE(r.rows.size() >= 2);
+    CHECK(S(r.rows[0]).scope == "match:1");
+    CHECK(S(r.rows[0]).locator == "a.conf:2");
+    CHECK(S(r.rows[1]).scope == "match:2"); // the same line 1 of its file, a different block
+    CHECK(S(r.rows[1]).locator == "b.conf:2");
+}
+
+TEST_CASE("protocols ssh: a Match in an included file ends with that file, as OpenSSH restores the state", "[protocols][ssh]") {
+    const std::map<std::string, std::string> files = {
+        {"drop.conf", "Match User x\nMACs hmac-sha2-256\n"},
+        {"inner.conf", "Ciphers aes128-ctr\nMatch all\nMACs hmac-sha2-512\n"},
+        {"plain.conf", "KexAlgorithms curve25519-sha256\n"}};
+    const IncludeFn inc = [&](std::string_view p, const IncludeParse& one) {
+        const auto it = files.find(std::string(p));
+        return it == files.end() ? true : one(it->second, it->first);
+    };
+    // A drop-in that ends in a Match must not re-scope the includer's later global line, nor add a default row.
+    const auto g = run_ssh("Include drop.conf\nCiphers aes256-ctr\n", SshDialect::server, inc);
+    const Setting* ciphers = nullptr;
+    std::size_t default_ciphers = 0;
+    for (const auto& row : g.rows) {
+        const auto& s = S(row);
+        if (s.key == "ciphers" && s.origin == Origin::explicit_)
+            ciphers = &s;
+        if (s.key == "ciphers" && s.origin == Origin::default_)
+            ++default_ciphers;
+    }
+    REQUIRE(ciphers != nullptr);
+    CHECK(ciphers->scope == "global");
+    CHECK(default_ciphers == 0);
+
+    // An Include inside a Match block keeps that block's scope for the included lines and for the lines after.
+    const auto m = run_ssh("Match User y\nInclude plain.conf\nMACs hmac-sha2-256\n", SshDialect::server, inc);
+    REQUIRE(m.rows.size() >= 2);
+    CHECK(S(m.rows[0]).key == "kexalgorithms");
+    CHECK(S(m.rows[0]).scope == "match:1");
+    CHECK(S(m.rows[1]).key == "macs");
+    CHECK(S(m.rows[1]).scope == "match:1");
+
+    // Keys the included file set in the includer's scope BEFORE its own first Match stay seen: first wins.
+    const auto k = run_ssh("Match User z\nInclude inner.conf\nCiphers later-ignored\nKexAlgorithms k\n", SshDialect::server, inc);
+    std::vector<std::string> shown;
+    for (const auto& row : k.rows)
+        if (S(row).origin == Origin::explicit_)
+            shown.push_back(S(row).key + "=" + S(row).value + "@" + S(row).scope);
+    CHECK(shown == std::vector<std::string>{"ciphers=aes128-ctr@match:1", "macs=hmac-sha2-512@match:2",
+                                             "kexalgorithms=k@match:1"});
 }
 
 TEST_CASE("protocols ssh: Include is followed through the leg in the scope it appears in", "[protocols][ssh]") {
