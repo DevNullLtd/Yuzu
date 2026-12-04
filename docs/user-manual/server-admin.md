@@ -262,16 +262,28 @@ first and refuse with `503` if it cannot be stored, and refuse a cross-site brow
 
 ### Responses from the servers Yuzu calls
 
-Every outbound HTTP request the server makes (sign-in provider discovery, key set and token calls,
-the NVD feed, directory sync, webhook and offload-target deliveries, analytics sinks and the
-`--healthcheck` probe) asks for `Accept-Encoding: identity`, never decompresses the answer, and reads
-at most a fixed number of response bytes: 256 KiB from a token or sign-in provider endpoint, 16 MiB
-for one directory-sync page, 100 MiB for one NVD page and 1 MiB where only the status code is used.
+Every outbound request the server makes through its HTTP client (sign-in provider discovery, key
+set and token calls, the NVD feed, directory sync, webhook and offload-target deliveries, analytics
+sinks and the `--healthcheck` probe) asks for `Accept-Encoding: identity`, never decompresses the
+answer, and reads at most a fixed number of response bytes: 256 KiB from a token or sign-in provider
+endpoint, 16 MiB for one directory-sync page, 100 MiB for one NVD page and 1 MiB where only the
+status code is used. This covers the Linux and macOS server builds; the Windows server is not
+supported.
+
 A peer that answers with a compressed `Content-Encoding` is refused wherever the server reads the
 body (sign-in provider, NVD, directory sync); the log names the integration and never the peer's
-header value, and the NVD fetch fails as a parse failure. A webhook or offload receiver whose answer
-exceeds 1 MiB is recorded as `connection_failed`, because the status line of an over-cap answer is
-not available.
+header value, and the NVD fetch fails as a parse failure. The sign-in provider must therefore honour
+`Accept-Encoding: identity` on its discovery, key set and token endpoints. When every sign-in fails
+and the log reports `unsupported Content-Encoding`, the provider, or a CDN or proxy in front of it,
+is compressing responses regardless of the request: turn off response compression for those paths,
+or route the server around the compressing layer. The provider's discovery document is fetched once
+per server process, so a corrected provider is picked up for discovery on the next restart; the key
+set is fetched on every sign-in. A directory-sync or NVD peer that compresses is handled the same
+way.
+
+A webhook or offload receiver whose answer exceeds 1 MiB is recorded as `connection_failed`, because
+the status line of an over-cap answer is not available. The request was sent once and is not
+retried, so the receiver may have accepted the event.
 
 ---
 

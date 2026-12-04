@@ -11,7 +11,6 @@
 
 #include <catch2/catch_test_macros.hpp>
 
-#include <brotli/decode.h>
 #include <brotli/encode.h>
 
 #include <atomic>
@@ -45,6 +44,9 @@ struct Loopback {
     std::string user_header;
 
     Loopback() {
+        // Encoded before the server thread exists: a Catch2 assertion must not run on an httplib
+        // worker thread, and a throw here must not leave a joinable std::thread behind.
+        const std::string br_body = brotli_encode(std::string(4096, 'A'));
         const auto record = [this](const httplib::Request& req) {
             std::lock_guard lk(mu);
             accept_encoding = req.get_header_value("Accept-Encoding");
@@ -54,10 +56,10 @@ struct Loopback {
             record(req);
             res.set_content("hello", "text/plain");
         });
-        svr.Get("/br", [record](const httplib::Request& req, httplib::Response& res) {
+        svr.Get("/br", [record, br_body](const httplib::Request& req, httplib::Response& res) {
             record(req);
             res.set_header("Content-Encoding", "br");
-            res.set_content(brotli_encode(std::string(4096, 'A')), "text/plain");
+            res.set_content(br_body, "text/plain");
         });
         svr.Get("/big", [record](const httplib::Request& req, httplib::Response& res) {
             record(req);
@@ -71,7 +73,12 @@ struct Loopback {
         REQUIRE(port > 0);
         th = std::thread([this] { svr.listen_after_bind(); });
         svr.wait_until_ready();
-        REQUIRE(svr.is_running());
+        if (!svr.is_running()) {
+            // A throwing constructor skips the destructor; the joinable thread must not outlive it.
+            svr.stop();
+            th.join();
+            FAIL("loopback server did not start");
+        }
     }
     ~Loopback() {
         svr.stop();
