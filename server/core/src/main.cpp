@@ -2,6 +2,7 @@
 #include <yuzu/server/auth.hpp>
 #include <yuzu/server/auth_db.hpp>
 
+#include "analytics_sink_destination.hpp" // parse_clickhouse_url (#8277)
 #include "audit_store.hpp"
 #include "bulk_read_slots.hpp" // kMaxBulkReadSlots (--hardware-ci-read-concurrency bound)
 #include <yuzu/server/server.hpp>
@@ -1131,7 +1132,9 @@ int main(int argc, char* argv[]) {
                    "Path for JSON Lines analytics output file")
         ->envname("YUZU_ANALYTICS_JSONL");
     app.add_option("--clickhouse-url", cfg.clickhouse_url,
-                   "ClickHouse HTTP URL (e.g. http://localhost:8123)")
+                   "ClickHouse HTTP URL, http or https only, no embedded credentials "
+                   "(e.g. http://localhost:8123); credentials go in --clickhouse-user and "
+                   "--clickhouse-password")
         ->envname("YUZU_CLICKHOUSE_URL");
     app.add_option("--clickhouse-database", cfg.clickhouse_database,
                    "ClickHouse database name (default: yuzu)")
@@ -1387,6 +1390,27 @@ int main(int argc, char* argv[]) {
     } else {
         std::cerr << "Invalid --csp-extra-sources: " << validated.error() << "\n";
         return EXIT_FAILURE;
+    }
+
+    // ── Validate the ClickHouse analytics sink destination (#8277) ──
+    // Always runs, also under --no-analytics: a bad value is a configuration error whichever way
+    // analytics is switched. Syntax and never-allowed literals only; a name is judged at delivery
+    // (no DNS at startup). Not a CLI11 ->check(): CLI11 drops an env value that fails a check
+    // silently. The error names the reason, never the value (it may carry credentials).
+    if (!cfg.clickhouse_url.empty()) {
+        if (auto target = yuzu::server::parse_clickhouse_url(cfg.clickhouse_url); !target) {
+            std::cerr << "Invalid --clickhouse-url: " << target.error() << "\n";
+            return EXIT_FAILURE;
+        }
+        if (!yuzu::server::is_valid_clickhouse_identifier(cfg.clickhouse_database, false)) {
+            std::cerr << "Invalid --clickhouse-database: use letters, digits and underscore only\n";
+            return EXIT_FAILURE;
+        }
+        if (!yuzu::server::is_valid_clickhouse_identifier(cfg.clickhouse_table, true)) {
+            std::cerr << "Invalid --clickhouse-table: use letters, digits, underscore and dot "
+                         "only\n";
+            return EXIT_FAILURE;
+        }
     }
 
     // ── Validate --gateway-cluster-addr (HA WS-4 4.3) ──
