@@ -290,7 +290,7 @@ private:
         return failed(leaf.err);
     }
 
-    ci::AroundLookup around_ = around_lookup_hook();
+    fsw::AroundLookup around_ = around_lookup_hook();
     yuzu::shared::DirOpen root_;
     std::vector<std::pair<std::string, yuzu::shared::ScopedDir>> stack_; // the open hops below "/"
 };
