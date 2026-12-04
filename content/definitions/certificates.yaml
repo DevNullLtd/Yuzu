@@ -370,13 +370,16 @@ metadata:
   displayName: Discover Certificates
   version: 1.0.0
   description: >
-    Discovers every certificate in the stores of one device and reports each with every data point
-    it holds (subject, issuer, validity, serial, key algorithm and size, signature algorithm, every
+    Discovers the certificates in the stores of one device, within the bounds stated below, and
+    reports each with the data points it holds (subject, issuer, validity, serial, key algorithm and size, signature algorithm, every
     extension, every name and subject alternative name, and the exact encoded bytes), where it was
     found (store, path or keychain, user) and what the device itself says about it (store
     properties, labels, trust settings, and whether a private key is associated, from the store's
     own metadata). No private key is opened and no key material is returned. Read-only: nothing is
-    changed. Stores read: Windows, the system stores of every location (machine, group policy,
+    changed. Bounds: an object over 4 MiB is reported skipped with the note over_object_bound and
+    its bytes are not returned, and a Linux file is read in a window of at most 16 MiB; the
+    coverage rows and the answer's coverage field say when a source was not read completely, so a
+    complete answer is evidence only of what each coverage row states. Stores read: Windows, the system stores of every location (machine, group policy,
     enterprise, services, users, current user); no store of a user profile whose registry hive is
     not loaded is read (no hive is mounted and no file of the profile is opened), and each such
     profile is named in one coverage row, not_attempted with the reason profile_hive_not_loaded;
