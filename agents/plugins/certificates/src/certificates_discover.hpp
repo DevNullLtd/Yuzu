@@ -404,6 +404,11 @@ using PageFn = std::function<KeyedPage(const std::string& floor_id, std::size_t 
 
 namespace ya = ::yuzu::agent;
 
+// The keychain reads and the row layer each state the same bounds; a change to one that is not made to the other
+// must fail the build, not drift.
+static_assert(ya::kMaxTrustConstraintBytes == sc::kMaxPropBytes, "a trust constraint is a property: bounded alike");
+static_assert(ya::kMaxKeychainObjectBytes == sc::kMaxObjectBytes, "the keychain reader and the row layer bound an object alike");
+
 [[nodiscard]] inline std::string_view key_association_name(ya::KeychainKeyAssociation a) noexcept {
     switch (a) {
     case ya::KeychainKeyAssociation::present: return "present";

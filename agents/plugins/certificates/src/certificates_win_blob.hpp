@@ -41,7 +41,13 @@ namespace cd = ::yuzu::certificates_discover;
 inline constexpr std::uint32_t kCertElementId = 32; // CERT_CERT_PROP_ID
 inline constexpr std::uint32_t kCrlElementId = 33;  // CERT_CRL_PROP_ID
 inline constexpr std::uint32_t kCtlElementId = 34;  // CERT_CTL_PROP_ID
-inline constexpr std::size_t kMaxBlobProps = 64;
+inline constexpr std::size_t kMaxBlobProps = wcs::kMaxCertProps; // the live store's cap: one number for both reads
+
+// The agent-core reader and the row layer each state the same bounds; a change to one that is not made to the
+// other must fail the build, not drift (a property over 64 KiB is a prop row with no value; an object over
+// 4 MiB is reported skipped).
+static_assert(wcs::kMaxCertPropBytes == sc::kMaxPropBytes, "the store reader and the row layer bound a property alike");
+static_assert(wcs::kMaxCertObjectBytes == sc::kMaxObjectBytes, "the store reader and the row layer bound an object alike");
 
 struct BlobProp {
     std::uint32_t id = 0;
