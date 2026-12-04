@@ -377,10 +377,10 @@ metadata:
     properties, labels, trust settings, and whether a private key is associated, from the store's
     own metadata). No private key is opened and no key material is returned. Read-only: nothing is
     changed. Stores read: Windows, the system stores of every location (machine, group policy,
-    enterprise, services, users, current user), plus, for each user profile whose registry hive is
-    not loaded, its My store, which is kept as files in the profile (the profile's other stores
-    live in the hive, are not read and are named in one coverage row, not_attempted with the reason
-    profile_hive_not_loaded); Linux, the distribution trust directories and
+    enterprise, services, users, current user); no store of a user profile whose registry hive is
+    not loaded is read (no hive is mounted and no file of the profile is opened), and each such
+    profile is named in one coverage row, not_attempted with the reason profile_hive_not_loaded;
+    Linux, the distribution trust directories and
     p11-kit source files; macOS, the System and root keychains, the keychains of the search lists
     and of /Library/Keychains, the console user's login keychain, and the trust settings of the
     system and admin domains. Filters run on the device (source_kinds, where and sixteen convenience

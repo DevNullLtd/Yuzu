@@ -81,12 +81,17 @@ content and are stored as read. Properties are bounded and never include key mat
 
 | OS | Read | Not attempted, and its coverage reason |
 |---|---|---|
-| Windows | Every system store of every location the system enumerates (`CertEnumSystemStore`), opened read-only and existing-only; the `My` store on disk of each profile whose hive is not loaded, and of each profile HKEY_USERS calls loaded that the Users location did not carry | The other hive-backed stores of an unloaded profile: `not_attempted: profile_hive_not_loaded`. No hive is ever mounted. A profile that cannot be read says why (a cut list, an unreadable key or path, an empty path, a path that is not a plain absolute one): never a silent skip. |
+| Windows | Every system store of every location the system enumerates (`CertEnumSystemStore`), opened read-only and existing-only | A profile whose hive is not loaded is one row, `win:profile:<sid>`: `not_attempted: profile_hive_not_loaded`, for its hive-backed stores and its file-backed `My` store alike. No hive is ever mounted and no file of a profile is read. A profile HKEY_USERS calls loaded that the Users location did not carry (a logon between the two reads) is one row, `partial: store_changed_during_read`, and nothing of it is read. A profile list that cannot be read says why (a cut list, an unreadable list): never a silent skip. |
 | Linux | The trust roots of `docs/crypto-slice2-certificate-design.md` and the p11-kit source directories, depth 2, links never followed, network mounts refused | A root that is a link: `not_attempted: root_is_link`. An absent root: complete, reason `absent`. |
 | macOS | System and common keychains, and every `*.keychain`, `*.keychain-db` under `/Library/Keychains`; the console user's login keychain through the existing helper hop; trust settings of the system and admin domains | Other users' login keychains and the user trust domain: `not_attempted: needs_user_session`. |
 
 A source is never removed from the plan because a device lacks it; it answers its own coverage
 row.
+
+The first build of this decision also read the `My` store of an unloaded profile from its directory on
+disk. The owner ruled on 2026-12-04 that this change does not read an unloaded profile's `My` store from
+disk: the content reader's behaviour on user directories is not yet measured (#9317) and the reads that
+list the profiles are not bounded (#9401). The leg is deferred to #9440 and returns only after both.
 
 ### D6. Windows certificate properties
 
@@ -135,14 +140,11 @@ operating system.
   cursor can repeat forever.
 - Every new blocking read of a store or a keychain, and the read of a file's content, is an exported
   agent-core function on `detail::bounded_single_flight` with its own slot and deadline (ADR-3008 D1, D2);
-  the D6 table of that ADR lists them. Three kinds of read are not on the driver and run on the action
+  the D6 table of that ADR lists them. Two kinds of read are not on the driver and run on the action
   thread under the action's cooperative 60 second deadline: the Windows registry reads that list the
-  profiles (`enumerate_profile_list`, `enumerate_hku_subkeys_checked`, shared with nine other plugins),
-  the walker's directory listings (the trust roots, and `/Library/Keychains` on macOS), and one
-  attribute-only, no-reparse open of an unloaded profile's `My\Certificates` directory, made only on a
-  fixed volume (the walker's own rule for every open) when its listing fails, to tell an absent directory
-  from a refused one. A shared bounded profile and HKEY_USERS reader in agent-core is a follow-up, not
-  part of this decision.
+  profiles (`enumerate_profile_list`, `enumerate_hku_subkeys_checked`, shared with nine other plugins)
+  and the walker's directory listings (the trust roots, and `/Library/Keychains` on macOS). A shared
+  bounded profile and HKEY_USERS reader in agent-core is a follow-up (#9401), not part of this decision.
 - A property over its bound on any occurrence, whichever shell produced it, makes its source `partial`
   with reason `prop_over_bound`; an object neither reader reads as a certificate through its validity
   period is not delivered (D9).
