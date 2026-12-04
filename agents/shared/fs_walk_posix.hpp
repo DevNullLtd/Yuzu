@@ -374,8 +374,29 @@ struct PosixFsOptions {
     ReadDirFn read_dir;           // test seam; empty = readdir(3)
 };
 
+/// The creation time of an open descriptor in whole seconds, where the OS reports one: macOS always does;
+/// Linux does through statx when the filesystem records it (struct stat has no such field there). A zero is the
+/// OS saying it does not know, and nothing else is ever put in its place.
+[[nodiscard]] inline std::optional<std::int64_t> birth_seconds(int fd, const struct stat& st) noexcept {
+#if defined(__APPLE__)
+    (void)fd;
+    if (st.st_birthtimespec.tv_sec > 0)
+        return static_cast<std::int64_t>(st.st_birthtimespec.tv_sec);
+#elif defined(__linux__)
+    (void)st;
+    struct statx sx {};
+    if (::statx(fd, "", AT_EMPTY_PATH, STATX_BTIME, &sx) == 0 && (sx.stx_mask & STATX_BTIME) != 0 && sx.stx_btime.tv_sec > 0)
+        return static_cast<std::int64_t>(sx.stx_btime.tv_sec);
+#else
+    (void)fd;
+    (void)st;
+#endif
+    return std::nullopt;
+}
+
 /// The stamp of an open descriptor, for fs_read::stamped_chunk: device, inode, size, modification time and
-/// status-change time (ctime). What the stamp cannot see is in fs_read.hpp. nullopt when fstat fails.
+/// status-change time (ctime), and the creation time where the OS reports one (information only: it is out of
+/// the stamp's equality). What the stamp cannot see is in fs_read.hpp. nullopt when fstat fails.
 [[nodiscard]] inline std::optional<fs_read::FileStamp> content_stamp(int fd) {
     struct stat st {};
     if (::fstat(fd, &st) != 0)
@@ -385,7 +406,7 @@ struct PosixFsOptions {
     return fs_read::FileStamp{posix_detail::device_of(st), static_cast<std::uint64_t>(st.st_ino),
                               static_cast<std::uint64_t>(st.st_size), static_cast<std::int64_t>(mt.tv_sec),
                               static_cast<std::int64_t>(mt.tv_nsec), static_cast<std::int64_t>(ct.tv_sec),
-                              static_cast<std::int64_t>(ct.tv_nsec)};
+                              static_cast<std::int64_t>(ct.tv_nsec), birth_seconds(fd, st)};
 }
 
 class PosixFs {
