@@ -798,6 +798,38 @@ TEST_CASE("capability catalogue: only file_search.search declares a continuation
     CHECK(declaring == 1);
 }
 
+/// ADR-3011: a row that takes a delivered secret declares `secret_param`, and every such row must
+/// carry the approval gate and the PluginSecret escalation on that same parameter. The compile-time
+/// sweep already refuses a malformed one; this pins it at run time across every source (so a
+/// fragment that skipped the sweep is still caught) and pins the reference consumer.
+TEST_CASE("capability catalogue: every row with a secret_param is well formed, and "
+          "example.secret_check is the reference consumer",
+          "[server][dispatch][capability][dispatch_secrets]") {
+    std::size_t declaring = 0;
+    for (const auto& source : all_labeled_sources()) {
+        for (const auto& row : source.rows) {
+            if (row.secret_param.empty())
+                continue;
+            ++declaring;
+            INFO("source=" << source.label << " plugin=" << row.plugin << " action=" << row.action
+                           << " secret_param=" << row.secret_param);
+            CHECK(secret_row_well_formed(row));
+            CHECK((row.execute_gate == ExecuteGate::AdminOrApproval ||
+                   row.execute_gate == ExecuteGate::AlwaysApproval));
+            CHECK(row.param_escalation_key == row.secret_param);
+            CHECK(row.param_escalation_securable == "PluginSecret");
+        }
+    }
+    CHECK(declaring >= 1);
+
+    auto registry = build_registry(all_labeled_sources());
+    auto ref = registry.classify("example", "secret_check");
+    REQUIRE(ref.has_value());
+    CHECK(ref->execute_gate == ExecuteGate::AdminOrApproval);
+    CHECK(ref->secret_param == "secret_ref");
+    CHECK(ref->dispatch_class == DispatchClass::ReadOnly);
+}
+
 TEST_CASE("capability catalogue: classify() resolves every declared plugin.action across every "
           "source",
           "[server][dispatch][capability]") {

@@ -992,6 +992,7 @@ agent_test_exe = executable(
                 power_health_plugin_lib,
                 autoruns_plugin_lib,  # Wave 7 PR7.1
                 app_usage_plugin_lib,  # Wave 7b PR7b.3
+                example_plugin_lib,  # ADR-3011: test_command_secrets.cpp loads the real reference plugin
                 echo_plugin_lib,  # #1567/#1846 real-plugin test
                 execution_artifacts_plugin_lib,  # Wave 7b PR7b.1
                 privacy_permissions_plugin_lib,  # Wave 8 PR8.5

@@ -1152,6 +1152,7 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
         // example
         {"example.ping", "Returns a 'pong' response"},
         {"example.echo", "Echoes back the supplied message parameter"},
+        {"example.secret_check", "Reports whether the secret named by the secret_ref parameter was delivered to this call, and its length; never the value (reference consumer of per-command secret delivery)"},
         // update_source_trust
         {"update_source_trust.sources",
          "Package and update-source trust posture, facts only: Linux apt sources (one-line and "

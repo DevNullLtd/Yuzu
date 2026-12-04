@@ -4,11 +4,15 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <filesystem>
 #include <string>
+#include <span>
 #include <thread>
+#include <vector>
 
 #include "agent.pb.h"
 
+#include <yuzu/agent/plugin_loader.hpp>
 #include <yuzu/plugin.h>
 
 #include "command_secrets.hpp"
@@ -188,4 +192,76 @@ TEST_CASE("command secrets: take refuses a malformed delivery and still clears t
         CommandSecrets bag;
         CHECK(take_command_secrets(r, bag));
     }
+}
+
+// The real reference plugin through LocalDispatcher: the whole read path, plugin side included.
+
+namespace {
+
+std::filesystem::path example_plugin_path() {
+#if defined(_WIN32)
+    const char* ext = ".dll";
+#elif defined(__APPLE__)
+    const char* ext = ".dylib";
+#else
+    const char* ext = ".so";
+#endif
+    namespace fs = std::filesystem;
+    const std::string lib = std::string{"example"} + ext;
+    std::vector<fs::path> candidates;
+    if (const auto* root = std::getenv("MESON_BUILD_ROOT"))
+        candidates.emplace_back(fs::path{root} / "agents" / "plugins" / "example" / lib);
+    for (const char* base : {".", "..", "build-macos", "build-windows", "build-linux"})
+        candidates.emplace_back(fs::path{base} / "agents" / "plugins" / "example" / lib);
+    for (const auto& c : candidates) {
+        std::error_code ec;
+        if (fs::exists(c, ec) && !ec)
+            return fs::absolute(c, ec);
+    }
+    return {};
+}
+
+} // namespace
+
+TEST_CASE("command secrets: the example plugin reports present and the length inside a scope, "
+          "and never the value; with no scope it reports absent",
+          "[command_secrets]") {
+    const auto path = example_plugin_path();
+    REQUIRE_FALSE(path.empty()); // built by the test's dependency list: never a skip
+    auto handle = yuzu::agent::PluginHandle::load(path);
+    REQUIRE(handle.has_value());
+    const auto* desc = handle->descriptor();
+    REQUIRE(desc != nullptr);
+
+    yuzu::agent::StandalonePluginContext ctx("example", {});
+    REQUIRE(desc->init(ctx.get()) == 0);
+    yuzu::agent::LocalDispatcher dispatcher;
+    const std::string secret(37, 'Z');
+    const YuzuParam param{"secret_ref", "it_a"};
+
+    {
+        const auto bag = bag_with("it_a", secret);
+        ScopedCommandSecrets scope("example", bag);
+        const auto r = dispatcher.run(desc, "secret_check", std::span<const YuzuParam>(&param, 1));
+        CHECK(r.rc == 0);
+        CHECK(r.captured.find("secret_check|it_a|present|37") != std::string::npos);
+        CHECK(r.captured.find(secret) == std::string::npos);
+        // A reference naming no delivered key reads as absent, never another key's value.
+        const YuzuParam other{"secret_ref", "it_b"};
+        const auto o = dispatcher.run(desc, "secret_check", std::span<const YuzuParam>(&other, 1));
+        CHECK(o.captured.find("secret_check|it_b|absent|0") != std::string::npos);
+    }
+
+    // No scope, and no reference.
+    const auto outside = dispatcher.run(desc, "secret_check", std::span<const YuzuParam>(&param, 1));
+    CHECK(outside.captured.find("secret_check|it_a|absent|0") != std::string::npos);
+    const auto none = dispatcher.run(desc, "secret_check");
+    CHECK(none.captured.find("absent|0") != std::string::npos);
+
+    // A caller-chosen reference cannot forge another row.
+    const YuzuParam evil{"secret_ref", "x|present|99\nsecret_check|y"};
+    const auto forged = dispatcher.run(desc, "secret_check", std::span<const YuzuParam>(&evil, 1));
+    CHECK(forged.captured.find('\n') == std::string::npos);
+    CHECK(forged.captured.find("|present|") == std::string::npos);
+    desc->shutdown(ctx.get());
 }

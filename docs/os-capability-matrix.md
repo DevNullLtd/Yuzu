@@ -414,6 +414,9 @@ implementation is.
 | example | echo | linux | supported | 1 | in-process | - |
 | example | echo | macos | supported | 1 | in-process | - |
 | example | echo | windows | supported | 1 | in-process | - |
+| example | secret_check | linux | supported | 1 | in-process | - |
+| example | secret_check | macos | supported | 1 | in-process | - |
+| example | secret_check | windows | supported | 1 | in-process | - |
 | execution_artifacts | shimcache | linux | unsupported | - | - | Windows-only artefact; no equivalent exists |
 | execution_artifacts | shimcache | macos | unsupported | - | - | Windows-only artefact; no equivalent exists |
 | execution_artifacts | shimcache | windows | supported | 1 | RegQueryValueExW HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\AppCompatCache (local bounded reader, 16 MiB) | Windows 10/11 layout only ('win10' header scheme, DWORD 0x34 or 0x30); no exec-flag bit exists in this layout, so every row's insert_flag is '-'. A1's real capture (the-rig, 2026-09-06) was 7886 bytes, well under the 16 MiB bound, and parsed with the header-size DWORD reading 0x34 |
