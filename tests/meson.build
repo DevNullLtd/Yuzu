@@ -259,9 +259,11 @@ procfetch_test_dep = build_examples ? [procfetch_plugin_lib] : []
 netprobe_test_dep = build_examples ? [netprobe_plugin_lib] : []
 # When netprobe is built, a lookup miss must FAIL, never skip (a wrong cwd must not turn the guard green).
 netprobe_test_args = build_examples ? ['-DYUZU_NETPROBE_BUILT=1'] : []
-# Same for the example plugin (ADR-3011): test_command_secrets.cpp loads it and skips itself when
-# the library is absent, so -Dbuild_examples=false still configures.
+# Same for the example plugin (ADR-3011): test_command_secrets.cpp loads it. A build with
+# -Dbuild_examples=false still configures and skips that case; a build that made the plugin must
+# find it, so a lookup miss FAILS there.
 example_test_dep = build_examples ? [example_plugin_lib] : []
+example_test_args = build_examples ? ['-DYUZU_EXAMPLE_BUILT=1'] : []
 
 agent_test_exe = executable(
   'yuzu_agent_tests',
@@ -882,7 +884,7 @@ agent_test_exe = executable(
   # backslashes either fail to compile or silently mangle the path (see that define's
   # own comment for the full reasoning).
   cpp_args: test_partial_init_args + agent_platform_args + agent_test_native_args +
-            netprobe_test_args +
+            netprobe_test_args + example_test_args +
             # This image is never unloaded, and its tests instantiate the bounded
             # single-flight driver over their own slots.
             ['-DYUZU_BOUNDED_DRIVER_TEST_IMAGE',

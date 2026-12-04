@@ -1,6 +1,7 @@
 // Pins the agent side of per-command secret delivery (agents/core/src/command_secrets.hpp,
 // ADR-3011): the owning bag, the validation, the thread-scoped lookup. Pure except the LAST case,
-// which loads the real example plugin by path (and skips when it is not built).
+// which loads the real example plugin by path (it skips under -Dbuild_examples=false and fails
+// when the build made the plugin and the lookup misses it).
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -304,10 +305,15 @@ TEST_CASE("command secrets: the example plugin reports present and the length in
           "and never the value; with no scope it reports absent",
           "[command_secrets]") {
     const auto path = example_plugin_path();
-    // The example plugin is built only with -Dbuild_examples=true (#4262): skip, never fail, when
-    // it is absent, as the procfetch test does.
+    // The example plugin is built only with -Dbuild_examples=true (#4262). When this build made it
+    // (YUZU_EXAMPLE_BUILT) a lookup miss FAILS, so a wrong working directory cannot turn the
+    // real-plugin proof into a green skip; otherwise skip, as the netprobe test does.
+#ifdef YUZU_EXAMPLE_BUILT
+    REQUIRE_FALSE(path.empty());
+#else
     if (path.empty())
         SKIP("the example plugin is not built (-Dbuild_examples=false)");
+#endif
     auto handle = yuzu::agent::PluginHandle::load(path);
     REQUIRE(handle.has_value());
     const auto* desc = handle->descriptor();
