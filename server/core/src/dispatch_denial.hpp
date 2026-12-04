@@ -55,6 +55,16 @@ enum class DispatchDenialReason : uint8_t {
                        ///< from `Forbidden`: this is an operator-thrown
                        ///< emergency stop, not an authorization verdict, and an
                        ///< incident review needs to tell the two apart.
+    SecretNotConfigured, ///< ADR-3011: the row takes a delivered secret and the
+                         ///< dispatch named a reference that is not a valid key,
+                         ///< or that no secret is configured under (a value
+                         ///< holding a NUL byte counts: it is not deliverable).
+                         ///< A caller mistake, not an authorization verdict.
+    SecretUnavailable,   ///< ADR-3011: the secret could not be READ (store closed,
+                         ///< lease timeout, statement or decrypt failure, an
+                         ///< empty sealed value, an unwired opener, a malformed
+                         ///< row, or the evidence row could not be stored). A
+                         ///< failed read is never reported as "not configured".
 };
 
 /// A refused dispatch. `securable`/`operation` are populated only once
@@ -94,6 +104,8 @@ struct DispatchDenial {
         case DispatchDenialReason::Forbidden: return "forbidden";
         case DispatchDenialReason::ApprovalRequired: return "approval_required";
         case DispatchDenialReason::KillSwitched: return "kill_switched";
+        case DispatchDenialReason::SecretNotConfigured: return "secret_not_configured";
+        case DispatchDenialReason::SecretUnavailable: return "secret_unavailable";
     }
     return "";
 }
@@ -102,10 +114,11 @@ struct DispatchDenial {
 /// per reason cannot miss a reason added later. The two assertions below fail the build when an
 /// enumerator is added without a row here (its `to_string` is then not empty past the list), or when
 /// the list is reordered or holds a duplicate.
-inline constexpr std::array<DispatchDenialReason, 6> kAllDispatchDenialReasons{
+inline constexpr std::array<DispatchDenialReason, 8> kAllDispatchDenialReasons{
     DispatchDenialReason::Unclassified,       DispatchDenialReason::Ambiguous,
     DispatchDenialReason::AnonymousOperator,  DispatchDenialReason::Forbidden,
     DispatchDenialReason::ApprovalRequired,   DispatchDenialReason::KillSwitched,
+    DispatchDenialReason::SecretNotConfigured, DispatchDenialReason::SecretUnavailable,
 };
 static_assert(
     [] {

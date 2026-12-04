@@ -34,7 +34,7 @@ inline constexpr std::string_view kReenableTotal = "yuzu_echo_source_reenable_to
 inline constexpr std::string_view kSurfaceDashboard = "dashboard";
 inline constexpr std::string_view kSurfaceRest = "rest";
 
-/// The fixed result tokens. The six dispatch-denial tokens (`detail::kAllDispatchDenialReasons`)
+/// The fixed result tokens. The dispatch-denial tokens (`detail::kAllDispatchDenialReasons`, eight since ADR-3011)
 /// complete the closed set; they are taken from `detail::to_string`, never re-typed here.
 inline constexpr std::array<std::string_view, 9> kFixedResults{
     "success",       "agent_not_connected", "invalid_input",

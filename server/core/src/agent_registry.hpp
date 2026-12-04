@@ -19,6 +19,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -35,6 +36,7 @@
 #include "dispatch_caller.hpp"
 #include "dex_types.hpp" // DexObserverState (pure enum)
 #include "dispatch_denial.hpp"
+#include "dispatch_secrets.hpp" // ADR-3011: SecretOpenFn, attach_dispatch_secrets, wipe_secrets
 #include "event_bus.hpp"
 #include "offline_endpoint_store.hpp" // HA WS-5: PresenceIdentity is a value member (presence_cache_)
 #include "ota_transfer_watchdog.hpp"  // AgentRegistry::write_watchdog_ bounds command writes
@@ -286,7 +288,8 @@ class ClassifiedCommand; // Forward decl — completed below; needed as an
     std::string_view raw_plugin, std::string_view raw_action, const std::string& command_id,
     const std::unordered_map<std::string, std::string>& parameters = {},
     const std::string& payload = {}, int stagger_seconds = 0, int delay_seconds = 0,
-    const std::string& target_arm = {}, const std::string& execution_id = {});
+    const std::string& target_arm = {}, const std::string& execution_id = {},
+    const SecretOpenFn& open_secret = {});
 
 /// PLAN item 3 (PLAN-011, provenance not syntax): the type-level guarantee
 /// that a `pb::CommandRequest` reaching `AgentRegistry::send_to`/`send_to_all`
@@ -315,6 +318,17 @@ public:
         return kill_switched_os_;
     }
 
+    /// ADR-3011: the delivered secret values (when the command carries any) are zeroed when the
+    /// command is destroyed. Copy and move CONSTRUCTION stay (a copy wipes its own values on its
+    /// own destruction); ASSIGNMENT is deleted, because it would replace a secret-bearing message
+    /// without running the wipe. If a production site ever needs to assign one, write a wiping
+    /// `operator=` and test it; never restore the default.
+    ~ClassifiedCommand() { wipe_secrets(cmd_); }
+    ClassifiedCommand(const ClassifiedCommand&) = default;
+    ClassifiedCommand(ClassifiedCommand&&) noexcept = default;
+    ClassifiedCommand& operator=(const ClassifiedCommand&) = delete;
+    ClassifiedCommand& operator=(ClassifiedCommand&&) = delete;
+
 private:
     friend class yuzu::server::ServerImpl;
     friend struct ClassifiedCommandTestAccess;
@@ -322,7 +336,7 @@ private:
         const CommandCapability&, const KillSwitchFn&,
         std::string_view, std::string_view, const std::string&,
         const std::unordered_map<std::string, std::string>&, const std::string&, int, int,
-        const std::string&, const std::string&);
+        const std::string&, const std::string&, const SecretOpenFn&);
 
     explicit ClassifiedCommand(pb::CommandRequest cmd,
                                std::unordered_set<std::string> kill_switched_os = {})
@@ -331,6 +345,10 @@ private:
     pb::CommandRequest cmd_;
     std::unordered_set<std::string> kill_switched_os_;
 };
+
+static_assert(!std::is_copy_assignable_v<ClassifiedCommand> &&
+                  !std::is_move_assignable_v<ClassifiedCommand>,
+              "ClassifiedCommand assignment would skip the secret wipe (ADR-3011)");
 
 /// #3687 (Gate 6 governance fix): the per-action kill-switch DECISION
 /// `finalize_classified_command` applies (below), extracted to its own
@@ -415,7 +433,8 @@ kill_switch_denial(const CommandCapability& cap, const KillSwitchFn& action_allo
     std::string_view raw_plugin, std::string_view raw_action, const std::string& command_id,
     const std::unordered_map<std::string, std::string>& parameters,
     const std::string& payload, int stagger_seconds, int delay_seconds,
-    const std::string& target_arm, const std::string& execution_id) {
+    const std::string& target_arm, const std::string& execution_id,
+    const SecretOpenFn& open_secret) {
     auto kill_switched_os = kill_switch_denial(cap, action_allowed);
     if (!kill_switched_os) {
         return std::unexpected(kill_switched_os.error());
@@ -437,6 +456,12 @@ kill_switch_denial(const CommandCapability& cap, const KillSwitchFn& action_allo
     const std::map<std::string, std::string> ordered_params(parameters.begin(), parameters.end());
     cmd.set_dispatch_tag(
         compute_dispatch_tag(cap, raw_plugin, raw_action, ordered_params, target_arm, execution_id));
+
+    // ADR-3011: LAST, after classify, authorize, the kill switch and the tag: the one place a
+    // secret is opened. It enters the wire message only, never `parameters` or the tag above.
+    if (auto attached = attach_dispatch_secrets(cap, parameters, open_secret, cmd); !attached) {
+        return std::unexpected(std::move(attached.error()));
+    }
 
     return ClassifiedCommand(std::move(cmd), std::move(*kill_switched_os));
 }

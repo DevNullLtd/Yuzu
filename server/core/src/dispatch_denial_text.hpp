@@ -103,8 +103,24 @@ describe_dispatch_denial(yuzu::server::detail::DispatchDenialReason reason,
                 "an operator has thrown an emergency stop for this plugin.action "
                 "(set_plugin_kill_switch / PUT .../kill-switch); it must be re-enabled "
                 "before this call can dispatch"};
+    case Reason::SecretNotConfigured:
+        // ADR-3011: a caller mistake, so the invalid-parameters class (REST 400). The reference
+        // the caller named is NOT echoed back; the message names only the plugin.action.
+        return {Cls::kInvalidParams,
+                "dispatch refused: no secret is configured for the reference named in this "
+                "dispatch of " + plugin + "." + action,
+                "check the secret reference parameter against the secrets configured for this "
+                "plugin (PUT /api/v1/plugin-config/<plugin>/<key>/secret), then re-call"};
+    case Reason::SecretUnavailable:
+        // ADR-3011: a failed READ, never worded as absent (#2394 class). Server-side fault.
+        return {Cls::kInternal,
+                "dispatch refused: the secret for " + plugin + "." + action +
+                    " could not be read",
+                "retry shortly; if it persists, an administrator should check the server's "
+                "secret store (see the yuzu_server_dispatch_denied_total{reason=\"secret_"
+                "unavailable\"} alert)"};
     }
-    // No default: arm -- so a future 7th reason is a -Werror=switch build
+    // No default: arm -- so a future reason is a -Werror=switch build
     // failure here, not a silent generic fallback.
     return {Cls::kInternal, "dispatch denied", {}};
 }

@@ -2595,7 +2595,7 @@ TEST_CASE("echo source rules (#2536): labels are result then surface, and every 
                                      echo_source::kFixedResults.end());
     for (const auto reason : yuzu::server::detail::kAllDispatchDenialReasons)
         results.emplace_back(yuzu::server::detail::to_string(reason));
-    CHECK(results.size() == 15);
+    CHECK(results.size() == 17); // 9 fixed + 8 dispatch-denial tokens (ADR-3011)
     for (const auto& result : results) {
         CAPTURE(result);
         for (const char* surface : {"dashboard", "rest"})
@@ -2607,8 +2607,8 @@ TEST_CASE("echo source rules (#2536): labels are result then surface, and every 
         CHECK_FALSE(contains(text, std::string(echo_source::kReenableTotal) + "{result=\"" +
                                        result + "\",surface=\"rest\"}"));
     }
-    CHECK(lines_starting(echo_source::kPurgeTotal) == 30);
-    CHECK(lines_starting(echo_source::kReenableTotal) == 15);
+    CHECK(lines_starting(echo_source::kPurgeTotal) == 34);
+    CHECK(lines_starting(echo_source::kReenableTotal) == 17);
     CHECK(contains(text, "# HELP yuzu_echo_source_purge_total"));
     CHECK(contains(text, "# HELP yuzu_echo_source_reenable_total"));
 }

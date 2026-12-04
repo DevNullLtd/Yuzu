@@ -143,7 +143,28 @@ struct CommandCapability {
     /// (`ServerImpl::build_classified_command`, the one send path).
     std::string_view param_escalation_key{};
     std::string_view param_escalation_securable{};
+    /// OPT-IN to per-command secret delivery (ADR-3011). The name of the request parameter whose
+    /// value is a secret KEY in this row's own plugin namespace: a reference, never a value. When
+    /// the dispatch carries a non-empty value under it, the dispatch chokepoint opens
+    /// `(plugin, value)` and attaches the secret to the wire command (`dispatch_secrets.hpp`).
+    /// Empty (the default) = the row takes no secret, and a parameter of any name is never read
+    /// as a reference. A row that declares it must satisfy `secret_row_well_formed`; the
+    /// per-fragment sweep (`detail::all_gates_specified`) fails the build otherwise.
+    std::string_view secret_param{};
 };
+
+/// The ONE rule for a row that takes a delivered secret (ADR-3011 D5): an approval gate
+/// (`AdminOrApproval` or `AlwaysApproval`, never `None`), and the `PluginSecret` parameter
+/// escalation on the SAME parameter, so a dispatch that names a secret is judged under
+/// `PluginSecret:<operation>` by `classify_and_authorize_dispatch`. False for a row with no
+/// `secret_param`; the sweep and the attach step call it only for a row that declares one.
+[[nodiscard]] constexpr bool secret_row_well_formed(const CommandCapability& row) noexcept {
+    return !row.secret_param.empty() &&
+           (row.execute_gate == ExecuteGate::AdminOrApproval ||
+            row.execute_gate == ExecuteGate::AlwaysApproval) &&
+           row.param_escalation_key == row.secret_param &&
+           row.param_escalation_securable == "PluginSecret";
+}
 
 /// The ONE well-formedness rule for dispatch parameters (sg10, UP-1). A parameter KEY must hold no
 /// byte below 0x20 and no 0x7F and be valid UTF-8; a VALUE must hold no NUL. The agent hands every
@@ -231,6 +252,10 @@ all_gates_specified(std::span<const CommandCapability> rows) {
         // sg10: `param_escalation_key` and `param_escalation_securable` are set together or not at
         // all; half a pair would silently disable `effective_securable`'s escalation.
         if (row.param_escalation_key.empty() != row.param_escalation_securable.empty())
+            return false;
+        // ADR-3011: a row that takes a delivered secret must carry the approval gate and the
+        // PluginSecret escalation, or the build fails.
+        if (!row.secret_param.empty() && !secret_row_well_formed(row))
             return false;
     }
     return true;
