@@ -791,7 +791,7 @@ using XmlBuf = std::unique_ptr<xmlChar, void (*)(void*)>;
         return XmlDocGuard{nullptr};
     }
     XmlDocGuard g{xmlReadMemory(text.data(), static_cast<int>(text.size()), "config.xml", nullptr,
-                                XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING)};
+                                XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING | XML_PARSE_BIG_LINES)};
     if (g.d == nullptr || g.d->intSubset != nullptr || g.d->extSubset != nullptr) {
         end.partial(reason::malformed_xml);
         return XmlDocGuard{nullptr};

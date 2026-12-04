@@ -583,6 +583,25 @@ TEST_CASE("protocols servers: IIS https bindings join HTTP.sys records by endpoi
     }
 }
 
+TEST_CASE("protocols servers: an XML locator line past 65535 is the real line", "[protocols][servers]") {
+    // libxml2 stores a node's line in 16 bits unless XML_PARSE_BIG_LINES is set.
+    const std::string xml = "<configuration><system.applicationHost><sites><site name=\"S\"><bindings>\n" +
+                            std::string(70000, '\n') +
+                            "<binding protocol=\"https\" bindingInformation=\"*:443:\" />\n</bindings></site></sites>"
+                            "</system.applicationHost></configuration>\n";
+    const auto r = run([&](Emitter& out) {
+        REQUIRE(parse_iis_application_host(xml, ctx("win.iis", "schannel:iis", "C:\\cfg"), {}, {}, out));
+    });
+    REQUIRE(r.rows.size() == 1);
+    // The binding is on line 70002. With BIG_LINES libxml2 reads a big line from a neighbouring text node, which
+    // ends one line later: the locator is within one line of the real one instead of clamped at 65535.
+    const auto& loc = B(r.rows[0]).locator;
+    REQUIRE(loc.starts_with("C:\\cfg:"));
+    const auto line = std::stoul(loc.substr(loc.rfind(':') + 1));
+    CHECK(line >= 70002);
+    CHECK(line <= 70003);
+}
+
 TEST_CASE("protocols servers: malformed or hostile XML is a coverage reason, never a partial success", "[protocols][servers]") {
     const auto f = ctx("win.iis", "schannel:iis", "applicationHost.config");
     const auto bad = run([&](Emitter& out) { REQUIRE(parse_iis_application_host("<configuration><sites>", f, {}, {}, out)); });

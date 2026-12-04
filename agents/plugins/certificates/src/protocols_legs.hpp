@@ -620,7 +620,7 @@ public:
             }
         }
         live_ += fr.text.size();
-        peak_ = std::max(peak_, live_);
+        peak_ = (std::max)(peak_, live_); // parenthesised: a Windows header may define the max macro
         const bool more = use(std::as_const(path), std::string_view(fr.text));
         live_ -= fr.text.size();
         return more && !end_.interrupted;
