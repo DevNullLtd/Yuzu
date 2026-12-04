@@ -89,7 +89,7 @@ inline constexpr std::size_t kMaxSourceFiles = 64;  ///< files one source reads
 ///   win.winrm         (lab Windows, a seeded HTTPS listener) that the listeners are the children of
 ///                     HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\WSMAN\Listener named
 ///                     `<address>+<transport>`; that the certificate is the value `CertificateThumbprint`
-///                     and which type it has (REG_SZ text or REG_BINARY: value_sha1 takes both); and
+///                     and which type it has (REG_SZ text or REG_BINARY: reg_sha1 takes both); and
 ///                     whether `Port` is a value of that key (the leg asks for it, no parser reads it)
 ///   win.ipsec         (lab Windows, a seeded connection-security rule) where the rules are stored
 ///                     (documented as ConnectionSecurityRules under SharedAccess\Parameters\FirewallPolicy),
@@ -700,8 +700,9 @@ public:
     }
 
     /// One registry call: nullopt when it was not made or did not answer (noted with the call's own cause,
-    /// bounded_cause). A missing key (ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND) is an empty answer; a
-    /// child cap is a reason.
+    /// bounded_cause). A missing key (ERROR_FILE_NOT_FOUND 2, ERROR_PATH_NOT_FOUND 3) is an empty answer; any
+    /// other error on the key is `unreadable`; a child cap is a reason. What a child or a value reports of
+    /// itself is for the parser (detail::child_state, reg_probe): only error 2 there means absent.
     [[nodiscard]] std::optional<yuzu::agent::win::RegRead> reg(const yuzu::agent::win::RegRequest& req) {
         if (reg_dead_ || !b_.read_reg || !alive())
             return std::nullopt;
@@ -711,7 +712,7 @@ public:
             end_.note(CoverageState::inaccessible, yuzu::agent::bounded_cause(r.status));
             return std::nullopt;
         }
-        if (r.win_error == 2 || r.win_error == 3)
+        if (r.win_error == detail::kErrorFileNotFound || r.win_error == detail::kErrorPathNotFound)
             return yuzu::agent::win::RegRead{yuzu::agent::BoundedStatus::Completed, 0, false, {}};
         if (r.win_error != 0) {
             end_.note(CoverageState::inaccessible, reason::unreadable);

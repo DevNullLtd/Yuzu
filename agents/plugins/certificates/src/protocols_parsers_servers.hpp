@@ -12,6 +12,7 @@
 // (`ssl_certificate_key`, `SSLCertificateKeyFile`) is never followed and never emitted.
 
 #include "protocols_model.hpp"
+#include "protocols_parsers_tls.hpp" // the shared registry readers: reg_probe, reg_number, reg_sha1
 
 #include <yuzu/agent/win_registry_read.hpp>
 
@@ -43,62 +44,6 @@ inline constexpr std::size_t kMaxPendingRefs = 64;
 inline constexpr std::size_t kMaxXmlBytes = 2 * 1024 * 1024;
 
 namespace detail {
-
-[[nodiscard]] inline std::string hex_lower(std::span<const std::uint8_t> bytes) {
-    static constexpr char kHex[] = "0123456789abcdef";
-    std::string out;
-    out.reserve(bytes.size() * 2);
-    for (const auto b : bytes) {
-        out += kHex[b >> 4];
-        out += kHex[b & 0xF];
-    }
-    return out;
-}
-
-/// A certificate thumbprint as the registry or a UI shows it (hex, optionally spaced or colon
-/// separated, either case) -> 40 lowercase hex; nullopt when it is not exactly a SHA-1.
-[[nodiscard]] inline std::optional<std::string> normalize_thumbprint(std::string_view s) {
-    std::string out;
-    for (const char c : s) {
-        if (c == ' ' || c == ':')
-            continue;
-        if (std::isxdigit(static_cast<unsigned char>(c)) == 0)
-            return std::nullopt;
-        out += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    }
-    if (out.size() != 40)
-        return std::nullopt;
-    return out;
-}
-
-[[nodiscard]] inline const yuzu::agent::win::RegValue* find_value(const yuzu::agent::win::RegKeyValues& k,
-                                                                  std::string_view name) {
-    for (const auto& v : k.values)
-        if (v.name == name && v.present && v.win_error == 0)
-            return &v;
-    return nullptr;
-}
-
-[[nodiscard]] inline std::optional<std::uint64_t> value_number(const yuzu::agent::win::RegKeyValues& k,
-                                                               std::string_view name) {
-    const auto* v = find_value(k, name);
-    if (v == nullptr || (v->type != 4 && v->type != 11))
-        return std::nullopt;
-    return v->number;
-}
-
-/// A SHA-1 held either as 20 binary bytes or as a hex string value.
-[[nodiscard]] inline std::optional<std::string> value_sha1(const yuzu::agent::win::RegKeyValues& k,
-                                                           std::string_view name) {
-    const auto* v = find_value(k, name);
-    if (v == nullptr)
-        return std::nullopt;
-    if (v->type == 3) // REG_BINARY
-        return v->bytes.size() == 20 ? std::optional<std::string>(hex_lower(v->bytes)) : std::nullopt;
-    if (v->type == 1)
-        return normalize_thumbprint(v->text);
-    return std::nullopt;
-}
 
 [[nodiscard]] inline bool is_absolute_ref(std::string_view p) {
     return !p.empty() && (p[0] == '/' || p[0] == '\\' || (p.size() > 2 && p[1] == ':'));
@@ -585,23 +530,40 @@ inline bool finish_apache_conf(const FileCtx& f, const ApacheState& st, Emitter&
 /// and store.
 struct HttpSysRecord {
     std::string endpoint;
-    std::string sha1;  ///< 40 lowercase hex, or empty when the hash was not a SHA-1
+    std::string sha1;  ///< 40 lowercase hex, or empty when there is no usable SHA-1
     std::string store; ///< SslCertStoreName
     std::string app_id;
+    bool hash_invalid = false; ///< SslCertHash is there but is not a SHA-1 (wrong type, size or digits)
+    bool unreadable = false;   ///< its key, or one of its values, could not be read: no certificate is claimed
 };
 
-/// Reads the HTTP.sys records of `SslBindingInfo` (`sni == false`) or `SslSniBindingInfo`.
+/// Reads the HTTP.sys records of `SslBindingInfo` (`sni == false`) or `SslSniBindingInfo`. A record deleted
+/// since it was listed (ERROR_FILE_NOT_FOUND) is not there; one that was refused is an `unreadable` record.
 [[nodiscard]] inline std::vector<HttpSysRecord> read_httpsys_records(
     std::span<const yuzu::agent::win::RegKeyValues> children) {
     std::vector<HttpSysRecord> out;
     for (const auto& k : children) {
+        const auto state = detail::child_state(k);
+        if (state == detail::ChildState::gone)
+            continue;
         HttpSysRecord r;
         r.endpoint = k.child;
-        r.sha1 = detail::value_sha1(k, "SslCertHash").value_or("");
-        if (const auto* s = detail::find_value(k, "SslCertStoreName"); s != nullptr && s->type == 1)
-            r.store = s->text;
-        if (const auto* a = detail::find_value(k, "AppId"); a != nullptr && a->type == 3)
-            r.app_id = detail::hex_lower(a->bytes);
+        if (state == detail::ChildState::refused) {
+            r.unreadable = true;
+            out.push_back(std::move(r));
+            continue;
+        }
+        const auto hash = detail::reg_sha1(k, "SslCertHash");
+        const auto store = detail::reg_probe(k, "SslCertStoreName");
+        const auto app = detail::reg_probe(k, "AppId");
+        r.unreadable = hash.state == detail::RegState::unreadable || store.state == detail::RegState::unreadable ||
+                       app.state == detail::RegState::unreadable;
+        r.hash_invalid = hash.state == detail::RegState::invalid;
+        r.sha1 = hash.hex;
+        if (store.state == detail::RegState::value && store.value->type == detail::kRegSz)
+            r.store = store.value->text;
+        if (app.state == detail::RegState::value && app.value->type == detail::kRegBinary)
+            r.app_id = detail::hex_lower(app.value->bytes);
         out.push_back(std::move(r));
     }
     return out;
@@ -613,27 +575,59 @@ inline Binding sha1_binding(const FileCtx& f, Role role, std::string scope, std:
     return make_binding(f, role, 0, std::move(scope), std::move(endpoint), sha1.empty() ? RefKind::none : RefKind::sha1,
                         sha1.empty() ? "-" : sha1, use);
 }
+
+/// A binding for a registry-held thumbprint: a SHA-1 is a sha1 reference, an absent hash is ref_kind none (no
+/// certificate is configured), and a value that is not a SHA-1 is ref_kind none with resolve unsupported_ref.
+/// An unreadable hash has NO binding: the caller notes it and emits nothing (a no-certificate binding would
+/// claim there is none).
+inline Binding hash_binding(const FileCtx& f, Role role, std::string scope, std::string endpoint, const RegSha1& h) {
+    auto b = sha1_binding(f, role, std::move(scope), std::move(endpoint), h.state == RegState::value ? h.hex : std::string{});
+    if (h.state == RegState::invalid)
+        b.resolve = Resolve::unsupported_ref;
+    return b;
+}
 } // namespace detail
 
 /// HTTP.sys certificate bindings: one binding row per record; scope `store=<name>;appid=<hex>`
-/// (the follow-up resolver reads the store from the scope).
+/// (the follow-up resolver reads the store from the scope). A record that could not be read has no row and
+/// makes the source inaccessible; one whose hash is not a SHA-1 is a binding with ref_kind none and resolve
+/// unsupported_ref.
 inline bool parse_httpsys(const FileCtx& f, std::span<const HttpSysRecord> records, Emitter& out) {
-    for (const auto& r : records)
-        if (!out.emit(detail::sha1_binding(f, Role::server, "store=" + (r.store.empty() ? "-" : r.store) + ";appid=" +
-                                                              (r.app_id.empty() ? "-" : r.app_id),
-                                           r.endpoint, r.sha1)))
+    for (const auto& r : records) {
+        if (r.unreadable) {
+            out.end().note(CoverageState::inaccessible, reason::unreadable);
+            continue;
+        }
+        auto b = detail::sha1_binding(f, Role::server, "store=" + (r.store.empty() ? "-" : r.store) + ";appid=" +
+                                                           (r.app_id.empty() ? "-" : r.app_id),
+                                      r.endpoint, r.sha1);
+        if (r.hash_invalid)
+            b.resolve = Resolve::unsupported_ref;
+        if (!out.emit(std::move(b)))
             return false;
+    }
     return true;
 }
 
 /// RDP-Tcp: the security layer and encryption level settings and, when one is configured, the
-/// certificate binding (SSLCertificateSHA1Hash; RDP otherwise generates its own certificate).
+/// certificate binding (SSLCertificateSHA1Hash; RDP otherwise generates its own certificate). A value that is
+/// absent is a default row; one of the wrong type is `invalid_type`; one that could not be read is
+/// `unreadable` and never a default (and an unreadable hash has no binding).
 inline bool parse_rdp(const FileCtx& f, const yuzu::agent::win::RegKeyValues& key, Emitter& out) {
     const auto emit_num = [&](std::string_view value_name, std::string_view k, auto&& words) {
         FileCtx where = f;
         where.path = f.path + "\\" + std::string(value_name);
-        if (const auto n = detail::value_number(key, value_name))
-            return out.emit(make_setting(where, Role::server, Origin::explicit_, 0, "rdp-tcp", std::string(k), words(*n)));
+        const auto n = detail::reg_number(key, value_name);
+        switch (n.state) {
+        case detail::RegState::value:
+            return out.emit(make_setting(where, Role::server, Origin::explicit_, 0, "rdp-tcp", std::string(k), words(n.n)));
+        case detail::RegState::invalid:
+            return out.emit(make_setting(where, Role::server, Origin::unknown, 0, "rdp-tcp", std::string(k), "invalid_type"));
+        case detail::RegState::unreadable:
+            return detail::emit_unreadable(out, where, Role::server, "rdp-tcp", std::string(k));
+        case detail::RegState::absent:
+            break;
+        }
         return out.emit(make_default(where, Role::server, "rdp-tcp", std::string(k), kOsDefault));
     };
     const auto layer = [](std::uint64_t n) -> std::string {
@@ -644,21 +638,29 @@ inline bool parse_rdp(const FileCtx& f, const yuzu::agent::win::RegKeyValues& ke
     if (!emit_num("SecurityLayer", "security_layer", layer) || !emit_num("MinEncryptionLevel", "min_encryption_level", number) ||
         !emit_num("UserAuthentication", "user_authentication", nla))
         return false;
-    if (const auto sha1 = detail::value_sha1(key, "SSLCertificateSHA1Hash")) {
-        FileCtx where = f;
-        where.path = f.path + "\\SSLCertificateSHA1Hash";
-        return out.emit(detail::sha1_binding(where, Role::server, "store=Remote Desktop", "rdp-tcp", *sha1));
+    const auto hash = detail::reg_sha1(key, "SSLCertificateSHA1Hash");
+    if (hash.state == detail::RegState::unreadable) {
+        out.end().note(CoverageState::inaccessible, reason::unreadable);
+        return true;
     }
-    return true;
+    if (hash.state == detail::RegState::absent)
+        return true; // RDP generates its own certificate
+    FileCtx where = f;
+    where.path = f.path + "\\SSLCertificateSHA1Hash";
+    return out.emit(detail::hash_binding(where, Role::server, "store=Remote Desktop", "rdp-tcp", hash));
 }
 
 /// WinRM listeners: each child of `...\WSMAN\Listener` is one listener named `<address>+<transport>`
 /// (`*+HTTPS`). UNVERIFIED (kUnverifiedSources): the value name `CertificateThumbprint` is from
-/// documentation and still needs its spike on a Windows host (README).
-
+/// documentation and still needs its spike on a Windows host. A listener deleted since it was listed is not
+/// there; a refused one keeps its name-derived `transport` row but has no binding, and the source is
+/// inaccessible; an https listener with no thumbprint is a binding with ref_kind none.
 inline bool parse_winrm_listeners(const FileCtx& f, std::span<const yuzu::agent::win::RegKeyValues> children,
                                   Emitter& out) {
     for (const auto& k : children) {
+        const auto state = detail::child_state(k);
+        if (state == detail::ChildState::gone)
+            continue;
         const auto plus = k.child.rfind('+');
         const auto transport = plus == std::string::npos ? std::string{} : lower_ascii(k.child.substr(plus + 1));
         FileCtx where = f;
@@ -669,8 +671,13 @@ inline bool parse_winrm_listeners(const FileCtx& f, std::span<const yuzu::agent:
             return false;
         if (transport != "https")
             continue;
-        const auto sha1 = detail::value_sha1(k, "CertificateThumbprint");
-        if (!out.emit(detail::sha1_binding(where, Role::server, "store=My;" + scope, k.child, sha1.value_or(""))))
+        const auto hash = state == detail::ChildState::refused ? detail::RegSha1{detail::RegState::unreadable, {}}
+                                                               : detail::reg_sha1(k, "CertificateThumbprint");
+        if (hash.state == detail::RegState::unreadable) {
+            out.end().note(CoverageState::inaccessible, reason::unreadable);
+            continue;
+        }
+        if (!out.emit(detail::hash_binding(where, Role::server, "store=My;" + scope, k.child, hash)))
             return false;
     }
     return true;
@@ -687,24 +694,43 @@ inline bool parse_winrm_listeners(const FileCtx& f, std::span<const yuzu::agent:
     return true;
 }
 
-/// SQL Server `SuperSocketNetLib` of one instance: ForceEncryption and the configured certificate.
+/// SQL Server `SuperSocketNetLib` of one instance: ForceEncryption and the configured certificate. An absent
+/// ForceEncryption is a default row, a wrong-type one `invalid_type`, an unreadable one `unreadable` (never a
+/// default); an absent Certificate means no binding (SQL Server then makes its own), a value that is not a
+/// SHA-1 is a binding with ref_kind none and resolve unsupported_ref, and an unreadable one has no binding.
 inline bool parse_sql_server(const FileCtx& f, std::string_view instance, const yuzu::agent::win::RegKeyValues& key,
                              Emitter& out) {
     const std::string scope = "instance=" + std::string(instance);
     FileCtx where = f;
     where.path = f.path + "\\ForceEncryption";
-    if (const auto n = detail::value_number(key, "ForceEncryption")) {
-        if (!out.emit(make_setting(where, Role::server, Origin::explicit_, 0, scope, "force_encryption",
-                                   *n == 0 ? "no" : "yes")))
-            return false;
-    } else if (!out.emit(make_default(where, Role::server, scope, "force_encryption", kImplementationDefault))) {
+    const auto n = detail::reg_number(key, "ForceEncryption");
+    bool ok = false;
+    switch (n.state) {
+    case detail::RegState::value:
+        ok = out.emit(make_setting(where, Role::server, Origin::explicit_, 0, scope, "force_encryption",
+                                   n.n == 0 ? "no" : "yes"));
+        break;
+    case detail::RegState::invalid:
+        ok = out.emit(make_setting(where, Role::server, Origin::unknown, 0, scope, "force_encryption", "invalid_type"));
+        break;
+    case detail::RegState::unreadable:
+        ok = detail::emit_unreadable(out, where, Role::server, scope, "force_encryption");
+        break;
+    case detail::RegState::absent:
+        ok = out.emit(make_default(where, Role::server, scope, "force_encryption", kImplementationDefault));
+        break;
+    }
+    if (!ok)
         return false;
+    const auto hash = detail::reg_sha1(key, "Certificate");
+    if (hash.state == detail::RegState::unreadable) {
+        out.end().note(CoverageState::inaccessible, reason::unreadable);
+        return true;
     }
-    if (const auto sha1 = detail::value_sha1(key, "Certificate")) {
-        where.path = f.path + "\\Certificate";
-        return out.emit(detail::sha1_binding(where, Role::server, "store=My;" + scope, "-", *sha1));
-    }
-    return true;
+    if (hash.state == detail::RegState::absent)
+        return true;
+    where.path = f.path + "\\Certificate";
+    return out.emit(detail::hash_binding(where, Role::server, "store=My;" + scope, "-", hash));
 }
 
 // ---------------------------------------------------------------------------
@@ -840,7 +866,13 @@ inline bool parse_iis_application_host(std::string_view xml, const FileCtx& f, s
             const std::string scope =
                 "site=" + name + ";store=" + (rec && !rec->store.empty() ? rec->store : std::string("-")) +
                 (key_used.empty() ? "" : ";httpsys=" + key_used);
+            if (rec != nullptr && rec->unreadable) { // the record that holds the certificate could not be read
+                out.end().note(CoverageState::inaccessible, reason::unreadable);
+                continue;
+            }
             auto row = detail::sha1_binding(f, Role::server, scope, info, rec ? rec->sha1 : std::string{});
+            if (rec != nullptr && rec->hash_invalid)
+                row.resolve = Resolve::unsupported_ref;
             row.locator = locator_of(f, static_cast<std::size_t>(xmlGetLineNo(b)));
             if (!out.emit(std::move(row)))
                 return false;

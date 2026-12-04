@@ -15,12 +15,16 @@
 #include <yuzu/agent/win_registry_read.hpp>
 
 #include <array>
+#include <cctype>
+#include <cstdint>
 #include <map>
 #include <optional>
 #include <set>
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 namespace yuzu::certificates_protocols {
 
@@ -30,41 +34,141 @@ namespace yuzu::certificates_protocols {
 
 namespace detail {
 
-inline constexpr std::uint32_t kRegDword = 4;
-inline constexpr std::uint32_t kRegQword = 11;
+// The registry value types and Win32 errors this report reads, named once.
+inline constexpr std::uint32_t kRegSz = 1;      ///< REG_SZ
+inline constexpr std::uint32_t kRegBinary = 3;  ///< REG_BINARY
+inline constexpr std::uint32_t kRegDword = 4;   ///< REG_DWORD
+inline constexpr std::uint32_t kRegQword = 11;  ///< REG_QWORD
+/// ERROR_FILE_NOT_FOUND: the ONLY error that means a value or a key is absent (or a child was deleted since it
+/// was listed). Every other error, ERROR_ACCESS_DENIED (5) above all, is a read that failed.
+inline constexpr std::uint32_t kErrorFileNotFound = 2;
+/// ERROR_PATH_NOT_FOUND: the key itself is missing (an empty answer, as with ERROR_FILE_NOT_FOUND).
+inline constexpr std::uint32_t kErrorPathNotFound = 3;
 
-/// A DWORD/QWORD value read cleanly: its number; nullopt when absent. `bad` is set when the value
-/// exists but is not a number (wrong type or an error), which is reported, never read as absent.
-inline std::optional<std::uint64_t> reg_number(const yuzu::agent::win::RegKeyValues& k, std::string_view name,
-                                               bool& bad) {
-    bad = false;
+inline std::string hex_lower(std::span<const std::uint8_t> bytes) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(bytes.size() * 2);
+    for (const auto b : bytes) {
+        out += kHex[b >> 4];
+        out += kHex[b & 0xF];
+    }
+    return out;
+}
+
+/// A certificate thumbprint as the registry or a UI shows it (hex, optionally spaced or colon
+/// separated, either case) -> 40 lowercase hex; nullopt when it is not exactly a SHA-1.
+[[nodiscard]] inline std::optional<std::string> normalize_thumbprint(std::string_view s) {
+    std::string out;
+    for (const char c : s) {
+        if (c == ' ' || c == ':')
+            continue;
+        if (std::isxdigit(static_cast<unsigned char>(c)) == 0)
+            return std::nullopt;
+        out += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    if (out.size() != 40)
+        return std::nullopt;
+    return out;
+}
+
+/// The four answers of reading one registry value, shared by every registry parser:
+///   value       read cleanly (the type may still be the wrong one for the caller: see reg_number, reg_sha1);
+///   absent      the value is not there (ERROR_FILE_NOT_FOUND): the caller's default applies;
+///   invalid     the value is there but its data is not usable (wrong type, too short or over the cap);
+///   unreadable  the query failed (ERROR_ACCESS_DENIED, ...): never read as absent, no default row.
+enum class RegState { value, absent, invalid, unreadable };
+
+struct RegProbe {
+    RegState state = RegState::absent;
+    const yuzu::agent::win::RegValue* value = nullptr; ///< set for `value` and `invalid`
+};
+
+/// agent-core reports a value it could not query as not present WITH the error of the query, and a value whose
+/// data it did not return (ERROR_INVALID_DATA 13, ERROR_MORE_DATA 234) as present with that error. A value the
+/// answer does not list is absent.
+[[nodiscard]] inline RegProbe reg_probe(const yuzu::agent::win::RegKeyValues& k, std::string_view name) {
     for (const auto& v : k.values) {
         if (v.name != name)
             continue;
         if (!v.present)
-            return std::nullopt;
-        if (v.win_error != 0 || (v.type != kRegDword && v.type != kRegQword)) {
-            bad = true;
-            return std::nullopt;
-        }
-        return v.number;
+            return {v.win_error == kErrorFileNotFound ? RegState::absent : RegState::unreadable, nullptr};
+        return {v.win_error == 0 ? RegState::value : RegState::invalid, &v};
     }
-    return std::nullopt;
+    return {};
+}
+
+/// A REG_DWORD or REG_QWORD value; any other type is `invalid`.
+struct RegNumber {
+    RegState state = RegState::absent;
+    std::uint64_t n = 0;
+};
+[[nodiscard]] inline RegNumber reg_number(const yuzu::agent::win::RegKeyValues& k, std::string_view name) {
+    const auto p = reg_probe(k, name);
+    if (p.state != RegState::value)
+        return {p.state, 0};
+    if (p.value->type != kRegDword && p.value->type != kRegQword)
+        return {RegState::invalid, 0};
+    return {RegState::value, p.value->number};
+}
+
+/// A SHA-1 held either as 20 REG_BINARY bytes or as a REG_SZ hex string; anything else, or the wrong size or
+/// digits, is `invalid`. `hex` is 40 lowercase hex when the state is `value`.
+struct RegSha1 {
+    RegState state = RegState::absent;
+    std::string hex;
+};
+[[nodiscard]] inline RegSha1 reg_sha1(const yuzu::agent::win::RegKeyValues& k, std::string_view name) {
+    const auto p = reg_probe(k, name);
+    if (p.state != RegState::value)
+        return {p.state, {}};
+    if (p.value->type == kRegBinary && p.value->bytes.size() == 20)
+        return {RegState::value, hex_lower(p.value->bytes)};
+    if (p.value->type == kRegSz)
+        if (auto h = normalize_thumbprint(p.value->text))
+            return {RegState::value, std::move(*h)};
+    return {RegState::invalid, {}};
+}
+
+/// How a CHILD key of an each_child read answered: read, gone (ERROR_FILE_NOT_FOUND: deleted since it was
+/// listed, so not there) or refused (any other error: it was there and could not be opened).
+enum class ChildState { read, gone, refused };
+[[nodiscard]] inline ChildState child_state(const yuzu::agent::win::RegKeyValues& k) {
+    return k.win_error == 0 ? ChildState::read : k.win_error == kErrorFileNotFound ? ChildState::gone : ChildState::refused;
+}
+
+/// A key whose value could not be read: origin unknown, value `unreadable`, and the source says so (it is never
+/// complete, and no default row stands in for what could not be read).
+[[nodiscard]] inline bool emit_unreadable(Emitter& out, const FileCtx& where, Role role, const std::string& scope,
+                                          std::string key) {
+    out.end().note(CoverageState::inaccessible, reason::unreadable);
+    return out.emit(make_setting(where, role, Origin::unknown, 0, scope, std::move(key), "unreadable"));
+}
+
+/// The locator of one value of one child: the key path, the child and the value name.
+[[nodiscard]] inline FileCtx value_where(const FileCtx& f, const yuzu::agent::win::RegKeyValues& k, std::string_view value_name) {
+    FileCtx where = f;
+    where.path = f.path + (k.child.empty() ? "" : "\\" + k.child) + "\\" + std::string(value_name);
+    return where;
 }
 
 /// One `<key>` row from a DWORD that means yes (non-zero) or no (zero).
 [[nodiscard]] inline bool emit_yes_no(Emitter& out, const FileCtx& f, Role role, const std::string& scope,
                                       const yuzu::agent::win::RegKeyValues& k, std::string_view value_name,
                                       std::string_view key) {
-    bool bad = false;
-    const auto n = reg_number(k, value_name, bad);
-    FileCtx where = f;
-    where.path = f.path + (k.child.empty() ? "" : "\\" + k.child) + "\\" + std::string(value_name);
-    if (bad)
+    const auto n = reg_number(k, value_name);
+    const FileCtx where = value_where(f, k, value_name);
+    switch (n.state) {
+    case RegState::invalid:
         return out.emit(make_setting(where, role, Origin::unknown, 0, scope, std::string(key), "invalid_type"));
-    if (!n)
+    case RegState::unreadable:
+        return emit_unreadable(out, where, role, scope, std::string(key));
+    case RegState::absent:
         return out.emit(make_default(where, role, scope, std::string(key), kOsDefault));
-    return out.emit(make_setting(where, role, Origin::explicit_, 0, scope, std::string(key), *n == 0 ? "no" : "yes"));
+    case RegState::value:
+        break;
+    }
+    return out.emit(make_setting(where, role, Origin::explicit_, 0, scope, std::string(key), n.n == 0 ? "no" : "yes"));
 }
 
 [[nodiscard]] inline std::optional<Role> schannel_role(std::string_view child) {
@@ -80,52 +184,84 @@ inline std::optional<std::uint64_t> reg_number(const yuzu::agent::win::RegKeyVal
 
 /// One SCHANNEL protocol: `children` are the immediate children (Client, Server) of
 /// `...\SCHANNEL\Protocols\<protocol>` with their Enabled and DisabledByDefault values. Enabled is
-/// 0 (off), 1 or 0xFFFFFFFF (on); a protocol key or value that is absent gives origin default and
-/// claims nothing. `f.path` is the protocol key's registry path.
+/// 0 (off), 1 or 0xFFFFFFFF (on). A key or value that is ABSENT (ERROR_FILE_NOT_FOUND) gives origin default
+/// and claims nothing: a role with no key gets one `enabled` default row, and a protocol with neither role one
+/// for both. A key or value that could not be READ (any other error) gets no default row: its rows are origin
+/// unknown with value `unreadable`, and the source is inaccessible. `f.path` is the protocol key's path.
 inline bool parse_schannel_protocol(const FileCtx& f, std::string_view protocol,
                                     std::span<const yuzu::agent::win::RegKeyValues> children, Emitter& out) {
     const std::string scope = "protocol=" + std::string(protocol);
-    bool any = false;
+    bool client = false, server = false; // the role's key is there, or could not be read: no default stands in
     for (const auto& k : children) {
         const auto role = detail::schannel_role(k.child);
-        if (!role)
+        const auto state = detail::child_state(k);
+        if (!role || state == detail::ChildState::gone) // deleted since it was listed: not there
             continue;
-        any = true;
+        (*role == Role::client ? client : server) = true;
+        if (state == detail::ChildState::refused) {
+            for (const std::string_view key : {"enabled", "disabled_by_default"})
+                if (!detail::emit_unreadable(out, detail::value_where(f, k, key == "enabled" ? "Enabled" : "DisabledByDefault"),
+                                             *role, scope, std::string(key)))
+                    return false;
+            continue;
+        }
         if (!detail::emit_yes_no(out, f, *role, scope, k, "Enabled", "enabled") ||
             !detail::emit_yes_no(out, f, *role, scope, k, "DisabledByDefault", "disabled_by_default"))
             return false;
     }
-    if (!any)
+    if (!client && !server)
         return out.emit(make_default(f, Role::both, scope, "enabled", kOsDefault));
-    return true;
-}
-
-/// SCHANNEL Ciphers, Hashes or KeyExchangeAlgorithms: each child is one algorithm with an Enabled
-/// value. `kind` is `cipher`, `hash` or `kex`.
-inline bool parse_schannel_algorithms(const FileCtx& f, std::string_view kind,
-                                      std::span<const yuzu::agent::win::RegKeyValues> children, Emitter& out) {
-    for (const auto& k : children)
-        if (!detail::emit_yes_no(out, f, Role::both, std::string(kind) + "=" + k.child, k, "Enabled", "enabled"))
+    for (const auto [seen, role] : {std::pair{client, Role::client}, std::pair{server, Role::server}})
+        if (!seen && !out.emit(make_default(f, role, scope, "enabled", kOsDefault)))
             return false;
     return true;
 }
 
+/// SCHANNEL Ciphers, Hashes or KeyExchangeAlgorithms: each child is one algorithm with an Enabled
+/// value. `kind` is `cipher`, `hash` or `kex`. A branch with no algorithm child sets nothing: one default row
+/// at scope `<kind>`. A child that could not be read is one `unreadable` row, never a default.
+inline bool parse_schannel_algorithms(const FileCtx& f, std::string_view kind,
+                                      std::span<const yuzu::agent::win::RegKeyValues> children, Emitter& out) {
+    bool any = false;
+    for (const auto& k : children) {
+        const auto state = detail::child_state(k);
+        if (state == detail::ChildState::gone)
+            continue;
+        any = true;
+        const std::string scope = std::string(kind) + "=" + k.child;
+        if (state == detail::ChildState::refused) {
+            if (!detail::emit_unreadable(out, detail::value_where(f, k, "Enabled"), Role::both, scope, "enabled"))
+                return false;
+        } else if (!detail::emit_yes_no(out, f, Role::both, scope, k, "Enabled", "enabled")) {
+            return false;
+        }
+    }
+    return any || out.emit(make_default(f, Role::both, std::string(kind), "enabled", kOsDefault));
+}
+
 /// The cipher suite order: the `Functions` value of the policy key (scope `policy`) or of the local
-/// configuration key (scope `local`). The list is kept as written; an absent value is a default row.
+/// configuration key (scope `local`). The list is kept as written; an absent value is a default row, an
+/// unusable one is `invalid_value` and one that could not be read is `unreadable` (never a default).
 inline bool parse_schannel_suite_order(const FileCtx& f, std::string_view scope,
                                        const yuzu::agent::win::RegKeyValues& key, Emitter& out) {
     FileCtx where = f;
     where.path = f.path + "\\Functions";
-    for (const auto& v : key.values) {
-        if (v.name != "Functions" || !v.present)
-            continue;
-        if (v.win_error != 0 || v.text.empty())
-            return out.emit(make_setting(where, Role::both, Origin::unknown, 0, std::string(scope),
-                                         "cipher_suite_order", "invalid_value"));
-        return out.emit(make_setting(where, Role::both, Origin::explicit_, 0, std::string(scope),
-                                     "cipher_suite_order", v.text));
+    const auto p = detail::reg_probe(key, "Functions");
+    switch (p.state) {
+    case detail::RegState::unreadable:
+        return detail::emit_unreadable(out, where, Role::both, std::string(scope), "cipher_suite_order");
+    case detail::RegState::absent:
+        return out.emit(make_default(where, Role::both, std::string(scope), "cipher_suite_order", kOsDefault));
+    case detail::RegState::invalid:
+        break;
+    case detail::RegState::value:
+        if (!p.value->text.empty())
+            return out.emit(make_setting(where, Role::both, Origin::explicit_, 0, std::string(scope),
+                                         "cipher_suite_order", p.value->text));
+        break;
     }
-    return out.emit(make_default(where, Role::both, std::string(scope), "cipher_suite_order", kOsDefault));
+    return out.emit(make_setting(where, Role::both, Origin::unknown, 0, std::string(scope), "cipher_suite_order",
+                                 "invalid_value"));
 }
 
 // ---------------------------------------------------------------------------

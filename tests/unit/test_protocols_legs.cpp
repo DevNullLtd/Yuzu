@@ -506,6 +506,43 @@ TEST_CASE("protocols legs: a registry that does not answer, and the 256-child ca
     CHECK(g.rows[0].find("os_default") != std::string::npos);
 }
 
+TEST_CASE("protocols legs: a registry child or value the reader could not open ends the source inaccessible, never complete",
+          "[protocols][legs]") {
+    const std::string tls10 = "SYSTEM\\CurrentControlSet\\Control\\SecurityProviders\\SCHANNEL\\Protocols\\TLS 1.0";
+    win::RegKeyValues refused = child("Client");
+    refused.win_error = 5; // ERROR_ACCESS_DENIED on the child key
+    Fake c;
+    c.regs[tls10] = reg_children({refused, child("Server", {dword("Enabled", 1), dword("DisabledByDefault", 0)})});
+    const auto g = collect(find(plan_windows(), "win.schannel.protocols"), c);
+    CHECK(g.end.state == CoverageState::inaccessible);
+    CHECK(g.end.reason == reason::unreadable);
+    std::size_t defaults = 0;
+    for (const auto& row : g.rows)
+        if (row.find("|TLS 1.0\\Client") != std::string::npos && row.find("|default|") != std::string::npos)
+            ++defaults;
+    CHECK(defaults == 0);
+
+    // The same key deleted since it was listed (2) is simply not there: a default row, a complete source.
+    win::RegKeyValues gone = child("Client");
+    gone.win_error = 2;
+    Fake d;
+    d.regs[tls10] = reg_children({gone, child("Server", {dword("Enabled", 1), dword("DisabledByDefault", 0)})});
+    const auto h = collect(find(plan_windows(), "win.schannel.protocols"), d);
+    CHECK(h.end.state == CoverageState::complete);
+
+    // An RDP value refused: unreadable, no default row.
+    win::RegValue denied;
+    denied.name = "SecurityLayer";
+    denied.win_error = 5;
+    Fake r;
+    r.regs["SYSTEM\\CurrentControlSet\\Control\\Terminal Server\\WinStations\\RDP-Tcp"] = reg_children({child("", {denied})});
+    const auto q = collect(find(plan_windows(), "win.rdp"), r);
+    CHECK(q.end.state == CoverageState::inaccessible);
+    CHECK(q.end.reason == reason::unreadable);
+    REQUIRE(!q.rows.empty());
+    CHECK(q.rows[0].find("|rdp-tcp|security_layer|unreadable") != std::string::npos);
+}
+
 TEST_CASE("protocols legs: registry children are emitted in name order whatever order the reader returns them in",
           "[protocols][legs]") {
     const std::string key = "SYSTEM\\CurrentControlSet\\Control\\SecurityProviders\\SCHANNEL\\Ciphers";

@@ -83,6 +83,21 @@ win::RegKeyValues key(std::string child, std::vector<win::RegValue> values) {
     k.values = std::move(values);
     return k;
 }
+/// A value agent-core could not query: not present, with the query's error. ERROR_FILE_NOT_FOUND (2) is
+/// absent; ERROR_ACCESS_DENIED (5) is a read that failed.
+win::RegValue failed(std::string name, std::uint32_t win_error) {
+    win::RegValue v;
+    v.name = std::move(name);
+    v.win_error = win_error;
+    return v;
+}
+/// A child key agent-core could not open (it has no values).
+win::RegKeyValues child_err(std::string child, std::uint32_t win_error) {
+    win::RegKeyValues k;
+    k.child = std::move(child);
+    k.win_error = win_error;
+    return k;
+}
 std::vector<std::uint8_t> sha1_bytes() {
     std::vector<std::uint8_t> b(20);
     for (std::size_t i = 0; i < b.size(); ++i)
@@ -556,8 +571,122 @@ TEST_CASE("protocols servers: RDP, WinRM and SQL Server records", "[protocols][s
     const auto none = run([&](Emitter& out) {
         REQUIRE(parse_sql_server(ctx("win.sqlserver", "schannel:sqlserver", "k"), "MSSQLSERVER", key("", {sz("Certificate", "not a thumbprint")}), out));
     });
-    REQUIRE(none.rows.size() == 1); // no usable certificate: no binding, ForceEncryption default
+    REQUIRE(none.rows.size() == 2); // ForceEncryption default, and a hash that is not a SHA-1 is an unresolvable binding
     CHECK(S(none.rows[0]).origin == Origin::default_);
+    CHECK(B(none.rows[1]).ref_kind == RefKind::none);
+    CHECK(B(none.rows[1]).resolve == Resolve::unsupported_ref);
+    CHECK(none.end.state == CoverageState::complete);
+}
+
+TEST_CASE("protocols servers: a value or key that could not be read is never a default or a no-certificate binding",
+          "[protocols][servers]") {
+    const auto ACCESS_DENIED = 5U;
+    const auto NOT_FOUND = 2U;
+    const auto count = [](const Run& r, Origin o) {
+        std::size_t n = 0;
+        for (const auto& row : r.rows)
+            if (const auto* s = std::get_if<Setting>(&row); s != nullptr && s->origin == o)
+                ++n;
+        return n;
+    };
+    const auto bindings = [](const Run& r) {
+        std::size_t n = 0;
+        for (const auto& row : r.rows)
+            n += std::holds_alternative<Binding>(row) ? 1 : 0;
+        return n;
+    };
+
+    // RDP: a refused SecurityLayer is unreadable; the same value absent (2) is the default.
+    const auto rdp = ctx("win.rdp", "schannel:rdp", "SYSTEM\\x\\RDP-Tcp");
+    const auto r1 = run([&](Emitter& out) {
+        REQUIRE(parse_rdp(rdp, key("", {failed("SecurityLayer", ACCESS_DENIED), failed("MinEncryptionLevel", NOT_FOUND),
+                                         dword("UserAuthentication", 1), failed("SSLCertificateSHA1Hash", ACCESS_DENIED)}), out));
+    });
+    REQUIRE(r1.rows.size() == 3); // no binding for an unreadable hash
+    CHECK(S(r1.rows[0]).value == "unreadable");
+    CHECK(S(r1.rows[0]).origin == Origin::unknown);
+    CHECK(S(r1.rows[1]).origin == Origin::default_); // 2 is absence
+    CHECK(count(r1, Origin::default_) == 1);
+    CHECK(bindings(r1) == 0);
+    CHECK(r1.end.state == CoverageState::inaccessible);
+    CHECK(r1.end.reason == reason::unreadable);
+    // A wrong-type number is invalid_type; a hash that is not a SHA-1 is an unresolvable binding.
+    const auto r2 = run([&](Emitter& out) {
+        REQUIRE(parse_rdp(rdp, key("", {sz("SecurityLayer", "2"), sz("SSLCertificateSHA1Hash", "nope")}), out));
+    });
+    CHECK(S(r2.rows[0]).value == "invalid_type");
+    CHECK(S(r2.rows[0]).origin == Origin::unknown);
+    CHECK(B(r2.rows.back()).ref_kind == RefKind::none);
+    CHECK(B(r2.rows.back()).resolve == Resolve::unsupported_ref);
+    CHECK(r2.end.state == CoverageState::complete);
+
+    // SQL Server: a refused ForceEncryption and Certificate; and a refused instance key's values.
+    const auto sqlf = ctx("win.sqlserver", "schannel:sqlserver", "k");
+    const auto s1 = run([&](Emitter& out) {
+        REQUIRE(parse_sql_server(sqlf, "MSSQLSERVER", key("", {failed("ForceEncryption", ACCESS_DENIED), failed("Certificate", ACCESS_DENIED)}), out));
+    });
+    REQUIRE(s1.rows.size() == 1);
+    CHECK(S(s1.rows[0]).value == "unreadable");
+    CHECK(count(s1, Origin::default_) == 0);
+    CHECK(s1.end.state == CoverageState::inaccessible);
+    const auto s2 = run([&](Emitter& out) {
+        REQUIRE(parse_sql_server(sqlf, "MSSQLSERVER", key("", {failed("ForceEncryption", NOT_FOUND), failed("Certificate", NOT_FOUND)}), out));
+    });
+    REQUIRE(s2.rows.size() == 1); // both absent: the default row and no binding
+    CHECK(S(s2.rows[0]).origin == Origin::default_);
+    CHECK(s2.end.state == CoverageState::complete);
+
+    // WinRM: a refused listener keeps its name-derived transport row but has no binding; a refused thumbprint
+    // value likewise; a listener deleted since it was listed (2) is not there at all.
+    const auto wf = ctx("win.winrm", "schannel:winrm", "SOFTWARE\\x\\Listener");
+    const auto w = run([&](Emitter& out) {
+        REQUIRE(parse_winrm_listeners(wf, std::vector<win::RegKeyValues>{child_err("*+HTTPS", ACCESS_DENIED),
+                                                                         key("1.2.3.4+HTTPS", {failed("CertificateThumbprint", ACCESS_DENIED)}),
+                                                                         child_err("*+HTTP", NOT_FOUND),
+                                                                         key("5.6.7.8+HTTPS", {failed("CertificateThumbprint", NOT_FOUND)})},
+                                      out));
+    });
+    REQUIRE(w.rows.size() == 4); // transport, transport, transport and the absent-thumbprint binding
+    CHECK(S(w.rows[0]).scope == "listener=*+HTTPS");
+    CHECK(S(w.rows[1]).scope == "listener=1.2.3.4+HTTPS");
+    CHECK(S(w.rows[2]).scope == "listener=5.6.7.8+HTTPS");
+    CHECK(B(w.rows[3]).ref_kind == RefKind::none); // absent thumbprint: a listener with no certificate configured
+    CHECK(B(w.rows[3]).resolve == Resolve::not_attempted);
+    CHECK(bindings(w) == 1);
+    CHECK(w.end.state == CoverageState::inaccessible);
+    CHECK(w.end.reason == reason::unreadable);
+
+    // HTTP.sys: a refused record has no row; a record whose hash value failed has none; a wrong hash is unresolvable.
+    const auto hs_children = std::vector<win::RegKeyValues>{
+        child_err("0.0.0.0:443", ACCESS_DENIED),
+        key("10.0.0.1:443", {failed("SslCertHash", ACCESS_DENIED), sz("SslCertStoreName", "MY")}),
+        child_err("10.0.0.2:443", NOT_FOUND),
+        key("10.0.0.3:443", {sz("SslCertHash", "xyz"), sz("SslCertStoreName", "MY")}),
+        key("10.0.0.4:443", {bin("SslCertHash", sha1_bytes()), sz("SslCertStoreName", "MY")})};
+    const auto recs = read_httpsys_records(hs_children);
+    REQUIRE(recs.size() == 4); // the deleted record is not there
+    CHECK(recs[0].unreadable);
+    CHECK(recs[1].unreadable);
+    CHECK(recs[2].hash_invalid);
+    const auto h = run([&](Emitter& out) { REQUIRE(parse_httpsys(ctx("win.httpsys", "schannel:httpsys", "k"), recs, out)); });
+    REQUIRE(h.rows.size() == 2);
+    CHECK(B(h.rows[0]).endpoint == "10.0.0.3:443");
+    CHECK(B(h.rows[0]).ref_kind == RefKind::none);
+    CHECK(B(h.rows[0]).resolve == Resolve::unsupported_ref);
+    CHECK(B(h.rows[1]).ref == kSha1Hex);
+    CHECK(h.end.state == CoverageState::inaccessible);
+
+    // The IIS join over an unreadable record claims no certificate for the site binding.
+    const std::string xml =
+        "<configuration><system.applicationHost><sites><site name=\"S\" id=\"1\"><bindings>"
+        "<binding protocol=\"https\" bindingInformation=\"0.0.0.0:443:\" /></bindings></site></sites>"
+        "</system.applicationHost></configuration>";
+    const auto iis = run([&](Emitter& out) {
+        REQUIRE(parse_iis_application_host(xml, ctx("win.iis", "schannel:iis", "applicationHost.config"),
+                                           std::span<const HttpSysRecord>(recs.data(), 1), {}, out));
+    });
+    CHECK(iis.rows.empty());
+    CHECK(iis.end.state == CoverageState::inaccessible);
 }
 
 TEST_CASE("protocols servers: valid_sql_instance_key refuses a separator, a NUL, a parent reference and an over-long name",

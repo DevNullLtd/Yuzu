@@ -242,6 +242,20 @@ win::RegKeyValues child(std::string name, std::vector<win::RegValue> values) {
     k.values = std::move(values);
     return k;
 }
+/// A value agent-core could not query: not present, with the error of the query (2 absent, 5 access denied).
+win::RegValue failed(std::string name, std::uint32_t win_error) {
+    win::RegValue v;
+    v.name = std::move(name);
+    v.win_error = win_error;
+    return v;
+}
+/// A child key agent-core could not open.
+win::RegKeyValues child_err(std::string name, std::uint32_t win_error) {
+    win::RegKeyValues k;
+    k.child = std::move(name);
+    k.win_error = win_error;
+    return k;
+}
 
 FileCtx ctx(std::string_view id, std::string_view impl, std::string path) {
     return FileCtx{id, impl, Family::tls, std::move(path)};
@@ -294,8 +308,12 @@ TEST_CASE("protocols tls: an absent SCHANNEL key claims no protocol", "[protocol
     // A present child with a missing value: that value is a default row, the other is read.
     const std::vector<win::RegKeyValues> kids = {child("Server", {dword("Enabled", 1), absent("DisabledByDefault")})};
     const auto r = run([&](Emitter& out) { REQUIRE(parse_schannel_protocol(f, "TLS 1.1", kids, out)); });
-    REQUIRE(r.rows.size() == 2);
+    REQUIRE(r.rows.size() == 3); // the Server key's two values, and the missing Client role says it sets nothing
     CHECK(as_setting(r.rows[1]).origin == Origin::default_);
+    CHECK(as_setting(r.rows[2]).role == Role::client);
+    CHECK(as_setting(r.rows[2]).origin == Origin::default_);
+    CHECK(as_setting(r.rows[2]).key == "enabled");
+    CHECK(as_setting(r.rows[2]).value == "os_default");
 
     // A value that is not a number is reported, never read as absent or as a number.
     win::RegValue bad = text("Enabled", "1");
@@ -303,6 +321,92 @@ TEST_CASE("protocols tls: an absent SCHANNEL key claims no protocol", "[protocol
     const auto w = run([&](Emitter& out) { REQUIRE(parse_schannel_protocol(f, "TLS 1.1", weird, out)); });
     CHECK(as_setting(w.rows[0]).value == "invalid_type");
     CHECK(as_setting(w.rows[0]).origin == Origin::unknown);
+}
+
+TEST_CASE("protocols tls: a SCHANNEL value or key that could not be read is never an OS default", "[protocols][tls]") {
+    const auto f = ctx("win.schannel.protocols", "schannel", "SYSTEM\\x\\TLS 1.2");
+    const auto ACCESS_DENIED = 5U;
+    const auto NOT_FOUND = 2U;
+
+    // A value refused (win_error 5): origin unknown, value unreadable, no default row, the source inaccessible.
+    const std::vector<win::RegKeyValues> value_refused = {
+        child("Client", {failed("Enabled", ACCESS_DENIED), dword("DisabledByDefault", 0)}),
+        child("Server", {dword("Enabled", 1), dword("DisabledByDefault", 0)})};
+    const auto v = run([&](Emitter& out) { REQUIRE(parse_schannel_protocol(f, "TLS 1.2", value_refused, out)); });
+    REQUIRE(v.rows.size() == 4);
+    CHECK(as_setting(v.rows[0]).origin == Origin::unknown);
+    CHECK(as_setting(v.rows[0]).value == "unreadable");
+    CHECK(as_setting(v.rows[1]).origin == Origin::explicit_); // the other value of the same key is still read
+    for (const auto& row : v.rows)
+        CHECK(as_setting(row).origin != Origin::default_);
+    CHECK(v.end.state == CoverageState::inaccessible);
+    CHECK(v.end.reason == reason::unreadable);
+
+    // The same value absent (win_error 2) is still the OS default, and the source stays complete.
+    const std::vector<win::RegKeyValues> value_absent = {
+        child("Client", {failed("Enabled", NOT_FOUND), dword("DisabledByDefault", 0)}),
+        child("Server", {dword("Enabled", 1), dword("DisabledByDefault", 0)})};
+    const auto a = run([&](Emitter& out) { REQUIRE(parse_schannel_protocol(f, "TLS 1.2", value_absent, out)); });
+    REQUIRE(a.rows.size() == 4);
+    CHECK(as_setting(a.rows[0]).origin == Origin::default_);
+    CHECK(a.end.state == CoverageState::complete);
+
+    // A child refused (win_error 5): both its keys are unreadable, the other role is read, no default row.
+    const std::vector<win::RegKeyValues> child_refused = {child_err("Client", ACCESS_DENIED),
+                                                          child("Server", {dword("Enabled", 1), dword("DisabledByDefault", 0)})};
+    const auto c = run([&](Emitter& out) { REQUIRE(parse_schannel_protocol(f, "TLS 1.2", child_refused, out)); });
+    REQUIRE(c.rows.size() == 4);
+    CHECK(as_setting(c.rows[0]).role == Role::client);
+    CHECK(as_setting(c.rows[0]).key == "enabled");
+    CHECK(as_setting(c.rows[0]).value == "unreadable");
+    CHECK(as_setting(c.rows[1]).key == "disabled_by_default");
+    CHECK(as_setting(c.rows[1]).value == "unreadable");
+    CHECK(c.end.state == CoverageState::inaccessible);
+
+    // A child deleted since it was listed (win_error 2) is not there: the role gets its default row.
+    const std::vector<win::RegKeyValues> child_gone = {child_err("Client", NOT_FOUND),
+                                                       child("Server", {dword("Enabled", 1), dword("DisabledByDefault", 0)})};
+    const auto g = run([&](Emitter& out) { REQUIRE(parse_schannel_protocol(f, "TLS 1.2", child_gone, out)); });
+    REQUIRE(g.rows.size() == 3);
+    CHECK(as_setting(g.rows[2]).role == Role::client);
+    CHECK(as_setting(g.rows[2]).origin == Origin::default_);
+    CHECK(g.end.state == CoverageState::complete);
+
+    // Algorithms: a refused child and a refused value; and a branch with no child is one default row.
+    const auto alg = ctx("win.schannel.ciphers", "schannel", "SYSTEM\\x\\Ciphers");
+    const auto ar = run([&](Emitter& out) {
+        REQUIRE(parse_schannel_algorithms(alg, "cipher",
+                                          std::vector<win::RegKeyValues>{child_err("RC4 128/128", ACCESS_DENIED),
+                                                                         child("AES 256/256", {failed("Enabled", ACCESS_DENIED)}),
+                                                                         child_err("DES 56/56", NOT_FOUND)},
+                                          out));
+    });
+    REQUIRE(ar.rows.size() == 2);
+    CHECK(as_setting(ar.rows[0]).scope == "cipher=RC4 128/128");
+    CHECK(as_setting(ar.rows[0]).value == "unreadable");
+    CHECK(as_setting(ar.rows[1]).value == "unreadable");
+    CHECK(ar.end.state == CoverageState::inaccessible);
+    const auto none = run([&](Emitter& out) { REQUIRE(parse_schannel_algorithms(alg, "cipher", {}, out)); });
+    REQUIRE(none.rows.size() == 1);
+    CHECK(as_setting(none.rows[0]).origin == Origin::default_);
+    CHECK(as_setting(none.rows[0]).scope == "cipher");
+    const auto gone = run([&](Emitter& out) {
+        REQUIRE(parse_schannel_algorithms(alg, "cipher", std::vector<win::RegKeyValues>{child_err("DES 56/56", NOT_FOUND)}, out));
+    });
+    REQUIRE(gone.rows.size() == 1); // the only child was deleted: the branch is as good as empty
+    CHECK(as_setting(gone.rows[0]).origin == Origin::default_);
+
+    // The suite order: refused is unreadable, absent is the default.
+    const auto order = ctx("win.schannel.suite_order", "schannel", "SOFTWARE\\Policies\\x\\00010002");
+    const auto o = run([&](Emitter& out) {
+        REQUIRE(parse_schannel_suite_order(order, "policy", child("", {failed("Functions", ACCESS_DENIED)}), out));
+        REQUIRE(parse_schannel_suite_order(order, "local", child("", {failed("Functions", NOT_FOUND)}), out));
+    });
+    REQUIRE(o.rows.size() == 2);
+    CHECK(as_setting(o.rows[0]).value == "unreadable");
+    CHECK(as_setting(o.rows[0]).origin == Origin::unknown);
+    CHECK(as_setting(o.rows[1]).origin == Origin::default_);
+    CHECK(o.end.state == CoverageState::inaccessible);
 }
 
 TEST_CASE("protocols tls: SCHANNEL ciphers and the suite order from policy and local configuration",
