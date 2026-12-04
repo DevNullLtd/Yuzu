@@ -206,8 +206,7 @@ agent: read loop -> bag (wiped on destruction) -> execute scope for that plugin
 - Locked, non-dumpable agent memory for the bag.
 - A named zero-reach cause for a send-time route refusal.
 
-Filed issues: see the deferred list in the pull request; the numbers are recorded in the
-"Deferred issues" section below.
+Filed issues: see "Deferred issues" below.
 
 ## Second-plugin checklist
 
@@ -228,6 +227,17 @@ whose secrets are scoped to the `example` plugin, so no real secret is reachable
 
 ## Deferred issues
 
-Recorded here when filed (step 14 of the build).
+Filed when this ADR was written; each is the home of one extension point above or of a gap this work
+found and did not fix.
 
-<!-- DEFERRED-ISSUES -->
+- #9466 carry a secret-bearing command through a gateway and the HA directory route.
+- #9467 name the zero-reach cause of a send-time route refusal (covers the dispatch-tag capability refusal too).
+- #9468 binary secrets, through a length-returning SDK call.
+- #9469 per-scope secrets (management group or agent).
+- #9470 seal a delivered secret to the agent's enrolled key.
+- #9471 rotation and versioning of a secret.
+- #9472 secrets for init-time and background plugin work.
+- #9473 locked, non-dumpable agent memory for the bag.
+- #9474 `/api/command` words a kill-switched or anonymous-operator denial as `permission denied` (a defect found beside this work, not fixed by it).
+- #9475 the dashboard execute console words every chokepoint denial as `Not permitted`.
+- #9476 prove an enrolled agent on a certificate-less session is refused a secret, end to end.
