@@ -280,9 +280,10 @@ or route the server around the compressing layer. A successful discovery documen
 life of the server process and a failed one is retried after about 30 seconds, so no restart is
 needed once compression is off; the key set is fetched on every sign-in. The same remedy applies to a directory-sync or NVD peer that compresses.
 
-A webhook or offload receiver whose answer exceeds 1 MiB is recorded as `connection_failed`, because
-the status line of an over-cap answer is not available. The request was sent once and is not
-retried, so the receiver may have accepted the event.
+A webhook or offload receiver whose answer body exceeds 1 MiB is recorded with the HTTP status it
+sent: the status is read from the response head and the body is discarded, with a warning in the
+server log. A receiver that closes the connection after the head is recorded the same way. Only an
+exchange that yields no status at all is recorded as `connection_failed`.
 
 ---
 

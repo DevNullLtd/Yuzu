@@ -16,8 +16,9 @@
 ///    when the header is absent, and `set_decompress(false)` does not stop that.
 ///  - The response body is bounded by a CLOSED set of caps (`OutboundBodyCap`). The cap is a
 ///    strong enum so a zero (httplib reads 0 as unbounded) or a bare literal cannot be passed.
-///    An over-cap response makes the request fail: the Result is falsy (`Error::Read`) and the
-///    status line is not available to the caller.
+///    An over-cap response makes the request fail: the Result is falsy (`Error::Read`) and carries
+///    no Response. A caller that needs the status of such an answer uses `post_status_only`, which
+///    captures the status from the response head before the body is read.
 ///  - A consumer that READS the body calls `response_is_identity_encoded` before any use of the
 ///    body, on every status (a non-200 branch included), and refuses a response that is not. A
 ///    status-only consumer never reads the body and needs no check.
@@ -58,6 +59,43 @@ void harden_outbound_client(C& client, OutboundBodyCap cap) {
     client.set_decompress(false);
     client.set_default_headers({{"Accept-Encoding", "identity"}});
     client.set_payload_max_length(static_cast<std::size_t>(cap));
+}
+
+/// What a status-only POST learned. `status` is the HTTP status from the response head (0 when no
+/// head arrived); `error` is httplib's error for the exchange; `body_discarded` is true when a head
+/// arrived but the exchange then failed (the body was over the cap, or the read broke after the head).
+struct StatusOnlyOutcome {
+    int status = 0;
+    httplib::Error error = httplib::Error::Success;
+    bool body_discarded = false;
+};
+
+/// POST for a caller that uses only the status. The status is captured by a `response_handler`
+/// that runs when the head has been read, before the body, and always returns true, so an answer
+/// whose body exceeds the client's cap (Content-Length or chunked) still yields its status. A
+/// discarding ContentReceiver does NOT achieve this: the cap still aborts the exchange. The wire
+/// request is the one `Client::Post(path, headers, body, content_type)` sends.
+template <OutboundHttpClient C>
+[[nodiscard]] StatusOnlyOutcome post_status_only(C& client, const std::string& path,
+                                                 const httplib::Headers& headers,
+                                                 const std::string& body,
+                                                 const std::string& content_type) {
+    StatusOnlyOutcome out;
+    httplib::Request req;
+    req.method = "POST";
+    req.path = path;
+    req.headers = headers;
+    req.body = body;
+    if (!content_type.empty())
+        req.set_header("Content-Type", content_type);
+    req.response_handler = [&out](const httplib::Response& r) {
+        out.status = r.status;
+        return true;
+    };
+    const auto result = client.send(req);
+    out.error = result.error();
+    out.body_discarded = !result && out.status != 0;
+    return out;
 }
 
 namespace detail {

@@ -42,6 +42,7 @@ struct Loopback {
     std::mutex mu;
     std::string accept_encoding;
     std::string user_header;
+    std::string posted_ct, posted_cl, posted_sig, posted_body;
 
     Loopback() {
         // Encoded before the server thread exists: a Catch2 assertion must not run on an httplib
@@ -68,6 +69,36 @@ struct Loopback {
         svr.Get("/edge", [record](const httplib::Request& req, httplib::Response& res) {
             record(req);
             res.set_content(std::string(1024 * 1024, 'C'), "application/octet-stream");
+        });
+        svr.Post("/echo", [this](const httplib::Request& req, httplib::Response& res) {
+            {
+                std::lock_guard lk(mu);
+                posted_ct = req.get_header_value("Content-Type");
+                posted_cl = req.get_header_value("Content-Length");
+                posted_sig = req.get_header_value("X-Yuzu-Signature");
+                posted_body = req.body;
+                accept_encoding = req.get_header_value("Accept-Encoding");
+            }
+            res.status = 202;
+            res.set_content("ok", "text/plain");
+        });
+        svr.Post("/big", [](const httplib::Request&, httplib::Response& res) {
+            res.status = 200;
+            res.set_content(std::string((2 * 1024 * 1024), 'D'), "application/octet-stream");
+        });
+        svr.Post("/chunked", [](const httplib::Request&, httplib::Response& res) {
+            res.status = 201;
+            res.set_chunked_content_provider("application/octet-stream",
+                                             [sent = std::size_t{0}](std::size_t, httplib::DataSink& sink) mutable {
+                                                 if (sent >= 2 * 1024 * 1024) {
+                                                     sink.done();
+                                                     return true;
+                                                 }
+                                                 static const std::string chunk(64 * 1024, 'E');
+                                                 sink.write(chunk.data(), chunk.size());
+                                                 sent += chunk.size();
+                                                 return true;
+                                             });
         });
         port = svr.bind_to_any_port("127.0.0.1");
         REQUIRE(port > 0);
@@ -157,14 +188,80 @@ TEST_CASE("harden_outbound_client: the body cap bounds the response; over-cap lo
     CHECK(edge->status == 200);
     CHECK(edge->body.size() == 1024 * 1024);
 
-    // One byte over: the request fails, the Result is falsy and no status is available. The
-    // status-only delivery sites (webhook, offload) record this as `connection_failed` and say
-    // "no usable response ... over the cap" in the log; a 1 MiB ack is not a real receiver.
+    // One byte over: the request fails and the Result is falsy with no Response. A caller that
+    // needs the status of such an answer uses post_status_only (next cases).
     httplib::Client cli2("127.0.0.1", lb.port);
     harden_outbound_client(cli2, OutboundBodyCap::StatusOnly);
     auto big = cli2.Get("/big");
     CHECK_FALSE(static_cast<bool>(big));
     CHECK(big.error() != httplib::Error::Success);
+}
+
+TEST_CASE("post_status_only: an answer body over the cap still yields its status",
+          "[outbound_http_client]") {
+    Loopback lb;
+    httplib::Client cli("127.0.0.1", lb.port);
+    harden_outbound_client(cli, OutboundBodyCap::StatusOnly);
+
+    // Content-Length body of 2 MiB.
+    const auto big = post_status_only(cli, "/big", {}, "x", "application/json");
+    CHECK(big.status == 200);
+    CHECK(big.body_discarded);
+    CHECK(big.error != httplib::Error::Success);
+
+    // Chunked body of 2 MiB.
+    httplib::Client cli2("127.0.0.1", lb.port);
+    harden_outbound_client(cli2, OutboundBodyCap::StatusOnly);
+    const auto chunked = post_status_only(cli2, "/chunked", {}, "x", "application/json");
+    CHECK(chunked.status == 201);
+    CHECK(chunked.body_discarded);
+
+    // A small answer is an ordinary success.
+    httplib::Client cli3("127.0.0.1", lb.port);
+    harden_outbound_client(cli3, OutboundBodyCap::StatusOnly);
+    const auto ok = post_status_only(cli3, "/echo", {}, "x", "application/json");
+    CHECK(ok.status == 202);
+    CHECK(ok.error == httplib::Error::Success);
+    CHECK_FALSE(ok.body_discarded);
+
+    // No server at all: no status, a connection error, nothing discarded.
+    httplib::Client dead("127.0.0.1", 1);
+    harden_outbound_client(dead, OutboundBodyCap::StatusOnly);
+    const auto none = post_status_only(dead, "/echo", {}, "x", "application/json");
+    CHECK(none.status == 0);
+    CHECK(none.error == httplib::Error::Connection);
+    CHECK_FALSE(none.body_discarded);
+}
+
+TEST_CASE("post_status_only: the wire request is the one Client::Post sends", "[outbound_http_client]") {
+    Loopback lb;
+    const std::string payload = R"({"event":"x","n":1})";
+    const httplib::Headers hdrs{{"X-Yuzu-Signature", "sha256=abc"}, {"X-Yuzu-Event", "e"}};
+
+    httplib::Client a("127.0.0.1", lb.port);
+    harden_outbound_client(a, OutboundBodyCap::StatusOnly);
+    REQUIRE(a.Post("/echo", hdrs, payload, "application/json"));
+    std::string ct1, cl1, sig1, body1, ae1;
+    {
+        std::lock_guard lk(lb.mu);
+        ct1 = lb.posted_ct; cl1 = lb.posted_cl; sig1 = lb.posted_sig; body1 = lb.posted_body;
+        ae1 = lb.accept_encoding;
+    }
+
+    httplib::Client b("127.0.0.1", lb.port);
+    harden_outbound_client(b, OutboundBodyCap::StatusOnly);
+    REQUIRE(post_status_only(b, "/echo", hdrs, payload, "application/json").status == 202);
+    std::lock_guard lk(lb.mu);
+    CHECK(lb.posted_ct == ct1);
+    CHECK(lb.posted_ct == "application/json");
+    CHECK(lb.posted_cl == cl1);
+    CHECK(lb.posted_cl == std::to_string(payload.size()));
+    CHECK(lb.posted_sig == sig1);
+    CHECK(lb.posted_sig == "sha256=abc");
+    CHECK(lb.posted_body == body1);
+    CHECK(lb.posted_body == payload);
+    CHECK(lb.accept_encoding == ae1);
+    CHECK(lb.accept_encoding == "identity");
 }
 
 TEST_CASE("harden_outbound_client: binds to Client, ClientImpl and SSLClient", "[outbound_http_client]") {

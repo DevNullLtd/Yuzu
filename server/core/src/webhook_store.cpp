@@ -685,7 +685,7 @@ void WebhookStore::deliver_single(const WebhookDeliveryTarget& wh, const std::st
                 metrics_->counter("yuzu_server_delivery_connect_addresses_truncated_total").increment();
             targets.resize(kMaxDeliveryConnectAddresses);
         }
-        httplib::Result result;
+        StatusOnlyOutcome outcome;
         for (const auto& ip : targets) {
             httplib::Client cli(scheme + "://" + host_port);
             harden_outbound_client(cli, OutboundBodyCap::StatusOnly);
@@ -694,23 +694,30 @@ void WebhookStore::deliver_single(const WebhookDeliveryTarget& wh, const std::st
             cli.set_connection_timeout(5);
             cli.set_read_timeout(10);
             cli.set_write_timeout(10);
-            result = cli.Post(path, headers, payload_json, "application/json");
-            if (result)
+            outcome = post_status_only(cli, path, headers, payload_json, "application/json");
+            if (outcome.error == httplib::Error::Success)
                 break;
             // Move to the next vetted address ONLY when no connection was made (the connect failed or
             // the CONNECT timed out: nothing was sent): once the POST may have reached the receiver
             // (a read or write error or timeout) a second POST to another address would deliver the
             // event twice.
-            if (result.error() != httplib::Error::Connection &&
-                result.error() != httplib::Error::ConnectionTimeout)
+            if (outcome.error != httplib::Error::Connection &&
+                outcome.error != httplib::Error::ConnectionTimeout)
                 break;
         }
-        if (result) {
-            status_code = result->status;
+        if (outcome.status != 0) {
+            // The status came from the response head; an answer body over the cap is discarded and
+            // does not turn an accepted delivery into a failed one.
+            status_code = outcome.status;
+            if (outcome.body_discarded)
+                spdlog::warn("WebhookStore: delivery to {} (webhook {}): status {} received, response "
+                             "body discarded (over the {} byte cap, or the read failed)",
+                             url_log_host(wh.url), wh.id, outcome.status,
+                             static_cast<std::size_t>(OutboundBodyCap::StatusOnly));
         } else {
             error = "connection_failed";
-            spdlog::warn("WebhookStore: delivery to {} (webhook {}) failed: no usable response (connect failure, or a response over the {} byte cap)",
-                         url_log_host(wh.url), wh.id, static_cast<std::size_t>(OutboundBodyCap::StatusOnly));
+            spdlog::warn("WebhookStore: delivery to {} (webhook {}) failed: connection error",
+                         url_log_host(wh.url), wh.id);
         }
     } catch (const std::exception& ex) {
         error = ex.what();
