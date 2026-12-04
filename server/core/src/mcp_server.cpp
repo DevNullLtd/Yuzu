@@ -23518,7 +23518,8 @@ McpServer::HandlerFn McpServer::build_handler(
                                 if (os_state == live::LiveOsState::kOffline) {
                                     // Answered as every other kind answers an unreachable device.
                                     const auto reply = command_v1::zero_reach_reply(
-                                        ZeroReachCause::Generic, std::string{});
+                                        ZeroReachCause::Generic, std::string{}, nullptr,
+                                        std::string{}, std::string{});
                                     res.set_content(
                                         a4_error(kInternalError, reply.message, reply.remediation,
                                                  static_cast<long>(reply.retry_after_ms.value_or(
@@ -23610,7 +23611,9 @@ McpServer::HandlerFn McpServer::build_handler(
                         const auto cause = classify_zero_reach(
                             dispatched, yuzu::protective::is_protective_action(lk->plugin, lk->action));
                         const auto reply = command_v1::zero_reach_reply(
-                            cause, dispatched.scope_parse_error.value_or(std::string{}));
+                            cause, dispatched.scope_parse_error.value_or(std::string{}),
+                            dispatched.denied ? &*dispatched.denied : nullptr, lk->plugin,
+                            lk->action);
                         outcome = live::live_outcome_for(cause);
                         const std::string token(zero_reach_token(cause));
                         const bool row_ok = domain_row("failure", "reason=" + token);

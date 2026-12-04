@@ -20966,7 +20966,8 @@ void RestApiV1::register_routes(
                         if (os_state == live::LiveOsState::kOffline) {
                             // Answered as every other kind answers an unreachable device.
                             const auto reply = command_v1::zero_reach_reply(
-                                ZeroReachCause::Generic, std::string{});
+                                ZeroReachCause::Generic, std::string{}, nullptr, std::string{},
+                                std::string{});
                             res.status = reply.status;
                             opts.retry_after_ms = reply.retry_after_ms;
                             opts.remediation = reply.remediation;
@@ -21045,7 +21046,8 @@ void RestApiV1::register_routes(
                 const auto cause = classify_zero_reach(
                     dispatch_outcome, yuzu::protective::is_protective_action(plugin, action));
                 const auto reply = command_v1::zero_reach_reply(
-                    cause, dispatch_outcome.scope_parse_error.value_or(std::string{}));
+                    cause, dispatch_outcome.scope_parse_error.value_or(std::string{}),
+                    dispatch_outcome.denied ? &*dispatch_outcome.denied : nullptr, plugin, action);
                 outcome = live::live_outcome_for(cause);
                 fail("reason=" + std::string(reply.reason));
                 res.status = reply.status;
