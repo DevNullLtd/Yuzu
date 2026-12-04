@@ -418,7 +418,7 @@ void SystemdServiceGuard::run() try {
             // owner): none proves the unit is gone, so reopen rather than fabricate a
             // false Absent drift (fjarvis #2 / UP-4, #8985).
             spdlog::log(transient_level(err), "Guardian SystemdServiceGuard[{}]: LoadUnit '{}' "
-                        "transient error (name='{}', {}) — reopening, no false Absent",
+                        "transient error (name='{}', {}), reopening, no false Absent",
                         yuzu::log_id_token(cfg_.rule_id), yuzu::log_key_token(unit),
                         err.name ? err.name : "(none)",
                         err.message ? err.message : err_str(r < 0 ? -r : 0));
@@ -458,7 +458,7 @@ void SystemdServiceGuard::run() try {
             // failure, or ServiceUnknown (systemd1 has no owner): reopen, never a false
             // "stopped" (fjarvis #2 / UP-4, #8985).
             spdlog::log(transient_level(err), "Guardian SystemdServiceGuard[{}]: ActiveState read "
-                        "transient error (name='{}', {}) — reopening, no false drift",
+                        "transient error (name='{}', {}), reopening, no false drift",
                         yuzu::log_id_token(cfg_.rule_id), err.name ? err.name : "(none)",
                         err_str(r < 0 ? -r : 0));
             // leave nullopt → caller flips bus_ok and reopens
