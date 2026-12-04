@@ -285,14 +285,42 @@ TEST_CASE("ClickHouse sink: a name resolving to loopback is allowed and the conn
     CHECK(counter_line(m, "destination_refused") == "absent");
 }
 
-TEST_CASE("ClickHouse sink: a refusal opens no socket and sends no credential", "[analytics_sink][security]") {
+TEST_CASE("ClickHouse sink: a refusal is counted and logged, and no credential reaches the log",
+          "[analytics_sink][security]") {
+    // The destination server listens on loopback while the vetted answer is link-local, so this
+    // case pins the observable half of the refusal: the cause counter, the declined warning and the
+    // absence of the credential in it. `hits == 0` alone could not fail if the vet were removed (the
+    // connect would go to an unresolvable name), so it is not offered as proof of "no socket".
     CH ch;
     yuzu::MetricsRegistry m;
     auto sink = sink_for("http://meta.test:" + std::to_string(ch.port), &m,
-                         [](const std::string&) { return answer({"169.254.169.254"}); }, "ck", "pa55");
+                         [](const std::string&) { return answer({"169.254.169.254"}); }, "ck", "pa55zz");
     auto ev = one_event();
-    CHECK_FALSE(sink->send(ev));
+    std::string logs;
+    {
+        yuzu::test::LogCapture cap;
+        CHECK_FALSE(sink->send(ev));
+        cap.stop();
+        logs = cap.text();
+    }
     CHECK(ch.hits == 0);
+    CHECK(counter_line(m, "destination_refused") == "1");
+    CHECK(logs.find("declined") != std::string::npos);
+    CHECK(logs.find("pa55zz") == std::string::npos);
+}
+
+TEST_CASE("ClickHouse sink: the next vetted address is tried only after a failed connect",
+          "[analytics_sink]") {
+    CH ch;
+    yuzu::MetricsRegistry m;
+    // 127.0.0.2 has no listener on this port (the server is bound to 127.0.0.1 only), so the first
+    // connect fails and the batch goes to the second vetted address exactly once.
+    auto sink = sink_for("http://fb.test:" + std::to_string(ch.port), &m,
+                         [](const std::string&) { return answer({"127.0.0.2", "127.0.0.1"}); },
+                         "ck", "pa55");
+    auto ev = one_event();
+    CHECK(sink->send(ev));
+    CHECK(ch.hits == 1);
 }
 
 TEST_CASE("ClickHouse sink: a literal loopback host connects and sends the credential headers",
@@ -359,7 +387,14 @@ TEST_CASE("ClickHouse sink: a failure logs a bounded, escaped diagnostic and nev
 }
 
 TEST_CASE("ClickHouse sink: a connection failure names the origin only", "[analytics_sink][security]") {
-    auto sink = sink_for("http://127.0.0.1:1", nullptr, {}, "ck", "pa55zz");
+    // An ephemeral port that was just released, so nothing is listening on it.
+    int dead_port = 0;
+    {
+        CH gone;
+        dead_port = gone.port;
+    }
+    const std::string origin = "http://127.0.0.1:" + std::to_string(dead_port);
+    auto sink = sink_for(origin, nullptr, {}, "ck", "pa55zz");
     auto ev = one_event();
     std::string logs;
     {
@@ -368,9 +403,9 @@ TEST_CASE("ClickHouse sink: a connection failure names the origin only", "[analy
         cap.stop();
         logs = cap.text();
     }
-    CHECK(logs.find("http://127.0.0.1:1") != std::string::npos);
+    CHECK(logs.find(origin) != std::string::npos);
     CHECK(logs.find("pa55zz") == std::string::npos);
-    CHECK(sink->name() == "clickhouse:http://127.0.0.1:1");
+    CHECK(sink->name() == "clickhouse:" + origin);
 }
 
 TEST_CASE("ClickHouse sink: refusal warnings are throttled, the counter is not",

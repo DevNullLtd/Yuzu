@@ -12,7 +12,9 @@
 #include <chrono>
 #include <cstdint>
 #include <fstream>
+#include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace yuzu::server {

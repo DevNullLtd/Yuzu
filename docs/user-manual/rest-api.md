@@ -7175,10 +7175,10 @@ Analytics drain configuration and ClickHouse integration settings.
 **Permission:** `AnalyticsConfig:Read`. **Audit:** `settings.analytics.read` (fail-closed) — mixed,
 leans high (embedded-credential risk).
 
-> **`clickhouse_url` is sanitized of embedded userinfo credentials** (a URL of the form
-> `clickhouse://user:pass@host:9000/db` has the `user:pass@` segment stripped) before being
-> returned — this closes a gap where the sibling HTML fragment previously rendered the URL
-> verbatim, masking only the separate `clickhouse_password` field. The raw password is never
+> **`clickhouse_url` is sanitized of embedded userinfo credentials** before being returned. The
+> server refuses to start with a `--clickhouse-url` that carries `user:pass@`, so the sanitiser is
+> defence in depth for a configuration built any other way. It was added because the sibling HTML
+> fragment previously rendered the URL verbatim, masking only the separate `clickhouse_password` field. The raw password is never
 > returned at all; only `clickhouse_password_set` (a bool) is.
 
 ```json
@@ -7188,7 +7188,7 @@ leans high (embedded-credential risk).
     "drain_interval_seconds": 10,
     "batch_size": 100,
     "clickhouse_configured": true,
-    "clickhouse_url": "clickhouse://host:9000/yuzu",
+    "clickhouse_url": "http://clickhouse:8123",
     "clickhouse_database": "yuzu",
     "clickhouse_table": "yuzu_events",
     "clickhouse_username": "default",

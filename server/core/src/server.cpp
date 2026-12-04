@@ -7787,7 +7787,7 @@ public:
                         analytics_store_->add_sink(make_clickhouse_sink(
                             std::move(*target), cfg_.clickhouse_database, cfg_.clickhouse_table,
                             cfg_.clickhouse_username, cfg_.clickhouse_password,
-                            ClickHouseSinkOptions{&metrics_, {}}));
+                            ClickHouseSinkOptions{.metrics = &metrics_}));
                     }
                 }
                 analytics_store_->start_drain();
