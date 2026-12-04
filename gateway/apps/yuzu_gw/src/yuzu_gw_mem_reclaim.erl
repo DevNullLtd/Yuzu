@@ -46,7 +46,12 @@
 %%%             followup_ms as before. Measured 2026-12-04 (reconnect storms
 %%%             at 5,000 and 20,000 agents): see the "Giving memory back after
 %%%             a drop" section of docs/user-manual/gateway.md. The follow-up
-%%%             collects processes over followup_gc_min_bytes.
+%%%             collects processes over followup_gc_min_bytes, and runs
+%%%             followup_passes times, each settled pass arming the next
+%%%             (again at least followup_ms later): on 2026-12-04 at 5,000
+%%%             agents one pass after the storm left all-in memory about 8%
+%%%             above its level before it and a second pass took off about 3
+%%%             points more.
 %%%   trim      every trim_interval_ms it calls malloc_trim(0) whatever the
 %%%             count did.
 %%%
@@ -97,6 +102,7 @@
                   settle_ticks => non_neg_integer(),
                   settle_fraction => number(),
                   followup_gc_min_bytes => non_neg_integer(),
+                  followup_passes => non_neg_integer(),
                   turnover_fun => fun((integer()) -> non_neg_integer()),
                   trim => boolean(),
                   trim_interval_ms => non_neg_integer(),
@@ -128,6 +134,8 @@ defaults() ->
       followup_max_ms => 90000,
       %% the settled follow-up pass collects processes over this many bytes
       followup_gc_min_bytes => 32768,
+      %% how many settled passes (0: none)
+      followup_passes => 2,
       %% registrations at or after a system_time(millisecond)
       turnover_fun => fun yuzu_gw_registry:registered_since/1,
       %% malloc_trim(0) after each pass (glibc only; a no-op elsewhere)
@@ -253,16 +261,21 @@ turnover(#{opts := #{turnover_fun := F}, last_wall := Since} = St) ->
 %% followup_max_ms (or followup_ms when settle_ticks is 0) and the settle
 %% watch the ticks feed. A pass the count triggers while a follow-up is
 %% pending replaces it (its deadline message is then stale and ignored).
-arm_followup(_N, _T0, #{opts := #{followup_ms := 0}} = St) ->
-    St#{followup := none};
 arm_followup(N, T0, #{opts := Opts} = St) ->
+    arm_followup(N, T0, maps:get(followup_passes, Opts), St).
+
+arm_followup(_N, _T0, _Left, #{opts := #{followup_ms := 0}} = St) ->
+    St#{followup := none};
+arm_followup(_N, _T0, 0, St) ->
+    St#{followup := none};
+arm_followup(N, T0, Left, #{opts := Opts} = St) ->
     Deadline = case maps:get(settle_ticks, Opts) of
                    0 -> maps:get(followup_ms, Opts);
                    _ -> max(maps:get(followup_ms, Opts), maps:get(followup_max_ms, Opts))
                end,
     Ref = make_ref(),
     _ = erlang:send_after(Deadline, self(), {followup_deadline, Ref}),
-    St#{followup := #{ref => Ref, armed => T0, counts => [N]}}.
+    St#{followup := #{ref => Ref, armed => T0, counts => [N], left => Left}}.
 
 %% {Due, State}: feeds the tick's count to a pending follow-up's settle
 %% watch and says whether the follow-up runs now.
@@ -286,11 +299,20 @@ settled(_Counts, _K, _Fraction) ->
     false.
 
 %% The follow-up pass. It is not held back by min_gap_ms; it does not move
-%% the peak a later drop is measured from except as any pass does.
-run_followup(Agents, #{followups := Fs, opts := Opts} = St) ->
-    {_Result, St1} = reclaim(Agents, maps:get(followup_gc_min_bytes, Opts),
-                             St#{followup := none}),
-    St1#{followups := Fs + 1}.
+%% the peak a later drop is measured from except as any pass does. While
+%% passes are left it arms the next one, from this pass's end and count.
+run_followup(Agents, #{followups := Fs, opts := Opts, followup := F} = St) ->
+    Left = case F of
+               #{left := L} -> L - 1;
+               none -> 0
+           end,
+    {_Result, #{last := T1} = St1} =
+        reclaim(Agents, maps:get(followup_gc_min_bytes, Opts), St#{followup := none}),
+    St2 = St1#{followups := Fs + 1},
+    case {Left > 0, Agents} of
+        {true, N} when is_integer(N) -> arm_followup(N, T1, Left, St2);
+        _ -> St2
+    end.
 
 %% @doc reclaim when the count N has fallen far enough below the peak.
 -spec decide(non_neg_integer(), non_neg_integer(), map()) -> reclaim | wait.
