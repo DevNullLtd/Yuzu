@@ -156,7 +156,7 @@ if [ "$1" = -m ] && [ "$2" = venv ]; then
   cat > "$3/bin/pip" <<'EOF'
 #!/bin/sh
 echo "pip $*" >> "$STUB_LOG"
-if [ -n "$STUB_PIP_SLEEP_FLAG" ]; then : > "$STUB_PIP_SLEEP_FLAG"; sleep 30; fi
+if [ -n "$STUB_PIP_SLEEP_FLAG" ]; then : > "$STUB_PIP_SLEEP_FLAG"; sleep 300; fi
 echo "pip """ + _FD9 + """" >> "$STUB_LOG.fd9"
 [ "${STUB_PIP_RC:-0}" = 0 ] || { echo "pip ERROR: boom" >&2; exit "$STUB_PIP_RC"; }
 EOF
@@ -291,7 +291,10 @@ class Sandbox:
                                   env=full, cwd=self.neutral, stdin=stdin, capture_output=True, text=True,
                                   timeout=timeout)
         except subprocess.TimeoutExpired as e:
-            raise AssertionError(f"{script} still running after {timeout}s (blocked?)") from e
+            # On POSIX the partial output arrives as bytes even with text=True.
+            out, err = (x.decode(errors="replace") if isinstance(x, bytes) else (x or "") for x in (e.stdout, e.stderr))
+            raise AssertionError(f"{script} still running after {timeout}s (blocked?); its stderr so far:\n{err}"
+                                 f"\nits stdout so far:\n{out}") from e
 
 
 # WHAT THE "real tree and real HOME were not written" GUARD WATCHES, exactly. It names only paths the
@@ -1433,13 +1436,18 @@ class GcovrCase(SandboxCase):
         The flag alone is not enough (#9198). The stubs are /bin/sh scripts that write the flag and then run
         `sleep`; dash (Debian/Ubuntu's sh) CATCHES SIGINT when it runs a script and holds it while it forks a
         command and waits for it. A SIGINT landing between the flag and the fork is acted on only after that
-        command ends, and the sleep forked after it never received it: the script under test then waits out the
-        whole sleep. On a loaded runner a poll that sees the flag may signal inside that window. Once `sleep` has
+        command ends, and the sleep forked after it never received it: the script under test then waits for that
+        sleep to end. (The stub sleeps far longer than communicate_or_report's bound, so that case fails with the
+        script's output instead of racing the bound.) On a loaded runner a poll that sees the flag may signal inside that window. Once `sleep` has
         exec'd, SIGINT has its default action there (exec resets caught signals) and kills it at once."""
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
             if flag.exists() and self._sleep_in_group(proc.pid):
                 return
+            if proc.poll() is not None:
+                out, err = proc.communicate()
+                self.fail(f"{self.SCRIPT} exited ({proc.returncode}) before {what} was sleeping; its stderr:\n{err}"
+                          f"\nits stdout:\n{out}")
             time.sleep(0.05)
         self.fail(f"{what} was not sleeping after 10 s: flag written={flag.exists()}, "
                   f"sleep running in its process group={self._sleep_in_group(proc.pid)}")
