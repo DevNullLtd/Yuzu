@@ -516,6 +516,115 @@ TEST_CASE("protocols legs: permission_denied and changed end a file, a listing a
     CHECK(collect(find(plan_windows(), "win.schannel.ciphers"), ok).end.state == CoverageState::complete);
 }
 
+TEST_CASE("protocols legs: an include cycle stops at kMaxSourceRows with partial source_row_cap, and the sink saw exactly the cap",
+          "[protocols][legs]") {
+    std::string conf = "http {\n";
+    for (std::size_t i = 0; i < 6000; ++i)
+        conf += "ssl_protocols TLSv1.2;\n";
+    conf += "include /etc/nginx/nginx.conf;\n}\n"; // the file includes itself, down to kMaxIncludeDepth
+    Fake f;
+    f.files["/etc/nginx/nginx.conf"] = conf;
+    const auto g = collect(find(plan_linux(), "linux.nginx"), f);
+    CHECK(g.rows.size() == kMaxSourceRows);
+    CHECK(g.end.rows == kMaxSourceRows);
+    CHECK(g.end.state == CoverageState::partial);
+    CHECK(g.end.reason == reason::source_row_cap);
+    CHECK_FALSE(g.end.interrupted); // a final end, not a stop to resume
+
+    // control: one pass of the same file, with no cycle, is under the cap and complete
+    Fake once;
+    once.files["/etc/nginx/nginx.conf"] = conf.substr(0, conf.find("include ")) + "}\n";
+    const auto h = collect(find(plan_linux(), "linux.nginx"), once);
+    CHECK(h.rows.size() == 6000);
+    CHECK(h.end.state == CoverageState::complete);
+}
+
+TEST_CASE("protocols legs: SourceEnd::rows counts the rows the sink accepted, not the one it refused", "[protocols][legs]") {
+    Fake f;
+    f.files["/etc/ssh/sshd_config"] = "Ciphers a\nMACs b\nKexAlgorithms c\n";
+    const auto b = f.boundaries();
+    std::size_t offered = 0;
+    const auto end = collect_source(find(plan_linux(), "linux.sshd"), b, [&](const Row&) { return ++offered < 2; });
+    CHECK(offered == 2);    // the second row was offered and refused
+    CHECK(end.rows == 1);   // only the first was accepted
+    CHECK(end.interrupted);
+    CHECK(source_outcome(end) == SourceOutcome::continuing);
+}
+
+TEST_CASE("protocols legs: 64 oversize includes cause at most kMaxOversizeReads oversize reads", "[protocols][legs]") {
+    std::string conf = "http {\n";
+    Fake f;
+    for (int i = 0; i < 64; ++i) {
+        const std::string path = "/etc/nginx/big" + std::to_string(i) + ".conf";
+        conf += "include " + path + ";\n";
+        f.file_status[path] = ReadStatus::over_bound;
+    }
+    conf += "}\n";
+    f.files["/etc/nginx/nginx.conf"] = conf;
+    const auto g = collect(find(plan_linux(), "linux.nginx"), f);
+    const auto big_reads = std::count_if(f.calls.begin(), f.calls.end(),
+                                         [](const std::string& c) { return c.starts_with("read /etc/nginx/big"); });
+    CHECK(static_cast<std::size_t>(big_reads) == kMaxOversizeReads);
+    CHECK(g.end.state == CoverageState::partial);
+    CHECK(g.end.reason == reason::config_over_parse_bound);
+
+    // control: the same includes, each a small file, are all read
+    Fake small;
+    small.files["/etc/nginx/nginx.conf"] = conf;
+    for (int i = 0; i < 64; ++i)
+        small.files["/etc/nginx/big" + std::to_string(i) + ".conf"] = "ssl_protocols TLSv1.2;\n";
+    (void)collect(find(plan_linux(), "linux.nginx"), small);
+    CHECK(std::count_if(small.calls.begin(), small.calls.end(),
+                        [](const std::string& c) { return c.starts_with("read /etc/nginx/big"); }) == 63); // kMaxSourceFiles less the main read
+}
+
+TEST_CASE("protocols legs: source_outcome reads an interrupted complete source as continuing, never as complete",
+          "[protocols][legs]") {
+    SourceEnd e;
+    CHECK(source_outcome(e) == SourceOutcome::complete);
+    e.interrupted = true;
+    CHECK(source_outcome(e) == SourceOutcome::continuing); // state is still `complete`: it is not final
+    for (const auto state : {CoverageState::partial, CoverageState::inaccessible, CoverageState::unsupported,
+                             CoverageState::not_attempted}) {
+        e.interrupted = false;
+        e.state = state;
+        CHECK(source_outcome(e) != SourceOutcome::complete);
+        CHECK(source_outcome(e) != SourceOutcome::continuing);
+        e.interrupted = true;
+        CHECK(source_outcome(e) == SourceOutcome::continuing);
+    }
+}
+
+TEST_CASE("protocols legs: plan ids are unique within each OS plan", "[protocols][legs]") {
+    for (const auto plan : {plan_windows(), plan_linux(), plan_macos()}) {
+        std::vector<std::string_view> ids;
+        for (const auto& s : plan)
+            ids.push_back(s.id);
+        std::sort(ids.begin(), ids.end());
+        CHECK(std::adjacent_find(ids.begin(), ids.end()) == ids.end());
+    }
+}
+
+TEST_CASE("protocols legs: a registry child listing cut at the cap yields registry_child_cap and no default row",
+          "[protocols][legs]") {
+    const std::string tls10 = "SYSTEM\\CurrentControlSet\\Control\\SecurityProviders\\SCHANNEL\\Protocols\\TLS 1.0";
+    Fake f;
+    f.regs[tls10] = reg_children({child("Client", {dword("Enabled", 1), dword("DisabledByDefault", 0)})}, true);
+    const auto g = collect(find(plan_windows(), "win.schannel.protocols"), f);
+    CHECK(g.end.state == CoverageState::partial);
+    CHECK(g.end.reason == reason::registry_child_cap);
+    for (const auto& row : g.rows)
+        if (row.find("TLS 1.0") != std::string::npos)
+            CHECK(row.find("|server|") == std::string::npos); // no default row invents the Server role
+    // control: the same listing uncut says the missing role is the OS default
+    Fake uncut;
+    uncut.regs[tls10] = reg_children({child("Client", {dword("Enabled", 1), dword("DisabledByDefault", 0)})});
+    const auto h = collect(find(plan_windows(), "win.schannel.protocols"), uncut);
+    CHECK(std::count_if(h.rows.begin(), h.rows.end(), [](const std::string& r) {
+              return r.find("|server|default|") != std::string::npos && r.find("protocol=TLS 1.0") != std::string::npos;
+          }) == 1);
+}
+
 TEST_CASE("protocols legs: every reason a source ends with is in kProtocolReasons, a table with no duplicate",
           "[protocols][legs]") {
     for (std::size_t i = 0; i < kProtocolReasons.size(); ++i)
@@ -1397,7 +1506,7 @@ TEST_CASE("protocols legs: 64 files of maximal allow-listed lines hold one buffe
           "[protocols][legs]") {
     Fake f;
     std::string big;
-    while (big.size() < 200 * 1024)
+    while (big.size() < 14 * 1024) // 64 files stay under kMaxSourceRows
         big += "tls-cipher TLS-ECDHE-RSA-WITH-AES-256-GCM-SHA384\n";
     for (int i = 0; i < 64; ++i) {
         char name[16];
@@ -1408,7 +1517,7 @@ TEST_CASE("protocols legs: 64 files of maximal allow-listed lines hold one buffe
     const auto g = collect(find(plan_linux(), "linux.openvpn"), f);
     CHECK(g.end.state == CoverageState::complete);
     CHECK(g.end.peak_buffer_bytes == big.size()); // one buffer, never two
-    CHECK(g.rows.size() > 64 * 1000); // every line of every file was a row
+    CHECK(g.rows.size() > 64 * 250); // every line of every file was a row
     // rows were delivered before the next file was read: between two reads there is always a row
     bool row_since_read = true;
     for (const char e : f.events) {

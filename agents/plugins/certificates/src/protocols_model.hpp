@@ -238,6 +238,7 @@ inline constexpr std::string_view ipsec_policy_format = "ipsec_policy_format";
 inline constexpr std::string_view profiles_not_readable = "profiles_not_readable";
 inline constexpr std::string_view permission_denied = "permission_denied";
 inline constexpr std::string_view changed = "changed";
+inline constexpr std::string_view source_row_cap = "source_row_cap";
 } // namespace reason
 
 /// The three bounded-call causes (yuzu::agent::bounded_cause): a source that stopped because the agent-core
@@ -258,7 +259,8 @@ inline constexpr std::array kProtocolReasons = {
     reason::unsupported_encoding, reason::registry_child_cap, reason::malformed_config, reason::malformed_xml,
     reason::block_ref_cap, reason::path_unresolved, reason::binary_plist_unsupported, reason::no_fixed_location,
     reason::implicit_certificate_selection, reason::no_system_policy_file, reason::ipsec_policy_format,
-    reason::profiles_not_readable, reason::permission_denied, reason::changed, bounded_reason::deadline_exceeded,
+    reason::profiles_not_readable, reason::permission_denied, reason::changed, reason::source_row_cap,
+    bounded_reason::deadline_exceeded,
     bounded_reason::call_in_progress, bounded_reason::abandoned_call_pending};
 
 [[nodiscard]] constexpr bool known_reason(std::string_view r) {

@@ -86,6 +86,8 @@ inline constexpr std::size_t kMaxIncludeDepth = 4;
 inline constexpr std::size_t kMaxListEntries = 256; ///< names one listing returns
 inline constexpr std::size_t kMaxSourceFiles = 64;  ///< files one source reads
 inline constexpr std::size_t kMaxGlobLeafBytes = 1024; ///< the pattern of one include glob; longer is refused
+inline constexpr std::size_t kMaxSourceRows = 20000;   ///< rows one source offers its sink; one more ends it partial
+inline constexpr std::size_t kMaxOversizeReads = 4;    ///< files over kMaxConfigBytes one source reads before it reads no more
 
 /// Sources whose format or location still needs a spike on a lab host: their parser, reason or whole read is
 /// from documentation or is not bound yet. Stage A ran none of the spikes. Every fixture of every source is
@@ -180,13 +182,32 @@ struct SourceEnd {
     CoverageState state = CoverageState::complete;
     std::string_view reason;
     bool interrupted = false;
-    std::size_t rows = 0;
+    std::size_t rows = 0; ///< rows the sink ACCEPTED (a row it refused is not counted)
     /// The most file text bytes held at once by the sizes the leg saw: a floor, since the reader's chunk copies
     /// and a libxml2 document are not counted.
     std::size_t peak_buffer_bytes = 0;
 };
 
 using CollectFn = std::function<SourceEnd(const Boundaries&, const RowSink&)>;
+
+/// What a finished collection means to its caller. `continuing`: the collection was interrupted (the sink
+/// refused a row or the clock ran out), so its state is not final and the source is read again from where it
+/// stopped; it is NEVER read as complete. Every other value is the source's final coverage state. This is the one
+/// place `state` and `interrupted` are read together.
+enum class SourceOutcome { complete, partial, inaccessible, unsupported, not_attempted, continuing };
+
+[[nodiscard]] constexpr SourceOutcome source_outcome(const SourceEnd& e) noexcept {
+    if (e.interrupted)
+        return SourceOutcome::continuing;
+    switch (e.state) {
+    case CoverageState::complete: return SourceOutcome::complete;
+    case CoverageState::partial: return SourceOutcome::partial;
+    case CoverageState::inaccessible: return SourceOutcome::inaccessible;
+    case CoverageState::unsupported: return SourceOutcome::unsupported;
+    case CoverageState::not_attempted: return SourceOutcome::not_attempted;
+    }
+    return SourceOutcome::partial;
+}
 
 /// How a file's bytes become text. `text`: a UTF-8 byte-order mark is stripped, and a file that starts with a
 /// UTF-16 mark or holds a NUL byte is not parsed (a line walker cannot read it: `unsupported_encoding`).
@@ -506,8 +527,15 @@ public:
     Src(const Boundaries& b, const RowSink& sink, const SourceSpec& spec, bool macos, bool windows)
         : b_(b), spec_(spec), macos_(macos), windows_(windows),
           counting_([this, &sink](const Row& r) {
-              ++rows_;
-              return sink(r);
+              if (rows_ >= kMaxSourceRows) { // the row past the cap is never offered: the source ends here, partial
+                  capped_ = true;
+                  end_.partial(reason::source_row_cap);
+                  return false;
+              }
+              if (!sink(r))
+                  return false;
+              ++rows_; // counted once the sink has accepted it
+              return true;
           }),
           out_(counting_, end_) {}
     Src(const Src&) = delete;
@@ -580,6 +608,10 @@ public:
             end_.partial(reason::include_files);
             return true;
         }
+        if (oversize_ >= kMaxOversizeReads) { // each over-size file costs a read of kMaxConfigBytes: no more are read
+            end_.partial(reason::config_over_parse_bound);
+            return false;
+        }
         if (macos_)
             path = macos_private_alias(path);
         if (named)
@@ -617,6 +649,7 @@ public:
             end_.note(CoverageState::partial, reason::include_path_refused);
             return true;
         case ReadStatus::over_bound:
+            ++oversize_;
             end_.note(CoverageState::partial, reason::config_over_parse_bound);
             return true;
         case ReadStatus::unanswered:
@@ -809,9 +842,11 @@ public:
     /// Closes the source: no candidate present and nothing else wrong is a complete source whose
     /// reason is `absent`.
     [[nodiscard]] SourceEnd finish(bool file_source) {
-        if (file_source && !present_ && end_.state == CoverageState::complete && !end_.interrupted)
+        // The row cap stops the parse through the sink's refusal, but it is a final end, not an interruption.
+        const bool interrupted = end_.interrupted && !capped_;
+        if (file_source && !present_ && end_.state == CoverageState::complete && !interrupted)
             end_.reason = reason::absent;
-        return SourceEnd{end_.state, end_.reason, end_.interrupted, rows_, peak_};
+        return SourceEnd{end_.state, end_.reason, interrupted, rows_, peak_};
     }
 
 private:
@@ -820,7 +855,8 @@ private:
     bool macos_, windows_;
     ParseEnd end_;
     std::size_t rows_ = 0, files_read_ = 0, live_ = 0, peak_ = 0, depth_ = 0;
-    bool present_ = false, reg_dead_ = false, files_dead_ = false;
+    std::size_t oversize_ = 0;
+    bool present_ = false, reg_dead_ = false, files_dead_ = false, capped_ = false;
     RowSink counting_;
     Emitter out_;
 };
@@ -1017,11 +1053,15 @@ inline SourceSpec registry_source(std::string_view id, std::string_view impl,
 
 /// `<subkey>` each_child with `names` as one call; the children (empty when the key is missing), sorted by
 /// name bytes: the OS promises no enumeration order, so the leg gives one.
+/// `cut` (when given) is true when the listing stopped at the child cap: what it does not name is not proven absent.
 inline std::optional<std::vector<yuzu::agent::win::RegKeyValues>> children_of(Src& s, std::string subkey,
-                                                                              std::vector<std::string> names) {
+                                                                              std::vector<std::string> names,
+                                                                              bool* cut = nullptr) {
     auto r = s.reg(RegRequest{std::move(subkey), std::move(names), true, false});
     if (!r)
         return std::nullopt;
+    if (cut)
+        *cut = r->truncated;
     std::sort(r->keys.begin(), r->keys.end(),
               [](const auto& a, const auto& b) { return a.child < b.child; });
     return std::move(r->keys);
@@ -1035,10 +1075,11 @@ inline SourceSpec schannel_protocols() {
     return registry_source("win.schannel.protocols", "schannel", [](Src& s) {
         for (const auto p : kSchannelProtocols) {
             const std::string key = std::string(kSchannel) + "\\Protocols\\" + std::string(p);
-            const auto kids = children_of(s, key, sv_list({"Enabled", "DisabledByDefault"}));
+            bool cut = false;
+            const auto kids = children_of(s, key, sv_list({"Enabled", "DisabledByDefault"}), &cut);
             if (!kids)
                 return;
-            if (!parse_schannel_protocol(s.ctx(key), p, *kids, s.out()))
+            if (!parse_schannel_protocol(s.ctx(key), p, *kids, s.out(), cut))
                 return;
         }
     });
@@ -1047,8 +1088,9 @@ inline SourceSpec schannel_protocols() {
 inline SourceSpec schannel_algorithms(std::string_view id, std::string_view branch, std::string_view kind) {
     return registry_source(id, "schannel", [branch, kind](Src& s) {
         const std::string key = std::string(kSchannel) + "\\" + std::string(branch);
-        if (const auto kids = children_of(s, key, sv_list({"Enabled"})))
-            (void)parse_schannel_algorithms(s.ctx(key), kind, *kids, s.out());
+        bool cut = false;
+        if (const auto kids = children_of(s, key, sv_list({"Enabled"}), &cut))
+            (void)parse_schannel_algorithms(s.ctx(key), kind, *kids, s.out(), cut);
     });
 }
 

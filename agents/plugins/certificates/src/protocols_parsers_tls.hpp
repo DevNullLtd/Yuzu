@@ -197,8 +197,11 @@ enum class ChildState { read, gone, refused };
 /// and claims nothing: a role with no key gets one `enabled` default row, and a protocol with neither role one
 /// for both. A key or value that could not be READ (any other error) gets no default row: its rows are origin
 /// unknown with value `unreadable`, and the source is inaccessible. `f.path` is the protocol key's path.
+/// `listing_cut`: the child listing stopped at its cap, so a role it does not name may exist: no default row
+/// stands in for it.
 inline bool parse_schannel_protocol(const FileCtx& f, std::string_view protocol,
-                                    std::span<const yuzu::agent::win::RegKeyValues> children, Emitter& out) {
+                                    std::span<const yuzu::agent::win::RegKeyValues> children, Emitter& out,
+                                    bool listing_cut = false) {
     const std::string scope = "protocol=" + std::string(protocol);
     bool client = false, server = false; // the role's key is there, or could not be read: no default stands in
     for (const auto& k : children) {
@@ -218,6 +221,8 @@ inline bool parse_schannel_protocol(const FileCtx& f, std::string_view protocol,
             !detail::emit_yes_no(out, f, *role, scope, k, "DisabledByDefault", "disabled_by_default"))
             return false;
     }
+    if (listing_cut)
+        return true; // absence is not proven by a listing that was cut
     if (!client && !server)
         return out.emit(make_default(f, Role::both, scope, "enabled", kOsDefault));
     for (const auto [seen, role] : {std::pair{client, Role::client}, std::pair{server, Role::server}})
@@ -228,9 +233,11 @@ inline bool parse_schannel_protocol(const FileCtx& f, std::string_view protocol,
 
 /// SCHANNEL Ciphers, Hashes or KeyExchangeAlgorithms: each child is one algorithm with an Enabled
 /// value. `kind` is `cipher`, `hash` or `kex`. A branch with no algorithm child sets nothing: one default row
-/// at scope `<kind>`. A child that could not be read is one `unreadable` row, never a default.
+/// at scope `<kind>`, unless the listing was cut (`listing_cut`: an algorithm it does not name may exist). A child
+/// that could not be read is one `unreadable` row, never a default.
 inline bool parse_schannel_algorithms(const FileCtx& f, std::string_view kind,
-                                      std::span<const yuzu::agent::win::RegKeyValues> children, Emitter& out) {
+                                      std::span<const yuzu::agent::win::RegKeyValues> children, Emitter& out,
+                                      bool listing_cut = false) {
     bool any = false;
     for (const auto& k : children) {
         const auto state = detail::child_state(k);
@@ -246,7 +253,7 @@ inline bool parse_schannel_algorithms(const FileCtx& f, std::string_view kind,
             return false;
         }
     }
-    return any || out.emit(make_default(f, Role::both, std::string(kind), "enabled", kOsDefault));
+    return any || listing_cut || out.emit(make_default(f, Role::both, std::string(kind), "enabled", kOsDefault));
 }
 
 /// The cipher suite order: the `Functions` value of the policy key (scope `policy`) or of the local

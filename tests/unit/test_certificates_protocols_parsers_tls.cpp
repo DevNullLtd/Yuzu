@@ -297,6 +297,29 @@ TEST_CASE("protocols tls: SCHANNEL Enabled 0, 1 and 0xFFFFFFFF and DisabledByDef
     CHECK(as_setting(r1.rows[0]).value == "yes");
 }
 
+TEST_CASE("protocols tls: a SCHANNEL child listing cut at the cap yields no default row", "[protocols][tls]") {
+    const auto f = ctx("win.schannel.protocols", "schannel", "SYSTEM\\x\\TLS 1.1");
+    const std::vector<win::RegKeyValues> only_client = {child("Client", {dword("Enabled", 1), dword("DisabledByDefault", 0)})};
+    // cut: a role the listing does not name may exist, so nothing stands in for it (the Client rows still stand)
+    const auto cut = run([&](Emitter& out) { REQUIRE(parse_schannel_protocol(f, "TLS 1.1", only_client, out, true)); });
+    REQUIRE(cut.rows.size() == 2);
+    for (const auto& row : cut.rows)
+        CHECK(as_setting(row).origin == Origin::explicit_);
+    const auto cut_empty = run([&](Emitter& out) { REQUIRE(parse_schannel_protocol(f, "TLS 1.1", {}, out, true)); });
+    CHECK(cut_empty.rows.empty());
+    // control: the same listing uncut says the missing role is the OS default
+    const auto uncut = run([&](Emitter& out) { REQUIRE(parse_schannel_protocol(f, "TLS 1.1", only_client, out, false)); });
+    REQUIRE(uncut.rows.size() == 3);
+    CHECK(as_setting(uncut.rows[2]).origin == Origin::default_);
+    CHECK(as_setting(uncut.rows[2]).role == Role::server);
+    // the same for an algorithm branch
+    const auto alg = ctx("win.schannel.ciphers", "schannel", "SYSTEM\\x\\Ciphers");
+    const auto alg_cut = run([&](Emitter& out) { REQUIRE(parse_schannel_algorithms(alg, "cipher", {}, out, true)); });
+    CHECK(alg_cut.rows.empty());
+    const auto alg_uncut = run([&](Emitter& out) { REQUIRE(parse_schannel_algorithms(alg, "cipher", {}, out, false)); });
+    CHECK(alg_uncut.rows.size() == 1);
+}
+
 TEST_CASE("protocols tls: an absent SCHANNEL key claims no protocol", "[protocols][tls]") {
     const auto f = ctx("win.schannel.protocols", "schannel", "SYSTEM\\x\\TLS 1.1");
     const auto none = run([&](Emitter& out) { REQUIRE(parse_schannel_protocol(f, "TLS 1.1", {}, out)); });
