@@ -503,6 +503,15 @@ agent_test_exe = executable(
                                                 # the above -- real staged/copied executable payload, real
                                                 # runner spawn (Windows-only TU guard)
     'unit/test_certificates_x509.cpp',        # Wave 2 WP-B: pure libcrypto PEM/DER field extraction
+    'unit/test_cert_der.cpp',                 # cert discover: the pure DER reader and certificate walk (agents/shared/cert_der.hpp), spans and typed extensions over the corpus
+    'unit/test_cert_object.cpp',              # cert discover: certificate-only PEM framing, object id and occurrence id (agents/shared/cert_object.hpp), pure
+    'unit/test_cert_x509_decode.cpp',         # cert discover: decode_x509 (agents/shared/cert_x509.hpp) over the generated corpus, with the truncate-and-flip sweep
+    'unit/test_cert_rows_filter.cpp',         # cert discover: the row generator, budgets and key table (cert_rows.hpp) and the predicate filter with its convenience table (cert_filter.hpp), pure
+    'unit/test_win_cert_store_read.cpp',      # cert discover: the Windows system-store reads (agent-core), the property rule and the two-pass paging over an injected store walk
+    'unit/test_certificates_discover.cpp',    # cert discover: the pure driver (request, keyed adapter, slices, paging inside a row group, sealed cursor) over fake sources
+    'unit/test_certificates_discover_legs.cpp',  # cert discover: the file source over a temp tree (POSIX), the cert-file, p11-kit and Windows blob parsers; temp files use the yuzu_test_ prefix
+    'unit/test_certificates_discover_local_dispatcher.cpp',  # cert discover: the real plugin via LocalDispatcher, real init (cursor key) and the real per-OS plan on the build host
+    'unit/test_sealed_token.cpp',             # cert discover: the keyed mac, keystream and whole-token seal (agents/shared/sealed_token.hpp), pure
     'unit/test_mutation_gate.cpp',            # MutationGate bounded-wait serialization (#3286)
     'unit/test_reconnect_backoff.cpp',        # HA WS-13 (#291): jittered reconnect delay, pure, random source injected
     'unit/test_server_address_parsers.cpp',   # #3429 round 4: pure host:port / IP-literal helpers for
@@ -6101,6 +6110,35 @@ test('file_search read tier tripwire',
 test('file_search read tier tripwire selftest',
   _python3_test,
   args: [files('test_file_search_read_tier_tripwire.py'), '--selftest'],
+  suite: 'docs',
+  timeout: 60,
+)
+
+# The certificates discover definition (content/definitions/certificates.yaml): the row_kind-first
+# field_1..field_11 columns pinned to the eleven row shapes agents/shared/cert_rows.hpp writes, every
+# parameter and its bound read from the headers that enforce them (the convenience table included), the
+# approval mode against the catalogue gate, and the roadmap acceptance that nothing under content/ seeds a
+# result set from the certificates plugin (its stored rows are Forensics-tier).
+test('certificates definition',
+  _python3_test,
+  args: [files('test_certificates_definition.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
+# Certificate discovery never opens, decodes or exports a private key (ADR-3010): the discover sources, the
+# two agent-core store reads and the shared extractor name no key API on any OS, the twelve refused Windows
+# property ids appear only in the refusal table and its static_asserts, and macOS asks about keys for
+# attributes only. The self-test plants each forbidden spelling and requires it be named.
+test('certificates no key material lexical gate',
+  _python3_test,
+  args: [files('test_certificates_no_key_material.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+test('certificates no key material lexical gate selftest',
+  _python3_test,
+  args: [files('test_certificates_no_key_material.py'), '--selftest'],
   suite: 'docs',
   timeout: 60,
 )
