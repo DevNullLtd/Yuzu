@@ -750,7 +750,7 @@ TEST_CASE("protocols legs: a listing is matched without regard to ASCII case on 
     const auto g = collect(find(plan_windows(), "win.openvpn"), w);
     REQUIRE(g.rows.size() == 1);
     CHECK(g.rows[0].find("tls-version-min|1.2") != std::string::npos);
-    CHECK(g.rows[0].find("X.OVPN") != std::string::npos); // the name keeps its case
+    CHECK(g.rows[0].find("X.OVPN") == std::string::npos); // matched, and the profile's name still reaches no locator
 
     Fake m;
     m.dirs["/opt/homebrew/etc/openvpn"] = {"X.CONF"};
@@ -867,6 +867,63 @@ TEST_CASE("protocols legs: the crypto-policies java back-end is a fragment and g
     REQUIRE(g.rows.size() == 1);
     CHECK(g.rows[0].find("|jdk.certpath.disabledalgorithms|MD2") != std::string::npos);
     CHECK(g.rows[0].find("|default|") == std::string::npos);
+}
+
+TEST_CASE("protocols legs: a NetworkManager keyfile or an OpenVPN profile named after a person reaches no locator",
+          "[protocols][legs]") {
+    const std::string nm_dir = "/etc/NetworkManager/system-connections";
+    Fake n;
+    n.dirs[nm_dir] = {"Zed-CorpWifi-Alice.nmconnection", "Alice Home VPN.nmconnection", "Bob.nmconnection"};
+    for (const auto& name : n.dirs[nm_dir])
+        n.files[nm_dir + "/" + name] = "[802-1x]\neap=tls\nca-cert=/etc/ssl/ca.pem\n";
+    const auto g = collect(find(plan_linux(), "linux.networkmanager"), n);
+    // byte order of the file names: "Alice Home VPN" #1, "Bob" #2, "Zed-CorpWifi-Alice" #3
+    REQUIRE(g.rows.size() == 6);
+    CHECK(g.rows[0].find("|" + nm_dir + "/#1|") != std::string::npos);
+    CHECK(g.rows[2].find("|" + nm_dir + "/#2|") != std::string::npos);
+    CHECK(g.rows[4].find("|" + nm_dir + "/#3|") != std::string::npos);
+    for (const auto& row : g.rows)
+        for (const auto* name : {"Alice", "Bob", "CorpWifi", "Zed", "Home VPN", ".nmconnection"})
+            CHECK(row.find(name) == std::string::npos);
+
+    // OpenVPN: the line number follows the ordinal, a relative ca still resolves against the real directory,
+    // and the ordinal counts per directory.
+    Fake o;
+    o.dirs["/etc/openvpn"] = {"alice-home.conf", "work.conf"};
+    o.dirs["/etc/openvpn/client"] = {"bob.conf"};
+    o.files["/etc/openvpn/alice-home.conf"] = "client\nca ca.pem\ntls-version-min 1.2\n";
+    o.files["/etc/openvpn/work.conf"] = "client\ntls-version-min 1.3\n";
+    o.files["/etc/openvpn/client/bob.conf"] = "client\ntls-version-min 1.2\n";
+    const auto h = collect(find(plan_linux(), "linux.openvpn"), o);
+    REQUIRE(h.rows.size() == 4);
+    CHECK(h.rows[0].find("|/etc/openvpn/#1:2|") != std::string::npos); // the ca binding, line 2
+    CHECK(h.rows[0].find("|/etc/openvpn/ca.pem|") != std::string::npos);
+    CHECK(h.rows[1].find("|/etc/openvpn/#1:3|") != std::string::npos);
+    CHECK(h.rows[2].find("|/etc/openvpn/#2:2|") != std::string::npos);
+    CHECK(h.rows[3].find("|/etc/openvpn/client/#1:2|") != std::string::npos);
+    for (const auto& row : h.rows)
+        for (const auto* name : {"alice", "work", "bob", ".conf"})
+            CHECK(row.find(name) == std::string::npos);
+
+    // Windows keeps its separator and macOS its alias.
+    Fake w;
+    w.dirs["C:\\Program Files\\OpenVPN\\config"] = {"Carol Laptop.ovpn"};
+    w.files["C:\\Program Files\\OpenVPN\\config\\Carol Laptop.ovpn"] = "client\ntls-version-min 1.2\n";
+    const auto wg = collect(find(plan_windows(), "win.openvpn"), w);
+    REQUIRE(wg.rows.size() == 1);
+    CHECK(wg.rows[0].find("|C:\\Program Files\\OpenVPN\\config\\#1:2|") != std::string::npos);
+    CHECK(wg.rows[0].find("Carol") == std::string::npos);
+    Fake m;
+    m.dirs["/opt/homebrew/etc/openvpn"] = {"dave.conf"};
+    m.files["/opt/homebrew/etc/openvpn/dave.conf"] = "client\ntls-version-min 1.2\n";
+    const auto mg = collect(find(plan_macos(), "mac.openvpn"), m);
+    REQUIRE(mg.rows.size() == 1);
+    CHECK(mg.rows[0].find("|/opt/homebrew/etc/openvpn/#1:2|") != std::string::npos);
+
+    // Every other source keeps the file path as its locator.
+    Fake s;
+    s.files["/etc/ssh/sshd_config"] = "Ciphers aes256-ctr\n";
+    CHECK(collect(find(plan_linux(), "linux.sshd"), s).rows[0].find("|/etc/ssh/sshd_config:1|") != std::string::npos);
 }
 
 TEST_CASE("protocols legs: glob_match treats a `[` with no closing `]` as a literal character", "[protocols][legs]") {

@@ -66,12 +66,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string>
-#include <utility>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace yuzu::certificates_protocols {
@@ -181,6 +182,12 @@ using CollectFn = std::function<SourceEnd(const Boundaries&, const RowSink&)>;
 /// UTF-16 mark or holds a NUL byte is not parsed (a line walker cannot read it: `unsupported_encoding`).
 /// `xml`: the bytes go to libxml2 as they are, which decodes its own encodings.
 enum class Decode { text, xml };
+
+/// What a file source's rows name as their locator. `file`: the file's path. `ordinal`: the directory the
+/// file was listed in and its 1-based position among that directory's byte-ordered matches (`<dir>/#3`), for
+/// the per-profile sources (NetworkManager, OpenVPN) whose file names are usually a Wi-Fi name, a VPN name or
+/// a person. The parser still resolves a relative path against the real directory.
+enum class Locator { file, ordinal };
 
 struct SourceSpec {
     std::string_view id;
@@ -817,9 +824,10 @@ using FileParse = std::function<bool(Src&, const std::string& path, std::string_
 /// spelling.
 [[nodiscard]] inline SourceSpec file_source(std::string_view id, Family f, std::string_view impl,
                                             std::vector<std::string> patterns, FileParse parse, bool macos = false,
-                                            bool windows = false, Decode decode = Decode::text) {
+                                            bool windows = false, Decode decode = Decode::text,
+                                            Locator locator = Locator::file) {
     auto s = spec_of(id, f, impl, "file");
-    s.collect = [spec = s, patterns = std::move(patterns), parse = std::move(parse), macos, windows, decode](
+    s.collect = [spec = s, patterns = std::move(patterns), parse = std::move(parse), macos, windows, decode, locator](
                     const Boundaries& b, const RowSink& sink) mutable {
         Src src(b, sink, spec, macos, windows);
         for (auto pattern : patterns) {
@@ -829,10 +837,17 @@ using FileParse = std::function<bool(Src&, const std::string& path, std::string_
             }
             // A wildcard in the LEAF means each candidate came from a listing a moment ago: it is a named file.
             const bool listed = has_wild(std::string_view(pattern).substr(pattern.find_last_of("/\\") + 1));
-            for (auto& path : src.expand(std::move(pattern)))
-                if (!src.with_file(std::move(path), [&](const std::string& p, std::string_view t) { return parse(src, p, t); },
+            std::map<std::string, std::size_t> position; // per directory: how many of its matches came before
+            for (auto& path : src.expand(std::move(pattern))) {
+                const auto ordinal = ++position[dirname_of(path)];
+                const char sep = windows ? '\\' : '/';
+                if (!src.with_file(std::move(path),
+                                   [&, ordinal](const std::string& p, std::string_view t) {
+                                       return parse(src, locator == Locator::ordinal ? dirname_of(p) + sep + '#' + std::to_string(ordinal) : p, t);
+                                   },
                                    listed, decode))
                     return src.finish(true);
+            }
         }
         return src.finish(true);
     };
@@ -1190,7 +1205,7 @@ inline SourceSpec mac_managed_prefs() {
                                 false, true));
         p.push_back(file_source("win.openvpn", Family::tls, "openvpn",
                                 {"%ProgramFiles%\\OpenVPN\\config\\*.ovpn", "%ProgramFiles%\\OpenVPN\\config-auto\\*.ovpn"},
-                                openvpn_parse(), false, true));
+                                openvpn_parse(), false, true, Decode::text, Locator::ordinal));
         p.push_back(file_source("win.java", Family::tls, "java",
                                 {"%ProgramFiles%\\Java\\*\\conf\\security\\java.security",
                                  "%ProgramFiles%\\Java\\*\\lib\\security\\java.security",
@@ -1248,9 +1263,11 @@ inline SourceSpec mac_managed_prefs() {
         p.push_back(file_source("linux.strongswan", Family::ipsec, "strongswan", {"/etc/swanctl/swanctl.conf"}, swanctl_parse("/etc/swanctl")));
         p.push_back(file_source("linux.ipsec_conf", Family::ipsec, "ipsec.conf", {"/etc/ipsec.conf"}, ipsec_conf_parse()));
         p.push_back(file_source("linux.openvpn", Family::tls, "openvpn",
-                                {"/etc/openvpn/*.conf", "/etc/openvpn/client/*.conf", "/etc/openvpn/server/*.conf"}, openvpn_parse()));
+                                {"/etc/openvpn/*.conf", "/etc/openvpn/client/*.conf", "/etc/openvpn/server/*.conf"}, openvpn_parse(),
+                                false, false, Decode::text, Locator::ordinal));
         p.push_back(file_source("linux.networkmanager", Family::tls, "networkmanager",
-                                {"/etc/NetworkManager/system-connections/*.nmconnection"}, nm_parse()));
+                                {"/etc/NetworkManager/system-connections/*.nmconnection"}, nm_parse(), false, false,
+                                Decode::text, Locator::ordinal));
         p.push_back(file_source("linux.wpa_supplicant", Family::tls, "wpa_supplicant", {"/etc/wpa_supplicant/*.conf"}, wpa_parse()));
         return p;
     }();
@@ -1289,7 +1306,8 @@ inline SourceSpec mac_managed_prefs() {
                                 },
                                 true));
         p.push_back(file_source("mac.openvpn", Family::tls, "openvpn",
-                                {"/opt/homebrew/etc/openvpn/*.conf", "/usr/local/etc/openvpn/*.conf"}, openvpn_parse(), true));
+                                {"/opt/homebrew/etc/openvpn/*.conf", "/usr/local/etc/openvpn/*.conf"}, openvpn_parse(), true, false,
+                                Decode::text, Locator::ordinal));
         p.push_back(mac_profiles());
         p.push_back(mac_managed_prefs());
         return p;

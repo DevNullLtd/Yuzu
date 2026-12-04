@@ -237,7 +237,8 @@ inline Role openvpn_role(std::string_view text) {
 } // namespace detail
 
 /// One OpenVPN configuration file: its TLS and cipher settings and the `ca` and `cert` files it
-/// names (relative to the config file's directory). Inline blocks (`<key>`, `<cert>`, `<tls-auth>`,
+/// names (relative to the config file's directory: the directory part of `f.path`, whose last component the
+/// leg replaces with the profile's ordinal so that the profile's name reaches no locator). Inline blocks (`<key>`, `<cert>`, `<tls-auth>`,
 /// `<secret>`) are skipped unread; `key`, `tls-auth`, `tls-crypt`, `pkcs12`, `auth-user-pass` and every
 /// other directive are dropped. A file with no tls-version-min gets one default row, unless a block was left
 /// open (the rest of the file was skipped, so what it set is unknown). A block never closed, and a line the
@@ -314,7 +315,9 @@ inline void nm_canon(std::string& key, std::string& value) {
 } // namespace detail
 
 /// A `*.nmconnection` keyfile: the 802.1X EAP method and certificate files, the Wi-Fi key management
-/// and the VPN service type. The INI model has no line numbers: the locator is the file.
+/// and the VPN service type. The INI model has no line numbers: the locator is the one the leg hands in, the
+/// source directory and the keyfile's ordinal (never its name, which NetworkManager takes from the connection
+/// id: a Wi-Fi name or a person).
 inline bool parse_nm_keyfile(std::string_view text, const FileCtx& f, Emitter& out) {
     const auto doc = yuzu::shared::parse_ini(text, detail::nm_canon);
     const auto find = [&](std::string_view section, std::string_view key) -> const std::string* {

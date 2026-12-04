@@ -128,8 +128,11 @@ struct Setting {
     Role role = Role::unknown;
     Origin origin = Origin::unknown;
     std::string source_id;
-    std::string locator; ///< the config file path with line, or the registry key
-    std::string scope;   ///< the block the setting sits in (global, server block, Match, Host ...)
+    /// The config file path with line, or the registry key. For a per-profile source (NetworkManager, OpenVPN) the
+    /// file name is NOT used (it is usually a Wi-Fi name, a VPN name or a person): it is `<directory>/#<n>`, n the
+    /// profile's position among the directory's byte-ordered matches.
+    std::string locator;
+    std::string scope; ///< the block the setting sits in (global, server block, Match, Host ...)
     std::string key;
     std::string value;
 };
