@@ -2699,7 +2699,8 @@ TEST_CASE("#5513 dormant (prefer_spark=true): a post-boot held push never report
 TEST_CASE("prefer_spark=false never populates unsupported_rules_, even for a type "
           "with no mechanism",
           "[spark][guardian][reconcile]") {
-    auto opened = KvStore::open(unique_kv_path());
+    yuzu::test::TempDbFile kv_file{unique_kv_path()}; // declared first: destroyed last, after `kv` closes
+    auto opened = KvStore::open(kv_file.path);
     REQUIRE(opened.has_value());
     KvStore kv{std::move(*opened)};
     SparkEngine spark_engine; // no mechanism registered - file-change would be
@@ -2781,7 +2782,8 @@ TEST_CASE("macOS: every mechanism is unsupported under spark preference - the re
 
 TEST_CASE("SparkDisabled never populates unsupported_rules_ either",
           "[spark][guardian][reconcile]") {
-    auto opened = KvStore::open(unique_kv_path());
+    yuzu::test::TempDbFile kv_file{unique_kv_path()}; // declared first: destroyed last, after `kv` closes
+    auto opened = KvStore::open(kv_file.path);
     REQUIRE(opened.has_value());
     KvStore kv{std::move(*opened)};
     SparkEngine spark_engine;
@@ -2967,7 +2969,8 @@ TEST_CASE("wire_spark_engine reports Available; --spark-disable reports SparkDis
         CHECK(f.engine->spark_availability() == GuardianEngine::SparkAvailability::Available);
     }
     {
-        auto opened = KvStore::open(unique_kv_path());
+        yuzu::test::TempDbFile kv_file{unique_kv_path()}; // declared first: destroyed last, after `kv` closes
+        auto opened = KvStore::open(kv_file.path);
         REQUIRE(opened.has_value());
         KvStore kv{std::move(*opened)};
         GuardianEngine engine{&kv, "agent-test", /*prefer_spark=*/true};
@@ -2976,7 +2979,8 @@ TEST_CASE("wire_spark_engine reports Available; --spark-disable reports SparkDis
         CHECK(engine.spark_availability() == GuardianEngine::SparkAvailability::SparkDisabled);
     }
     {
-        auto opened = KvStore::open(unique_kv_path());
+        yuzu::test::TempDbFile kv_file{unique_kv_path()}; // declared first: destroyed last, after `kv` closes
+        auto opened = KvStore::open(kv_file.path);
         REQUIRE(opened.has_value());
         KvStore kv{std::move(*opened)};
         GuardianEngine engine{&kv, "agent-test", /*prefer_spark=*/true};
@@ -3001,7 +3005,8 @@ TEST_CASE("wire_spark_engine reports Available; --spark-disable reports SparkDis
 TEST_CASE("GuardianEngine::arm_stats(): prefer_spark_=true but Unwired (wire_spark_engine "
           "never called) stays ABSENT, not a false-present {0,0}",
           "[spark][guardian][arm_stats]") {
-    auto opened = KvStore::open(unique_kv_path());
+    yuzu::test::TempDbFile kv_file{unique_kv_path()}; // declared first: destroyed last, after `kv` closes
+    auto opened = KvStore::open(kv_file.path);
     REQUIRE(opened.has_value());
     KvStore kv{std::move(*opened)};
     GuardianEngine engine{&kv, "agent-test", /*prefer_spark=*/true};
@@ -3021,7 +3026,8 @@ TEST_CASE("GuardianEngine::arm_stats(): prefer_spark_=true but Unwired (wire_spa
 TEST_CASE("GuardianEngine::arm_stats(): prefer_spark_=true but SparkFailed (boot failed) "
           "stays ABSENT",
           "[spark][guardian][arm_stats]") {
-    auto opened = KvStore::open(unique_kv_path());
+    yuzu::test::TempDbFile kv_file{unique_kv_path()}; // declared first: destroyed last, after `kv` closes
+    auto opened = KvStore::open(kv_file.path);
     REQUIRE(opened.has_value());
     KvStore kv{std::move(*opened)};
     GuardianEngine engine{&kv, "agent-test", /*prefer_spark=*/true};
@@ -3040,7 +3046,8 @@ TEST_CASE("GuardianEngine::arm_stats(): prefer_spark_=true but SparkFailed (boot
 TEST_CASE("GuardianEngine::arm_stats(): prefer_spark_=true but SparkDisabled "
           "(--spark-disable) stays ABSENT",
           "[spark][guardian][arm_stats]") {
-    auto opened = KvStore::open(unique_kv_path());
+    yuzu::test::TempDbFile kv_file{unique_kv_path()}; // declared first: destroyed last, after `kv` closes
+    auto opened = KvStore::open(kv_file.path);
     REQUIRE(opened.has_value());
     KvStore kv{std::move(*opened)};
     GuardianEngine engine{&kv, "agent-test", /*prefer_spark=*/true};
@@ -3096,7 +3103,8 @@ TEST_CASE("GuardianEngine::arm_stats(): prefer_spark_=true, Available, not stopp
     // through it. Uses the file's own documented PRODUCTION wire order instead (wire_spark_engine()
     // before start_local() - see "a production-order restart..." above) and stops BEFORE calling
     // start_local(), so ack_ledger_ has never had begin_*_application() called on it at all.
-    auto opened = KvStore::open(unique_kv_path());
+    yuzu::test::TempDbFile kv_file{unique_kv_path()}; // declared first: destroyed last, after `kv` closes
+    auto opened = KvStore::open(kv_file.path);
     REQUIRE(opened.has_value());
     KvStore kv{std::move(*opened)};
     SparkEngine spark_engine;
@@ -3118,7 +3126,8 @@ TEST_CASE("GuardianEngine::arm_stats(): prefer_spark_=true, Available, not stopp
 TEST_CASE("prefer_spark=false (the rung 7 production default) never attempts spark, "
           "even when Available",
           "[spark][guardian][reconcile]") {
-    auto opened = KvStore::open(unique_kv_path());
+    yuzu::test::TempDbFile kv_file{unique_kv_path()}; // declared first: destroyed last, after `kv` closes
+    auto opened = KvStore::open(kv_file.path);
     REQUIRE(opened.has_value());
     KvStore kv{std::move(*opened)};
     SparkEngine spark_engine;
@@ -3187,7 +3196,8 @@ TEST_CASE("journal_age_stats: present on a live prefer_spark worker, nullopt whe
     // posture that keeps a pre-flip fleet from paging on a "stale" inert journal: a
     // fabricated 0 would be wrong the other way (it claims a live fresh worker).
     {
-        auto opened = KvStore::open(unique_kv_path());
+        yuzu::test::TempDbFile kv_file{unique_kv_path()}; // declared first: destroyed last, after `kv` closes
+        auto opened = KvStore::open(kv_file.path);
         REQUIRE(opened.has_value());
         KvStore kv{std::move(*opened)};
         SparkEngine spark_engine;
@@ -3222,7 +3232,8 @@ TEST_CASE("wire_spark_engine constructs the spark workers unconditionally but st
     // started-but-dormant worker). This drives both classes' started_for_test() directly.
     {
         // prefer_spark=false + wired: both constructed, neither started.
-        auto opened = KvStore::open(unique_kv_path());
+        yuzu::test::TempDbFile kv_file{unique_kv_path()}; // declared first: destroyed last, after `kv` closes
+        auto opened = KvStore::open(kv_file.path);
         REQUIRE(opened.has_value());
         KvStore kv{std::move(*opened)};
         SparkEngine spark_engine;
@@ -3304,7 +3315,8 @@ TEST_CASE("prefer_spark=true: journaled event_ids embed the real agent_id (#2237
 
 TEST_CASE("prefer_spark=false: no lifecycle record is journaled (inert)",
           "[spark][guardian][reconcile][journal]") {
-    auto opened = KvStore::open(unique_kv_path());
+    yuzu::test::TempDbFile kv_file{unique_kv_path()}; // declared first: destroyed last, after `kv` closes
+    auto opened = KvStore::open(kv_file.path);
     REQUIRE(opened.has_value());
     KvStore kv{std::move(*opened)};
     SparkEngine spark_engine;
@@ -3439,7 +3451,8 @@ TEST_CASE("prefer_spark=true: page_journal kicks the drain worker into a paging 
 
 TEST_CASE("prefer_spark=false: page_journal + tick are inert (no pass, journal untouched)",
           "[spark][guardian][reconcile][journal]") {
-    auto opened = KvStore::open(unique_kv_path());
+    yuzu::test::TempDbFile kv_file{unique_kv_path()}; // declared first: destroyed last, after `kv` closes
+    auto opened = KvStore::open(kv_file.path);
     REQUIRE(opened.has_value());
     KvStore kv{std::move(*opened)};
     // Seed the journal namespace with a batch that must be left untouched.
@@ -3472,7 +3485,8 @@ TEST_CASE("prefer_spark=false: page_journal + tick are inert (no pass, journal u
 
 TEST_CASE("prefer_spark=false: journal telemetry is all-zero (aggregate inertness)",
           "[spark][guardian][reconcile][journal]") {
-    auto opened = KvStore::open(unique_kv_path());
+    yuzu::test::TempDbFile kv_file{unique_kv_path()}; // declared first: destroyed last, after `kv` closes
+    auto opened = KvStore::open(kv_file.path);
     REQUIRE(opened.has_value());
     KvStore kv{std::move(*opened)};
     SparkEngine spark_engine;
@@ -3511,7 +3525,8 @@ TEST_CASE("journal_stats() surfaces evicted_unclassified from the engine's real 
     // ships field 0 -> the fleet gauge is permanently ABSENT, reading as "nothing to report".
     // This drives the engine's OWN journal to one unclassified eviction and asserts it arrives
     // through journal_stats(). Deleting the assignment turns this red (item 3, consult gap 1).
-    auto opened = KvStore::open(unique_kv_path());
+    yuzu::test::TempDbFile kv_file{unique_kv_path()}; // declared first: destroyed last, after `kv` closes
+    auto opened = KvStore::open(kv_file.path);
     REQUIRE(opened.has_value());
     KvStore kv{std::move(*opened)};
     SparkEngine spark_engine;
@@ -3569,7 +3584,9 @@ TEST_CASE("journal_stats() forwards the drain worker's cross-lane hold release c
     };
     auto gate = std::make_shared<Gate>(); // shared: the parked detached send keeps it alive
 
-    auto opened = KvStore::open(unique_kv_path());
+    yuzu::test::TempDbFile kv_file{unique_kv_path()}; // declared first: destroyed last, after `kv` closes
+
+    auto opened = KvStore::open(kv_file.path);
     REQUIRE(opened.has_value());
     KvStore kv{std::move(*opened)};
     SparkEngine spark_engine;
@@ -3887,6 +3904,7 @@ TEST_CASE("a worker-thread mtx_ acquisition aborts the process (death test)",
     // OS-thread exit), and under TSan that makes the child die at its first thread start
     // (die_after_fork; seen 2 of 6 runs on rung 9c PR-1). Wait for quiescence first, loudly.
     // The child is short-lived and aborts; it never returns to the harness.
+    yuzu::test::TempDbFile kv_file{unique_kv_path()}; // the child opens it; the parent removes it
     REQUIRE(yuzu::test::wait_until_quiescent());
     const pid_t pid = ::fork();
     REQUIRE(pid >= 0);
@@ -3900,7 +3918,9 @@ TEST_CASE("a worker-thread mtx_ acquisition aborts the process (death test)",
         // the whole assertion.
         ::signal(SIGABRT, SIG_DFL);
 
-        auto opened = KvStore::open(unique_kv_path());
+        // kv_file is the PARENT's, declared before fork(): this child aborts or _exit()s, so a
+        // TempDbFile owned here would never run its destructor.
+        auto opened = KvStore::open(kv_file.path);
         if (!opened)
             ::_exit(90); // distinct codes so the parent can tell setup failure from no-abort
         KvStore kv{std::move(*opened)};
@@ -3980,6 +4000,7 @@ TEST_CASE("a GuardianIoExecutor::submit() completion callback taking mtx_ aborts
     // an isolated child executable would remove it and is noted as the follow-up. Until
     // then, wait for thread quiescence (governance pass-3 qe-2/cp-1/cs-4) so the fork is
     // never taken with a stray worker alive - TSan kills such a child at its first thread.
+    yuzu::test::TempDbFile kv_file{unique_kv_path()}; // the child opens it; the parent removes it
     REQUIRE(yuzu::test::wait_until_quiescent());
     const pid_t pid = ::fork();
     REQUIRE(pid >= 0);
@@ -3988,7 +4009,9 @@ TEST_CASE("a GuardianIoExecutor::submit() completion callback taking mtx_ aborts
         // ---- child ----
         ::signal(SIGABRT, SIG_DFL);
 
-        auto opened = KvStore::open(unique_kv_path());
+        // kv_file is the PARENT's, declared before fork(): this child aborts or _exit()s, so a
+        // TempDbFile owned here would never run its destructor.
+        auto opened = KvStore::open(kv_file.path);
         if (!opened)
             ::_exit(90);
         KvStore kv{std::move(*opened)};
@@ -6003,6 +6026,7 @@ TEST_CASE("rung 9c PR-2 governance hardening: an IDENTICAL repeat push recovers 
     // persist_generation_locked() - policy_generation() stayed wedged at 0
     // forever, exactly the production-live defect governance found.
     const auto kv_path = unique_kv_path();
+    yuzu::test::TempDbFile kv_file{kv_path}; // declared first: destroyed last, after `kv` closes
     auto opened = KvStore::open(kv_path);
     REQUIRE(opened.has_value());
     KvStore kv{std::move(*opened)};
@@ -8219,7 +8243,9 @@ TEST_CASE("#4685 AC2 (File, real mechanism): an already-armed rule undergoing a 
         REQUIRE(set_file_test_controls_for_test(*mech, std::move(ctl)));
     }
 
-    auto opened = KvStore::open(unique_kv_path());
+    yuzu::test::TempDbFile kv_file{unique_kv_path()}; // declared first: destroyed last, after `kv` closes
+
+    auto opened = KvStore::open(kv_file.path);
     REQUIRE(opened.has_value());
     KvStore kv{std::move(*opened)};
     SparkEngine spark_engine;
@@ -8345,7 +8371,9 @@ TEST_CASE("#4685 AC3 (Registry, real mechanism): an already-armed rule undergoin
         REQUIRE(set_registry_test_controls_for_test(*mech, std::move(ctl)));
     }
 
-    auto opened = KvStore::open(unique_kv_path());
+    yuzu::test::TempDbFile kv_file{unique_kv_path()}; // declared first: destroyed last, after `kv` closes
+
+    auto opened = KvStore::open(kv_file.path);
     REQUIRE(opened.has_value());
     KvStore kv{std::move(*opened)};
     SparkEngine spark_engine;
@@ -12742,7 +12770,8 @@ TEST_CASE("#5605 T9: a re-push that inherits a staged capture does not double-co
 
 TEST_CASE("#5605 T10: prefer_spark=false reports nullopt even with a wired, published persister",
           "[spark][guardian][baseline][5605]") {
-    auto opened = KvStore::open(unique_kv_path());
+    yuzu::test::TempDbFile kv_file{unique_kv_path()}; // declared first: destroyed last, after `kv` closes
+    auto opened = KvStore::open(kv_file.path);
     REQUIRE(opened.has_value());
     KvStore kv{std::move(*opened)};
     yuzu::agent::SparkEngine spark_engine;
@@ -12764,7 +12793,8 @@ TEST_CASE("#5605 T10: prefer_spark=false reports nullopt even with a wired, publ
 
 TEST_CASE("#5605 T11: prefer_spark=true reports nullopt before wiring and a present 0 after",
           "[spark][guardian][baseline][5605]") {
-    auto opened = KvStore::open(unique_kv_path());
+    yuzu::test::TempDbFile kv_file{unique_kv_path()}; // declared first: destroyed last, after `kv` closes
+    auto opened = KvStore::open(kv_file.path);
     REQUIRE(opened.has_value());
     KvStore kv{std::move(*opened)};
     yuzu::agent::SparkEngine spark_engine;
@@ -12788,7 +12818,8 @@ TEST_CASE("#5605 T11: prefer_spark=true reports nullopt before wiring and a pres
 TEST_CASE("#5605 T12: a wiring that fails AFTER the persister was published reads nullopt, "
           "not a live 0 (Dave's ruling Q1: rollback unpublishes)",
           "[spark][guardian][baseline][5605]") {
-    auto opened = KvStore::open(unique_kv_path());
+    yuzu::test::TempDbFile kv_file{unique_kv_path()}; // declared first: destroyed last, after `kv` closes
+    auto opened = KvStore::open(kv_file.path);
     REQUIRE(opened.has_value());
     KvStore kv{std::move(*opened)};
     // A stopped SparkEngine refuses register_consumer ("engine is stopped"), which is the
@@ -12815,7 +12846,8 @@ TEST_CASE("#5605 T12b: a poller reading the heartbeat getters while a wiring fai
           "[spark][guardian][baseline][5605]") {
     // Written for ThreadSanitizer as much as for the assertions: the getters are lock-free and
     // read the published persister pointer while wire_spark_engine's rollback clears it.
-    auto opened = KvStore::open(unique_kv_path());
+    yuzu::test::TempDbFile kv_file{unique_kv_path()}; // declared first: destroyed last, after `kv` closes
+    auto opened = KvStore::open(kv_file.path);
     REQUIRE(opened.has_value());
     KvStore kv{std::move(*opened)};
     yuzu::agent::SparkEngine spark_engine;
