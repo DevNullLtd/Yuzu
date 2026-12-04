@@ -309,6 +309,7 @@ void clear_connection_fields(AgentSession& s) {
     s.stream = nullptr;
     s.server_context = nullptr;
     s.peer_cert_pem.clear(); // PR3 H-1: stream gone → nothing to sweep
+    s.stream_identity_bound = false; // ADR-3011: a gone stream proved nothing
     // PLAN item 5: a stream that's gone has nothing live to route a
     // dispatch-tagged command through, gateway or not — clear the
     // advertised-capability set alongside the other connection-lifetime
@@ -322,7 +323,7 @@ void clear_connection_fields(AgentSession& s) {
 std::shared_ptr<AgentSession>
 AgentRegistry::set_stream(const std::string& agent_id, AgentCommandStream* stream,
                           grpc::ServerContext* context, const std::string& peer_cert_pem,
-                          const std::string& session_id) {
+                          const std::string& session_id, bool identity_bound) {
     std::lock_guard lock(mu_);
     // The stream and the session id are published together, under this one mu_ hold. What can
     // throw runs before the stream pointer is stored, so a throw never leaves the session pointing
@@ -335,6 +336,7 @@ AgentRegistry::set_stream(const std::string& agent_id, AgentCommandStream* strea
         std::lock_guard slock(session->stream_mu);
         session->peer_cert_pem = peer_cert_pem; // PR3 H-1: for the revocation sweep
         session->stream = stream;
+        session->stream_identity_bound = identity_bound; // ADR-3011: with the stream, one hold
         session->server_context = context;
         session->last_activity_epoch_ms.store(
             std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -359,6 +361,7 @@ void AgentRegistry::detach_stream(const std::shared_ptr<AgentSession>& session,
             mine = true;
             own_context = session->server_context;
             session->stream = nullptr;
+            session->stream_identity_bound = false; // ADR-3011: unpublished with the stream
             session->gateway_wire_capabilities.clear();
         }
     }
@@ -390,6 +393,7 @@ void AgentRegistry::clear_stream(const std::string& agent_id) {
     {
         std::lock_guard slock(session->stream_mu);
         session->stream = nullptr;
+        session->stream_identity_bound = false; // ADR-3011
         session->server_context = nullptr;
         session->peer_cert_pem.clear(); // PR3 H-1: stream gone → nothing to sweep
     }
@@ -863,6 +867,23 @@ bool gateway_capability_missing(const AgentSession& session, yuzu::MetricsRegist
     return true;
 }
 
+/// ADR-3011 D4: a secret-bearing command is never queued for a gateway, never sent through the HA
+/// directory route and never written to a stream that did not prove the agent. Counted
+/// (`yuzu_server_secret_delivery_refused_total{reason}`) and logged naming the agent and the
+/// command id only, like `gateway_capability_missing` above. A command with no secrets is never
+/// refused here. `reason` is `gateway_route` or `unbound_stream`.
+bool refuse_secret_route(const ClassifiedCommand& cmd, yuzu::MetricsRegistry& metrics,
+                         const std::string& agent_id, std::string_view reason) {
+    if (!carries_secrets(cmd.wire()))
+        return false;
+    metrics.counter("yuzu_server_secret_delivery_refused_total", {{"reason", std::string(reason)}})
+        .increment();
+    spdlog::warn("send: refusing to deliver secret-bearing command {} to agent {} ({})",
+                 ::yuzu::log_id_token(cmd.wire().command_id()), ::yuzu::log_id_token(agent_id),
+                 reason);
+    return true;
+}
+
 } // namespace
 
 namespace {
@@ -912,6 +933,7 @@ bool AgentRegistry::deliver(AgentSession& s, const std::string& agent_id,
                             const ClassifiedCommand& cmd, std::chrono::seconds deadline) {
     AgentCommandStream* stream = nullptr;
     grpc::ServerContext* context = nullptr;
+    bool identity_bound = false;
     {
         std::lock_guard slock(s.stream_mu);
         // #1004: prefer the gateway-pending path when `gateway_node` is set.
@@ -924,6 +946,10 @@ bool AgentRegistry::deliver(AgentSession& s, const std::string& agent_id,
         // black-hole where the command is Write()-en into the gateway's
         // Subscribe stream and never reaches the agent.
         if (!s.gateway_node.empty()) {
+            // ADR-3011 D4: the gateway terminates TLS and proxies the stream, so the server
+            // cannot see the agent's certificate; and the vendored proto would drop the field.
+            if (refuse_secret_route(cmd, metrics_, agent_id, "gateway_route"))
+                return false;
             // PLAN item 5: DENY, counted and logged, never silently downgraded —
             // checked under stream_mu, which already guards
             // gateway_wire_capabilities (set/cleared under the same lock).
@@ -943,9 +969,14 @@ bool AgentRegistry::deliver(AgentSession& s, const std::string& agent_id,
         }
         stream = s.stream;
         context = s.server_context;
+        // ADR-3011: read with the stream, in the same hold, so the flag judged is the flag of the
+        // connection written to.
+        identity_bound = s.stream_identity_bound;
     }
     if (!stream)
         return false;
+    if (!identity_bound && refuse_secret_route(cmd, metrics_, agent_id, "unbound_stream"))
+        return false; // before any Write: nothing reaches a stream that did not prove the agent
     // The write is bounded by cancelling the stream at the deadline, which ends a pending Write.
     // `context` is borrowed from the stream's handler, which cannot return while this thread holds
     // write_mu (detach_stream), and `guard` is destroyed before the caller releases it. A null
@@ -1016,6 +1047,9 @@ bool AgentRegistry::send_via_directory(const std::string& agent_id, const Classi
             session = it->second;
     }
     if (!session) {
+        // ADR-3011 D4: no local session means the directory route to another replica or a gateway.
+        if (refuse_secret_route(cmd, metrics_, agent_id, "gateway_route"))
+            return false;
         std::lock_guard glock(gw_pending_mu_);
         gw_pending_.push_back({agent_id, cmd.wire(), cluster_id});
         return true;
@@ -1041,6 +1075,10 @@ bool AgentRegistry::send_via_directory(const std::string& agent_id, const Classi
             slock.unlock(); // send_to takes write_mu, then stream_mu
         return send_to(agent_id, cmd);
     }
+    // ADR-3011 D4: a local session with no stream and no gateway has no path that proves the
+    // agent; the queue below would hand the command to a gateway.
+    if (refuse_secret_route(cmd, metrics_, agent_id, "gateway_route"))
+        return false;
     std::lock_guard glock(gw_pending_mu_);
     gw_pending_.push_back({agent_id, cmd.wire(), cluster_id});
     return true;

@@ -608,6 +608,13 @@ struct AgentSession {
     // the agent presented no client cert. Guarded by stream_mu alongside stream/
     // server_context.
     std::string peer_cert_pem;
+    /// ADR-3011: true only when the Subscribe call that attached the current stream presented the
+    /// agent's own verified client certificate (`AgentServiceImpl::stream_identity_bound`). Stored
+    /// by `set_stream` in the same `stream_mu` hold as the stream pointer and cleared with it, so
+    /// the send path reads the flag and the stream together and cannot judge one connection and
+    /// write another. Default false: every `set_stream` caller that does not say so stays
+    /// fail-closed for a secret-bearing command.
+    bool stream_identity_bound = false;
     /// PLAN item 5 (CC-03): the literal wire-capability strings this agent's
     /// gateway advertised on its most recent CONNECTED
     /// `StreamStatusNotification` — empty for a direct (non-gateway) agent
@@ -698,7 +705,8 @@ public:
                                              AgentCommandStream* stream,
                                              grpc::ServerContext* context = nullptr,
                                              const std::string& peer_cert_pem = {},
-                                             const std::string& session_id = {});
+                                             const std::string& session_id = {},
+                                             bool identity_bound = false);
 
     /// A stream's handler calls this on every exit path before it returns. It unpublishes `stream`
     /// if that is still the session's stream (a finished stream is cleared by identity), waits for
