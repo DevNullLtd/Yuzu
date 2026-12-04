@@ -85,6 +85,12 @@ def problems(files):
     out = []
 
     # 1. exactly one production caller of open_secret_for_dispatch, in server.cpp
+    # build_classified_command's definition body (checks 1 and 8): from the LAST name before the
+    # function's final return, which is the definition (the earlier hits are call sites).
+    server = normalise(files["server.cpp"])
+    end = server.find("return std::move(*finalized);")
+    start = server.rfind("build_classified_command(", 0, end) if end >= 0 else -1
+    body = server[start:end] if 0 <= start < end else ""
     callers = {}
     for name, text in files["server_sources"].items():
         if name in ("plugin_config_store.cpp", "plugin_config_store.hpp"):
@@ -95,14 +101,10 @@ def problems(files):
     if callers != {"server.cpp": 1}:
         out.append("1: open_secret_for_dispatch must have exactly one production caller, in "
                    f"server.cpp (found {callers or 'none'})")
-    else:
-        server = normalise(files["server.cpp"])
-        build = re.search(r"build_classified_command\(.*?return std::move\(\*finalized\);", server)
-        if not build or "open_secret_for_dispatch(" not in build.group(0):
-            out.append("1: the one open_secret_for_dispatch caller is not inside build_classified_command")
+    elif "open_secret_for_dispatch(" not in body:
+        out.append("1: the one open_secret_for_dispatch caller is not inside build_classified_command")
 
     # 2. the plugin-config codec's audit hook: set once with a lambda, cleared once
-    server = normalise(files["server.cpp"])
     if len(re.findall(r"plugin_config_secret_codec_->set_audit_hook\(\s*\[this\]", server)) != 1:
         out.append("2: plugin_config_secret_codec_->set_audit_hook([this]...) must be wired exactly once")
     if len(re.findall(r"plugin_config_secret_codec_->set_audit_hook\(\s*\{\s*\}\s*\)", server)) != 1:
@@ -214,9 +216,6 @@ def problems(files):
             out.append(f"7: {rel} mentions DeliveredSecret: D4 (no gateway carriage) no longer holds")
 
     # 8. the evidence row: written before the dispatch is recorded, and failing closed
-    end = server.find("return std::move(*finalized);")
-    start = server.rfind("build_classified_command(", 0, end) if end >= 0 else -1
-    body = server[start:end] if 0 <= start < end else ""
     at_secrets = body.find("carries_secrets(")
     at_record = body.find("record_command_dispatch(")
     seg = body[at_secrets:at_record] if 0 <= at_secrets < at_record else ""
@@ -306,6 +305,20 @@ class SelfTest(unittest.TestCase):
         files = load()
         files["server_sources"]["command_routes.cpp"] += "\nauto x = store->open_secret_for_dispatch(a, b);\n"
         self.assertTrue(any(p.startswith("1:") for p in problems(files)))
+
+    def test_the_one_opener_call_moved_out_of_the_definition(self):
+        # The call survives in server.cpp (so clause 1 still sees one caller there) but sits in a
+        # function placed between the first call site and the definition, where a span that starts
+        # at the first call site would still contain it.
+        head = "    std::expected<detail::ClassifiedCommand, detail::DispatchDenial> build_classified_command("
+        files = self.mutate("server.cpp", "plugin_config_store_->open_secret_for_dispatch(p, k)",
+                            "plugin_config_store_->open_other(p, k)")
+        text = files["server.cpp"]
+        self.assertEqual(text.count(head), 1, "stale mutation: definition head not found once")
+        files["server.cpp"] = files["server_sources"]["server.cpp"] = text.replace(
+            head, "    void stray() { store->open_secret_for_dispatch(a, b); }\n" + head)
+        self.assertIn("1: the one open_secret_for_dispatch caller is not inside build_classified_command",
+                      problems(files))
 
     def test_codec_hook_not_cleared(self):
         files = self.mutate("server.cpp", "plugin_config_secret_codec_->set_audit_hook({});", "")
