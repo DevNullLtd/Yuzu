@@ -107,55 +107,13 @@ enum class Magic { none, pem, der, jks, jceks, sqlite };
 }
 
 // ---- the key-derivation work budget ----
+// Defined with the readers that spend it (certificates_keystore_pkcs.hpp); named here because the scan shells and
+// the tests know it as the scan's budget.
 
-/// One derivation at most this many iterations (every real-tool default is 2,000 to 100,000).
-inline constexpr std::uint64_t kKdfMaxIterations = 1'000'000;
-/// One file's derivations together at most this many iteration units.
-inline constexpr std::uint64_t kKdfMaxTotalIterations = 3'000'000;
-/// One file at most this many encrypted safes.
-inline constexpr std::size_t kKdfMaxEncryptedSafes = 16;
-
-/// Stands in front of EVERY derivation a reader of one file makes (a PKCS#12 MAC check, each decrypt, a BKS
-/// integrity key). The reader reads the iteration count from the structure BEFORE the call and asks `admit`; a
-/// scheme whose cost cannot be read that way is never run. The first refusal is final: every later `admit` of the
-/// same file answers it again, so a reader that goes on after a refusal still derives nothing.
-class KdfBudget {
-public:
-    enum class Verdict { ok, over_bound, stopped };
-    enum class Use { check, safe }; ///< `safe` is a decrypt of one encrypted safe and counts against the safe limit
-
-    explicit KdfBudget(std::function<bool()> stop = {}) : stop_(std::move(stop)) {}
-
-    /// The checks, in this order: one derivation over the per-call limit, the file's running total, the
-    /// encrypted-safe count, then the action's stop predicate. Only `ok` is charged.
-    [[nodiscard]] Verdict admit(std::uint64_t iterations, Use use = Use::check) {
-        if (refused_)
-            return *refused_;
-        if (iterations > kKdfMaxIterations || iterations > kKdfMaxTotalIterations - total_ ||
-            (use == Use::safe && safes_ >= kKdfMaxEncryptedSafes))
-            return refuse(Verdict::over_bound);
-        if (stop_ && stop_())
-            return refuse(Verdict::stopped);
-        total_ += iterations;
-        if (use == Use::safe)
-            ++safes_;
-        return Verdict::ok;
-    }
-
-    /// The refusal that ended this file's derivations, if one did.
-    [[nodiscard]] std::optional<Verdict> refused() const noexcept { return refused_; }
-
-private:
-    Verdict refuse(Verdict v) {
-        refused_ = v;
-        return v;
-    }
-
-    std::function<bool()> stop_;
-    std::uint64_t total_ = 0;
-    std::size_t safes_ = 0;
-    std::optional<Verdict> refused_;
-};
+using keystore::KdfBudget;
+using keystore::kKdfMaxEncryptedSafes;
+using keystore::kKdfMaxIterations;
+using keystore::kKdfMaxTotalIterations;
 
 // ---- the parser ----
 
