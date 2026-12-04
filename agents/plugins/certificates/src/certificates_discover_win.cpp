@@ -199,11 +199,16 @@ std::vector<Source> build_platform_plan(const PlatformCtx& ctx) {
     // Profiles whose hive is not loaded: the `My` store on disk only.
     bool ok = false;
     const auto records = yuzu::win::enumerate_profile_records(ok);
-    const auto hku = yuzu::win::enumerate_hku_subkeys_checked();
-    if (!ok || !hku.error.empty()) {
+    if (!ok) {
         plan.push_back(failing_source("win:profiles", "user", {"inaccessible", "read_failed"}));
         return plan;
     }
+    const auto hku = yuzu::win::enumerate_hku_subkeys_checked();
+    if (!hku.error.empty()) { // a listing that failed or moved is never read as "no profile is loaded"
+        plan.push_back(failing_source("win:profiles", "user", {"inaccessible", "hku_list_incomplete"}));
+        return plan;
+    }
+    const auto& loaded_hives = hku.names; // read at once: the HKU gate pins that no return lies between the check and this
     FileLeg leg;
     leg.fs = fsw::make_fs_ops(fsw::live_drive_class);
     leg.root_state = [fs = leg.fs](const std::string& path) {
@@ -222,7 +227,7 @@ std::vector<Source> build_platform_plan(const PlatformCtx& ctx) {
     for (const auto& rec : records) {
         if (yuzu::profiles::is_system_sid(rec.sid) || rec.profile_image_path.empty())
             continue;
-        if (yuzu::profiles::classify_hive_state(rec.sid, hku.names) != yuzu::profiles::HiveState::not_loaded)
+        if (yuzu::profiles::classify_hive_state(rec.sid, loaded_hives) != yuzu::profiles::HiveState::not_loaded)
             continue; // a loaded hive is the live Users location's
         const std::string root =
             fsw::walk_path_from_native(rec.profile_image_path) + "/AppData/Roaming/Microsoft/SystemCertificates/My/Certificates";

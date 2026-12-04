@@ -932,7 +932,7 @@ TEST_CASE("discover slices: a deadline ends the slice between two objects with a
 
 TEST_CASE("discover slices: coverage reasons are the closed table, and a reader that throws ends the slice as an internal error",
           "[certificates_discover]") {
-    for (const auto r : {"absent", "permission_denied", "root_is_link", "profile_hive_not_loaded", "needs_user_session",
+    for (const auto r : {"absent", "permission_denied", "root_is_link", "profile_hive_not_loaded", "hku_list_incomplete", "needs_user_session",
                          "store_changed_during_read", "duplicate_run_over_page", "over_object_bound", "deadline_exceeded",
                          "abandoned_call_pending", "call_in_progress", "slice_continues", ""})
         CHECK(cd::known_reason(r));

@@ -88,12 +88,13 @@ inline constexpr std::array<std::string_view, 7> kSourceKinds = {"machine", "use
 /// is a defect (tests/unit/test_certificates_discover*.cpp pin each shell's reasons to the table).
 inline constexpr std::array<std::string_view, 5> kCoverageStates = {"complete", "partial", "inaccessible",
                                                                     "unsupported", "not_attempted"};
-inline constexpr std::array<std::string_view, 24> kCoverageReasons = {
+inline constexpr std::array<std::string_view, 25> kCoverageReasons = {
     "absent",
     "permission_denied",
     "root_is_link",
     "network_mount",
     "profile_hive_not_loaded",
+    "hku_list_incomplete",
     "needs_user_session",
     "store_changed_during_read",
     "duplicate_run_over_page",
