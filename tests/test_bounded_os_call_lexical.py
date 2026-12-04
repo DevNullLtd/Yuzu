@@ -54,10 +54,9 @@ BANNED = (
 BANNED_CODES = ("FSCTL_ENUM_USN_DATA", "FSCTL_QUERY_USN_JOURNAL", "FSCTL_GET_NTFS_VOLUME_DATA")
 ALLOWED = {("firewall/src/firewall_plugin.cpp", "GetAdaptersAddresses"),
            ("installed_apps/src/installed_apps_pkgdb_read.hpp", "read_host_packages"),
-           # the first consumers of the bounded content read (certificates `discover`, ADR-3010): the Linux trust
-           # roots and the Windows on-disk `My` blobs, one file at a time through fs_read::read_bounded
-           ("certificates/src/certificates_discover_linux.cpp", "read_file_content_chunk"),
-           ("certificates/src/certificates_discover_win.cpp", "read_file_content_chunk")}
+           # the first consumer of the bounded content read (certificates `discover`, ADR-3010): the Linux trust
+           # roots, one file at a time through fs_read::read_bounded
+           ("certificates/src/certificates_discover_linux.cpp", "read_file_content_chunk")}
 
 # Frozen plugin-local sites, relative to agents/plugins: definitions of bounded_call* wrappers
 # count too. Lower a number when a site moves to agent-core; never raise one (ADR-3008 D7 repeats
@@ -196,7 +195,7 @@ def scan(name, raw, seam):
     for m in CONTENT_READ.finditer(code):
         if (name, m[1]) not in ALLOWED:
             found.append(f"{name}: names {m[1]}, the bounded file content read: only the files in ALLOWED "
-                         "here may (today the Linux and Windows shells of certificates `discover`); a new "
+                         "here may (today the Linux shell of certificates `discover`); a new "
                          "consumer adds its file to ALLOWED here, on purpose (ADR-3008)")
     return tuple(found), len(SITE.findall(code))
 

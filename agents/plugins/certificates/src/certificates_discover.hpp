@@ -564,7 +564,6 @@ struct FileRoot {
     std::string root; ///< absolute, no `..`
     std::string store_id;
     FileParser parse;
-    std::string user; ///< the account the root belongs to (a Windows profile's SID), empty for none: `occ.user`
 };
 
 namespace detail {
@@ -766,7 +765,6 @@ inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
             item.occ.source_id = root.id;
             item.occ.store_id = root.store_id;
             item.occ.store_or_path = found->path;
-            item.occ.user = root.user;
             item.occ.ordinal = k;
             item.occ.offset = o.offset;
             item.occ.discriminator = std::to_string(o.offset);
@@ -781,11 +779,8 @@ inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
                 if (found->stamp->birth_s) // only where the OS reported one, never a stand-in
                     time_prop("file.birth", *found->stamp->birth_s);
             }
-            // ONE key answer per occurrence: a parser that knows the key (a Windows blob carries the key provider
-            // property, so present or none) states it; a file that says nothing about a key is `unknown`
-            if (std::ranges::none_of(item.occ.props, [](const sc::Prop& p) { return p.key == "key.association"; }))
-                for (auto& p : key_answer("unknown"))
-                    item.occ.props.push_back(std::move(p));
+            for (auto& p : key_answer("unknown")) // a file says nothing about a key
+                item.occ.props.push_back(std::move(p));
             item.position_before = k == 0 ? detail::encode_file_pos({resume->pos, 0, std::nullopt})
                                           : detail::encode_file_pos({resume->pos, k, found->stamp});
             chunk.items.push_back(std::move(item));
