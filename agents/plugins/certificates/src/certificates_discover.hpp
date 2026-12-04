@@ -701,6 +701,8 @@ inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
                 };
                 time_prop("file.modified", found->stamp->mtime_s);
                 time_prop("file.changed", found->stamp->ctime_s);
+                if (found->stamp->birth_s) // only where the OS reported one, never a stand-in
+                    time_prop("file.birth", *found->stamp->birth_s);
             }
             for (auto& p : key_answer("unknown")) // a file says nothing about a key
                 item.occ.props.push_back(std::move(p));

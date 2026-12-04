@@ -413,6 +413,47 @@ TEST_CASE("discover file leg: driven through a slice, the rows of a real certifi
     CHECK(exts == 14);
 }
 
+TEST_CASE("discover file leg: file.birth is emitted where the stamp carries one and never otherwise",
+          "[certificates_discover_legs]") {
+    yuzu::test::TempDir tmp("yuzu_test_certdiscover_");
+    fs::create_directories(tmp.path / "certs");
+    const fs::path root = fs::canonical(tmp.path / "certs");
+    write_file(root / "leaf.pem", pem("CERTIFICATE", raw_of(corpus::kRsaLeafHex)));
+    const auto birth_of = [&](std::optional<std::int64_t> injected) -> std::vector<std::string> {
+        cd::FileLeg leg = real_leg();
+        const auto real = leg.read_chunk;
+        leg.read_chunk = [real, injected](const std::string& path, std::uint64_t off, std::size_t n) {
+            auto c = real(path, off, n);
+            c.stamp.birth_s = injected; // what this OS's stamp reported, replaced by the case's own answer
+            return c;
+        };
+        const auto walked = walk_all(cd::file_reader(root_of(root), leg));
+        REQUIRE(walked.items.size() == 1);
+        std::vector<std::string> out;
+        for (const auto& p : walked.items[0].occ.props)
+            if (p.key == "file.birth")
+                out.push_back(p.value);
+        return out;
+    };
+    CHECK(birth_of(1600000000) == std::vector<std::string>{"2020-09-13T12:26:40Z"});
+    CHECK(birth_of(std::nullopt).empty()); // no creation time reported: no row, and no stand-in
+    // the real stamp of this host: macOS always reports one; elsewhere it is absent or a valid time
+    const auto real_birth = [&] {
+        const auto walked = walk_all(cd::file_reader(root_of(root), real_leg()));
+        REQUIRE(walked.items.size() == 1);
+        std::vector<std::string> out;
+        for (const auto& p : walked.items[0].occ.props)
+            if (p.key == "file.birth")
+                out.push_back(p.value);
+        return out;
+    }();
+#if defined(__APPLE__)
+    REQUIRE(real_birth.size() == 1);
+#endif
+    for (const auto& t : real_birth)
+        CHECK(sc::detail::is_rfc3339_utc(t));
+}
+
 TEST_CASE("discover file leg: a CERTIFICATE block over a key body gives no row and none of its bytes",
           "[certificates_discover_legs]") {
     // a PKCS#8-shaped DER under a CERTIFICATE label frames as one object but does not walk as a certificate:

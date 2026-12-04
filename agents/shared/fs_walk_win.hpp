@@ -703,8 +703,9 @@ struct Stamp {
 }
 
 /// The stamp of an open handle (fs_read::stamped_chunk): volume serial, file index, size, last-write time and
-/// ChangeTime (FileBasicInfo), the last two converted the same way. ChangeTime is whatever the volume reports,
-/// and equality is all the reader asks of it. What the stamp cannot see is in fs_read.hpp. nullopt when either
+/// ChangeTime (FileBasicInfo), the last two converted the same way, and the CreationTime from the same query
+/// (information only: it is out of the stamp's equality, and a zero CreationTime is absent). ChangeTime is
+/// whatever the volume reports, and equality is all the reader asks of it. What the stamp cannot see is in fs_read.hpp. nullopt when either
 /// query fails: a failed ChangeTime query is never a zero that would silently restore an older stamp.
 [[nodiscard]] inline std::optional<fs_read::FileStamp> content_stamp(HANDLE h) {
     BY_HANDLE_FILE_INFORMATION info{};
@@ -716,13 +717,18 @@ struct Stamp {
     const std::uint64_t ticks = (static_cast<std::uint64_t>(info.ftLastWriteTime.dwHighDateTime) << 32) |
                                 info.ftLastWriteTime.dwLowDateTime;
     const auto change = static_cast<std::uint64_t>(basic.ChangeTime.QuadPart);
+    const auto created = static_cast<std::uint64_t>(basic.CreationTime.QuadPart);
+    std::optional<std::int64_t> birth;
+    if (created != 0)
+        birth = unix_seconds_from_filetime(created);
     return fs_read::FileStamp{info.dwVolumeSerialNumber,
                               (static_cast<std::uint64_t>(info.nFileIndexHigh) << 32) | info.nFileIndexLow,
                               (static_cast<std::uint64_t>(info.nFileSizeHigh) << 32) | info.nFileSizeLow,
                               unix_seconds_from_filetime(ticks),
                               static_cast<std::int64_t>(ticks % 10000000u) * 100,
                               unix_seconds_from_filetime(change),
-                              static_cast<std::int64_t>(change % 10000000u) * 100};
+                              static_cast<std::int64_t>(change % 10000000u) * 100,
+                              birth};
 }
 
 /// Opens `walk_path` for a content read: an attribute-only probe first, the data handle only after the probe
