@@ -600,13 +600,6 @@ bool PluginConfigStore::seed_kill_switch_default_off(std::string_view plugin,
     return seed_default_off_row(plugin, "", reason, os);
 }
 
-bool PluginConfigStore::seed_action_kill_switch_default_off(std::string_view plugin,
-                                                             std::string_view action,
-                                                             std::string_view reason) {
-    // An empty action would seed the whole plugin off: refuse it here, never write it.
-    return !action.empty() && seed_default_off_row(plugin, action, reason, "");
-}
-
 bool PluginConfigStore::seed_default_off_row(std::string_view plugin, std::string_view action,
                                              std::string_view reason, std::string_view os) {
     if (!open_)

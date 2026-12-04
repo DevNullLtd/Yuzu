@@ -78,7 +78,9 @@ inline constexpr std::int64_t kArmingHoldSeconds = 90;
 
 /// The creator's CURRENT legacy admin role, evaluated LAZILY (only when the decision needs it:
 /// RBAC off, a non-Read pair, a non-engine principal), so the auth store is not read for a Read
-/// pair or under enforced RBAC. `unexpected` = the store could not answer.
+/// pair or under enforced RBAC. `unexpected` = the store could not answer. Also the input of
+/// `resolve_forensics_visible_stored` (forensics_visibility_stored.hpp), which needs it with
+/// RBAC off for the floored Forensics:Read pair.
 using LegacyAdminFn = std::function<ArmingResult()>;
 
 /// The arming answer for a creator whose auth-store lookup FAILED with `e`. An account that does

@@ -82,12 +82,18 @@ class ComponentInventoryDefinitionColumns(unittest.TestCase):
             self.assertNotIn("switched off", text, action)
             self.assertIn("ships enabled", text, action)
 
-    def test_native_definition_states_the_default_off_contract_and_the_bounds(self):
+    def test_scan_carries_no_kill_switch_text(self):
+        text = " ".join(_definition("scan")["metadata"]["description"].split())
+        self.assertNotIn("kill-switch", text)
+        self.assertNotIn("switched off", text)
+
+    def test_native_definition_states_the_on_by_default_contract_and_the_bounds(self):
         d = _definition("native")
         text = " ".join(d["metadata"]["description"].split())
-        for needle in ("switched off", "/api/v1/plugin-config/component_inventory/kill-switch", "action=native",
-                       "5,000 rows", "package_tree_skipped", "/usr/local/lib"):
+        for needle in ("on by default", "switches it off", "/api/v1/plugin-config/component_inventory/kill-switch",
+                       "action=native", "5,000 rows", "package_tree_skipped", "/usr/local/lib"):
             self.assertIn(needle, text)
+        self.assertNotIn("switched off until", text)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,143 @@
+#pragma once
+
+/// @file file_search_job_runner.hpp
+/// The lifecycle driver of fleet file-search jobs. `create` is the ONE way a job
+/// comes into being; `tick` collects stored answers, moves each job on and
+/// dispatches the next slices. The server owns the thread that calls `tick`
+/// (leader only) and joins it before the stores. The rules are in
+/// file_search_job_rules.hpp and the state is in FileSearchJobStore.
+///
+/// Authority, asked again on every tick. Both answers are three-state:
+///   - stored rows are read only while the job's creator holds global
+///     Forensics:Read, and the job runs only while its creator is an
+///     administrator.
+///   - a definite "no" to either ends the job. An answer that could not be
+///     determined holds it (nothing is read, recorded or dispatched), and only
+///     the job window still applies.
+///   - a slice is dispatched as the creator, through the same confined dispatch
+///     chokepoint as any operator dispatch. A refusal there sends nothing and the
+///     claim is reverted. It never ends the job, because the chokepoint fails
+///     closed and cannot tell a refusal from a store it could not read.
+///
+/// `create` may run on any thread; `tick` has one caller at a time. No store
+/// lease is held across a dispatch or a response read.
+
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <functional>
+#include <optional>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "authz_model.hpp"           // authz::VisibleSet
+#include "dispatch_caller.hpp"       // DispatchCaller
+#include "dispatch_confined_arms.hpp" // ConfinedDispatchOutcome
+#include "file_search_job_rules.hpp"
+#include "file_search_job_store.hpp"
+#include "forensics_visibility.hpp"  // ForensicsVisibility, ForensicsPluginSet
+
+namespace yuzu::server {
+
+class ResponseStore;
+
+/// One stored response row of a slice: the only three columns that are copied.
+struct SliceChunk {
+    std::int64_t id{0};
+    int status{0};
+    std::string output;
+};
+
+/// A slice's stored answer.
+struct ChunkRead {
+    std::vector<SliceChunk> chunks;
+    /// Some row of the NEWEST page had status >= 1 when the read began.
+    bool terminal{false};
+    /// A read bound was reached: the chunks are not the whole answer.
+    bool saturated{false};
+};
+
+/// The production read of one slice's stored answer, newest page first, through
+/// the Forensics tier: `visible` is what the visibility resolver answered for the
+/// job's creator. An unwired plugin set reads no row. nullopt = a page could not
+/// be read. The bounds are parameters for tests.
+[[nodiscard]] std::optional<ChunkRead>
+read_slice_chunks(const ResponseStore& store, const ForensicsPluginSet* plugins,
+                  const std::string& execution_id, const std::string& agent_id,
+                  const authz::VisibleSet& visible,
+                  std::size_t max_chunks = file_search_job::kMaxAnswerChunks,
+                  std::size_t max_bytes = file_search_job::kMaxAnswerBytes);
+
+class FileSearchJobRunner {
+public:
+    /// The file_search request parameters of a job, passed to each agent as stored.
+    struct JobSpec {
+        std::string root;
+        std::string pattern;
+        std::string kinds;
+    };
+
+    struct Deps {
+        FileSearchJobStore* store{nullptr};
+        /// The creator's CURRENT dispatch identity, passed to `dispatch` unchanged.
+        std::function<DispatchCaller(const std::string& username)> caller_for;
+        std::function<ConfinedDispatchOutcome(
+            const std::string& plugin, const std::string& action,
+            const std::vector<std::string>& agent_ids,
+            const std::unordered_map<std::string, std::string>& parameters,
+            const std::string& execution_id, const DispatchCaller& caller)>
+            dispatch;
+        std::function<ForensicsVisibility(const std::string& username)> forensics_for;
+        /// The creator's CURRENT administrator role. true = an administrator; false = definitely
+        /// not (no such account, or another role); unexpected = the auth store could not answer.
+        std::function<std::expected<bool, std::string>(const std::string& username)> admin_for;
+        /// nullopt = the response store could not be read.
+        std::function<std::optional<ChunkRead>(const std::string& execution_id,
+                                               const std::string& agent_id,
+                                               const authz::VisibleSet& visible)>
+            read_chunks;
+        /// Epoch milliseconds. Unset = the system clock.
+        std::function<std::int64_t()> now_ms;
+        /// True stops the tick before its next read or dispatch. Unset = never.
+        std::function<bool()> should_stop;
+        /// The leader epoch each claim is fenced on, read at claim time. Unset
+        /// fences every claim out.
+        std::function<FileSearchJobStore::Fence()> fence;
+    };
+
+    explicit FileSearchJobRunner(Deps deps);
+
+    /// The job id, or a refusal token: `empty_targets`,
+    /// `forensics_read_required`, `confirmation_required`, or `unavailable` (the
+    /// only retryable one). A refusal stores nothing and dispatches nothing.
+    /// `confirm` is the caller's explicit choice and is never inferred. `create` does not check
+    /// that the creator is an administrator: `tick` ends the job of a creator who is not one.
+    [[nodiscard]] std::expected<std::string, std::string>
+    create(const JobSpec& spec, std::vector<std::string> targets, bool confirm,
+           const std::string& creator);
+
+    /// One scheduler cycle over every active job.
+    void tick();
+
+private:
+    /// A job still active after its collection, with its devices as stored then.
+    struct Admissible {
+        FileSearchJobStore::JobRow job;
+        std::vector<FileSearchJobStore::DeviceRow> devices;
+    };
+
+    /// Reads and records the answers of the job's in-flight devices.
+    void collect(const FileSearchJobStore::JobRow& job, const authz::VisibleSet& visible,
+                 std::int64_t now);
+    /// The trial verdict, then completion. True when the job is to end.
+    [[nodiscard]] bool settle(FileSearchJobStore::JobRow& job,
+                              const std::vector<FileSearchJobStore::DeviceRow>& devices,
+                              std::int64_t now);
+    /// Claims and dispatches the next slices within the in-flight budget.
+    void admit(const std::vector<Admissible>& jobs);
+
+    Deps d_;
+};
+
+} // namespace yuzu::server

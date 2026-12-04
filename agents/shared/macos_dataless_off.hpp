@@ -30,6 +30,9 @@ public:
         if (changed_)
             ::setiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD, previous_);
     }
+    /// true when the policy was switched OFF. A failed set call leaves materialisation as it was, so a caller
+    /// that must never trigger a download (a content read) checks this and refuses when it is false.
+    [[nodiscard]] bool engaged() const noexcept { return changed_; }
     DatalessMaterializationOff(const DatalessMaterializationOff&) = delete;
     DatalessMaterializationOff& operator=(const DatalessMaterializationOff&) = delete;
 

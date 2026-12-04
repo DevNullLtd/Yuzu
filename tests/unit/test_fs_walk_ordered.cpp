@@ -1,6 +1,6 @@
 /**
- * test_component_walk_ordered.cpp -- tests for walk_ordered(), the sorted depth-first resumable walk
- * of the on-demand file search (agents/plugins/component_inventory/src/component_walk.hpp). The walk is
+ * test_fs_walk_ordered.cpp -- tests for walk_ordered(), the sorted depth-first resumable walk
+ * of the on-demand file search (agents/shared/fs_walk.hpp). The walk is
  * driven over MemTree and its fake clock; identities (dev, file id) are stamped by a decorating
  * FsOps::list kept in this file. No test touches a disk, a process or the wall clock, and open_file is
  * never called (MemTree::total_opens stays 0).
@@ -56,23 +56,26 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
-#include "component_fixture_tree.hpp"
-#include "component_walk.hpp"
 #include "file_search_cursor.hpp"
+#include "fs_walk_fixture_tree.hpp"
+
+#include <fs_walk.hpp>
 
 #include <algorithm>
 #include <chrono>
 #include <compare>
 #include <cstdint>
+#include <cstdio>
 #include <functional>
+#include <limits>
 #include <map>
 #include <set>
 #include <string>
 #include <utility>
 #include <vector>
 
-using namespace yuzu::component_inventory;
-using namespace yuzu::component_inventory::fixture;
+using namespace yuzu::shared::fs_walk;
+using namespace yuzu::shared::fs_walk::fixture;
 using namespace std::chrono_literals;
 namespace fsr = yuzu::shared::file_search;
 using T = DirEntry::Type;
@@ -108,6 +111,22 @@ struct Rig {
         const auto inner = o.list;
         o.list = [this, inner](const std::string& d, std::size_t cap) {
             ListResult r = inner(d, cap);
+            if (r.error)
+                if (const auto c = causes.find(d); c != causes.end())
+                    r.cause = c->second;
+            if (const auto it = ids.find(d); it != ids.end()) {
+                r.dev = it->second.dev;
+                r.file_id = it->second.id;
+            }
+            for (auto& e : r.entries)
+                if (const auto it = ids.find(walk_detail::join(d, e.name)); it != ids.end())
+                    e.file_id = it->second.id;
+            return r;
+        };
+        // The paged listing is decorated the same way: the directory's own identity, the entries' ids, a cause.
+        const auto inner_page = o.list_page;
+        o.list_page = [this, inner_page](const std::string& d, const ListFloor& floor, std::size_t cap) {
+            ListResult r = inner_page(d, floor, cap);
             if (r.error)
                 if (const auto c = causes.find(d); c != causes.end())
                     r.cause = c->second;
@@ -225,12 +244,12 @@ struct Concat {
 
 /// Runs slices to completion, cutting by max_entries (kind 0), max_rows (1) or a fake-clock deadline of
 /// `k` NEW listings per slice (2). Every non-complete slice must advance, forward, without a restart.
-Concat run_sliced(Rig& r, int kind, std::size_t k) {
+Concat run_sliced(Rig& r, int kind, std::size_t k, const WalkLimits& base = WalkLimits{}) {
     Concat c;
     fsr::Position pos;
     r.fs.list_step = kind == 2 ? 1ms : 0ms;
     for (;;) {
-        WalkLimits lim;
+        WalkLimits lim = base;
         std::chrono::milliseconds budget = 1h;
         if (kind == 0)
             lim.max_entries = k;
@@ -1356,4 +1375,437 @@ TEST_CASE("walk_ordered: a root that fails on a resumed slice completes with one
     CHECK(res.gaps[0].path == "/r");
     CHECK(res.gaps[0].cause == Cause::dir_unreadable);
     CHECK(r.visits.empty());
+}
+
+// ---- the opt-in paged directory mode (WalkLimits::paged_dirs, FsOps::list_page) ----
+
+namespace {
+
+/// `n` file entries named f000000, f000001, ...: byte order is numeric order, and the names are all the same length.
+std::vector<DirEntry> numbered_files(std::size_t n, std::size_t first = 0) {
+    std::vector<DirEntry> es;
+    es.reserve(n);
+    for (std::size_t i = first; i < first + n; ++i) {
+        char name[16];
+        std::snprintf(name, sizeof name, "f%06zu", i);
+        es.push_back(F(name));
+    }
+    return es;
+}
+
+Strs paths_of(const std::string& dir, const std::vector<DirEntry>& es) {
+    Strs out;
+    for (const auto& e : es)
+        out.push_back(walk_detail::join(dir, e.name));
+    return out;
+}
+
+WalkLimits paged(std::size_t cap) {
+    WalkLimits lim;
+    lim.paged_dirs = true;
+    lim.max_dir_entries = cap;
+    return lim;
+}
+
+/// A directory of `n` files under /r with the identity a paging leg must report.
+void paged_root(Rig& r, std::size_t n) {
+    r.dir("/r", numbered_files(n));
+    r.ids["/r"] = {1, 5};
+}
+
+bool has_duplicates(const Strs& v) {
+    return std::set<std::string>(v.begin(), v.end()).size() != v.size();
+}
+
+} // namespace
+
+TEST_CASE("walk_ordered paged: with the flag off a directory over the cap is one dir_truncated gap and list_page "
+          "is never called",
+          "[fs_walk][paged]") {
+    Rig r;
+    paged_root(r, 25);
+    WalkLimits lim;
+    lim.max_dir_entries = 10; // paged_dirs stays false
+    const auto res = slice(r, {}, lim);
+    CHECK(res.stop == Stop::complete);
+    CHECK(tokens(res) == Strs{"dir_truncated /r"});
+    CHECK(r.visits.empty());
+    CHECK(r.fs.page_calls.empty());
+}
+
+TEST_CASE("walk_ordered paged: with the flag on and a leg without list_page the same gap", "[fs_walk][paged]") {
+    Rig r;
+    paged_root(r, 25);
+    auto ops = r.ops();
+    ops.list_page = nullptr;
+    const auto res = walk_ordered("/r", {}, paged(10), ops, r.fs.clock + 1h, r.visitor());
+    CHECK(res.stop == Stop::complete);
+    CHECK(tokens(res) == Strs{"dir_truncated /r"});
+    CHECK(r.visits.empty());
+    CHECK(r.fs.page_calls.empty());
+}
+
+TEST_CASE("walk_ordered paged: a 50,001-entry directory is visited completely in one slice, in name order, "
+          "in two pages",
+          "[fs_walk][paged]") {
+    Rig r;
+    paged_root(r, 50001); // filled directly: add_file is quadratic
+    WalkLimits lim;
+    lim.paged_dirs = true; // the default cap of 50,000
+    lim.max_rows = 100000; // the default of 20,000 rows would end the slice
+    const auto res = slice(r, {}, lim);
+    CHECK(res.stop == Stop::complete);
+    CHECK_FALSE(res.restarted);
+    CHECK(res.gaps.empty());
+    CHECK(res.stats.entries == 50001);
+    CHECK(r.visits == paths_of("/r", r.fs.dirs["/r"]));
+    REQUIRE(r.fs.page_calls.size() == 2);
+    CHECK(r.fs.page_calls[0].floor.name.empty());
+    CHECK(r.fs.page_calls[1].floor.name == "f049999"); // above the last name of the first page
+    CHECK_FALSE(r.fs.page_calls[1].floor.inclusive);
+}
+
+TEST_CASE("walk_ordered paged: across slices every name is visited once, every slice advances and every position "
+          "round-trips the cursor codec",
+          "[fs_walk][paged]") {
+    Rig r;
+    paged_root(r, 50001);
+    WalkLimits base;
+    base.paged_dirs = true;
+    base.max_rows = 100000; // the entry budget, not the default 20,000 rows, ends each slice
+    base.max_entries = 20000;
+    fsr::Cursor in;
+    in.query_hash.fill(7);
+    Strs all;
+    std::size_t slices = 0;
+    for (;; ++slices) {
+        REQUIRE(slices < 10);
+        r.visits.clear();
+        const auto res = slice(r, in.position, base);
+        all.insert(all.end(), r.visits.begin(), r.visits.end());
+        if (res.stop == Stop::complete)
+            break;
+        CHECK(res.stop == Stop::budget_entries);
+        CHECK(res.advanced);
+        CHECK_FALSE(res.restarted);
+        in = fsr::next_cursor(in, res.position, res.restarted, res.gaps.size() + res.gaps_dropped);
+        const std::string token = fsr::encode_cursor(in);
+        REQUIRE_FALSE(token.empty());
+        const auto back = fsr::decode_cursor(token, in.query_hash);
+        REQUIRE(back.has_value());
+        CHECK(*back == in);
+    }
+    CHECK(slices == 2); // 20,000 + 20,000 + the rest
+    CHECK_FALSE(has_duplicates(all));
+    CHECK(all == paths_of("/r", r.fs.dirs["/r"]));
+}
+
+TEST_CASE("walk_ordered paged: any slice budget gives the visit sequence of one unbudgeted walk (cap 7, nested)",
+          "[fs_walk][paged]") {
+    Rig r;
+    Lcg g{20261203};
+    // Three levels, every directory over the cap of 7, names inserted in a scrambled order.
+    const std::function<void(const std::string&, std::size_t)> fill = [&](const std::string& path, std::size_t depth) {
+        std::vector<DirEntry> es;
+        std::vector<std::string> subdirs;
+        const std::size_t n = depth == 0 ? 100 : 9 + g.below(20);
+        for (std::size_t i = 0; i < n; ++i) {
+            char name[16];
+            std::snprintf(name, sizeof name, "n%03zu", (i * 37 + 11) % 997);
+            if (depth < 2 && g.below(5) == 0) {
+                es.push_back(D(name));
+                subdirs.push_back(name);
+            } else {
+                es.push_back(F(name));
+            }
+        }
+        r.dir(path, std::move(es));
+        r.ids[path] = {1, std::hash<std::string>{}(path) | 1};
+        for (const auto& sub : subdirs)
+            fill(walk_detail::join(path, sub), depth + 1);
+    };
+    fill("/r", 0);
+    // The scrambled insertion repeats a name now and then: the walker keeps the first of a repeated name, and
+    // so does a page, because the run is left whole.
+    const auto whole = slice(r, {}, paged(7));
+    REQUIRE(whole.stop == Stop::complete);
+    const Strs expected = r.visits;
+    REQUIRE(expected.size() > 100);
+
+    for (const int kind : {0, 1, 2}) {
+        for (const std::size_t k : {std::size_t{2}, std::size_t{3}, std::size_t{7}, std::size_t{8}, std::size_t{13}, std::size_t{50}}) {
+            INFO("kind " << kind << " k " << k);
+            const Concat c = run_sliced(r, kind, k, paged(7));
+            REQUIRE(c.ok);
+            CHECK(c.visits == expected);
+        }
+    }
+}
+
+TEST_CASE("walk_ordered paged: resuming inside a child of a paged directory starts the first page at the frame name",
+          "[fs_walk][paged]") {
+    Rig r;
+    std::vector<DirEntry> root = numbered_files(20, 100);
+    root.push_back(D("m"));
+    r.dir("/r", root);
+    r.dir("/r/m", numbered_files(20));
+    r.ids["/r"] = {1, 5};
+    r.ids["/r/m"] = {1, 10};
+    // The previous slice stopped inside /r/m after f000009.
+    const fsr::Position in{1, 5, {{"m", 1, 10}}, "f000009"};
+    const auto res = slice(r, in, paged(7));
+    CHECK(res.stop == Stop::complete);
+    CHECK_FALSE(res.restarted);
+    REQUIRE_FALSE(r.fs.page_calls.empty());
+    CHECK(r.fs.page_calls[0].dir == "/r");
+    CHECK(r.fs.page_calls[0].floor.name == "m"); // the frame name, inclusive: the entry is entered, not skipped
+    CHECK(r.fs.page_calls[0].floor.inclusive);
+    REQUIRE(r.fs.page_calls.size() >= 2);
+    CHECK(r.fs.page_calls[1].dir == "/r/m");
+    CHECK(r.fs.page_calls[1].floor.name == "f000009"); // above the last completed name of the innermost level
+    CHECK_FALSE(r.fs.page_calls[1].floor.inclusive);
+    // /r/m itself is not visited a second time, and the entries of /r/m after the cursor are. The names of /r that
+    // sort below the frame name ("f..." < "m") were done by an earlier slice and are not listed again.
+    const auto has = [&](const std::string& p) { return std::ranges::find(r.visits, p) != r.visits.end(); };
+    CHECK_FALSE(has("/r/m"));
+    CHECK_FALSE(has("/r/m/f000009"));
+    CHECK(has("/r/m/f000010"));
+    CHECK(has("/r/m/f000019"));
+    CHECK_FALSE(has("/r/f000100"));
+    for (const auto& call : r.fs.page_calls)
+        CHECK_FALSE((call.dir == "/r" && call.floor.name.empty())); // /r was never listed from its start
+}
+
+TEST_CASE("walk_ordered paged: a slice that ends between two pages resumes above the last completed name",
+          "[fs_walk][paged]") {
+    Rig r;
+    paged_root(r, 20);
+    r.fs.list_step = 0ms;
+    // The deadline passes while the 7th (last) entry of the first page is visited: the slice ends at the page
+    // boundary, with the position at that entry, and the second page is never fetched.
+    r.hook = [&](const std::string& path) {
+        if (path == "/r/f000006")
+            r.fs.clock += 2h;
+    };
+    const auto first = slice(r, {}, paged(7), 1h);
+    CHECK(first.stop == Stop::budget_time);
+    CHECK(first.advanced);
+    CHECK(first.position == (fsr::Position{1, 5, {}, "f000006"}));
+    CHECK(r.visits.size() == 7);
+    CHECK(r.fs.page_calls.size() == 1);
+
+    r.hook = nullptr;
+    r.fs.page_calls.clear();
+    r.fs.clock = Rig{}.fs.clock;
+    const Strs head = r.visits;
+    r.visits.clear();
+    const auto second = slice(r, first.position, paged(7));
+    CHECK(second.stop == Stop::complete);
+    REQUIRE_FALSE(r.fs.page_calls.empty());
+    CHECK(r.fs.page_calls[0].floor.name == "f000006");
+    CHECK_FALSE(r.fs.page_calls[0].floor.inclusive);
+    Strs all = head;
+    all.insert(all.end(), r.visits.begin(), r.visits.end());
+    CHECK(all == paths_of("/r", r.fs.dirs["/r"]));
+}
+
+TEST_CASE("walk_ordered paged: an identity that changes between two pages restarts the directory (duplicates, no omission)",
+          "[fs_walk][paged]") {
+    Rig r;
+    paged_root(r, 20);
+    r.hook = [&](const std::string& path) {
+        if (path == "/r/f000006")
+            r.ids["/r"] = {1, 99}; // replaced after its first page was listed
+    };
+    const auto res = slice(r, {}, paged(7));
+    CHECK(res.stop == Stop::complete);
+    CHECK(res.restarted);
+    const auto all = paths_of("/r", r.fs.dirs["/r"]);
+    // The first seven are visited again from the start of the replaced directory; every name is visited.
+    CHECK(std::set<std::string>(r.visits.begin(), r.visits.end()) == std::set<std::string>(all.begin(), all.end()));
+    CHECK(r.visits.size() == all.size() + 7);
+    REQUIRE(r.fs.page_calls.size() >= 3);
+    CHECK(r.fs.page_calls[1].floor.name == "f000006"); // the page that showed the new identity
+    CHECK(r.fs.page_calls[2].floor.name.empty());      // and the directory started again from its first entry
+}
+
+TEST_CASE("walk_ordered paged: an identity that changed against the resume frame discards the floored page and lists "
+          "the directory from its start",
+          "[fs_walk][paged]") {
+    Rig r;
+    r.dir("/r", {D("a"), F("b")});
+    r.dir("/r/a", numbered_files(10));
+    r.ids["/r"] = {1, 5};
+    r.ids["/r/a"] = {1, 99}; // the cursor recorded id 10: this directory was replaced
+    const fsr::Position in{1, 5, {{"a", 1, 10}}, "f000003"};
+    const auto res = slice(r, in, paged(4));
+    CHECK(res.stop == Stop::complete);
+    CHECK(res.restarted);
+    // Every name of the new directory is visited, including the ones the stale cursor said were done.
+    const auto all = paths_of("/r/a", r.fs.dirs["/r/a"]);
+    CHECK(std::ranges::includes(std::set<std::string>(r.visits.begin(), r.visits.end()),
+                                std::set<std::string>(all.begin(), all.end())));
+    std::vector<ListFloor> floors;
+    for (const auto& call : r.fs.page_calls)
+        if (call.dir == "/r/a")
+            floors.push_back(call.floor);
+    REQUIRE(floors.size() >= 2);
+    CHECK(floors[0].name == "f000003"); // cut from the stale position, then discarded
+    CHECK(floors[1].name.empty());      // listed from its start
+}
+
+TEST_CASE("walk_ordered paged: a paging leg that reports no directory file id is never paged (P2)", "[fs_walk][paged]") {
+    Rig r;
+    r.dir("/r", {D("big"), D("small")});
+    r.dir("/r/big", numbered_files(25));
+    r.dir("/r/small", numbered_files(3));
+    r.ids["/r"] = {1, 5};
+    r.ids["/r/big"] = {1, 0}; // a leg that keeps no file id
+    r.ids["/r/small"] = {1, 0};
+    const auto res = slice(r, {}, paged(7));
+    CHECK(res.stop == Stop::complete);
+    CHECK(tokens(res) == Strs{"dir_truncated /r/big"});
+    std::size_t big_calls = 0;
+    for (const auto& call : r.fs.page_calls)
+        big_calls += call.dir == "/r/big" ? 1 : 0;
+    CHECK(big_calls == 1); // one page asked for, none further
+    // None of /r/big is visited; the directory under the cap is walked completely whatever its identity.
+    CHECK(r.visits == Strs{"/r/big", "/r/small", "/r/small/f000000", "/r/small/f000001", "/r/small/f000002"});
+}
+
+TEST_CASE("walk_ordered paged: a fault on a later page is one gap with the leg's cause and the directory counts as "
+          "completed",
+          "[fs_walk][paged]") {
+    Rig r;
+    paged_root(r, 20);
+    r.causes["/r"] = ListError::permission_denied;
+    r.hook = [&](const std::string& path) {
+        if (path == "/r/f000006")
+            r.fs.dirs.erase("/r"); // the second page fails
+    };
+    const auto res = slice(r, {}, paged(7));
+    CHECK(res.stop == Stop::complete);
+    CHECK_FALSE(res.restarted);
+    CHECK(tokens(res) == Strs{"permission_denied /r"});
+    CHECK(r.visits.size() == 7);
+}
+
+TEST_CASE("walk_ordered paged: a page that does not fit the retained bytes is a memory_cap gap, and one that fits "
+          "is returned before the next",
+          "[fs_walk][paged]") {
+    Rig r;
+    paged_root(r, 20);
+    const std::size_t page = charge_of(numbered_files(7));
+    {
+        const auto res = slice(r, {}, paged(7), 1h, page - 1);
+        CHECK(tokens(res) == Strs{"memory_cap /r"});
+        CHECK(r.visits.empty());
+    }
+    r.visits.clear();
+    const auto res = slice(r, {}, paged(7), 1h, page + 1); // one page at a time fits; twenty entries would not
+    CHECK(res.stop == Stop::complete);
+    CHECK(res.gaps.empty());
+    CHECK(r.visits == paths_of("/r", r.fs.dirs["/r"]));
+}
+
+TEST_CASE("walk_ordered paged: a run of equal names longer than the cap is a dir_truncated gap, never a silent cut",
+          "[fs_walk][paged]") {
+    Rig r;
+    r.dir("/r", {F("a"), F("dup"), F("dup"), F("dup"), F("dup"), F("z")});
+    r.ids["/r"] = {1, 5};
+    const auto res = slice(r, {}, paged(3));
+    // The first page is [a] (the run of four is left whole); the second would be the run, which is longer than
+    // a page: a gap, and nothing past it is silently dropped without being said.
+    CHECK(res.stop == Stop::complete);
+    CHECK(tokens(res) == Strs{"dir_truncated /r"});
+    CHECK(r.visits == Strs{"/r/a"});
+}
+
+TEST_CASE("walk_ordered paged: retained_bytes_peak never exceeds one page per entered level", "[fs_walk][paged]") {
+    Rig r;
+    r.dir("/r", numbered_files(20));
+    r.fs.dirs["/r"].push_back(D("sub"));
+    r.dir("/r/sub", numbered_files(20));
+    r.fs.dirs["/r/sub"].push_back(D("sub"));
+    r.dir("/r/sub/sub", numbered_files(20));
+    for (const char* d : {"/r", "/r/sub", "/r/sub/sub"})
+        r.ids[d] = {1, std::hash<std::string>{}(d) | 1};
+    const std::size_t page = charge_of(numbered_files(7)) + 7 * 8; // 7 entries; "sub" is no longer than a numbered name
+    const auto res = slice(r, {}, paged(7));
+    CHECK(res.stop == Stop::complete);
+    CHECK(res.retained_bytes_peak <= 3 * page);
+    CHECK(res.retained_bytes_peak >= 3 * charge_of(numbered_files(7)) - 3 * 7 * 8); // three levels were held at once
+}
+
+TEST_CASE("PageSelector: the floor, the cut, the run rule and the gap twin", "[fs_walk][paged]") {
+    const auto names = [](const ListResult& r) {
+        Strs out;
+        for (const auto& e : r.entries)
+            out.push_back(e.name);
+        return out;
+    };
+    const auto select = [&](ListFloor floor, std::size_t cap, std::vector<DirEntry> es) {
+        PageSelector page(std::move(floor), cap);
+        for (auto& e : es)
+            page.add(std::move(e));
+        return page.finish();
+    };
+    const std::vector<DirEntry> five = {F("c"), F("a"), F("e"), F("b"), F("d")};
+
+    SECTION("the cap cut: the entries that sort first, sorted; truncated only when an entry remained") {
+        const auto page = select({}, 3, five);
+        CHECK(names(page) == Strs{"a", "b", "c"});
+        CHECK(page.truncated);
+        const auto all = select({}, 5, five);
+        CHECK(names(all) == Strs{"a", "b", "c", "d", "e"});
+        CHECK_FALSE(all.truncated); // exactly full is not a cut
+        CHECK_FALSE(select({}, 9, five).truncated);
+    }
+    SECTION("the floor, exclusive and inclusive") {
+        CHECK(names(select({"b", false}, 9, five)) == Strs{"c", "d", "e"});
+        CHECK(names(select({"b", true}, 9, five)) == Strs{"b", "c", "d", "e"});
+        CHECK(names(select({"b", true}, 2, five)) == Strs{"b", "c"});
+        CHECK(names(select({"z", false}, 9, five)).empty());
+    }
+    SECTION("dot entries and empty names are ignored") {
+        const auto page = select({}, 9, {F("."), F(".."), F(""), F("a")});
+        CHECK(names(page) == Strs{"a"});
+        CHECK_FALSE(page.truncated);
+    }
+    SECTION("a gap twin is kept with, and before, its searchable twin") {
+        const auto page = select({}, 9, {F("x"), G("x", T::file, Cause::permission_denied), F("a")});
+        CHECK(names(page) == Strs{"a", "x", "x"});
+        CHECK(page.entries[1].gap.has_value());
+        CHECK_FALSE(page.entries[2].gap.has_value());
+    }
+    SECTION("a run split by the cut is left whole for the next page") {
+        const auto page = select({}, 2, {F("a"), F("b"), F("b"), F("c")});
+        CHECK(names(page) == Strs{"a"});
+        CHECK(page.truncated);
+        const auto next = select({"a", false}, 2, {F("a"), F("b"), F("b"), F("c")});
+        CHECK(names(next) == Strs{"b", "b"}); // the whole run fits a page of two
+        CHECK(next.truncated);
+    }
+    SECTION("a run longer than the cap is an empty truncated page") {
+        const auto page = select({}, 2, {F("b"), F("b"), F("b"), F("c")});
+        CHECK(page.entries.empty());
+        CHECK(page.truncated);
+    }
+    SECTION("a cap of SIZE_MAX keeps every entry and is never a silent empty page") {
+        for (const std::size_t cap : {std::numeric_limits<std::size_t>::max(), std::numeric_limits<std::size_t>::max() - 1}) {
+            const auto page = select({}, cap, five);
+            CHECK(names(page) == Strs{"a", "b", "c", "d", "e"});
+            CHECK_FALSE(page.truncated);
+        }
+    }
+    SECTION("wants says which names can still enter a full page") {
+        PageSelector page({}, 2);
+        for (const char* n : {"d", "e", "f", "g"})
+            page.add(F(n));
+        CHECK(page.wants("a"));
+        CHECK(page.wants("f"));  // equal to the largest kept: a gap twin could still displace it
+        CHECK_FALSE(page.wants("g"));
+        CHECK_FALSE(page.wants("."));
+        CHECK_FALSE(page.wants(""));
+    }
 }
