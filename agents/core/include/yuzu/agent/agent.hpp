@@ -83,6 +83,13 @@ struct Config {
     // the plugin's parse_endpoint decides and reports a typed endpoint_refused row.
     std::string container_runtime_endpoint;
 
+    // Outbound destination guard (#8277): one endpoint-wide opt-in that lets the caller-named
+    // sinks (netprobe icmp/tcp, network_actions.ping, wol.check, content_dist.stage,
+    // discovery.scan_subnet) reach a LOOPBACK address. --allow-loopback-destinations /
+    // YUZU_AGENT_ALLOW_LOOPBACK_DESTINATIONS. Default off. It never opens link-local, cloud
+    // metadata, unspecified, multicast or reserved addresses, and is never a per-call parameter.
+    bool allow_loopback_destinations{false};
+
     // Guardian DEX (Digital Experience) — fleet-wide crash recorder (slice 1)
     bool dex_disable{false}; // --dex-disable / YUZU_AGENT_DEX_DISABLE: deploy-time opt-out;
                              // when set, the crash recorder never arms and no crash
