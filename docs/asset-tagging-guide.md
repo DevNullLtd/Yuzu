@@ -455,7 +455,7 @@ IT Service Owners can **delegate** access within their scope. This allows them t
 - Only the **Operator** and **Viewer** roles can be delegated. ITServiceOwner and Administrator cannot be delegated through this API.
 - The caller must either be a **global Administrator** or hold the **ITServiceOwner** role on the target management group.
 - Delegated roles are scoped to the management group — they do not grant global access.
-- The `ITServiceOwner` caller path above rests on a group-scope `ITServiceOwner` assignment, which the store now refuses to create, so the walkthrough below fails as written for a new group (see the note in "Setting up an IT Service Owner", Step 3). It is to be rewritten (#NNNN).
+- The `ITServiceOwner` caller path above rests on a group-scope `ITServiceOwner` assignment, which the store now refuses to create, so the walkthrough below fails as written for a new group (see the note in "Setting up an IT Service Owner", Step 3). It is to be rewritten (#7858).
 
 ### Delegate access
 
