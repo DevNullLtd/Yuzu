@@ -17,7 +17,8 @@
 /// remediation for `ApprovalRequired` (`DenialSurface::kRest` is accepted but
 /// not yet consulted); PR-C owns the REST wording.
 ///
-/// The returned class is surface-NEUTRAL (`DispatchDenialClass`): MCP maps it
+/// The returned class is surface-NEUTRAL (`DispatchDenialClass`, `dispatch_denial.hpp`, where the
+/// ONE class of each reason is `dispatch_denial_class`): MCP maps it
 /// to its JSON-RPC constants (`kInvalidParams` / `kPermissionDenied` /
 /// `kInternalError`, `mcp_server.cpp` locals), REST maps it to 400 / 403 /
 /// 500.
@@ -30,8 +31,6 @@
 namespace yuzu::server {
 
 enum class DenialSurface { kRest, kMcp };
-
-enum class DispatchDenialClass { kInvalidParams, kPermissionDenied, kInternal };
 
 /// #3687: the (class, message, remediation) a dispatch authorization dry run
 /// answers with for each `detail::DispatchDenialReason` the shared chokepoint
@@ -57,14 +56,16 @@ describe_dispatch_denial(yuzu::server::detail::DispatchDenialReason reason,
                          const yuzu::server::detail::DispatchDenial& denial,
                          DenialSurface /*surface*/) {
     using Reason = yuzu::server::detail::DispatchDenialReason;
-    using Cls = DispatchDenialClass;
+    // The class comes from the ONE mapping, never from the arm below: the zero-reach classifier and
+    // every surface that words a denial read the same one.
+    const DispatchDenialClass cls = dispatch_denial_class(reason);
     switch (reason) {
     case Reason::Unclassified:
     case Reason::Ambiguous:
         // Byte-identical message to the C8 pre-mint site's own ClassifyMiss
         // arm and to REST's `/api/command` classification-error arm
         // (server.cpp) -- one literal, three call sites.
-        return {Cls::kInvalidParams, "unknown or ambiguous plugin.action",
+        return {cls, "unknown or ambiguous plugin.action",
                 "confirm the plugin/action name via discover_plugins or "
                 "discover_instructions and re-call"};
     case Reason::AnonymousOperator:
@@ -73,7 +74,7 @@ describe_dispatch_denial(yuzu::server::detail::DispatchDenialReason reason,
         // empty principal reaching here means caller_fn/derive_dispatch_caller
         // failed to resolve an identity for an authenticated session --
         // a wiring fault, not a caller mistake, so the remediation says so.
-        return {Cls::kPermissionDenied,
+        return {cls,
                 "dispatch denied: the caller has no resolved identity for " +
                     denial.securable + ":" +
                     std::string(yuzu::server::authz::to_string(denial.operation)),
@@ -84,20 +85,20 @@ describe_dispatch_denial(yuzu::server::detail::DispatchDenialReason reason,
         // generic bucket already uses for this reason (server.cpp) -- kept
         // identical so an operator who has seen the REST message recognizes
         // this one.
-        return {Cls::kPermissionDenied,
+        return {cls,
                 "permission denied: " + denial.securable + ":" +
                     std::string(yuzu::server::authz::to_string(denial.operation)),
                 "the dispatching caller lacks this grant; request it, or dispatch as "
                 "a caller who holds it"};
     case Reason::ApprovalRequired:
-        return {Cls::kPermissionDenied,
+        return {cls,
                 "approval required for " + plugin + "." + action +
                     " — this action requires either an admin caller or a redeemed "
                     "approval ticket that this dispatch does not carry",
                 "re-call using a supervised-tier MCP token, which mints and polls an "
                 "approval ticket for this class of call, or dispatch as an admin caller"};
     case Reason::KillSwitched:
-        return {Cls::kPermissionDenied,
+        return {cls,
                 "dispatch denied: the per-action kill switch is OFF for " + plugin + "." +
                     action,
                 "an operator has thrown an emergency stop for this plugin.action "
@@ -106,14 +107,14 @@ describe_dispatch_denial(yuzu::server::detail::DispatchDenialReason reason,
     case Reason::SecretNotConfigured:
         // ADR-3011: a caller mistake, so the invalid-parameters class (REST 400). The reference
         // the caller named is NOT echoed back; the message names only the plugin.action.
-        return {Cls::kInvalidParams,
+        return {cls,
                 "dispatch refused: no secret is configured for the reference named in this "
                 "dispatch of " + plugin + "." + action,
                 "check the secret reference parameter against the secrets configured for this "
                 "plugin (PUT /api/v1/plugin-config/<plugin>/<key>/secret), then re-call"};
     case Reason::SecretUnavailable:
         // ADR-3011: a failed READ, never worded as absent (#2394 class). Server-side fault.
-        return {Cls::kInternal,
+        return {cls,
                 "dispatch refused: the secret for " + plugin + "." + action +
                     " could not be read",
                 "retry shortly; if it persists, an administrator should check the server's "
@@ -122,7 +123,7 @@ describe_dispatch_denial(yuzu::server::detail::DispatchDenialReason reason,
     }
     // No default: arm -- so a future reason is a -Werror=switch build
     // failure here, not a silent generic fallback.
-    return {Cls::kInternal, "dispatch denied", {}};
+    return {cls, "dispatch denied", {}};
 }
 
 } // namespace yuzu::server

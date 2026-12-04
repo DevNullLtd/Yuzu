@@ -298,6 +298,26 @@ TEST_CASE("[dispatch_secrets] both new reasons have a label and an operator-read
     CHECK(t2.message.find("permission denied") == std::string::npos);
 }
 
+TEST_CASE("[dispatch_secrets] the wording helper and the zero-reach answer read ONE class per reason",
+          "[server][dispatch_secrets]") {
+    // describe_dispatch_denial takes its class from dispatch_denial_class, so the class the text
+    // carries and the one zero_reach_denial answers by cannot drift apart.
+    for (const auto reason : kAllDispatchDenialReasons) {
+        INFO(to_string(reason));
+        const DispatchDenial d{reason, "Inventory", authz::Operation::Read};
+        const auto text = describe_dispatch_denial(reason, "example", "secret_check", d,
+                                                   DenialSurface::kRest);
+        CHECK(text.cls == dispatch_denial_class(reason));
+        CHECK(denial_http_status(text.cls) == (text.cls == DispatchDenialClass::kInvalidParams ? 400
+                                               : text.cls == DispatchDenialClass::kPermissionDenied
+                                                   ? 403
+                                                   : 500));
+    }
+    CHECK(denial_http_status(DispatchDenialClass::kInvalidParams) == 400);
+    CHECK(denial_http_status(DispatchDenialClass::kPermissionDenied) == 403);
+    CHECK(denial_http_status(DispatchDenialClass::kInternal) == 500);
+}
+
 TEST_CASE("[dispatch_secrets] RBAC off: the approval gate is the floor, and the opener stays shut",
           "[server][dispatch_secrets][rbac_off]") {
     Opener op;

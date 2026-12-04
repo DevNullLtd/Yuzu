@@ -396,25 +396,29 @@ struct ConfinedDispatchOutcome {
     bool route_unreadable = false;
     /// #7114: set ONLY by `ServerImpl::dispatch_confined` when
     /// `build_classified_command` refused the pair (unclassified, ambiguous,
-    /// anonymous operator, forbidden, approval required, kill switched) BEFORE
+    /// anonymous operator, forbidden, approval required, kill switched, or, ADR-3011, a
+    /// secret reference that is not configured or a secret that could not be read) BEFORE
     /// any targeting; a denial never reaches an agent, so `sent` is 0. Carried
     /// so a surface that reports a zero-reach can name the real cause instead of
     /// folding it into "the agent is not connected". Every zero-reach consumer
     /// that names a cause must handle it: the shared `classify_zero_reach` ranks
-    /// it first (`ZeroReachCause::Denied`). Of the five hand-copied legacy
-    /// cascades, three (mcp_server.cpp, command_routes.cpp, server.cpp legacy
-    /// forward) run an authorize dry run before dispatching, so a denial there
-    /// is only a race and they are left on their existing order;
-    /// workflow_routes.cpp's legacy execute runs no dry run and still folds a
-    /// denial into its generic no-agents answer (it re-decides its route gate
-    /// and the definition's approval mode after its execution row, #7110, but
-    /// reads no cause); dashboard_routes.cpp runs no dry run, so all five of
+    /// it first (`ZeroReachCause::Denied`), and `zero_reach_denial` decides the
+    /// answer by the refusal's class (a failed secret read is retryable, a bad
+    /// reference is a caller error, neither is an authorization verdict). Of the
+    /// five hand-copied legacy cascades, mcp_server.cpp, command_routes.cpp and
+    /// server.cpp's legacy forward run an authorize dry run before dispatching,
+    /// so there a denial the dry run can judge is only a race; mcp_server.cpp,
+    /// command_routes.cpp and workflow_routes.cpp's legacy execute read this field
+    /// for the secret refusals the dry run cannot see (it evaluates no parameters),
+    /// worded by `describe_dispatch_denial`. workflow_routes.cpp re-decides its route
+    /// gate and the definition's approval mode after its execution row, #7110.
+    /// dashboard_routes.cpp runs no dry run, so all five of
     /// its readers check this field before their cascade: the execute console,
     /// the Echo re-enable and purge arms, the echo-execute (SQL) arm and the
     /// echo.status scan. echo_tree_routes.cpp's capture-sources push reads it too
     /// (a `dispatch_denied` failure row, and the batch stops); its read dispatches,
     /// dex_routes.cpp, device_routes.cpp and the REST result-set producers still
-    /// fold a denial into no-agents.
+    /// fold a denial into no-agents (none of them passes a secret reference).
     std::optional<detail::DispatchDenial> denied;
     /// #2673: `ArmDispatchResult::intended_count`, plus any concurrency-skipped target. Unset
     /// when no target list was resolved (a denial, an aborted or unparseable scope, a refusal

@@ -134,3 +134,49 @@ static_assert(
     "kAllDispatchDenialReasons is missing a DispatchDenialReason enumerator");
 
 } // namespace yuzu::server::detail
+
+namespace yuzu::server {
+
+/// The surface-NEUTRAL class of a refusal: a surface maps it to its own codes (MCP: invalid-params,
+/// permission-denied and internal JSON-RPC errors; REST: `denial_http_status`). Defined here, with
+/// the reasons it classifies, so the pure zero-reach classifier (`dispatch_zero_reach.hpp`) and
+/// the wording helper (`dispatch_denial_text.hpp`) read ONE mapping and neither pulls in the
+/// registry.
+enum class DispatchDenialClass { kInvalidParams, kPermissionDenied, kInternal };
+
+/// The ONE class of each `DispatchDenialReason`. A caller mistake is `kInvalidParams`, an
+/// authorization verdict `kPermissionDenied`, a server-side fault `kInternal`. No `default:` arm,
+/// so a reason added without a class is a `-Werror=switch` build failure.
+[[nodiscard]] constexpr DispatchDenialClass
+dispatch_denial_class(detail::DispatchDenialReason reason) noexcept {
+    using Reason = detail::DispatchDenialReason;
+    switch (reason) {
+    case Reason::Unclassified:
+    case Reason::Ambiguous:
+    case Reason::SecretNotConfigured:
+        return DispatchDenialClass::kInvalidParams;
+    case Reason::AnonymousOperator:
+    case Reason::Forbidden:
+    case Reason::ApprovalRequired:
+    case Reason::KillSwitched:
+        return DispatchDenialClass::kPermissionDenied;
+    case Reason::SecretUnavailable:
+        return DispatchDenialClass::kInternal;
+    }
+    return DispatchDenialClass::kInternal;
+}
+
+/// The HTTP status a REST surface answers a refusal of this class with (400, 403, 500).
+[[nodiscard]] constexpr int denial_http_status(DispatchDenialClass cls) noexcept {
+    switch (cls) {
+    case DispatchDenialClass::kInvalidParams:
+        return 400;
+    case DispatchDenialClass::kPermissionDenied:
+        return 403;
+    case DispatchDenialClass::kInternal:
+        return 500;
+    }
+    return 500;
+}
+
+} // namespace yuzu::server
