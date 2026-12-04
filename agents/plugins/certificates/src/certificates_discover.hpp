@@ -61,6 +61,7 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -209,10 +210,6 @@ namespace detail {
     std::array<unsigned char, 16> out{};
     std::copy_n(d.begin(), 16, out.begin());
     return out;
-}
-
-[[nodiscard]] inline std::string hex_of(std::span<const unsigned char> b) {
-    return sc::der::hex(b);
 }
 
 } // namespace detail
@@ -808,8 +805,11 @@ inline void put_be(std::string& out, std::uint64_t v, int bytes) {
 
 [[nodiscard]] inline std::array<unsigned char, 16> occ_raw(const std::string& occ_hex) {
     std::array<unsigned char, 16> out{};
-    for (std::size_t i = 0; i < 16 && 2 * i + 1 < occ_hex.size(); ++i)
-        out[i] = static_cast<unsigned char>(std::stoi(occ_hex.substr(2 * i, 2), nullptr, 16));
+    for (std::size_t i = 0; i < 16 && 2 * i + 1 < occ_hex.size(); ++i) {
+        unsigned v = 0; // occ_id is lowercase hex; from_chars never throws, and a non-digit reads as 0
+        std::from_chars(occ_hex.data() + 2 * i, occ_hex.data() + 2 * i + 2, v, 16);
+        out[i] = static_cast<unsigned char>(v);
+    }
     return out;
 }
 
@@ -930,7 +930,7 @@ struct SourceRun {
 [[nodiscard]] inline SliceResult run_slice(const SliceEnv& env, const RowWriter& write) {
     SliceResult result;
     const Request& req = *env.request;
-    const std::string q8 = detail::hex_of(std::span<const unsigned char>(req.query_hash.data(), 4));
+    const std::string q8 = sc::der::hex(std::span<const unsigned char>(req.query_hash.data(), 4));
     const auto trailer = [&](std::string_view status, std::string_view reason, std::uint64_t seq, bool complete) {
         write(sc::trailer_row(status, reason, seq, q8, req.as_of, complete));
         result.status = std::string(status);
