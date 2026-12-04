@@ -508,11 +508,8 @@ namespace detail {
     else
         note("md5_unavailable");
     if (x) {
-        char buf[16];
-        std::snprintf(buf, sizeof buf, "%08lx", X509_subject_name_hash(x.get()));
-        add("x509.subject_hash", sc::FieldType::text, buf);
-        std::snprintf(buf, sizeof buf, "%08lx", X509_issuer_name_hash(x.get()));
-        add("x509.issuer_hash", sc::FieldType::text, buf);
+        add("x509.subject_hash", sc::FieldType::text, std::format("{:08x}", X509_subject_name_hash(x.get())));
+        add("x509.issuer_hash", sc::FieldType::text, std::format("{:08x}", X509_issuer_name_hash(x.get())));
     }
     constexpr std::int64_t kDay = 86400;
     // whole days from one epoch to another, or nothing when either time did not parse
