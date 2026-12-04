@@ -124,7 +124,7 @@ The gateway source lives in `gateway/apps/yuzu_gw/src/`:
 | `yuzu_grpc`, `yuzu_grpc_stream`, `yuzu_grpc_route`, `yuzu_grpc_runner`, `yuzu_grpc_frame` | The rest of the gRPC layer: context accessors (`peer/1`, `origin/1`, `peer_cert/1`), the stream API handlers use (`send/2`), route table built from the proto modules, handler runner (unary, server-streaming, bidi), and gRPC message framing |
 | `yuzu_gw_telemetry` | Telemetry event definitions and handlers |
 | `yuzu_gw_gauge` | Periodic gauge emission for Prometheus |
-| `yuzu_gw_mem_reclaim` | Gives OS memory back after the agent count drops or turns over in a reconnect storm (see "Giving memory back after a drop") |
+| `yuzu_gw_mem_reclaim` | Gives OS memory back after the agent count drops or turns over in a reconnect storm or a fast start (see "Giving memory back after a drop") |
 | `yuzu_gw_mem_trim` | Optional loader of the `malloc_trim` NIF, built on glibc Linux only |
 | `yuzu_gw_proto` | Protobuf encode/decode wrappers |
 
@@ -1527,7 +1527,7 @@ reading; it logs `gateway memory reclaim: N agents registered since the last
 reading (M connected); follow-up pass armed`. When the gateway starts, a ramp that
 brings at least `min_drop` agents in one reading, and at least `drop_fraction` (a quarter) of the agents connected
 after that reading, arms one such pass too; if agents are still arriving when it arms,
-it runs at `followup_max_ms` instead. `followup_ms` `0` turns this trigger off along
+it runs once they stop, at the latest at `followup_max_ms`. `followup_ms` `0` turns this trigger off along
 with the follow-up. The count is one scan of the agent table per reading, so a very
 small `interval_ms` costs CPU on a large fleet.
 

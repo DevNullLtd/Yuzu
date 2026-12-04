@@ -1,6 +1,6 @@
 %%%-------------------------------------------------------------------
 %%% @doc Gives OS memory back after the agent population drops or turns over
-%%% in a reconnect storm.
+%%% (a reconnect storm, or a fast connection ramp at start).
 %%%
 %%% After a connection storm or a drain, most of the memory the gateway still
 %%% holds is garbage in the long-lived processes whose heaps grew during it
@@ -81,7 +81,8 @@
 %%% and an invalid configuration value (including a timer value above
 %%% ?MAX_TIMER_MS, a portable ceiling below send_after's own limit) is replaced by its
 %%% default with a warning. A state map from an older build of this module
-%%% (a hot code load) is filled in with the keys it lacks.
+%%% (a hot code load) is filled in with the keys it lacks, and its options
+%%% are re-checked against this build's rules.
 %%%
 %%% Configuration: {yuzu_gw, [{mem_reclaim, #{...}}]}; see defaults/0 and
 %%% docs/user-manual/gateway.md, "Giving memory back after a drop".
@@ -203,12 +204,19 @@ handle_info(Info, St) ->
     info(Info, upgrade(St)).
 
 %% A state map from an older build of this module (a hot code load: there
-%% is no appup for it) lacks the keys added since; fill them in, and the
-%% options it lacks, rather than crash at the next tick.
+%% is no appup for it) lacks the keys added since; fill them in, and
+%% re-check its options against this build's rules (the timer ceiling is
+%% newer than some of them), rather than crash at the next tick or arm.
 upgrade(#{opts := Opts} = St) ->
-    maps:merge(#{followup => none, followups => 0, turnover_arms => 0,
-                 last_wall => erlang:system_time(millisecond)},
-               St#{opts := maps:merge(defaults(), Opts)}).
+    case is_map_key(last_wall, St)
+        andalso map_size(Opts) =:= map_size(defaults()) of
+        true ->
+            St;
+        false ->
+            maps:merge(#{followup => none, followups => 0, turnover_arms => 0,
+                         last_wall => erlang:system_time(millisecond)},
+                       St#{opts := validate(Opts)})
+    end.
 
 info(tick, #{opts := Opts} = St0) ->
     _ = erlang:send_after(maps:get(interval_ms, Opts), self(), tick),

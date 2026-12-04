@@ -287,13 +287,17 @@ old_state_is_filled_in(Counter) ->
     _ = tick(Pid, Counter, 5000),
     New = [followup, followups, turnover_arms, last_wall],
     NewOpts = [settle_ticks, settle_fraction, followup_max_ms, turnover_fun],
+    %% an older build had no timer ceiling: a value above it is re-checked
     _ = sys:replace_state(Pid, fun(#{opts := O} = St) ->
-                                       maps:without(New, St#{opts := maps:without(NewOpts, O)})
+                                       O1 = maps:without(NewOpts, O),
+                                       maps:without(New, St#{opts := O1#{followup_ms => 16#FFFFFFFF + 1}})
                                end),
     S = tick(Pid, Counter, 5000),
+    #{opts := Opts} = sys:get_state(Pid),
     [?_assert(is_process_alive(Pid)),
      ?_assertMatch(#{peak := 5000, followup := none, followups := 0,
-                     turnover_arms := 0, last_wall := W} when is_integer(W), S)].
+                     turnover_arms := 0, last_wall := W} when is_integer(W), S),
+     ?_assertMatch(#{followup_ms := 30000, settle_ticks := 2}, Opts)].
 
 %% The same on a call before any tick: stats/0 and reclaim_now/0 run on the
 %% filled-in state too.

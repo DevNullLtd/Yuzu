@@ -15,7 +15,7 @@
 %%%   8. yuzu_gw_memory_shedder    — node-wide memory load shedder (suspends the
 %%%      agent listener(s) under memory pressure, never the management listener)
 %%%      yuzu_gw_mem_reclaim       — gives OS memory back after the agent count
-%%%      drops or turns over in a reconnect storm (GC of the large long-lived
+%%%      drops or turns over (a reconnect storm or a fast start; GC of the large long-lived
 %%%      processes, then malloc_trim on glibc)
 %%%   9. yuzu_gw_agent_sup         — simple_one_for_one for agent processes
 %%%  10. yuzu_gw_mgmt_pins         — the management-pin watcher (#5696): resolves the
