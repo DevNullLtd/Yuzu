@@ -2058,9 +2058,14 @@ gets no `.orig`. What the start script then does depends on how the gateway is s
   `<file>.src` with `-setcookie ${YUZU_GW_COOKIE:-}`, as the shipped file has, into a
   directory the gateway's user can write (the render writes `<file>` beside it), and
   set `VMARGS_PATH` to `<file>`. The entrypoint checks `YUZU_GW_COOKIE` before the VM
-  starts (at least 32 characters from `[A-Za-z0-9._~+=-]`, not starting with `-` or
-  `+`, not the published default) and refuses to start without a good one; the render
-  then puts that same checked value into the file. That pre-start check reads only the
+  starts (32 to 255 characters from `[A-Za-z0-9._~+=-]`, not starting with `-` or
+  `+`, not containing the published default) and refuses to start without a good one
+  (the dev/CI override `YUZU_GW_ALLOW_DEFAULT_COOKIE=1` instead swaps an unset or
+  default value for a random per-boot one); the render then puts that same checked
+  value into the file. The render creates `<file>` under the container's umask, which
+  leaves it readable by every account (`0644`): create it first as an empty file owned
+  by the gateway's user with mode `0600` (the render keeps an existing file's mode), or
+  keep the directory itself at `0700`. That pre-start check reads only the
   variable, never your file: a literal `-setcookie` in a plain file is not checked
   before the VM starts, and only the gateway's in-VM check refuses a weak one, after
   distribution is already listening. If you must keep a literal, make it meet the same
@@ -2080,9 +2085,10 @@ gets no `.orig`. What the start script then does depends on how the gateway is s
   `<file>` at every boot, whatever `RELX_REPLACE_OS_VARS` says, and the directory must
   be writable. That keeps a literal cookie out of the file you keep.
 
-In every case the file the gateway reads holds the distribution cookie: in the
-container case you write it in, and in the other two the boot renders the real value
-of `${YUZU_GW_COOKIE}` into it. Rendering rewrites the existing file in place, so the
+In every case the file the gateway reads holds the distribution cookie: where the
+start script renders it (the `.src` route, and the systemd package) the boot writes the
+real value of `${YUZU_GW_COOKIE}` into it, and in a plain container file you write it
+in yourself. Rendering rewrites the existing file in place, so the
 file keeps the owner and mode it already had; the unit's `UMask=0027` covers only files
 the gateway creates. Other local users could read the cookie from a file left readable.
 So the file and its `.orig` or `.src` copy must be owned by `yuzu-gw` with mode `0600`
