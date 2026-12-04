@@ -1499,10 +1499,36 @@ still holds is garbage in the long-lived processes whose heaps grew during the s
 collected once they are quiet again. `yuzu_gw_mem_reclaim` reads the agent count
 every `interval_ms` and, when it has fallen by a quarter of its peak and by at least
 1,000 agents, garbage-collects every process holding more than `gc_min_bytes`, so the
-VM can hand that memory back to the OS. It repeats the pass `followup_ms` later,
-because the count falls before the closing connections' processes and buffers have
-gone. On glibc Linux it then also calls `malloc_trim(0)`, which returns the free pages
-of the C allocator (OpenSSL's, for one), after each pass and every `trim_interval_ms`.
+VM can hand that memory back to the OS. It runs a second pass (the follow-up) once
+the count has settled, because the count falls before the closing connections'
+processes and buffers have gone, and because after a reconnect storm the first pass
+runs in the trough, before the reconnecting agents' handshakes have made their
+garbage. The follow-up runs at the first count reading at least `followup_ms` after
+the first pass at which the last `settle_ticks` + 1 readings differ by at most
+`settle_fraction` of the highest, and at the latest `followup_max_ms` after the first
+pass. A drain that stays down settles at once, so its follow-up comes after
+`followup_ms` and two readings as before; a storm's comes after the agents are back.
+
+A reconnect storm can be shorter than `interval_ms`: every agent drops and is back
+before the next reading, so the count never shows the fall (at 5,000 agents on
+2026-12-04 it was back in 5.5 s and no pass ran). Each reading therefore also counts
+the agents that registered since the previous one. When that turnover is at least
+`min_drop` and at least `drop_fraction` of the peak, and `min_gap_ms` has passed since
+the last pass, the follow-up is armed as above, without a first pass (the storm's
+garbage is still being made). This also arms one pass after the first connection
+ramp when a fleet connects faster than a quarter of it per `interval_ms`. The count
+is one scan of the agent table per reading.
+
+On glibc Linux each pass then also calls `malloc_trim(0)`, which returns the free
+pages of the C allocator (OpenSSL's, for one); it is also called on its own every
+`trim_interval_ms`.
+
+*What a pass cannot return.* Measured on 2026-12-04 at 5,000 agents over TLS, the
+settled pass left memory 7.4% to 11.5% above its pre-storm level two minutes after the
+agents were back (9.5% to 16.2% without it). Most of the remainder is VM allocator
+carriers the storm grew (binary, ETS and fixed-size allocations, which garbage
+collection does not move), so neither a second settled pass nor collecting every
+process changed it measurably.
 
 *Which builds trim.* The `malloc_trim` call is a small NIF compiled only when the
 gateway is built on glibc Linux: the chiselled image (`Dockerfile.gateway.chisel`) and
@@ -1538,7 +1564,10 @@ gateway starting.
 | `min_drop` | The fall must also be at least this many agents. | `1000` |
 | `min_gap_ms` | The shortest time between two passes the count triggers (the follow-up pass is not held back by it). | `60000` |
 | `gc_min_bytes` | Only processes holding more than this many bytes are collected. A hibernated agent connection holds a few KB and is skipped. | `32768` |
-| `followup_ms` | The second pass runs this long after the first; `0` runs no second pass. | `30000` |
+| `followup_ms` | The follow-up pass runs no sooner than this after the first; `0` runs no follow-up. | `30000` |
+| `settle_ticks` | How many readings after the current one must agree before the follow-up runs (each `interval_ms` apart); `0` runs the follow-up at `followup_ms` whatever the count does. | `2` |
+| `settle_fraction` | The readings agree when the highest and lowest differ by at most this fraction of the highest (0 to 1). | `0.02` |
+| `followup_max_ms` | The follow-up runs by this long after the first pass even if the count never settles. | `90000` |
 | `trim` | `false` stops every `malloc_trim` call (after passes and periodic); the passes still collect. | `true` |
 | `trim_interval_ms` | `malloc_trim(0)` on its own this often, whatever the count does; `0` never. | `300000` |
 
