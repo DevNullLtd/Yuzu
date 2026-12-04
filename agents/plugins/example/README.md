@@ -14,7 +14,7 @@
 
 ## How it works
 
-`execute()` dispatches on the action name with no OS syscalls, subprocess, or file/network I/O (`example_plugin.cpp:90-114`). `ping` writes the literal string `pong` and returns 0 — no parameters, no host state read (`example_plugin.cpp:91-94`). `echo` reads one parameter, `message`, defaulting to `(no message)` when omitted, and writes it back prefixed with `echo: ` (`example_plugin.cpp:96-100`). `secret_check` is the reference consumer of per-command secret delivery (ADR-3011): it reads one parameter, `secret_ref`, which names a secret KEY (a reference, never a value), asks `PluginContext::get_secret` for it on the execute thread and writes `secret_check|<key>|present|<length>` or `secret_check|<key>|absent|0` — never the value (`example_plugin.cpp:102-111`). The secret exists only for the command that names it: the agent delivers it with that command, scoped to this plugin, and the pointer is valid until `execute` returns. Any other action name writes `unknown action: <name>` and returns 1 (`example_plugin.cpp:113-114`). `init()` keeps the plugin's C context so `execute` can call `get_secret`, and `shutdown()` leaves it alone, because a write there would race an `execute` still running on a pool thread (`example_plugin.cpp:81-90`). The plugin deliberately reads or changes no host state; its file header states its purpose is to be a starting point for writing real plugins (`example_plugin.cpp:1-11`), and its capability comment notes every leg is rung 1 "in-process" with no OS interaction at all. No file under `content/definitions/` declares `plugin: example`, so today the plugin cannot be dispatched through a definition id — only a direct plugin load (capture, tooling) reaches it.
+`execute()` dispatches on the action name with no OS syscalls, subprocess, or file/network I/O (`example_plugin.cpp:91-116`). `ping` writes the literal string `pong` and returns 0 — no parameters, no host state read (`example_plugin.cpp:92-95`). `echo` reads one parameter, `message`, defaulting to `(no message)` when omitted, and writes it back prefixed with `echo: ` (`example_plugin.cpp:97-101`). `secret_check` is the reference consumer of per-command secret delivery (ADR-3011): it reads one parameter, `secret_ref`, which names a secret KEY (a reference, never a value), asks `PluginContext::get_secret` for it on the execute thread and writes `secret_check|<key>|present|<length>` or `secret_check|<key>|absent|0` — never the value (`example_plugin.cpp:103-112`). The secret exists only for the command that names it: the agent delivers it with that command, scoped to this plugin, and the pointer is valid until `execute` returns. Any other action name writes `unknown action: <name>` and returns 1 (`example_plugin.cpp:114-115`). `init()` keeps the plugin's C context so `execute` can call `get_secret`, and `shutdown()` leaves it alone, because a write there would race an `execute` still running on a pool thread (`example_plugin.cpp:81-89`). The plugin deliberately reads or changes no host state; its file header states its purpose is to be a starting point for writing real plugins (`example_plugin.cpp:1-11`), and its capability comment notes every leg is rung 1 "in-process" with no OS interaction at all. No file under `content/definitions/` declares `plugin: example`, so today the plugin cannot be dispatched through a definition id — only a direct plugin load (capture, tooling) reaches it.
 
 ```mermaid
 flowchart LR
@@ -40,11 +40,11 @@ flowchart LR
 
 | OS | Runs as | Extra grant needed | Measured | If the read is refused |
 |---|---|---|---|---|
-| Windows | no `docs/agent-privilege-model.md` row; sample captured as `SYSTEM` | None — no OS call is made (`example_plugin.cpp:90-114`) | 2026-09-07, bare-metal, Windows NT 10.0.26200.0 x64 (`docs/samples/windows.txt:1`) | n/a — no external resource is read; every action returns rc 0 for a known action name |
+| Windows | no `docs/agent-privilege-model.md` row; sample captured as `SYSTEM` | None — no OS call is made (`example_plugin.cpp:91-116`) | 2026-09-07, bare-metal, Windows NT 10.0.26200.0 x64 (`docs/samples/windows.txt:1`) | n/a — no external resource is read; every action returns rc 0 for a known action name |
 | macOS | no privilege-model row; sample captured at euid 501 (jsmith), unprivileged | None | 2026-09-07, bare-metal, macOS 26.6.2 arm64 (`docs/samples/macos.txt:1`) | n/a |
 | Linux | no privilege-model row; sample captured at euid 0, container | None | 2026-09-06, container, Debian GNU/Linux 13 aarch64 (`docs/samples/linux.txt:1`) | n/a |
 
-No external binaries, no subprocesses, no network access — `example_plugin.cpp` (122 lines, read in full) contains no process spawn, socket, or file I/O call.
+No external binaries, no subprocesses, no network access — `example_plugin.cpp` (123 lines, read in full) contains no process spawn, socket, or file I/O call.
 
 ## Data contract
 
@@ -56,7 +56,7 @@ No action takes parameters.
 
 ### Outputs
 
-Each action writes exactly one line of plain text via `ctx.write_output()` (`example_plugin.cpp:93,99,108,113`). `secret_check` writes `secret_check|<key>|<present|absent>|<length>`: the key is the reference the caller named, restricted to letters, digits, `_`, `.` and `-` (anything else is shown as `?`, so a reference cannot forge another row), and the length is the byte length of the delivered secret, `0` when none arrived. The value is never written. A call on a known action name always produces one output line and returns 0; an unrecognized action name writes `unknown action: <action>` and returns 1 (`example_plugin.cpp:113-114`).
+Each action writes exactly one line of plain text via `ctx.write_output()` (`example_plugin.cpp:93,99,109,114`). `secret_check` writes `secret_check|<key>|<present|absent>|<length>`: the key is the reference the caller named, restricted to letters, digits, `_`, `.` and `-` (anything else is shown as `?`, so a reference cannot forge another row), and the length is the byte length of the delivered secret, `0` when none arrived. The value is never written. A call on a known action name always produces one output line and returns 0; an unrecognized action name writes `unknown action: <action>` and returns 1 (`example_plugin.cpp:114-115`).
 
 <!-- BEGIN GENERATED: plugin-doc-gen outputs -->
 No definition declares result columns.
