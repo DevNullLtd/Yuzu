@@ -82,6 +82,7 @@ struct Loopback {
             res.status = 202;
             res.set_content("ok", "text/plain");
         });
+        svr.Post("/nocontent", [](const httplib::Request&, httplib::Response& res) { res.status = 204; });
         svr.Post("/big", [](const httplib::Request&, httplib::Response& res) {
             res.status = 200;
             res.set_content(std::string((2 * 1024 * 1024), 'D'), "application/octet-stream");
@@ -223,6 +224,15 @@ TEST_CASE("post_status_only: an answer body over the cap still yields its status
     CHECK(ok.status == 202);
     CHECK(ok.error == httplib::Error::Success);
     CHECK_FALSE(ok.body_discarded);
+
+    // 204 has no body block, so httplib never calls the response_handler: the status must still
+    // be recorded (the most common webhook acknowledgement).
+    httplib::Client cli4("127.0.0.1", lb.port);
+    harden_outbound_client(cli4, OutboundBodyCap::StatusOnly);
+    const auto nc = post_status_only(cli4, "/nocontent", {}, "x", "application/json");
+    CHECK(nc.status == 204);
+    CHECK(nc.error == httplib::Error::Success);
+    CHECK_FALSE(nc.body_discarded);
 
     // No server at all: no status, a connection error, nothing discarded.
     httplib::Client dead("127.0.0.1", 1);

@@ -94,6 +94,10 @@ template <OutboundHttpClient C>
     };
     const auto result = client.send(req);
     out.error = result.error();
+    // httplib skips the response_handler for a 204 (no body block), so a successful Result carries
+    // the status that the handler never saw.
+    if (result)
+        out.status = result->status;
     out.body_discarded = !result && out.status != 0;
     return out;
 }
