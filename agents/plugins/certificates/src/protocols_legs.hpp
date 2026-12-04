@@ -291,8 +291,9 @@ public:
         }
         if (macos_)
             path = macos_private_alias(path);
-        ++files_read_;
         auto fr = b_.read_file(path);
+        if (fr.status != ReadStatus::absent)
+            ++files_read_; // a probe for a candidate that is not there is bounded by the candidate cap, not this one
         switch (fr.status) {
         case ReadStatus::absent:
             return true;
