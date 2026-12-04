@@ -365,8 +365,12 @@ inline bool parse_openssl_cnf(std::string_view text, const FileCtx& f, OpensslSt
             auto arg = trim(line.substr(8));
             if (!arg.empty() && arg[0] == '=')
                 arg = trim(arg.substr(1));
-            if (arg.empty() || !inc)
+            if (arg.empty())
                 return true;
+            if (!inc) { // no include function: the file is not read, and the source says so
+                out.end().partial(reason::include_unsupported);
+                return true;
+            }
             return inc(arg, [&](std::string_view sub, std::string_view path) {
                 FileCtx child = f;
                 child.path = std::string(path);
@@ -490,10 +494,16 @@ inline constexpr std::array<std::string_view, 4> kJavaKeys = {
 
 /// A Java properties file with line continuations: the allow-listed keys with the continuation
 /// joined (the key is emitted in its documented lowercase spelling). A file that never sets
-/// jdk.tls.disabledAlgorithms gets one default row. `include` lines are not followed (README).
+/// jdk.tls.disabledAlgorithms gets one default row. An `include` line is not followed: it ends the source
+/// partial with include_unsupported.
 inline bool parse_java_security(std::string_view text, const FileCtx& f, Emitter& out) {
     bool saw_tls = false;
     const bool ok = for_each_logical_line(text, [&](std::size_t no, std::string_view raw) {
+        const auto first = trim(raw);
+        if (first.starts_with("include") && (first.size() == 7 || first[7] == ' ' || first[7] == '\t' || first[7] == '=')) {
+            out.end().partial(reason::include_unsupported); // an `include` line, which no parser follows
+            return true;
+        }
         const auto kv = detail::split_kv(raw);
         if (!kv || !allow_listed(kJavaKeys, kv->key))
             return true;

@@ -9,6 +9,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "protocols_parsers_ipsec.hpp"
+#include "protocols_parsers_ssh.hpp"
 
 #include <map>
 #include <string>
@@ -574,6 +575,50 @@ TEST_CASE("protocols ipsec: a macOS profile plist yields its allow-listed keys u
     });
     REQUIRE(mp.rows.size() == 1);
     CHECK(S(mp.rows[0]).scope == "x");
+}
+
+TEST_CASE("protocols ipsec: an include a parser has no function for is a coverage reason, never silence", "[protocols][ipsec]") {
+    const auto partial_include = [](const Run& r) {
+        return r.end.state == CoverageState::partial && r.end.reason == reason::include_unsupported;
+    };
+    // Every parser that follows an include, handed none.
+    SshState ssh;
+    CHECK(partial_include(run([&](Emitter& out) {
+        REQUIRE(parse_ssh_config("Include /etc/ssh/sshd_config.d/*.conf\n", ctx("linux.sshd", "sshd", Family::ssh, "/etc/ssh/sshd_config"), ssh, out, nullptr));
+    })));
+    NginxState ng;
+    CHECK(partial_include(run([&](Emitter& out) {
+        REQUIRE(parse_nginx_conf("http { include mime.types; }\n", ctx("linux.nginx", "nginx", Family::tls, "/etc/nginx/nginx.conf"), ng, out, nullptr));
+    })));
+    ApacheState ap;
+    CHECK(partial_include(run([&](Emitter& out) {
+        REQUIRE(parse_apache_conf("IncludeOptional conf.d/*.conf\n", ctx("linux.apache", "apache", Family::tls, "/etc/apache2/apache2.conf"), ap, out, nullptr));
+    })));
+    SwanctlState sw;
+    CHECK(partial_include(run([&](Emitter& out) {
+        REQUIRE(parse_swanctl_conf("include conf.d/*.conf\n", ctx("linux.strongswan", "strongswan", Family::ipsec, "/etc/swanctl/swanctl.conf"), sw, out, nullptr));
+    })));
+    CHECK(partial_include(run([&](Emitter& out) {
+        REQUIRE(parse_ipsec_conf("include /etc/ipsec.d/*.conf\n", ctx("linux.ipsec_conf", "ipsec.conf", Family::ipsec, "/etc/ipsec.conf"), out, nullptr));
+    })));
+    OpensslState os;
+    CHECK(partial_include(run([&](Emitter& out) {
+        REQUIRE(parse_openssl_cnf(".include /etc/ssl/extra.cnf\n", ctx("linux.openssl", "openssl", Family::tls, "/etc/ssl/openssl.cnf"), os, out, nullptr));
+    })));
+    // Forms no parser follows at all: a java.security `include` line and an OpenVPN `config` directive.
+    CHECK(partial_include(run([&](Emitter& out) {
+        REQUIRE(parse_java_security("include /usr/lib/jvm/extra.security\njdk.tls.disabledAlgorithms=SSLv3\n",
+                                    ctx("linux.java", "java", Family::tls, "/usr/lib/jvm/x/conf/security/java.security"), out));
+    })));
+    CHECK(partial_include(run([&](Emitter& out) {
+        REQUIRE(parse_openvpn_conf("config /etc/openvpn/other.conf\ntls-version-min 1.2\n",
+                                   ctx("linux.openvpn", "openvpn", Family::tls, "/etc/openvpn/a.conf"), out));
+    })));
+    // And a file with no include is unaffected.
+    SshState plain;
+    CHECK(run([&](Emitter& out) {
+              REQUIRE(parse_ssh_config("Ciphers aes256-ctr\n", ctx("linux.sshd", "sshd", Family::ssh, "/etc/ssh/sshd_config"), plain, out, nullptr));
+          }).end.state == CoverageState::complete);
 }
 
 TEST_CASE("protocols ipsec: a sink that returns false stops these parsers", "[protocols][ipsec]") {

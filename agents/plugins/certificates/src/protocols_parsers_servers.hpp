@@ -288,8 +288,12 @@ inline bool parse_nginx_conf(std::string_view text, const FileCtx& f, NginxState
         }
         // a directive
         if (name == "include") {
-            if (args.empty() || !inc)
+            if (args.empty())
                 continue;
+            if (!inc) { // no include function: the file is not read, and the source says so
+                out.end().partial(reason::include_unsupported);
+                continue;
+            }
             const auto depth = st.blocks.size();
             const bool more = inc(args[0], [&](std::string_view sub, std::string_view path) {
                 FileCtx child = f;
@@ -480,7 +484,9 @@ inline bool parse_apache_conf(std::string_view text, const FileCtx& f, ApacheSta
         const std::string scope = vh ? "vhost:" + std::to_string(vh->ordinal) : "global";
         if (name == "serverroot" && !args.empty()) {
             st.server_root = args[0];
-        } else if ((name == "include" || name == "includeoptional") && !args.empty() && inc) {
+        } else if ((name == "include" || name == "includeoptional") && !args.empty() && !inc) {
+            out.end().partial(reason::include_unsupported); // no include function: the file is not read
+        } else if ((name == "include" || name == "includeoptional") && !args.empty()) {
             const auto depth = st.sections.size();
             // A relative Include resolves against the ServerRoot in force at this line: the include function was
             // built on the seeded root, so a later ServerRoot would otherwise be ignored and the file never read.

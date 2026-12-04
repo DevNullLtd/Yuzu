@@ -109,8 +109,10 @@ inline bool parse_swanctl_conf(std::string_view text, const FileCtx& f, SwanctlS
             return true;
         }
         if (line.starts_with("include") && line.size() > 7 && (line[7] == ' ' || line[7] == '\t')) {
-            if (!inc)
+            if (!inc) { // no include function: the file is not read, and the source says so
+                out.end().partial(reason::include_unsupported);
                 return true;
+            }
             return inc(detail::unquote(trim(line.substr(7))), [&](std::string_view sub, std::string_view path) {
                 FileCtx child = f;
                 child.path = std::string(path);
@@ -168,8 +170,10 @@ inline bool parse_ipsec_conf(std::string_view text, const FileCtx& f, Emitter& o
             return true;
         }
         if (first == "include" && !has_eq_first) {
-            if (!inc)
+            if (!inc) { // no include function: the file is not read, and the source says so
+                out.end().partial(reason::include_unsupported);
                 return true;
+            }
             return inc(detail::unquote(trim(line.substr(7))), [&](std::string_view sub, std::string_view path) {
                 FileCtx child = f;
                 child.path = std::string(path);
@@ -265,6 +269,10 @@ inline bool parse_openvpn_conf(std::string_view text, const FileCtx& f, Emitter&
         if (words->empty())
             return true;
         const auto key = lower_ascii((*words)[0]);
+        if (key == "config") { // `config <file>` includes another file, which no parser follows
+            out.end().partial(reason::include_unsupported);
+            return true;
+        }
         if (words->size() < 2)
             return true;
         if (allow_listed(kOpenvpnKeys, key)) {
