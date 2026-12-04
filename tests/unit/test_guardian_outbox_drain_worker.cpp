@@ -3247,6 +3247,33 @@ TEST_CASE("#5766 H4: the hold-read fault seam's own contract",
     CHECK(f.worker->hold_read_fault_pending_for_test() == 2);
 }
 
+TEST_CASE("#5766 H4b: a hold-read fault point set before start() fires on the worker thread",
+          "[spark][guardian][drain][order][5766][5766seamcontract]") {
+    // The setter's comment says "set before start()". Thread creation is the happens-before edge
+    // for the relaxed atomic, so the claim is that a point armed here is the one the loop thread's
+    // own wrapped_send() consumes (no hand-fed call is involved). Two entries are queued first
+    // (a lifecycle `armed`, then a younger compliance verdict), so the drain's stamped sends
+    // reach arm 1; the point is consumed by exactly one send, and the fault is counted once.
+    HoldRig f(20, std::chrono::hours{1});
+    f.worker->set_hold_read_fault_point_for_test(1);
+    REQUIRE(f.worker->hold_read_fault_pending_for_test() == 1);
+    f.drift("g3pr2-h4b");
+    f.start();
+    REQUIRE(spin_until([&] { return f.worker->hold_read_fault_pending_for_test() == 0; }, 30s));
+    // Both sends are delivered (the faulted one fails open), and only one of them faulted.
+    REQUIRE(spin_until([&] {
+        std::lock_guard<std::mutex> lk{f.sink.mu};
+        std::size_t starts = 0;
+        for (const auto& e : f.sink.log)
+            starts += e.end ? 0 : 1;
+        return starts == 2;
+    }, 30s));
+    CHECK(f.worker->blocker_read_faults_for_test(OutboxDomain::Lifecycle) +
+              f.worker->blocker_read_faults_for_test(OutboxDomain::Compliance) ==
+          1);
+    CHECK(f.worker->hold_read_fault_pending_for_test() == 0);
+}
+
 // ---------------------------------------------------------------------------
 // #5766: cross-lane hold edges with no seam. Every case is hand-fed (wrapped_send_for_test, never
 // start()ed) with H = 0 unless stated, so the state machine advances call by call with no clock
