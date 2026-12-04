@@ -56,9 +56,6 @@ inline constexpr std::size_t kMaxConfigBytes = 8 * 1024 * 1024; ///< one config 
 inline constexpr std::size_t kMaxIncludeDepth = 4;
 inline constexpr std::size_t kMaxListEntries = 256; ///< names one listing returns
 inline constexpr std::size_t kMaxSourceFiles = 64;  ///< files one source reads
-/// The slice's source budget (kProtocolsSliceWork): the shell's out_of_time is this deadline on a
-/// steady clock. Named here so the shells and the follow-up action agree.
-inline constexpr std::chrono::seconds kProtocolsSliceWork{30};
 
 /// Sources whose format or location still needs a spike on a lab host: their parser or reason is
 /// from documentation (README: `unverified`). What each spike must still prove:
@@ -524,8 +521,6 @@ using FileParse = std::function<bool(Src&, const std::string& path, std::string_
     return s;
 }
 
-inline std::string dir_of(const std::string& path) { return dirname_of(path); }
-
 // --- per-format file parsers ---------------------------------------------------------------
 
 inline FileParse openssl_parse(std::string include_base) {
@@ -864,12 +859,12 @@ inline SourceSpec mac_managed_prefs() {
         // The ProgramData ssh directory is the include base; the shell resolves it into program_data.
         p.push_back(file_source("win.sshd", Family::ssh, "sshd", {"%ProgramData%\\ssh\\sshd_config"},
                                 [](Src& s, const std::string& path, std::string_view text) {
-                                    return ssh_parse(SshDialect::server, IncludeContext{dir_of(path), true})(s, path, text);
+                                    return ssh_parse(SshDialect::server, IncludeContext{dirname_of(path), true})(s, path, text);
                                 },
                                 false, true));
         p.push_back(file_source("win.ssh", Family::ssh, "ssh", {"%ProgramData%\\ssh\\ssh_config"},
                                 [](Src& s, const std::string& path, std::string_view text) {
-                                    return ssh_parse(SshDialect::client, IncludeContext{dir_of(path), true})(s, path, text);
+                                    return ssh_parse(SshDialect::client, IncludeContext{dirname_of(path), true})(s, path, text);
                                 },
                                 false, true));
         p.push_back(file_source("win.openvpn", Family::tls, "openvpn",
@@ -953,7 +948,7 @@ inline SourceSpec mac_managed_prefs() {
         p.push_back(file_source("mac.nginx", Family::tls, "nginx",
                                 {"/opt/homebrew/etc/nginx/nginx.conf", "/usr/local/etc/nginx/nginx.conf"},
                                 [](Src& s, const std::string& path, std::string_view text) {
-                                    return nginx_parse(dir_of(path))(s, path, text);
+                                    return nginx_parse(dirname_of(path))(s, path, text);
                                 },
                                 true));
         p.push_back(file_source("mac.apache", Family::tls, "apache", {"/private/etc/apache2/httpd.conf"},
@@ -969,7 +964,7 @@ inline SourceSpec mac_managed_prefs() {
         p.push_back(file_source("mac.strongswan", Family::ipsec, "strongswan",
                                 {"/opt/homebrew/etc/swanctl/swanctl.conf", "/usr/local/etc/swanctl/swanctl.conf"},
                                 [](Src& s, const std::string& path, std::string_view text) {
-                                    return swanctl_parse(dir_of(path))(s, path, text);
+                                    return swanctl_parse(dirname_of(path))(s, path, text);
                                 },
                                 true));
         p.push_back(file_source("mac.openvpn", Family::tls, "openvpn",

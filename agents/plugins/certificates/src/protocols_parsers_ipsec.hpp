@@ -10,7 +10,7 @@
 // unparsed; a `secrets` block, an inline `<key>` block, a `keyMaterial` element and every private-key
 // or password key are never read into a row, a scope or a value. No key directive is followed.
 //
-// The mac profile and managed-preference parsers are UNVERIFIED (kMacSpikesUnverified): their
+// The mac profile and managed-preference parsers are UNVERIFIED (kUnverifiedSources, protocols_legs.hpp): their
 // allow-lists come from Apple's profile documentation and still need a capture on a lab Mac.
 
 #include "protocols_model.hpp"
@@ -27,9 +27,6 @@
 #include <vector>
 
 namespace yuzu::certificates_protocols {
-
-/// Sources whose format is from documentation and still needs a spike on a lab host (README).
-inline constexpr std::string_view kMacSpikesUnverified = "mac.profiles,mac.managed_prefs";
 
 namespace detail {
 

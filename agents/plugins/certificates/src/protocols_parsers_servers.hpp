@@ -600,9 +600,8 @@ inline bool parse_rdp(const FileCtx& f, const yuzu::agent::win::RegKeyValues& ke
 }
 
 /// WinRM listeners: each child of `...\WSMAN\Listener` is one listener named `<address>+<transport>`
-/// (`*+HTTPS`). UNVERIFIED: the value names (`CertificateThumbprint`, `Port`) are from documentation
-/// and still need their spike on a Windows host (README).
-inline constexpr std::string_view kWinrmValueNamesUnverified = "CertificateThumbprint,Port";
+/// (`*+HTTPS`). UNVERIFIED (kUnverifiedSources): the value name `CertificateThumbprint` is from
+/// documentation and still needs its spike on a Windows host (README).
 
 inline bool parse_winrm_listeners(const FileCtx& f, std::span<const yuzu::agent::win::RegKeyValues> children,
                                   Emitter& out) {
