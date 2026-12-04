@@ -43,7 +43,7 @@ TEST_CASE("network_actions.ping: the opt-in admits loopback and nothing in the n
 TEST_CASE("network_actions.ping: an unresolvable name is a closed unresolved token",
           "[agent][network_actions][destination][8277]") {
     LoadedSink sink("network_actions", /*allow_loopback=*/true);
-    const auto r = sink.run("ping", {{"host", "no-such-host.invalid"}, {"count", "1"}});
+    const auto r = sink.run("ping", {{"host", "no-such-host.invalid."}, {"count", "1"}});
     CHECK(r.rc != 0);
     CHECK(has(r.captured, "error|destination_unresolved"));
 }

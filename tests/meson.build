@@ -254,6 +254,9 @@ endif
 # procfetch is a demo plugin built only when build_examples is on (#4262); a test that loads it
 # skips itself when the library is absent.
 procfetch_test_dep = build_examples ? [procfetch_plugin_lib] : []
+# netprobe is likewise built only with build_examples (meson.build); test_netprobe_destination.cpp
+# skips itself when the library is absent (#8277).
+netprobe_test_dep = build_examples ? [netprobe_plugin_lib] : []
 
 agent_test_exe = executable(
   'yuzu_agent_tests',
@@ -965,7 +968,7 @@ agent_test_exe = executable(
                 certificates_plugin_lib,
                 content_dist_plugin_lib,
                 discovery_plugin_lib,  # #8277: test_outbound_sinks_dispatch.cpp loads the real plugin by path
-                netprobe_plugin_lib,  # #8277: test_netprobe_destination.cpp
+                netprobe_test_dep,  # #8277: test_netprobe_destination.cpp (skips when not built)
                 network_actions_plugin_lib,  # #8277: test_outbound_sinks_dispatch.cpp
                 wol_plugin_lib,  # #8277: test_outbound_sinks_dispatch.cpp
                 disk_actions_plugin_lib,

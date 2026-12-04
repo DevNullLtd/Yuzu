@@ -112,7 +112,7 @@ def sources():
     out = {}
     for ext in ("*.cpp", "*.hpp", "*.mm", "*.h"):
         for p in (ROOT / "agents").rglob(ext):
-            out[str(p.relative_to(ROOT))] = p.read_text(encoding="utf-8", errors="replace")
+            out[p.relative_to(ROOT).as_posix()] = p.read_text(encoding="utf-8", errors="replace")
     return out
 
 
@@ -150,6 +150,8 @@ def follow_problems(text):
 
 def problems(srcs, table=TABLE):
     found = []
+    # TABLE keys are forward-slash paths; a native Windows Python hands back backslashes.
+    srcs = {k.replace("\\", "/"): v for k, v in srcs.items()}
     for name, text in sorted(srcs.items()):
         if not PREFILTER.search(text):
             continue
@@ -252,6 +254,16 @@ class MutationSelfTest(unittest.TestCase):
         name = "agents/core/src/cloud_identity.cpp"
         t[name] = (I, [], False, "")
         self.assertTrue(any("needs a reason" in g for g in problems(self.srcs, t)))
+
+    def test_backslash_paths_are_classified_like_forward_slash_paths(self):
+        # A native Windows Python yields backslash keys: the gate must see the same tree.
+        s = {k.replace("/", "\\"): v for k, v in self.srcs.items()}
+        self.assertEqual(problems(s), [])
+        s["agents\\plugins\\example\\src\\new_sink.cpp"] = 'void f(){ httplib::Client c("h", 80); }'
+        self.assertTrue(any("new_sink.cpp" in g for g in problems(s)))
+
+    def test_sources_keys_are_posix(self):
+        self.assertTrue(all("\\" not in k for k in self.srcs))
 
     def test_a_stale_table_entry_is_flagged(self):
         t = dict(TABLE)

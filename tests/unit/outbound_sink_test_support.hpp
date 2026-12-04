@@ -46,6 +46,9 @@ inline fs::path find_plugin(const std::string& name) {
     return {};
 }
 
+/// True when the plugin library was built (netprobe is built only with build_examples).
+inline bool plugin_present(const std::string& name) { return !find_plugin(name).empty(); }
+
 /// A plugin init()'d under a config map; shut down and unloaded in the destructor.
 class LoadedSink {
   public:

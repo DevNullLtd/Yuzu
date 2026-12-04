@@ -16,6 +16,12 @@
 #include <string>
 
 using yuzu::test::outbound::LoadedSink;
+using yuzu::test::outbound::plugin_present;
+
+// netprobe is a build_examples-only library: a build without it skips these cases (#8277).
+#define REQUIRE_NETPROBE_OR_SKIP()                                                              \
+    if (!plugin_present("netprobe"))                                                            \
+        SKIP("netprobe plugin not built (build_examples=false)")
 
 namespace {
 std::vector<YuzuParam> probe(const char* targets, const char* extra_key = nullptr,
@@ -31,6 +37,7 @@ bool has(const std::string& s, const char* needle) { return s.find(needle) != st
 TEST_CASE("netprobe: loopback, metadata, unspecified, multicast and reserved targets are refused by "
           "default",
           "[agent][netprobe][destination][security][8277]") {
+    REQUIRE_NETPROBE_OR_SKIP();
     LoadedSink sink("netprobe", /*allow_loopback=*/false);
     for (const char* target : {"127.0.0.1", "169.254.169.254", "0.0.0.0", "224.0.0.1",
                                "240.0.0.1", "168.63.129.16", "100.100.100.200"}) {
@@ -48,6 +55,7 @@ TEST_CASE("netprobe: loopback, metadata, unspecified, multicast and reserved tar
 
 TEST_CASE("netprobe: the loopback opt-in admits loopback only, never the never-allowed classes",
           "[agent][netprobe][destination][security][8277]") {
+    REQUIRE_NETPROBE_OR_SKIP();
     LoadedSink sink("netprobe", /*allow_loopback=*/true);
     // Loopback is vetted (a closed port: the connect is refused by the kernel, a normal probe row).
     const auto lo = sink.run("tcp", probe("127.0.0.1", "port", "1"));
@@ -64,6 +72,7 @@ TEST_CASE("netprobe: the loopback opt-in admits loopback only, never the never-a
 
 TEST_CASE("netprobe: an IPv6 literal is not a valid probe target (invalid-target, no lookup)",
           "[agent][netprobe][destination][8277]") {
+    REQUIRE_NETPROBE_OR_SKIP();
     LoadedSink sink("netprobe", /*allow_loopback=*/true);
     const auto r = sink.run("tcp", probe("::1", "port", "443"));
     CHECK(has(r.captured, "invalid-target"));
@@ -71,6 +80,7 @@ TEST_CASE("netprobe: an IPv6 literal is not a valid probe target (invalid-target
 
 TEST_CASE("netprobe: a private (RFC 1918) literal is not refused by the guard",
           "[agent][netprobe][destination][8277]") {
+    REQUIRE_NETPROBE_OR_SKIP();
     LoadedSink sink("netprobe", /*allow_loopback=*/false);
     const auto r = sink.run("tcp", probe("10.255.255.1", "port", "443"));
     CHECK_FALSE(has(r.captured, "refused-destination"));
@@ -78,6 +88,7 @@ TEST_CASE("netprobe: a private (RFC 1918) literal is not refused by the guard",
 
 TEST_CASE("netprobe: an unresolvable name fails closed as resolve-failed, not as a probe result",
           "[agent][netprobe][destination][8277]") {
+    REQUIRE_NETPROBE_OR_SKIP();
     LoadedSink sink("netprobe", /*allow_loopback=*/true);
     const auto r = sink.run("tcp", probe("no-such-host.invalid", "port", "443"));
     CHECK(has(r.captured, "resolve-failed"));
