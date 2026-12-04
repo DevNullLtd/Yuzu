@@ -12,15 +12,24 @@
  *                 Self-inverse. It hides a body from a reader without the key; it is not a second
  *                 authenticator and protects nothing once the issuing process's key is known.
  *
+ *   seal / open   a whole token, `<prefix>.<base64 sealed body>.<mac>`: the mac is over the plaintext
+ *                 token `<prefix>.<base64 body>`, so a token is valid only under the key that issued
+ *                 it, for the prefix and label it was issued under; `open` unseals, rebuilds the
+ *                 plaintext token and checks the mac before it returns a byte, so a fault in the seal
+ *                 can only refuse a token, never admit one. The cert discover cursor (cd1) is one.
+ *
  * The key is drawn once per process by the caller, never persisted or logged; all-zero means
- * "never set" and is the caller's refusal to make.
+ * "never set": `seal` and `open` refuse it.
  */
 #pragma once
 
+#include <base64.hpp>
 #include <hmac_sha256.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -59,6 +68,49 @@ inline void xor_keystream(const Key& key, std::string_view label, std::string_vi
         for (std::size_t i = 0; i < pad.size() && at + i < body.size(); ++i)
             body[at + i] = static_cast<char>(static_cast<unsigned char>(body[at + i]) ^ pad[i]);
     }
+}
+
+[[nodiscard]] inline bool key_is_set(const Key& key) noexcept {
+    return std::ranges::any_of(key, [](unsigned char b) { return b != 0; });
+}
+
+/// The sealed token for `body`, or empty when the key is unset or the prefix is empty or holds a dot.
+[[nodiscard]] inline std::string seal(std::string_view prefix, std::string_view label, std::string_view body,
+                                      const Key& key) {
+    if (!key_is_set(key) || prefix.empty() || prefix.find('.') != std::string_view::npos)
+        return {};
+    const std::string mac = mac16_hex(key, std::string(prefix) + "." + base64_encode(body));
+    std::string sealed(body);
+    xor_keystream(key, label, mac, sealed);
+    return std::string(prefix) + "." + base64_encode(sealed) + "." + mac;
+}
+
+/// The plaintext body of a token `seal` issued under the same prefix, label and key, else nullopt. A
+/// token longer than `max_bytes`, an unset key, a body that is not strict base64, a mac that is not 32
+/// lowercase hex digits or does not verify are all refused; the mac is checked before the body is returned.
+[[nodiscard]] inline std::optional<std::string> open(std::string_view prefix, std::string_view label,
+                                                     std::string_view token, const Key& key,
+                                                     std::size_t max_bytes) {
+    if (!key_is_set(key) || prefix.empty() || token.size() > max_bytes || !token.starts_with(prefix) ||
+        token.size() < prefix.size() + 1 || token[prefix.size()] != '.')
+        return std::nullopt;
+    const std::string_view rest = token.substr(prefix.size() + 1);
+    const std::size_t dot = rest.rfind('.');
+    if (dot == std::string_view::npos)
+        return std::nullopt;
+    const std::string_view sealed_b64 = rest.substr(0, dot);
+    const std::string_view mac = rest.substr(dot + 1);
+    if (mac.size() != kMacHexBytes ||
+        !std::ranges::all_of(mac, [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); }) ||
+        sealed_b64.find('.') != std::string_view::npos)
+        return std::nullopt;
+    auto body = base64_decode(sealed_b64);
+    if (!body)
+        return std::nullopt;
+    xor_keystream(key, label, mac, *body);
+    if (!mac_equal(mac, mac16_hex(key, std::string(prefix) + "." + base64_encode(*body))))
+        return std::nullopt;
+    return body;
 }
 
 } // namespace yuzu::shared::sealed_token
