@@ -426,7 +426,7 @@ groups for policy evaluation.
   anything is sent (see [Action approval and the `blocked`
   status](#action-approval-and-the-blocked-status)). The policy shows `blocked` for every agent, with reason
   `gated` and no check output; it does not show `unknown`.
-- The read actions of `certificates` (`list`, `details`, `discover`) have no execute gate (they are on the
+- The read actions of `certificates` (`list`, `details`, `discover`, `protocols`) have no execute gate (they are on the
   `Security` securable; `delete` is gated and mutating, so never a check), so a policy check on a
   certificates read action IS dispatched to the targets. The answer is withheld from the evaluator, and the policy
   shows `unknown` for every target. Neither group gives a verdict.

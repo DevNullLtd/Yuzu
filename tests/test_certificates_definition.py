@@ -418,6 +418,52 @@ class CertificatesProtocolsDefinition(unittest.TestCase):
                 self.assertEqual(ident, value, "a reason constant is spelled as its token")
                 self.assertIn(ident, table)
 
+    def test_the_readme_tables_and_numbers_are_the_headers(self):
+        readme = _text(README)
+        section = readme[readme.index("### Protocols coverage and limits"):readme.index("### Diagrams")]
+
+        def first_column(table_heading: str) -> list:
+            rows = section[section.index(table_heading):]
+            out = []
+            for line in rows.splitlines()[2:]:
+                if not line.startswith("|"):
+                    break
+                out.append(line.split("|")[1].strip().strip("`"))
+            return out
+        self.assertEqual(first_column("| Reason |"), _reason_table())
+        self.assertEqual(first_column("| Token |"), _resolve_table())
+        work = _expr(PROTOCOLS_ACTION, "kProtocolsSliceWork")
+        rows = _expr(PROTOCOLS_LEGS, "kMaxSourceRows")
+        value = _expr(PROTOCOLS_MODEL, "kMaxProtoValueBytes")
+        obj = _expr(CERT_ROWS, "kMaxObjectBytes")
+        slice_bytes = _expr(CERT_ROWS, "kSliceBytes")
+        oversize = _expr(PROTOCOLS_LEGS, "kMaxOversizeReads")
+        files = _expr(PROTOCOLS_LEGS, "kMaxSourceFiles")
+        memo = _expr(PROTOCOLS_ACTION, "kMaxResolveMemo")
+        config = _expr(PROTOCOLS_LEGS, "kMaxConfigBytes")
+        text = " ".join(section.split())
+        for phrase in (f"{work} seconds", f"{slice_bytes // 1048576} MiB", f"{rows} rows", f"{value // 1024} KiB",
+                       f"{obj // 1048576} MiB", f"at most {memo} certificate references", f"at most {files} files",
+                       f"at most four configuration files over {config // 1048576} MiB"):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, text)
+        self.assertEqual(oversize, 4, "the README says four oversize reads")
+
+    def test_the_readme_source_table_names_every_source_of_every_plan(self):
+        legs = _text(PROTOCOLS_LEGS)
+        ids = set(re.findall(r'(?:file_source|unsupported_source|crypto_policies_source)\("((?:win|linux|mac)\.\w+)"', legs))
+        ids |= set(re.findall(r'(?:registry_source)\("((?:win)\.\w+(?:\.\w+)?)"', legs))
+        ids |= set(re.findall(r'schannel_algorithms\("(win\.[\w.]+)"', legs))
+        ids |= {"win.schannel.protocols", "win.schannel.suite_order", "win.httpsys", "win.iis", "win.rdp", "win.sqlserver"}
+        self.assertGreater(len(ids), 35)
+        readme = _text(README)
+        section = readme[readme.index("### Protocols sources"):readme.index("### Protocols coverage and limits")]
+        for source in sorted(ids):
+            short = source.split(".", 1)[1]
+            with self.subTest(source=source):
+                # a source is named in full, or by its suffix inside a row that names its family prefix (win.schannel.*)
+                self.assertTrue(f"`{source}`" in section or f"`.{short.split('.')[-1]}`" in section, source)
+
     def test_identity_platforms_gather_and_compatibility_are_pinned(self):
         doc = _protocols()
         spec = doc["spec"]

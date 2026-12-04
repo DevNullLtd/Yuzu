@@ -161,6 +161,7 @@ covers the wait for the slot and the call together.
 | `read_wts_sessions` | `win_wts_sessions.hpp` | `kWtsSessionsDeadline` | 5000 ms | `g_wts_slot` | the list and its queries, up to 4,096 sessions |
 | `read_cert_store_names` | `win_cert_store_read.hpp` | `kCertStoreNamesDeadline` | 5000 ms | `g_cert_names_slot` | one `CertEnumSystemStore` of one location, up to 1,024 names |
 | `read_cert_store_page` | `win_cert_store_read.hpp` | `kCertStorePageDeadline` | 15000 ms | `g_cert_page_slot` | the open of one system store (read-only, existing-only) and both enumeration passes of one page: every identity into the page selector, then the bytes and the properties of the selected contexts, up to 256 items |
+| `read_cert_store_item_by_sha1` | `win_cert_store_read.hpp` | `kCertStoreFindDeadline` | 5000 ms | `g_cert_find_slot` | the read-only, existing-only open of one system store and one find by SHA-1 thumbprint; only the SHA-256 identity of the certificate found comes back (the protocols action's binding resolver, ADR-3010 D10) |
 
 Three macOS reads of the certificates `discover` action (`yuzu::agent`, `keychain_read.hpp`, ADR-3010) run on the same driver, each on its own slot, beside the older `read_keychain_bounded`, which stays on `bounded_call_ex` and is not touched:
 

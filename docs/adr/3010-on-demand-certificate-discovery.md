@@ -47,7 +47,7 @@ answer carries is the sealed token, stored like every other row of the plugin, i
 
 ### D2. Access: every certificates result is restricted
 
-Every row of the plugin (`list`, `details`, `delete`, `discover`) carries
+Every row of the plugin (`list`, `details`, `delete`, `discover`, `protocols`) carries
 `StoredRowTier::ForensicsRead`. The tier is per plugin because the response store records the
 plugin, not the action, and `derive_forensics_plugin_set` refuses a plugin whose rows disagree. No
 new read path, permission or audit verb is added: a stored certificates result is read through
@@ -75,7 +75,10 @@ Stored rows follow the normal response retention. No separate retention is intro
 A per-user row carries the user (a name on Linux and macOS, a SID and profile name on Windows) in
 the `user` column of its `occ` row, and the container name for a per-user store. Subject and issuer
 names of a certificate can hold a person's name or e-mail address; they are the certificate's own
-content and are stored as read. Properties are bounded and never include key material (D6).
+content and are stored as read. Properties are bounded and never include key material (D6). The `protocols`
+action (D10) adds connection, site, instance and listener names and certificate paths, stored as the
+configuration writes them: the owner ruled on 2026-12-04 that they stay in the rows, at the Forensics read
+tier, with the wording in the plugin README.
 
 ### D5. Sources, and what is not attempted
 
@@ -204,6 +207,39 @@ neither reader reads that way (a private key body, a request, a CRL, a foreign D
 before the validity period) is not delivered: no row and no byte of it leaves the device, its buffer is wiped,
 and its source is `partial` with reason `unreadable_file`. The test is one predicate
 (`CertWalk::certificate_shaped`) to reverse.
+
+### D10. The `protocols` action
+
+`protocols` reports what a device is configured to speak (a `proto` row: one setting of one source) and which
+certificate each service is configured to present (a `binding` row), read from the fixed configuration of TLS,
+SSH, IPsec and VPN software through the bounded content reader and, on Windows, the bounded registry read. It
+carries the same stored-row tier as every certificates action (D2), is dispatched under `Security:Read` with no
+approval and ships on, and opens no key, spawns nothing and follows no link.
+
+- **Scope.** A `proto` row is evidence of its source and never a device-wide claim; a key a source does not set is
+  one row with origin `default`, and only for a source read whole.
+- **Names and paths (owner ruling, 2026-12-04).** Connection, site, instance and listener names stay in scope and
+  certificate paths stay in `ref`, all at the Forensics read tier; a NetworkManager or OpenVPN profile is named by
+  its directory and ordinal, never its file name. The plugin README states this wording.
+- **Links (owner ruling, 2026-12-04).** A link is named `link_not_followed` and never followed, which includes the
+  stock Debian and Ubuntu virtual-host directories, the Red Hat crypto-policies back-ends, a packaged JDK's `conf`
+  directory and certbot's `live` paths; the cost is stated in the README. A safe link-target read in the agent-core
+  reader is an ADR-3008 clause 6 change and its own pull request (#9495 stays open for it).
+- **Binding identity.** The resolver frames a referenced file with discover's own `parse_cert_file` and takes the
+  SHA-256 of the DER, so `cert_id` is the `id` of discover's `cert` row by shared code, not by a copied recipe. A
+  thumbprint is one bounded system-store find (`read_cert_store_item_by_sha1`, ADR-3008 D6) that returns only the
+  identity. A certificate file can hold a private key block: it is read into a buffer zeroed on every exit and a
+  key block is never decoded.
+- **Coverage.** The trailer says `coverage=complete` only when every source ended without a gap. An unsupported
+  source, a host with no system crypto-policies, and a binding unresolved by a host fact or a fixed rule are not
+  gaps; a read that was tried and could not find out is (`binding_unresolved`). This differs from `discover`'s
+  trailer on purpose: with permanent unsupported sources and distribution links, a rule that counted them would
+  make `complete` unreachable. One line (`is_gap`) reverses it.
+- **Paging.** One source at a time under a `cp1` cursor sealed under the key `discover` draws; a resumed source
+  validates a digest of the rows already delivered, taken before certificates are resolved, and is never complete
+  without it. A slice that cannot reach its cursor row in 30 seconds closes the source (`source_work_budget`).
+- **Unsupported sources.** `win.winrm`, `win.ipsec`, `mac.profiles` and `mac.managed_prefs` ship unsupported with
+  a closed reason because no capture proves their format; a source is added with the capture that proves it.
 
 ## Consequences
 

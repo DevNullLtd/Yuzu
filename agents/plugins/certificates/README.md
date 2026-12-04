@@ -22,6 +22,8 @@ Windows reads the CryptoAPI stores `MY`, `ROOT`, `CA` and `Trust` in process und
 
 `discover` is the on-demand inventory. Within the bounds listed under "Discover coverage and limits" (an object over 4 MiB is delivered without its bytes, a Linux file is read in a 16 MiB window, and a file that is neither PEM with a certificate block nor exactly one DER certificate is skipped as not a certificate, without a gap), it reads every store of the device it runs on (Windows system stores of every location, Linux trust directories and p11-kit source files, macOS keychains and trust settings) and writes one `cert` row per certificate with every decoded data point, one `occ` row per place the certificate was found (a certificate in several stores is one `cert` row and several `occ` rows), the store's own properties as `prop` rows and the exact encoded bytes as `bytes` rows. It reads and decodes only: it opens no private key, returns no key material and changes nothing; a key is reported only as the store's own metadata says (`key.association` is `present`, `none` or `unknown`). Filters (`source_kinds`, `where` and sixteen convenience parameters) narrow what is reported, never what is read. One call is one slice of at most 8 MiB, continued by the `cursor` row; every answer ends with one `discover` row and carries one `coverage` row per source read, so an empty answer is never confusable with an unread one. The sections below give the rows, the sources, the limits and the paging rule.
 
+`protocols` is the on-demand report of protocol configuration: what the software on the device is configured to speak (TLS, SSH, IPsec and VPN settings, each a `proto` row scoped to the source it came from) and which certificate each service is configured to present (a `binding` row, resolved to the same identity `discover` reports). It reads configuration files and registry keys only, never opens a key, follows no link and spawns nothing; its rows, sources, coverage reasons, resolve tokens and limits are under "Protocols" below.
+
 ```mermaid
 flowchart LR
   OP["Operator or workflow"] --> SRV["Server authz; list, details, discover: Security.Read; delete: Security.Delete, AdminOrApproval"]
@@ -277,6 +279,112 @@ sequenceDiagram
   C->>S: discover again with the cursor row's token and the same request
 ```
 
+### Protocols
+
+`protocols` reports what the device is configured to speak and which certificate each of its services is configured to present, read from the fixed configuration of its TLS, SSH, IPsec and VPN software. It reads files and registry keys and writes nothing; it opens no private key, runs no process and follows no link. One call is one slice of at most 30 seconds of work, continued by the `cursor` row; every answer ends with one `protocols` row and carries one `coverage` row per source the request selected.
+
+- **Scope rule.** A `proto` row is a setting of ONE source, and its `source_id` and `locator` say which. It is evidence of that source and never a claim about the whole device: a key a source does not set is one row with origin `default` and the value `os_default` or `implementation_default`, never a guessed protocol list, and a file source says so only when it was read whole (a source with any file unread, refused or over a bound emits no default row). A `binding` row is a certificate a service NAMES, by a SHA-1 thumbprint or by a path, and its `use` says which way: `presented` (the service shows it to its peers) or `trust_anchor` (the service trusts it to verify the certificates others show). A trust anchor is never the certificate a server presents.
+- **Allow-lists.** Only the keys of each source's constant allow-list are copied into a row. A pre-shared key, a password, a PIN, a private key or a `secrets` block is never read into a row; a setting value that names a PIN is a dash; a certificate reference in a URI form is cut to its scheme; a private key directive is never followed; and the private key paths `ssl_certificate_key` and `SSLCertificateKeyFile` are dropped.
+- **Join to discover.** A binding's `cert_id` is the SHA-256 of the exact encoded bytes of the certificate it names, computed with discover's own framing code (`parse_cert_file`: the same block labels, the same cut of the trust record from a `TRUSTED CERTIFICATE` block, the same whole-DER shape check), so `cert_id` equals the `id` of discover's `cert` row for that certificate and the two actions join on it.
+- **Tier and names.** Every row `protocols` stores is in the Forensics read tier, like every certificates row. Connection, site, instance and listener names stay in the rows as written, and certificate paths stay in `ref`; both can name people and machines, so the answer is personal data to the extent they do. A NetworkManager or OpenVPN profile is named by its directory and its position among the directory's byte-ordered matches (`<directory>/#<n>`), never by its file name (usually a Wi-Fi name, a VPN name or a person).
+
+### Protocols rows
+
+```
+proto|family|implementation|role|origin|source_id|locator|scope|key|value
+binding|family|implementation|role|source_id|locator|scope|endpoint|ref_kind|ref|cert_id|resolve|use
+coverage|source_id|source_kind|state|reason|rows=n
+cursor|token
+protocols|status|reason|seq=n|q=8hex|coverage=complete-or-partial
+```
+
+`family` is `tls`, `ssh` or `ipsec`; `role` is `client`, `server`, `both` or `unknown`; `origin` is `explicit`, `default` or `unknown`; `ref_kind` is `sha1`, `path` or `none`; `use` is `presented` or `trust_anchor`. `rows=n` counts the rows written from the source in this slice. The `protocols` status is `ok`, `invalid` (`bad_family`, `unknown_implementation` or `bad_cursor`, exit code 1, nothing read), `busy` (`device_busy`, the cursor it was given) or `internal_error` (`key_unavailable`, `boundaries_failed`, `cursor_unavailable` or `action_failed`).
+
+### Protocols sources
+
+Each source has one family and one implementation, so the `family` and `implementation` parameters select sources exactly. A source that cannot be read on an OS is a coverage row with the state `unsupported` and a closed reason; it does not make the answer partial.
+
+| OS | Source id (implementation) | What is read |
+|---|---|---|
+| Windows | `win.schannel.protocols`, `.ciphers`, `.hashes`, `.kex`, `.suite_order` (`schannel`) | the SCHANNEL registry keys, through the bounded registry read |
+| Windows | `win.httpsys` (`schannel:httpsys`), `win.iis` (`schannel:iis`), `win.rdp` (`schannel:rdp`), `win.sqlserver` (`schannel:sqlserver`) | the HTTP.sys bindings, `applicationHost.config`, the RDP-Tcp key and each SQL Server instance's network key; a thumbprint is resolved by one bounded system-store find |
+| Windows | `win.wlan` (`wlansvc`), `win.dot3` (`dot3svc`), `win.sshd` (`sshd`), `win.ssh` (`ssh`), `win.openvpn` (`openvpn`), `win.java` (`java`) | WLAN and wired profile XML, `sshd_config` and `ssh_config` under ProgramData, OpenVPN profiles and `java.security` |
+| Windows | `win.winrm`, `win.ipsec`, `win.ldaps`, `win.nginx`, `win.apache` | unsupported: `winrm_listener_format`, `ipsec_policy_format`, `implicit_certificate_selection`, `no_fixed_location` (nginx and Apache) |
+| Linux | `linux.openssl` (`openssl`), `linux.gnutls` (`gnutls`), `linux.java` (`java`) | `openssl.cnf` (and the files it includes), `/etc/gnutls/config`, each JDK's `java.security` |
+| Linux | `linux.crypto_policies` (`crypto-policies`), `linux.crypto_policies_ssh` (`openssh`), `linux.crypto_policies_ipsec` (`libreswan`) | the system policy name and the OpenSSL, GnuTLS, NSS and Java back-ends (TLS); the OpenSSH client and server back-ends (SSH); the libreswan back-end (IPsec). Three sources, so each has one family; where crypto-policies is not installed each is `not_attempted` with `no_system_policy_file`, which is not a gap |
+| Linux | `linux.nginx` (`nginx`), `linux.apache` (`apache`), `linux.sshd` (`sshd`), `linux.ssh` (`ssh`), `linux.strongswan` (`strongswan`), `linux.ipsec_conf` (`ipsec.conf`), `linux.openvpn` (`openvpn`), `linux.networkmanager` (`networkmanager`), `linux.wpa_supplicant` (`wpa_supplicant`) | the fixed configuration paths of each, with includes followed to a depth of four |
+| macOS | `mac.openssl`, `mac.nginx`, `mac.apache`, `mac.java`, `mac.sshd`, `mac.ssh`, `mac.strongswan`, `mac.openvpn` | the same software at its macOS and Homebrew paths; a path under `/etc`, `/var` or `/tmp` is read at its `/private` form because no link is followed |
+| macOS | `mac.profiles`, `mac.managed_prefs` | unsupported: `profiles_not_readable` (a `profiles show` process is not run) and `binary_plist_unsupported` (nothing reads a binary property list) |
+
+### Protocols coverage and limits
+
+- **What `coverage=complete` means.** The last slice says `complete` only when the whole plan was read and no source ended with a gap. A source that is `unsupported`, and one that is `not_attempted` with `no_system_policy_file` (no system policy file to read), is not a gap; a binding unresolved by a fixed rule of the report (the token `link_not_followed`, `refused_path`, `over_object_bound`) or by a fact about the host (`not_found`, `not_a_certificate`, `multiple_certificates`) is not a gap either, because on a host whose certificates sit behind links every binding would otherwise keep the answer partial for ever. Only a read that was tried and could not find out (`unreadable`) ends its source `partial` with `binding_unresolved`. This differs from `discover`, whose trailer counts every source that is not complete. Every source still has its coverage row, so what was not read is always visible.
+- **Links.** A link is named and never followed (ADR-3008): a link entry in a listing, a link as a file or a link on a path is `link_not_followed`, and a binding behind a link says `resolve=link_not_followed`. A stock Debian or Ubuntu host keeps its nginx and Apache virtual hosts in `sites-enabled` as links, Red Hat keeps the crypto-policies back-ends as links, a packaged JDK keeps its `conf` directory behind one, and certbot keeps its certificates at `live` paths that are links, so on those hosts the matching sources give few or no rows and the report says why. The remedy is a safe link-target read in the agent-core reader, a change of its own tracked in #9495.
+- **Reason table.** Every reason a coverage row can carry:
+
+| Reason | State it ends a source in | Meaning |
+|---|---|---|
+| `absent` | complete | none of the files of a file source is on the host; the source is complete and says so |
+| `unreadable` | inaccessible | the file, directory or registry key could not be read (an I/O error) |
+| `refused_mount` | inaccessible | the path is on a network, FUSE or pseudo mount the reader never opens |
+| `mount_table_unreadable` | inaccessible | the host's mount table could not be read in full, so nothing was read or listed |
+| `link_not_followed` | inaccessible or partial | an entry, directory or file is a link, and no link is ever followed |
+| `not_regular` | partial | a matching entry is a device, socket or other special file and is not entered |
+| `config_over_parse_bound` | partial | a file is over 8 MiB, a parse bound was reached, or four over-size files were already read |
+| `value_over_bound` | partial | a setting value or reference over 16 KiB (or another field over 4 KiB) is written as a dash with its length |
+| `include_depth` | partial | includes nest deeper than four levels |
+| `include_files` | partial | a source reached its bound of 64 files |
+| `include_entries` | partial | a directory listing was cut at 256 names |
+| `include_unsupported` | partial | an include or wildcard form the report does not follow |
+| `include_path_refused` | partial | a path a configuration names is never opened: a `..` component, a secret-store spelling or a data stream |
+| `unsupported_layout` | partial | a layout the parser does not read (for example an openssl section named before the line that names it) |
+| `named_file_absent` | partial | a file a configuration names, or a listing returned, is not there |
+| `unsupported_encoding` | partial | a file is UTF-16 or holds a NUL byte, so no line parser reads it |
+| `registry_child_cap` | partial | a registry key has more than 256 children and the listing was cut |
+| `malformed_config` | partial | a line or block of the configuration could not be parsed and was dropped |
+| `malformed_xml` | partial | an XML file did not parse |
+| `block_ref_cap` | partial | a block named more references than the report keeps |
+| `path_unresolved` | not_attempted | an environment path (`%windir%`, `%ProgramData%`, `%ProgramFiles%`) could not be resolved |
+| `binary_plist_unsupported` | unsupported | property lists written by an MDM are binary, and nothing here reads one |
+| `no_fixed_location` | unsupported | the software has no fixed configuration location on this OS |
+| `implicit_certificate_selection` | unsupported | the service picks its certificate itself, so no configuration names one |
+| `no_system_policy_file` | not_attempted | the host has no system crypto-policies to read; not a gap |
+| `ipsec_policy_format` | unsupported | Windows connection-security rules are not read |
+| `profiles_not_readable` | unsupported | macOS configuration profiles are not read |
+| `winrm_listener_format` | unsupported | WinRM listeners are not read |
+| `permission_denied` | inaccessible | the operating system refused the read to the agent |
+| `changed` | inaccessible | the file changed while it was read, so none of it was used |
+| `source_row_cap` | partial | a source offered 20000 rows and no more were taken |
+| `binding_unresolved` | partial | the agent tried to read a certificate a binding names and could not find out |
+| `source_changed` | partial | a source read again for a later slice no longer matches the rows already delivered (or ended before them) |
+| `source_work_budget` | partial | a source could not reach its cursor row within one slice's 30 seconds and was closed |
+| `slice_continues` | partial | the source has more rows, in the next slice (not a gap) |
+| `source_failed` | partial | reading the source raised an error; the other sources are unaffected |
+| `no_source_here` | (trailer) | the request named an implementation this OS has no source for: an `ok` answer with no coverage row |
+| `deadline_exceeded` | inaccessible | a bounded agent-core call did not answer in time |
+| `call_in_progress` | inaccessible | a bounded agent-core call was already running |
+| `abandoned_call_pending` | inaccessible | an earlier bounded call that was given up on has not returned yet |
+
+- **Resolve tokens.** What the resolver found for a binding, and whether it ends its source partial:
+
+| Token | Makes its source partial | Meaning |
+|---|---|---|
+| `unsupported_ref` | no | the reference is a URI form (pkcs11 and the like) or malformed: it is cut to its scheme and never read |
+| `not_attempted` | no | nothing resolved it: a binding with no reference, or an OS with no way to look one up |
+| `resolved` | no | the certificate was read and `cert_id` is its identity |
+| `not_found` | no | the file or certificate is not there (a thumbprint the store does not hold, or no such store) |
+| `unreadable` | yes | the agent tried and could not find out: permission denied, a changed file, an I/O error, an unreadable mount table, or a store error or timeout |
+| `not_a_certificate` | no | the file holds no certificate block, or one that does not decode |
+| `multiple_certificates` | no | a trust-anchor reference names a file that holds several certificates, which is not one identity (`cert_id` is `-`) |
+| `link_not_followed` | no | the path is a link; no link is followed |
+| `refused_path` | no | the path is never opened: a `..` component, a secret-store spelling, a data stream, a refused mount or a spelling the reader refuses |
+| `over_object_bound` | no | the certificate file, or the certificate in the store, is over 4 MiB |
+
+- **Bounds.** A slice works for at most 30 seconds (a source that cannot reach its cursor row inside one slice is closed with `source_work_budget`, never repeated) and holds at most 8 MiB; a source offers at most 20000 rows; a setting value over 16 KiB is a dash with its length; a certificate file over 4 MiB is `over_object_bound`; a source reads at most four configuration files over 8 MiB and at most 64 files; a slice keeps the facts of at most 256 certificate references, and a reference named again reads once. A certificate file can hold a private key block: it is read into a buffer that is zeroed on every exit, and only a certificate's identity reaches a row (the reader's own chunk copies are freed, not wiped; #9493).
+- **Paging reads again.** The report is read one source at a time, and a slice resumes inside a source by reading it again from its start to the row the cursor names, comparing a digest of the rows already delivered (taken before certificates are resolved, so a certificate that appeared or vanished does not read as a changed source). A source that no longer matches, or ends before its cursor row, is closed `partial` with `source_changed` rather than read as complete; a source whose cursor row was not reached before the clock ran out is closed `partial` with `source_work_budget`. The cursor is `cp1.<sealed body>.<mac>`, sealed under the key `discover` draws once per process; a token the agent did not issue, one from before an agent restart, one from `discover` and one carried to a changed request are `bad_cursor` before anything is read, and the server never retains the `cursor` parameter. A slice is not a snapshot.
+- **On by default.** Dispatched under `Security:Read` with no approval; the kill switch is the `certificates` / `protocols` enablement row (`PUT /api/v1/plugin-config/certificates/kill-switch?action=protocols {"enabled":false}`, `PluginConfig:Write`), and the server seeds none.
+- **Proof status.** Every source's parser was written from its tool's documentation and is tested against constructed fixtures, not captures. The Windows `win.winrm` and `win.ipsec` and macOS `mac.profiles` and `mac.managed_prefs` sources ship unsupported because no capture proves their format, and the PR that adds a source carries its capture. The per-source real-host proof of the rest is in the pull request.
+
 ### Diagrams
 
 Linux `delete` binds to one directory handle for the whole operation, so a swapped directory cannot redirect it:
@@ -369,6 +477,8 @@ A CurrentUser fallback row is announced by a `not_available` line before that st
 | Linux | agent daemon, dedicated unprivileged account, never root by design (`docs/agent-privilege-model.md`) | `list` and `details`: none, a filesystem read and in-process parse. `delete`: write permission on the `/etc/ssl/certs` directory itself, which is normally root-owned; without it the `unlinkat` fails and the result is `status\|delete_failed` with a non-zero exit. `discover`: none, a filesystem read of the trust directories (a root or file the account cannot read is a `coverage` row) | Debian GNU/Linux 13 container, euid 0, 2026-09-06; delete as the unprivileged account is not measured. `discover`: Ubuntu 26.04.1 on WSL2, as root and as uid 65534, 2026-12-04 (see Sample output) | An unreadable or unparseable file is a row marked `(unreadable)` with `CONSTRAINED` and `libcrypto:unreadable-file`. A directory that cannot be opened (including a symlink or non-directory at that path) is `not_available` with `posix:cert-dir`; a listing that fails part-way is `posix:cert-enum`. An identity change between match and unlink is `error` with `posix:delete-recheck`, and nothing is removed. `discover`: a root or file that cannot be read is a `coverage` row (`partial` with `permission_denied`, `unreadable_directory` or `unreadable_file`) |
 
 Binaries and network: Windows runs none, in-process CryptoAPI only, and links OpenSSL for the decoder. Linux runs none, in-process libcrypto only. macOS runs `/usr/bin/openssl` (parses each login-keychain PEM block), `/usr/bin/security` (`find-certificate` for the login keychain, `delete-certificate`), `/bin/launchctl` and `/usr/bin/sudo` (the login-keychain session hop) and `/usr/bin/stat` (console-user lookup), all through the bounded subprocess runner with a pre-split argv and no shell; `discover` adds no binary (its login-keychain read is the same `security find-certificate` hop). No network access on any OS.
+
+`protocols` runs as the agent account and reads only what that account may read: a file or key the system refuses is `permission_denied` in that source's coverage row, never an empty success. It needs no privilege of its own. On Windows a binding that names a thumbprint is resolved by one bounded read-only open of a machine system store, which returns only the certificate's SHA-256 identity.
 
 ## Data contract
 
@@ -483,6 +593,7 @@ Binaries and network: Windows runs none, in-process CryptoAPI only, and links Op
 - **Instruction result.** Rows travel over the agent's mTLS gRPC channel as the command response and land in the ResponseStore (90-day default retention), queryable at `/api/responses/{id}`; `list` also aggregates by `store` and `issuer` through its definition's `aggregation` block. Every row of every certificates action, stored results included, is served only to a caller holding a global `Forensics:Read` (an Administrator while RBAC is off), is audited as `response.forensics.read`, and never seeds a result set; ADR-3010 records the decision.
 - **Not consumed by** daily-sync inventory, the Echo warehouse, DEX, or metrics. The certificate inventory daily-sync source of ADR-0070 is a separate collector and shares only the decoder, in a later change; `discover` does not write to its store.
 - **Sensitivity.** `list`/`details` rows carry every certificate's `subject` and `issuer` — for code-signing certs (the Windows sample) this is effectively an installed-software-publisher inventory (e.g. `Logitech Inc`, `Microsoft Corporation`) by another route, and on macOS a successful login-keychain read can surface the signed-in user's own personal certificates; `thumbprint`/`serial` uniquely identify a specific certificate but not a device or person directly. `discover` adds, per place, the user a per-user store belongs to (a name on Linux and macOS, a SID on Windows), the path or store a certificate sits in, keychain labels and Windows friendly names, and the whole certificate, whose subject, issuer and alternative names can hold a person's name or e-mail address; it returns no private key and no key material, and a key is reported only as present, none or unknown.
+- **Sensitivity of `protocols`.** Rows carry connection, site, instance and listener names as the configuration writes them, certificate paths in `ref`, and certificate identities; these can name people and machines, so the answer is personal data to the extent they do. NetworkManager and OpenVPN profiles are named by directory and position, never by file name. Every row is in the Forensics read tier, with the wording of ADR-3010; no pre-shared key, password, PIN or key material is read into a row.
 - **Siblings:** none in this plugin group; the `diagnostics.certificates` action (a different plugin, TLS cert/key diagnostics) is unrelated despite the similar name.
 - **MCP / REST.** Discover: `discover_plugins` (summary) → `yuzu://plugin-docs` (this page as data) → `discover_instructions` / `get_definition("security.certificates.list")` or `get_definition("security.certificates.discover")`. Run: `execute_instruction {definition_id, parameters}`. Read: `/api/responses/{id}`.
 
@@ -635,6 +746,7 @@ error|thumbprint parameter required
 3. **macOS `delete` covers the System keychain only, and the login keychain read is a subprocess.** `SystemRootCertificates.keychain` is sealed by System Integrity Protection and is rejected, and `login` and `all` are rejected for `delete` rather than redirected. The login-keychain read, which `discover` shares, runs through `launchctl asuser` and `sudo -u`, works only because the daemon runs as root today, and the console-owner re-check narrows but does not close the fast-user-switch race.
 4. **Degraded reads are disclosed, with two limits.** `list` and `details` report an unopenable or incomplete store, an unreadable file, a timed-out keychain or an unavailable login keychain as a `not_available` row with a `CONSTRAINED` / `PARTIAL` status, except that a Linux host with no `/etc/ssl/certs` returns the header row alone, which looks like an empty store. A `discover` answer is replayable, not a snapshot: a certificate added below a store's cursor floor between two slices is missed, an entry created below a file source's resume point is not visited, a directory over 50,000 names is skipped whole, a cursor does not survive an agent restart, and no answer says that no entry was skipped.
 5. **Key answers are metadata, and the samples are filtered captures.** `key.association` is what the store says (Windows key provider information, a macOS private key with the same public key hash), not proof that a usable key exists; `key.exportable` is always `unknown`, and the macOS login keychain and every Linux file read `unknown`. File birth time is reported only where the OS reports one. The `discover` samples are filtered captures (see the sample section); the `discover` sections of the Linux and Windows samples are from a later capture than the stamp above them (their `list`, `details` and `delete` sections were not recaptured); the macOS sample was captured unprivileged, so the login-keychain read degrades in it, and the `YUZU_CERTIFICATES_SYSTEM_KEYCHAIN_PATH_OVERRIDE`, `YUZU_CERTIFICATES_ROOT_KEYCHAIN_PATH_OVERRIDE`, `YUZU_CERTIFICATES_CONSOLE_USER_OVERRIDE`, `YUZU_CERTIFICATES_CONSOLE_OWNER_UID_OVERRIDE` and `YUZU_CERTIFICATES_LOGIN_KEYCHAIN_READ_FAIL_OVERRIDE` environment variables redirect or simulate those reads for unit tests and must never be set in production; `delete` ignores the keychain path overrides.
+6. **`protocols` is evidence of sources, not of the device, and several sources are unproven.** A `proto` row speaks for the file or key it was read from; a software whose configuration the report does not read says nothing. Every parser is built from documentation and constructed fixtures (no capture), and `win.winrm`, `win.ipsec`, `mac.profiles` and `mac.managed_prefs` are unsupported for want of one. Stock Debian, Ubuntu and Red Hat layouts, JDK `conf` directories and certbot paths are links and read `link_not_followed` (#9495). Known parser edge cases that fail safe are tracked in #9491, the secret-hygiene residuals of the stage A buffers and the shared XML guard in #9493, the macOS `Data` volume alias in #9494, and `swanctl` and `ipsec.conf` list handling in #9496.
 
 ## Source and tests
 
