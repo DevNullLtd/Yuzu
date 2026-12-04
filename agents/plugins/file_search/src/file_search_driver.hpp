@@ -63,7 +63,7 @@
 #include <file_search_governor.hpp>
 #include <row_byte_budget.hpp>
 
-#include "component_walk.hpp"
+#include <fs_walk.hpp>
 #include "file_search_extents.hpp"
 #include "file_search_legs.hpp"
 #include "file_search_request.hpp"
@@ -92,8 +92,8 @@ namespace yuzu::file_search {
 
 /// The walk limits of a slice: entries and rows from the governor, depth as deep as a position can name,
 /// the per-directory listing cap left at its default. The ONE place the two are mapped.
-[[nodiscard]] inline ci::WalkLimits walk_limits_for(const fsr::GovernorLimits& g) {
-    ci::WalkLimits w;
+[[nodiscard]] inline fsw::WalkLimits walk_limits_for(const fsr::GovernorLimits& g) {
+    fsw::WalkLimits w;
     w.max_entries = g.max_entries;
     w.max_rows = g.max_rows;
     w.max_wall = std::chrono::duration_cast<std::chrono::seconds>(g.slice);
@@ -120,7 +120,7 @@ namespace yuzu::file_search {
 struct WorkResult {
     bool threw{false};
     std::optional<RequestError> root_error; // the first slice's root check refused the root
-    ci::OrderedResult walk;
+    fsw::OrderedResult walk;
     std::vector<std::string> rows; // match and extents rows, in walk order
     std::vector<fsr::Gap> gaps;    // gaps the visitor found: an unevaluable name, a match cap
     std::size_t gaps_dropped{0};
@@ -191,7 +191,7 @@ struct WorkInput {
     std::string search_root;
     std::string walk_root;
     fsr::Position resume;
-    ci::WalkLimits walk;
+    fsw::WalkLimits walk;
     fsr::GovernorLimits limits;
     std::function<fsr::Clock::time_point()> now;
     std::function<void(std::chrono::milliseconds)> sleep;
@@ -288,7 +288,7 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
 
 /// The worker body. Never throws: a throw is reported as `threw`, never mistaken for a timeout.
 [[nodiscard]] inline WorkResult run_unit(WorkInput in) {
-    using Type = ci::DirEntry::Type;
+    using Type = fsw::DirEntry::Type;
     WorkResult out;
     const DoneOnExit done{in.done};
     try {
@@ -301,17 +301,17 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
         const UnitLeg leg = in.make_leg(in.unit);
         if (in.check_root) {
             switch (leg.root_state(in.search_root)) {
-            case ci::RootState::is_link:
+            case fsw::RootState::is_link:
                 out.root_error = RequestError::root_is_link;
                 return out;
-            case ci::RootState::not_found:
+            case fsw::RootState::not_found:
                 out.root_error = RequestError::root_not_found;
                 return out;
-            case ci::RootState::not_a_directory:
+            case fsw::RootState::not_a_directory:
                 out.root_error = RequestError::root_not_a_directory;
                 return out;
-            case ci::RootState::ok:
-            case ci::RootState::other: // the walk's own root gap says the rest
+            case fsw::RootState::ok:
+            case fsw::RootState::other: // the walk's own root gap says the rest
                 break;
             }
         }
@@ -320,7 +320,7 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
             in.read_user_roots ? in.read_user_roots(in.unit) : std::vector<std::string>{};
 
         fsr::SliceGovernor gov(in.limits, {in.now, in.sleep}, &load);
-        ci::FsOps ops = leg.ops;
+        fsw::FsOps ops = leg.ops;
         ops.now = in.now; // one clock for the governor's deadline and the walk's reads of it
         // A resumed slice re-lists every ancestor of its resume point before it visits an entry, and
         // those listings reach nothing new: they are paced like any work but not judged by the back-off,
@@ -345,13 +345,13 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
             add_bounded_gap(out.gaps, out.gaps_dropped, std::move(path), cause);
         };
 
-        const ci::OrderedVisit visit = [&](const std::string& dir, const ci::DirEntry& e, std::uint64_t dir_dev) {
+        const fsw::OrderedVisit visit = [&](const std::string& dir, const fsw::DirEntry& e, std::uint64_t dir_dev) {
             gov.pace();
             judge = true;
             const bool is_dir = e.type == Type::dir;
             if (is_dir ? in.kinds == fsr::Kinds::files : in.kinds == fsr::Kinds::directories)
                 return false;
-            const std::string full = ci::walk_detail::join(dir, e.name);
+            const std::string full = fsw::walk_detail::join(dir, e.name);
             switch (in.pattern.evaluate(e.name)) {
             case fsr::Match::no:
                 return false;
@@ -439,8 +439,8 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
                    in.given_up->load();
         };
 
-        out.walk = ci::walk_ordered(in.walk_root, in.resume, in.walk, ops, gov.deadline(), visit,
-                                    ci::kMaxOrderedRetainedBytes, rows_full);
+        out.walk = fsw::walk_ordered(in.walk_root, in.resume, in.walk, ops, gov.deadline(), visit,
+                                    fsw::kMaxOrderedRetainedBytes, rows_full);
         out.cancelled = in.stop && in.stop();
         out.load = load.report();
     } catch (...) {
@@ -719,14 +719,14 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
         return bare(Status::invalid, to_token(*w.root_error));
 
     // 7. the slice's result
-    ci::OrderedResult& res = w.walk;
+    fsw::OrderedResult& res = w.walk;
     for (auto& g : res.gaps)
         driver_detail::add_bounded_gap(env.gaps, env.gaps_dropped, std::move(g.path), g.cause);
     for (auto& g : w.gaps)
         driver_detail::add_bounded_gap(env.gaps, env.gaps_dropped, std::move(g.path), g.cause);
     env.gaps_dropped += res.gaps_dropped + w.gaps_dropped;
     vol.entries = res.stats.entries;
-    const bool complete = res.stop == ci::Stop::complete;
+    const bool complete = res.stop == fsw::Stop::complete;
     const bool yielded = w.load.yielded && !complete; // the device stayed busy and the walk ended early
     out.load.yielded = yielded;                       // a walk that completed did not end early
     const std::size_t gap_delta = env.gaps.size() + env.gaps_dropped + refused_counted;
