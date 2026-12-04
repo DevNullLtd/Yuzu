@@ -78,7 +78,10 @@ attach_dispatch_secrets(const CommandCapability& cap,
     const auto ref = parameters.find(std::string(cap.secret_param));
     if (ref == parameters.end() || ref->second.empty())
         return {};
-    if (!secret_row_well_formed(cap) || !open_secret)
+    // `cap` is the dispatch-time copy: its securable is already the escalated `PluginSecret`
+    // (classify_and_authorize_dispatch), so the base-securable clause of `secret_row_well_formed`
+    // belongs to the compile-time sweep of the catalogue row, not to this check.
+    if (!secret_cap_well_formed(cap) || !open_secret)
         return std::unexpected(denial(DispatchDenialReason::SecretUnavailable));
 
     const auto pk = plugin_config::parse_plugin_key(cap.plugin, ref->second);

@@ -862,6 +862,19 @@ TEST_CASE("capability catalogue: secret_row_well_formed pins PluginSecret:Read, 
     CHECK_FALSE(verdict([](CommandCapability& r) { r.param_escalation_key = "other"; }));
     CHECK_FALSE(verdict([](CommandCapability& r) { r.param_escalation_securable = "Inventory"; }));
     CHECK_FALSE(verdict([](CommandCapability& r) { r.secret_param = {}; }));
+
+    // The dispatch-time copy of a row has its securable REPLACED by the escalation, so the attach
+    // step judges it with secret_cap_well_formed: it accepts that copy and still refuses the
+    // other defects, while the catalogue-row predicate refuses a base securable of PluginSecret.
+    CommandCapability escalated = good;
+    escalated.securable = "PluginSecret";
+    CHECK(secret_cap_well_formed(escalated));
+    CHECK_FALSE(secret_row_well_formed(escalated));
+    escalated.operation = authz::Operation::Write;
+    CHECK_FALSE(secret_cap_well_formed(escalated));
+    escalated.operation = authz::Operation::Read;
+    escalated.execute_gate = ExecuteGate::None;
+    CHECK_FALSE(secret_cap_well_formed(escalated));
 }
 
 TEST_CASE("capability catalogue: classify() resolves every declared plugin.action across every "

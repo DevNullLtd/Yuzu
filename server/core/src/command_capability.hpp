@@ -153,24 +153,32 @@ struct CommandCapability {
     std::string_view secret_param{};
 };
 
-/// The ONE rule for a row that takes a delivered secret (ADR-3011 D5): an approval gate
-/// (`AdminOrApproval` or `AlwaysApproval`, never `None`); the `PluginSecret` parameter escalation on
-/// the SAME parameter; the row's own operation `Read` and its base securable not `PluginSecret`.
-/// The escalation REPLACES the row's securable (`classify_and_authorize_dispatch`), so a dispatch
-/// that names a secret is judged under `PluginSecret:<row operation>` and nothing else: pinning the
-/// operation to `Read` keeps that the grant the ADR names (`PluginSecret:Read`, never `:Write`),
-/// and a base securable that is already `PluginSecret` would make the system-caller refusal
-/// (`cap.securable != classified->securable`) read false and let a system caller reach the opener.
-/// A row that needs another operation needs a both-checks rule first (ADR-3011 extension points).
-/// False for a row with no `secret_param`; the sweep and the attach step call it only for a row
-/// that declares one.
+/// The part of the rule for a row that takes a delivered secret (ADR-3011 D5) that holds for a
+/// catalogue row AND for its dispatch-time copy: an approval gate (`AdminOrApproval` or
+/// `AlwaysApproval`, never `None`); the `PluginSecret` parameter escalation on the SAME parameter;
+/// and the row's own operation `Read`. `classify_and_authorize_dispatch` REPLACES the securable of
+/// the copy it hands on with the escalated one, so that copy's securable is `PluginSecret` by
+/// design: the attach step (`attach_dispatch_secrets`) judges it with THIS predicate, never with
+/// `secret_row_well_formed`. The escalation leaves a dispatch judged under `PluginSecret:Read`
+/// and nothing else, which is why the operation is pinned to `Read` (the grant ADR-3011 names,
+/// never `:Write`). A row that needs another operation needs a both-checks rule first (ADR-3011
+/// extension points). False for a row with no `secret_param`.
+[[nodiscard]] constexpr bool secret_cap_well_formed(const CommandCapability& cap) noexcept {
+    return !cap.secret_param.empty() &&
+           (cap.execute_gate == ExecuteGate::AdminOrApproval ||
+            cap.execute_gate == ExecuteGate::AlwaysApproval) &&
+           cap.param_escalation_key == cap.secret_param &&
+           cap.param_escalation_securable == "PluginSecret" &&
+           cap.operation == authz::Operation::Read;
+}
+
+/// The ONE rule for a CATALOGUE row that takes a delivered secret: `secret_cap_well_formed` plus a
+/// base securable that is not `PluginSecret`. A base securable that is already `PluginSecret` would
+/// make the system-caller refusal (`cap.securable != classified->securable`) read false, so a
+/// system caller would reach the opener with no approval gate. Applied to the UNESCALATED row only:
+/// the per-fragment compile-time sweep (`detail::all_gates_specified`) and the catalogue test.
 [[nodiscard]] constexpr bool secret_row_well_formed(const CommandCapability& row) noexcept {
-    return !row.secret_param.empty() &&
-           (row.execute_gate == ExecuteGate::AdminOrApproval ||
-            row.execute_gate == ExecuteGate::AlwaysApproval) &&
-           row.param_escalation_key == row.secret_param &&
-           row.param_escalation_securable == "PluginSecret" &&
-           row.operation == authz::Operation::Read && row.securable != "PluginSecret";
+    return secret_cap_well_formed(row) && row.securable != "PluginSecret";
 }
 
 /// The ONE well-formedness rule for dispatch parameters (sg10, UP-1). A parameter KEY must hold no
