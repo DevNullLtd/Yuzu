@@ -92,6 +92,13 @@ class ContractShapedParameters(unittest.TestCase):
             self.assertEqual(ir._synth_string("from", {}), "0")
             self.assertEqual(ir._synth_string("to", {}), "1234567890")
 
+    def test_certificates_discover_gets_a_source_kind_the_plugin_accepts(self):
+        # The plugin refuses any kind outside its closed vocabulary with bad_source_kinds, which the
+        # runner's free-text default ("x") hit; the synthesised value must be a real kind.
+        params = ir.synthesise_params(self.real("security.certificates.discover").parameters,
+                                      def_id="security.certificates.discover")
+        self.assertEqual(params, {"source_kinds": "trust"})
+
     def test_no_rule_synthesises_a_budget_value_for_echo_configure(self):
         # Any db_budget_bytes value is a real write of the agent's Echo budget (the documented
         # default included), so the row is skipped by name instead and no rule may invent one.
