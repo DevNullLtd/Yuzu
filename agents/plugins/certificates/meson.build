@@ -10,6 +10,12 @@ if host_machine.system() == 'windows'
   cert_deps += cxx.find_library('crypt32')
 endif
 
+# protocols: the OS shells of the protocol report, each #if-gated inside for its own target (empty
+# elsewhere) so every one is listed unconditionally; protocols_linux.cpp also holds the file and directory
+# binding every OS shares. libxml2 (the one global declaration) parses IIS, WLAN profile and plist XML.
+cert_deps += libxml2_dep
+protocols_sources = files('src/protocols_linux.cpp', 'src/protocols_macos.cpp', 'src/protocols_win.cpp')
+
 certificates_plugin_lib = shared_library(
   'certificates',
   files(
@@ -18,6 +24,7 @@ certificates_plugin_lib = shared_library(
     'src/certificates_discover_linux.cpp',
     'src/certificates_discover_macos.cpp',
   ),
+  protocols_sources,
   name_prefix: '',
   include_directories: [
     include_directories('../../shared'),  # macos_console_user.hpp, cert_*.hpp, fs_walk*.hpp

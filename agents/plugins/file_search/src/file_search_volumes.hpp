@@ -13,7 +13,10 @@
  * mount table is the ONE volume that holds the root: mount_point is the label `/C:` or `/Volume{guid}`,
  * root_field the volume GUID path, fstype the filesystem name of a fixed drive or a drive-type token that
  * the allow-list refuses. The volume GUID path is part of the unit's hash, so a drive letter re-pointed
- * between slices ends the search (mount_table_changed).
+ * between slices ends the search (mount_table_changed). Its `source` is kNtfsEnumSource when the volume is to
+ * be searched through its NTFS file records; that choice is part of the hash too, so a choice that changes
+ * between slices answers source_changed (retryable) before anything is searched, and the previous cursor
+ * stands.
  *
  * WHAT THE PLAN READS. The mounts at or under the root, plus the mounts that contain the root; a later
  * entry for a mount point covers an earlier one (the plan does that itself, so it never depends on the
@@ -117,6 +120,14 @@ namespace yuzu::file_search {
 
 // ---- the plan ----
 
+/// The token a Windows mount entry's `source` carries when its volume is to be searched through the NTFS file
+/// records (file_search_win_rules.hpp, enum_source_token); the volume row names it too. Read on Windows only:
+/// on POSIX `source` is the mounted device, whatever it is called.
+inline constexpr std::string_view kNtfsEnumSource = "ntfs_enum";
+
+/// How a unit is searched.
+enum class UnitSource { walk, ntfs_enum };
+
 /// One mount the search walks, from its own mount point (or, for the mount that contains the root, from
 /// the root).
 struct Unit {
@@ -126,13 +137,19 @@ struct Unit {
     std::string root_field; // the mount's root inside its filesystem
     std::string walk_root;
     std::vector<std::string> prune; // mount points strictly below walk_root, in byte order
+    UnitSource source{UnitSource::walk};
 
     /// The key an abandoned worker is recorded under: the volume's identity, never the spelling of its mount
     /// point (a Windows volume is reached as `/C:` or as `/Volume{guid}`, and one hung volume must not take a
     /// stalled slot per spelling). It is the identity build_plan already uses for one subtree mounted twice
-    /// (label and root field), plus the type. units_hash below covers the four fields itself, mount point
-    /// included, and does not go through key().
-    [[nodiscard]] std::string key() const { return label + '\x1f' + root_field + '\x1f' + fstype; }
+    /// (label and root field), plus the type, plus the source when it is not the walk. units_hash below covers
+    /// the fields itself, mount point included, and does not go through key().
+    [[nodiscard]] std::string key() const {
+        std::string out = label + '\x1f' + root_field + '\x1f' + fstype;
+        if (source == UnitSource::ntfs_enum)
+            out.append(1, '\x1f').append(kNtfsEnumSource);
+        return out;
+    }
 };
 
 struct Refused {
@@ -147,6 +164,7 @@ struct VolumePlan {
     std::vector<Refused> refused;
     std::size_t volumes_dropped{0};
     std::string units_hash;   // 16 lowercase hex digits
+    std::string other_source_hash; // units_hash with every unit's source swapped (walk <-> NTFS file records)
     std::string refused_hash; // 16 lowercase hex digits
 };
 
@@ -187,14 +205,30 @@ inline constexpr const char* kMacosDataVolume = "/System/Volumes/Data";
 
 } // namespace detail
 
-/// Covers the units only: mount point, label, root field and fstype of each, in order. Nothing about a
-/// refused mount changes it.
+/// Covers the units only: mount point, label, root field and fstype of each, in order, and the source of a
+/// unit that is not walked (so a cursor is bound to the source that issued it, and a walk-only plan hashes as
+/// it did before there was a second source). Nothing about a refused mount changes it.
 [[nodiscard]] inline std::string units_hash(const std::vector<Unit>& units) {
     std::vector<std::string> parts;
-    for (const auto& u : units)
+    for (const auto& u : units) {
         for (const auto* f : {&u.mount_point, &u.label, &u.root_field, &u.fstype})
             parts.push_back(*f);
+        if (u.source == UnitSource::ntfs_enum)
+            parts.emplace_back(kNtfsEnumSource);
+    }
     return detail::hash16("yuzu.file_search.units.v1", parts);
+}
+
+/// The hash a plan would have had under the OTHER source for every unit: the same mounts, the choice between
+/// the walk and the NTFS file records flipped. A cursor whose hash equals it was issued for these mounts and
+/// is refused only because that choice differs now (`source_changed`, retryable), not because a mount changed.
+/// Exact for a one-unit plan, which is the only Windows plan (a root is one volume); a plan with several units
+/// where only some flip matches neither hash and stays terminal `mount_table_changed`. Two sources only: a third
+/// would need this swap rewritten.
+[[nodiscard]] inline std::string other_source_hash(std::vector<Unit> units) {
+    for (auto& u : units)
+        u.source = u.source == UnitSource::ntfs_enum ? UnitSource::walk : UnitSource::ntfs_enum;
+    return units_hash(units);
 }
 
 /// Covers the refused rows: mount point and reason of each, in order.
@@ -300,6 +334,8 @@ inline constexpr std::string_view kWindowsRemoteDrive = "remote";
         u.label = detail::label_of(*e);
         u.root_field = e->root;
         u.walk_root = e == containing ? root : e->mount_point;
+        if (os == Os::windows && e->source == kNtfsEnumSource)
+            u.source = UnitSource::ntfs_enum;
         for (const auto& point : by_point)
             if (strictly_under(point.first, u.walk_root))
                 u.prune.push_back(point.first);
@@ -319,6 +355,7 @@ inline constexpr std::string_view kWindowsRemoteDrive = "remote";
     }
     plan.refused = std::move(refused);
     plan.units_hash = units_hash(plan.units);
+    plan.other_source_hash = other_source_hash(plan.units);
     plan.refused_hash = refused_hash(plan.refused);
     return plan;
 }

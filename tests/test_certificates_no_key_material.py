@@ -114,6 +114,12 @@ SECURITY_SUBCOMMANDS_BANNED = {
 LITERAL = re.compile(r'"([^"\n]*)"')
 KEY_LITERAL_PART = re.compile(r"PRIVATE KEY|(?i:PKCS ?#?12)")  # the PEM label is upper case; an extension name is not
 KEY_FILE_LITERALS = {".p12", ".pfx", ".pkcs12", ".key", ".p8", ".jks", ".keystore"}
+# The protocols report REFUSES to read key stores by name: its refusal predicate has to spell the names it
+# refuses, so the two key-file rules (key label, key-file extension) do not apply INSIDE that one function body
+# of that one file. Nowhere else: the same literal anywhere else in that file, or in a function of that name in
+# any other file, is still a finding (self_check holds both). Every other rule still applies inside it.
+REFUSAL_FILE = "protocols_legs.hpp"
+REFUSAL_FUNCTION = re.compile(r"\bnames_secret\s*\([^)]*\)\s*\{")
 PKCS11_CALL = re.compile(r"\bC_(?:Login|Initialize|FindObjects\w*|GetAttributeValue|Sign\w*|Decrypt\w*|"
                          r"WrapKey|UnwrapKey|OpenSession)\b|\bdlopen\b|\bdlsym\b")
 
@@ -123,6 +129,18 @@ def _statement_of(code: str, pos: int) -> str:
     start = max(code.rfind(";", 0, pos), code.rfind("{", 0, pos), code.rfind("}", 0, pos)) + 1
     lines = [ln for ln in code[start:pos].splitlines() if not ln.lstrip().startswith("#")]  # drop #ifdef lines
     return "\n".join(lines).strip()
+
+
+def _function_span(code: str, header: re.Pattern) -> tuple[int, int] | None:
+    """The (start, end) offsets of the body between the braces of the first function whose header matches."""
+    m = header.search(code)
+    if not m:
+        return None
+    depth, i = 1, m.end()
+    while i < len(code) and depth:
+        depth += {"{": 1, "}": -1}.get(code[i], 0)
+        i += 1
+    return m.end(), i - 1
 
 
 def _function_body(code: str, header: re.Pattern) -> str:
@@ -156,11 +174,13 @@ def findings(name: str, src: str) -> list[str]:
         out.append(f"{name}: names {m.group(0)} (no key, identity or password item, no keychain write)")
     for m in PKCS11_CALL.finditer(ident):
         out.append(f"{name}: names {m.group(0)} (no PKCS#11 module is loaded or called)")
+    refusal = _function_span(code, REFUSAL_FUNCTION) if name == REFUSAL_FILE else None
     for m in LITERAL.finditer(code):
         text = m.group(1)
-        if KEY_LITERAL_PART.search(text):
+        in_refusal_list = refusal is not None and refusal[0] <= m.start() < refusal[1]
+        if KEY_LITERAL_PART.search(text) and not in_refusal_list:
             out.append(f"{name}: string literal {text!r} names a private key label or a PKCS#12 container")
-        if text in KEY_FILE_LITERALS:
+        if text in KEY_FILE_LITERALS and not in_refusal_list:
             out.append(f"{name}: string literal {text!r} names a key or key-store file extension")
         if text in SECURITY_SUBCOMMANDS_BANNED:
             out.append(f"{name}: string literal {text!r} is a `security` subcommand or flag that reads secrets")
@@ -243,6 +263,11 @@ def scan() -> list[str]:
                  "certificates_discover_macos.cpp", "certificates_plugin.cpp", WIN_READ, KEYCHAIN, *SHARED_NAMES):
         if need not in names:
             out.append(f"{need}: expected among the scanned files and missing (renamed? update this gate)")
+    refusal_src = next((p for p in files if p.name == REFUSAL_FILE and p.is_file()), None)
+    if refusal_src is not None and _function_span(lexh.lex(refusal_src.read_text(encoding="utf-8")),
+                                                  REFUSAL_FUNCTION) is None:
+        out.append(f"{REFUSAL_FILE}: no longer holds names_secret (the exemption would cover nothing: update "
+                   "this gate)")
     for path in files:
         if not path.is_file():
             out.append(f"{path.name}: not found")
@@ -326,6 +351,23 @@ def self_check() -> list[str]:
     for lit in banned_literals:
         if not findings("self", f"const char* a[] = {{{lit}}};"):
             errs.append(f"self-check: did not flag the literal {lit}")
+    # the refusal predicate of the protocols report: the key-file literals are allowed inside names_secret() of
+    # protocols_legs.hpp and nowhere else (positive controls: still flagged outside it, in another file, and
+    # for every other rule inside it)
+    inside = 'inline bool names_secret(std::string_view p) { return p == "pkcs12" || p.ends_with(".key"); }'
+    if findings(REFUSAL_FILE, inside):
+        errs.append(f"self-check: flagged the refusal list inside names_secret: {findings(REFUSAL_FILE, inside)}")
+    if len(findings("somewhere_else.hpp", inside)) != 2:
+        errs.append("self-check: did not flag the key-file literals in a names_secret function of another file")
+    outside = inside + ' inline const char* leak() { return ".key"; }'
+    if len(findings(REFUSAL_FILE, outside)) != 1:
+        errs.append("self-check: did not flag a key-file literal outside names_secret in the refusal file")
+    other_rule = 'inline bool names_secret(std::string_view p) { return p == "find-identity" || p == ".key"; }'
+    if len(findings(REFUSAL_FILE, other_rule)) != 1:
+        errs.append("self-check: stopped flagging a `security` subcommand literal inside names_secret")
+    two_functions = 'inline void other() {} inline bool names_secret(std::string_view p) { return p == ".key"; }'
+    if findings(REFUSAL_FILE, two_functions):
+        errs.append("self-check: the exemption does not cover a names_secret that is not the first function")
     # a refused property id outside a static_assert, and the read id anywhere
     for symbol in tuple(s for _, s in REFUSED_PROP_IDS.values()):
         if not findings("self", f"auto id = {symbol};"):

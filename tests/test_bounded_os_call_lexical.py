@@ -8,7 +8,7 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
       reads use (BANNED_CODES: a code is an argument, so a call pattern would not see it);
   (b) no include of the agent-core driver bounded_single_flight.hpp, and no use of a *_for_test
       seam declared in agents/core/include/yuzu/agent/win_*.hpp, proc_snapshot_read.hpp,
-      binary_version_read.hpp or agents/core/src/device_load_read.hpp;
+      pkgdb_files_read.hpp, binary_version_read.hpp or agents/core/src/device_load_read.hpp;
   (c) the per-file count of `bounded_call*(` sites equals GRANDFATHERED. A new file or a higher
       count fails; a lower count fails until the table is lowered, so the freeze only ratchets down;
   (d) each WIRED site keeps the text that handles a bounded answer, in shells no unit test reaches:
@@ -54,9 +54,11 @@ BANNED = (
 BANNED_CODES = ("FSCTL_ENUM_USN_DATA", "FSCTL_QUERY_USN_JOURNAL", "FSCTL_GET_NTFS_VOLUME_DATA")
 ALLOWED = {("firewall/src/firewall_plugin.cpp", "GetAdaptersAddresses"),
            ("installed_apps/src/installed_apps_pkgdb_read.hpp", "read_host_packages"),
-           # the first consumer of the bounded content read (certificates `discover`, ADR-3010): the Linux trust
-           # roots, one file at a time through fs_read::read_bounded
-           ("certificates/src/certificates_discover_linux.cpp", "read_file_content_chunk")}
+           # the consumers of the bounded content read (ADR-3010 and the protocols report): the Linux trust roots of
+           # certificates `discover` (one file at a time through fs_read::read_bounded), and the config files and
+           # directory typing byte of the certificates protocols report
+           ("certificates/src/certificates_discover_linux.cpp", "read_file_content_chunk"),
+           ("certificates/src/protocols_linux.cpp", "read_file_content_chunk")}
 
 # Frozen plugin-local sites, relative to agents/plugins: definitions of bounded_call* wrappers
 # count too. Lower a number when a site moves to agent-core; never raise one (ADR-3008 D7 repeats
@@ -167,7 +169,7 @@ def seams():
     headers = core / "include" / "yuzu" / "agent"
     return {name
             for p in (*headers.glob("win_*.hpp"), headers / "proc_snapshot_read.hpp",
-                      headers / "binary_version_read.hpp", headers / "file_content_read.hpp",
+                      headers / "pkgdb_files_read.hpp", headers / "binary_version_read.hpp", headers / "file_content_read.hpp",
                       core / "src" / "device_load_read.hpp")
             for name in re.findall(r"\b(\w+_for_test)\s*\(", blank(p.read_text(encoding="utf-8")))}
 
@@ -245,6 +247,7 @@ class BoundedOsCall(unittest.TestCase):
         self.assertIn("read_vss_snapshots_for_test", self.seams)  # else (b) is vacuous
         self.assertIn("read_binary_version_for_test", self.seams)  # the file_search header read's seam
         self.assertIn("set_device_load_for_test", self.seams)
+        self.assertIn("read_package_files_bounded_for_test", self.seams)
         self.assertIn("set_file_content_for_test", self.seams)
         self.assertIn("set_dataless_guard_failure_for_test", self.seams)
         self.assertEqual(self.run_gate(), [])
@@ -269,6 +272,7 @@ class BoundedOsCall(unittest.TestCase):
             (new, "auto r = read_proc_snapshot_bounded_for_test(p, d, f);", "seam for test binaries"),
             (new, "auto r = read_binary_version_for_test(q, d, f);", "seam for test binaries"),
             (new, "yuzu::agent::detail::set_device_load_for_test(f, true);", "seam for test binaries"),
+            (new, "auto r = read_package_files_bounded_for_test(n, d, f);", "seam for test binaries"),
             (new, "yuzu::agent::detail::set_file_content_for_test(f, true);", "seam for test binaries"),
             (new, "yuzu::agent::detail::set_dataless_guard_failure_for_test(true);", "seam for test binaries"),
             (new, "void f(std::thread t) { t.detach(); }", "detaches a thread"),

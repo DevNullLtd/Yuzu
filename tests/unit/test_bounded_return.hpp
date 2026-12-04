@@ -33,10 +33,10 @@
  * The contract is pinned by the [echo][bounded_return] cases in test_echo_open_retry.cpp, which
  * drive detail::must_return_within_ms with a recording expiry action instead of ending the process:
  * the call runs on the calling thread, the action gets the call's name and exactly the limit, the
- * watchdog is joined on return and on a throw, and a call that returns never trips it. NOT covered
- * by a retained test: the default action's real exit code 3 and its stderr text (a unit test never
- * spawns a process). The evidence for those is the one-off mutation run recorded in the PR body and
- * the native Windows leg.
+ * watchdog is joined on return and on a throw, and a call that returns never trips it. The default
+ * action's real exit code 3 and its stderr text are pinned on POSIX by [5766s1watchdog] in
+ * test_guardian_outbox_drain_worker.cpp, which forks a child that expires the real helper. NOT
+ * covered by a retained test or run: the Windows leg of that default action (the case is POSIX-only).
  */
 
 #include "hard_exit.hpp"
