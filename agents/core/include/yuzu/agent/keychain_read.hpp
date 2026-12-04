@@ -310,9 +310,10 @@ YUZU_EXPORT KeychainPage read_keychain_page_bounded(const std::string& keychain_
 /// The keychains of the system and common search-list domains.
 YUZU_EXPORT KeychainList read_keychain_search_list_bounded(std::chrono::milliseconds deadline);
 
-/// One page of the certificates that carry trust settings in `domain`, each with its constraints.
+/// One page of the certificates that carry trust settings in `domain`, each with its constraints: at most
+/// `max_items` and, past the first, about `max_bytes` of DER (the same page rule as the keychain page).
 YUZU_EXPORT TrustSettingsRead read_trust_settings_page_bounded(TrustDomain domain, const std::string& floor_id,
-                                                               std::size_t max_items,
+                                                               std::size_t max_items, std::size_t max_bytes,
                                                                std::chrono::milliseconds deadline);
 
 /// Test seams: same driver and process-wide slot of the read, injected reader. The reader must own

@@ -686,7 +686,7 @@ TEST_CASE("the shipped macOS reads answer: the search list, a page of the system
 
     for (const auto domain : {yuzu::agent::TrustDomain::System, yuzu::agent::TrustDomain::Admin}) {
         const auto trust =
-            yuzu::agent::read_trust_settings_page_bounded(domain, "", 40, yuzu::agent::kTrustSettingsDeadline);
+            yuzu::agent::read_trust_settings_page_bounded(domain, "", 40, 8u << 20, yuzu::agent::kTrustSettingsDeadline);
         REQUIRE(trust.status == yuzu::agent::BoundedStatus::Completed);
         CHECK(trust.os_status == 0);
         for (const auto& it : trust.items) {
