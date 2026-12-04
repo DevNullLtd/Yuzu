@@ -955,8 +955,8 @@ void OffloadTargetStore::deliver_single(const OffloadDeliveryTarget& tgt,
                              static_cast<std::size_t>(OutboundBodyCap::StatusOnly));
         } else {
             error = "connection_failed";
-            spdlog::warn("OffloadTargetStore: delivery to {} (target {}) failed: connection error",
-                         url_log_host(tgt.url), tgt.id);
+            spdlog::warn("OffloadTargetStore: delivery to {} (target {}) failed: {}",
+                         url_log_host(tgt.url), tgt.id, httplib::to_string(outcome.error));
         }
     } catch (const std::exception& ex) {
         error = ex.what();

@@ -83,6 +83,8 @@ struct Loopback {
             res.set_content("ok", "text/plain");
         });
         svr.Post("/nocontent", [](const httplib::Request&, httplib::Response& res) { res.status = 204; });
+        svr.Post("/notmodified", [](const httplib::Request&, httplib::Response& res) { res.status = 304; });
+        svr.Post("/reset205", [](const httplib::Request&, httplib::Response& res) { res.status = 205; });
         svr.Post("/big", [](const httplib::Request&, httplib::Response& res) {
             res.status = 200;
             res.set_content(std::string((2 * 1024 * 1024), 'D'), "application/octet-stream");
@@ -233,6 +235,17 @@ TEST_CASE("post_status_only: an answer body over the cap still yields its status
     CHECK(nc.status == 204);
     CHECK(nc.error == httplib::Error::Success);
     CHECK_FALSE(nc.body_discarded);
+
+    // 304 and 205 are bodiless statuses that do reach the response_handler: each keeps its status.
+    for (const auto& [path, want] : {std::pair<const char*, int>{"/notmodified", 304},
+                                     std::pair<const char*, int>{"/reset205", 205}}) {
+        httplib::Client c("127.0.0.1", lb.port);
+        harden_outbound_client(c, OutboundBodyCap::StatusOnly);
+        const auto r = post_status_only(c, path, {}, "x", "application/json");
+        CHECK(r.status == want);
+        CHECK(r.error == httplib::Error::Success);
+        CHECK_FALSE(r.body_discarded);
+    }
 
     // No server at all: no status, a connection error, nothing discarded.
     httplib::Client dead("127.0.0.1", 1);

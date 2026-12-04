@@ -716,8 +716,8 @@ void WebhookStore::deliver_single(const WebhookDeliveryTarget& wh, const std::st
                              static_cast<std::size_t>(OutboundBodyCap::StatusOnly));
         } else {
             error = "connection_failed";
-            spdlog::warn("WebhookStore: delivery to {} (webhook {}) failed: connection error",
-                         url_log_host(wh.url), wh.id);
+            spdlog::warn("WebhookStore: delivery to {} (webhook {}) failed: {}",
+                         url_log_host(wh.url), wh.id, httplib::to_string(outcome.error));
         }
     } catch (const std::exception& ex) {
         error = ex.what();
