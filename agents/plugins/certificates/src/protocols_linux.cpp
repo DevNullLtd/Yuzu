@@ -12,6 +12,18 @@
  * not-found cause, so a failed open that is not a refusal reads as `absent`; a permission refusal and a
  * dataless directory read as unreadable, and a path at or under a mount the table calls a network mount
  * is refused before any call.
+ *
+ * INTEGRITY OF A READ (#9364: the first consumer states its control). A file is read in up to
+ * kMaxConfigBytes / 256 KiB chunk calls, the file opened again for each. The control is
+ * fs_read::read_bounded's stamp check: every chunk must carry the stamp of the first one (device, file id,
+ * size, modification time and the OS's change time), a moved stamp ends the read `changed` with no bytes,
+ * and the file is then reported unreadable with none of it parsed. No second control is added: the rows are
+ * allow-listed settings scoped to a source, and no hash or certificate identity is derived from the text.
+ * What the stamp cannot see is the reader's own list (fs_read.hpp, #9364): a same-size rewrite inside one
+ * timestamp tick of the volume; any rewrite on a volume that keeps no change time (FAT, exFAT); a mapped
+ * write whose times have not moved yet; and, on Windows, a writer that sets the change time back. Such a
+ * rewrite can show a mix of the old and the new settings in one source, which is as far as a read of a
+ * configuration file that is being rewritten can be trusted.
  */
 #include "protocols_legs.hpp"
 
