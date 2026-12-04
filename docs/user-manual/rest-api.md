@@ -8238,8 +8238,12 @@ check passed, so the caller's grant or the action's gate moved between the two),
 devices, or a per-device concurrency claim), `quarantined`, `plugin_not_found`, `kill_switched_os`,
 `no_targets`, `target_resolution_failed`,
 `late_denied`, `deadline_exceeded` (the 60 second run budget ended the run before any step reached
-an agent) and `run_failed` (the engine ended the run without a single dispatch attempt, or its final
-state could not be read).
+an agent), `run_failed` (the engine ended the run without a single dispatch attempt, or its final
+state could not be read) and four chokepoint refusals that are not a permission verdict, each under
+its own token: `secret_not_configured` (a step's action takes a stored secret and its reference
+names none), `secret_unavailable` (the stored secret could not be read; the step's retry policy
+tries again before the run reports it), and `unclassified` and `ambiguous` (the action left the
+capability catalogue between the check and the send).
 
 *With an `Idempotency-Key`* the key was bound to the run when it started, so a repeat of the call
 replays this run (`202`; `data.status` is `failed`, or `aborted` when the stored steps show a deadline stop (`deadline_exceeded`) or a send-time refusal (`late_denied`)) and never runs again: every one of these
@@ -8249,8 +8253,9 @@ start another under a new key.
 
 *Without a key* nothing was sent, so a retry is safe for the causes that carry `retry_after_ms: 5000`
 (`containment_unreadable`, `route_unreadable`, `os_gate_unreadable`, `no_agents_reached`, `target_resolution_failed`);
-`dispatch_denied`, `quarantined`, `plugin_not_found`, `kill_switched_os`, `no_targets`, `late_denied`, `deadline_exceeded` and
-`run_failed` are permanent (`retry_after_ms: null`). On this route `no_targets` stays a `503` (the
+`dispatch_denied`, `quarantined`, `plugin_not_found`, `kill_switched_os`, `no_targets`, `late_denied`, `deadline_exceeded`,
+`run_failed`, `secret_not_configured`, `unclassified` and `ambiguous` are permanent (`retry_after_ms: null`); `secret_unavailable`
+is retried inside the run and, if it ends the run, carries `retry_after_ms: 5000`. On this route `no_targets` stays a `503` (the
 other dispatch routes answer `422`). Send a key anyway: it is what makes a lost
 answer safe to ask about.
 

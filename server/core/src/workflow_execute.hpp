@@ -320,18 +320,24 @@ inline constexpr std::string_view kReasonCredentialIndeterminate = "credential_i
 
 /// Every `error.reason` (REST 503) and every `status` (MCP success envelope) a run that started
 /// and reached no agent can carry, pinned against the MCP description, the output schema and the
-/// REST documents by test. The first is the chokepoint denial of `dispatch_zero_reach.hpp` (a
-/// step refused before targeting: the pre-send dry run passed, so the caller's grant or the
-/// action's gate moved between the two), the next four its transient causes, the next three its
-/// permanent ones (`invalid_scope` is not here: a workflow names its agents, so the dispatch never
-/// parses a scope); `late_denied` and `definition_changed` are a step refused at send time;
-/// `deadline_exceeded` is the run budget ending the run first; `run_failed` is the engine closing
-/// the run without a single dispatch attempt.
-inline constexpr std::array<std::string_view, 14> kWorkflowZeroReachStatuses{
+/// REST documents by test. The first is the chokepoint denial of `dispatch_zero_reach.hpp` as a
+/// PERMISSION refusal (a step refused before targeting: the pre-send dry run passed, so the
+/// caller's grant or the action's gate moved between the two), the next four its transient causes,
+/// the next three its permanent ones (`invalid_scope` is not here: a workflow names its agents,
+/// so the dispatch never parses a scope); `late_denied` and `definition_changed` are a step
+/// refused at send time; `deadline_exceeded` is the run budget ending the run first; `run_failed`
+/// is the engine closing the run without a single dispatch attempt. The last four are the other
+/// chokepoint denials, which carry their OWN reason token (`zero_reach_denial`): a step whose
+/// action takes a secret (ADR-3011) can name one that is not configured (`secret_not_configured`,
+/// permanent) or whose store could not be read (`secret_unavailable`, retried by the step's retry
+/// policy), and `unclassified` / `ambiguous` are a catalogue race.
+inline constexpr std::array<std::string_view, 18> kWorkflowZeroReachStatuses{
     "dispatch_denied",        "containment_unreadable", "route_unreadable", "os_gate_unreadable",
     "no_agents_reached",      "quarantined",            "plugin_not_found", "kill_switched_os",
     "no_targets",             "target_resolution_failed",
-    "late_denied",            "definition_changed",     "deadline_exceeded", "run_failed"};
+    "late_denied",            "definition_changed",     "deadline_exceeded", "run_failed",
+    "unclassified",           "ambiguous",              "secret_not_configured",
+    "secret_unavailable"};
 
 /// What a step's absence of a `command_id` does NOT prove. The command id is stored only in the
 /// step result written after the dispatch returns, and that write can be dropped (a lease timeout,
