@@ -3913,6 +3913,52 @@ TEST_CASE("#5766 F2 setter contract: a call after wire_spark_engine() is silentl
     }
 }
 
+TEST_CASE("#5766 F2 exact threshold: the installed value is the configured one to the millisecond",
+          "[spark][guardian][reconcile][journal][drain][5766][5766f2][5766f2exact]") {
+    using namespace std::chrono_literals;
+    using clock = std::chrono::steady_clock;
+    // 1999 ms is chosen for its sub-second part: a whole-second truncation of the setter's value
+    // (the seconds-cast mutant, 1999 ms -> 1 s) installs 1000 ms, which no whole-second or
+    // sub-second-only threshold (300 ms, 60 s) can tell from the real value.
+    //
+    // Both checks below are one-sided against the test's OWN clock, so they hold on a correct tree
+    // however slow the box is, and only a mutant needs a quiet box to be caught:
+    //   (1) the executor launched the send at some instant >= t0, so its age at the snapshot is at
+    //       most t_snap - t0, and remaining_to_stall = ceil(T - age) >= T - age gives
+    //       remaining + (t_snap - t0) >= T. An installed threshold shorter than T fails this by
+    //       (T - installed) minus the gap between t0 and the real launch/snapshot instants.
+    //   (2) a stall is counted only once the send's age reaches T, and that age is at most
+    //       t_counted - t0, so the count cannot be observed before T has elapsed on this clock.
+    // No assertion bounds the time the count takes to appear from above (that would be an upper
+    // bound on scheduling); the wait is bounded for liveness only.
+    constexpr auto kT = 1999ms;
+    const auto domain = GENERATE(yuzu::agent::OutboxDomain::Compliance, yuzu::agent::OutboxDomain::Lifecycle);
+    SendForwardRig rig{kT};
+    const auto t0 = clock::now();
+    CHECK(rig.worker->wrapped_send_for_test(send_forward_entry("c-5", domain)) == SendResult::Retain);
+    const auto snap = rig.exec(domain).in_flight_snapshot();
+    const auto t_snap = clock::now();
+    REQUIRE(snap.running);
+    CHECK(snap.remaining_to_stall + (t_snap - t0) >= kT);
+
+    clock::time_point t_counted{};
+    bool counted = false;
+    yuzu::test::must_return_within(std::chrono::seconds{60 * yuzu::test::kSpinScale},
+                                   "#5766 F2 exact threshold: wait for the stall count", [&] {
+                                       counted = yuzu::test::spin_until(
+                                           [&] {
+                                               (void)rig.worker->wrapped_send_for_test(
+                                                   send_forward_entry("c-5", domain));
+                                               t_counted = clock::now();
+                                               return rig.worker->send_stall_count() == 1;
+                                           },
+                                           30s);
+                                   });
+    REQUIRE(counted);
+    CHECK(t_counted - t0 >= kT); // not stalled before the configured threshold had elapsed
+    CHECK(rig.engine->journal_stats().send_stalls == 1);
+}
+
 // ---------------------------------------------------------------------------
 // Death test: the drain worker taking GuardianEngine::mtx_ must ABORT, not hang.
 // ---------------------------------------------------------------------------
