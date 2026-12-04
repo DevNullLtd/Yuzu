@@ -244,40 +244,16 @@ public:
             started_ = true; // "started" so watch() reaches the inert_ rejection, not "not started"
             return;
         }
-        // The candidate connection is owned here until it is accepted into bus_ below (#8985), so
-        // every early return (a bus with no systemd1, a failed eventfd, an exception) drops it
-        // without a manual unref.
-        std::unique_ptr<sd_bus, decltype(&sd_bus_unref)> cand{bus, &sd_bus_unref};
-        // A bus that opened but has no org.freedesktop.systemd1 owner (a container, or a host
-        // without systemd) cannot serve a Service spark: every unit would read absent for ever
-        // and `service` would be advertised as a capability. It is boot-inert, exactly like a bus
-        // that could not be opened, so Guardian reclassifies the rule Unsupported (#8985). The
-        // probe is the first call on the connection, so it also proves the connection answers; it
-        // blocks start() for at most the sd-bus call timeout once the connection has
-        // authenticated, and up to the sd-bus connect/auth timeout (measured 90 s) for a daemon
-        // that accepts the connection but never authenticates.
-        std::string why;
-        const SystemdOwner owner = probe_systemd1_owner(cand.get(), why);
-        if (owner != SystemdOwner::HasOwner) {
-            if (owner == SystemdOwner::NoOwner)
-                spdlog::warn("spark_service: the system bus has no org.freedesktop.systemd1 owner; "
-                             "service sparks inert on this host (non-systemd host or container)");
-            else
-                spdlog::warn("spark_service: the system bus did not answer the "
-                             "org.freedesktop.systemd1 owner check ({}); service sparks inert on "
-                             "this host",
-                             why);
-            inert_.store(true, std::memory_order_release);
-            started_ = true; // "started" so watch() reaches the inert_ rejection, not "not started"
-            return;
-        }
         int efd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
         if (efd < 0) {
+            sd_bus_unref(bus);
             inert_.store(true, std::memory_order_release);
             started_ = true;
             return;
         }
-        bus = cand.release();
+        // start() makes no bus call: whether systemd is on the bus is decided by the worker, as
+        // its first act (run()), so a boot race or a systemd that registers late heals on the
+        // paced retry instead of leaving the mechanism boot-inert until an agent restart (#8985).
         bus_ = bus;
         wake_fd_ = efd;
         stop_.store(false, std::memory_order_release);
@@ -318,8 +294,8 @@ public:
         if (!started_)
             return std::unexpected("service mechanism not started");
         if (inert_)
-            return std::unexpected("system bus unavailable or without a systemd1 owner; service "
-                                   "sparks unsupported on this host");
+            return std::unexpected("system bus unavailable; service sparks unsupported on this "
+                                   "host");
         pending_.push_back(Cmd{Cmd::Add, key, normalize_unit_name(sp->service_name), incarnation});
         wake();
         return {};
@@ -428,14 +404,14 @@ public:
     /// fault-tiering and retry counters are tracked separately (#1929/#1931). What it
     /// MUST publish is `inert`, so the fleet can tell a service mechanism that is a
     /// capability from one that is not. `inert_` is ENTIRELY boot-time, and that alone is
-    /// `.boot_inert`. It has two boot reasons (#4685, #8985): the system bus never opened (the
-    /// container case), or it opened but has no org.freedesktop.systemd1 owner (a host or
-    /// container without systemd), so the mechanism could never serve a unit. `.inert` is
-    /// the union of that and the three runtime causes (#8985): the poll thread died
-    /// (`worker_dead_`), the system bus was lost and no reconnect has yet passed
-    /// (`backend_down_`), or the poll thread has been inside one pass past the stall
-    /// deadline (`pulse_`). A runtime cause NEVER sets `.boot_inert`: Guardian arms against
-    /// `!boot_inert`, and a runtime cause must not read as a bind failure.
+    /// `.boot_inert`. It has one reason (#4685): the mechanism could not start, because the
+    /// system bus could not be opened (the container case) or the wake eventfd could not be
+    /// created. `.inert` is the union of that
+    /// and the three runtime causes (#8985): the poll thread died (`worker_dead_`), the system
+    /// bus was lost or has no org.freedesktop.systemd1 owner and no reconnect has yet passed
+    /// the owner probe (`backend_down_`), or the poll thread has been inside one pass past the
+    /// stall deadline (`pulse_`). A runtime cause NEVER sets `.boot_inert`: Guardian arms
+    /// against `!boot_inert`, and a runtime cause must not read as a bind failure.
     [[nodiscard]] SparkMechanismStats stats() const override {
         const bool boot = inert_.load(std::memory_order_acquire);
         const bool dead = worker_dead_.load(std::memory_order_acquire);
@@ -505,17 +481,18 @@ private:
     /// means both; `NoOwner` means the bus answered and no one owns the name (a bus the
     /// Service mechanism cannot serve, so it is not capable); `NoAnswer` means the call
     /// failed or the reply was not a boolean, with `why` set to the bus-supplied error name or
-    /// the errno text. It is used on a freshly opened connection only (start() and the reopen),
-    /// before the connection is used, so a dead or systemd-less connection is never accepted.
-    /// A runtime unit absence on a bus that HAS an owner is unchanged: ServiceUnknown and
-    /// NoSuchUnit still classify as a unit's absence (systemd_error_name_is_absence), not as a
-    /// bus fault. Like every other sd-bus call on the worker it is synchronous, made inside the
-    /// pulse interval. Its bound is the sd-bus call timeout only once the connection has
-    /// authenticated: a daemon that accepts the connection but never authenticates can hold this
-    /// call for the sd-bus connect/auth timeout (measured 90 s, returning ENOTCONN), and stop()'s
-    /// join waits that long. The pre-existing subscribe() after the swap blocks the same way. 90 s
-    /// is below the 180 s stall deadline. The reply and the error are owned by RAII objects, and
-    /// the error name is copied before they are released. Only the bus-supplied error NAME is ever
+    /// the errno text. The worker runs it on a connection before the connection is used: as the
+    /// first act of run(), and on every freshly reopened connection, so a dead or systemd-less
+    /// connection is never accepted as healthy. start() makes no bus call. A negative answer is
+    /// a bus fault (`backend_down_`, retried every absent_retry()), never boot-inert, so a boot
+    /// race or a systemd that registers late heals on the next retry. Like every other sd-bus
+    /// call on the worker it is synchronous, made inside the pulse interval, with no lock held.
+    /// Its bound is the sd-bus call timeout only once the connection has authenticated: a daemon
+    /// that accepts the connection but never authenticates can hold this call for the sd-bus
+    /// connect/auth timeout (measured 90 s, returning ENOTCONN), and stop()'s join waits that
+    /// long. The pre-existing subscribe() after a swap blocks the same way. 90 s is below the
+    /// 180 s stall deadline. The reply and the error are owned by RAII objects, and the error
+    /// name is copied before they are released. Only the bus-supplied error NAME is ever
     /// reported, never its message.
     static SystemdOwner probe_systemd1_owner(sd_bus* nb, std::string& why) {
         ScopedBusError err;
@@ -532,6 +509,26 @@ private:
         const bool named = err.err.name != nullptr;
         why = named ? std::string{err.err.name} : err_str(r < 0 ? -r : EPROTO);
         return SystemdOwner::NoAnswer;
+    }
+
+    /// The reason a negative probe answer reads as, for the log (#8985). `detail` is the
+    /// probe's `why`, used for NoAnswer only.
+    static std::string owner_failure_reason(SystemdOwner owner, const std::string& detail) {
+        if (owner == SystemdOwner::NoOwner)
+            return "no org.freedesktop.systemd1 owner on the system bus";
+        return "the system bus did not answer the owner check: " + detail;
+    }
+
+    /// One info line per outage (#8985): after the single `bus lost (` warning an operator
+    /// would otherwise see nothing until the bus returns, and a bus that never had systemd on it
+    /// would never be explained. Later failures of the same outage log at debug only. Cleared
+    /// at the one site that clears `backend_down_`. Worker-confined.
+    void log_outage_once(const std::string& why) {
+        if (reopen_failure_logged_)
+            return;
+        reopen_failure_logged_ = true;
+        spdlog::info("spark_service: system bus reopen failed ({}); retrying every {} s", why,
+                     std::chrono::duration_cast<std::chrono::seconds>(absent_retry()).count());
     }
 
     /// A failed reopen advances every unit's backstop (worker-confined, no lock): the poll
@@ -801,7 +798,23 @@ private:
                 sd_bus_message_unref(reply);
             sd_bus_error_free(&err);
         };
-        subscribe();
+        // The worker's first act (#8985): is systemd on this bus? start() made no call. A
+        // negative answer (no owner yet at agent boot, a daemon-reexec, a transient error) is a
+        // bus fault, not boot-inert: `bus_ok_` was set above, then mark_bus_lost() takes it back
+        // and publishes `backend_down_`, so stats().inert is true, boot_inert stays false, a
+        // watch() that arrives now is faulted from the moment it arms, and the paced reopen
+        // loop below opens a new connection and probes again until systemd answers. The
+        // watches queued before this probe resolves stay in pending_, which the loop drains.
+        {
+            std::string detail;
+            const SystemdOwner owner = probe_systemd1_owner(bus, detail);
+            if (owner != SystemdOwner::HasOwner) {
+                mark_bus_lost();
+                log_outage_once(owner_failure_reason(owner, detail));
+            }
+        }
+        if (bus_ok_)
+            subscribe(); // a negative probe skips it: subscribe() runs again after the reopen
 
         while (!stop_.load(std::memory_order_acquire)) {
             // 1) Drain queued bus messages while healthy (dispatches matches ->
@@ -1106,15 +1119,14 @@ private:
                 bool reopened = false;
                 if (opened) {
                     std::string detail;
-                    switch (probe_systemd1_owner(cand.get(), detail)) {
+                    const SystemdOwner owner = probe_systemd1_owner(cand.get(), detail);
+                    switch (owner) {
                     case SystemdOwner::HasOwner:
                         reopened = true;
                         break;
                     case SystemdOwner::NoOwner:
-                        why = "no systemd1 owner on the reopened bus";
-                        break;
                     case SystemdOwner::NoAnswer:
-                        why = "the reopened bus did not answer the systemd1 owner check: " + detail;
+                        why = owner_failure_reason(owner, detail);
                         break;
                     }
                 }
@@ -1178,18 +1190,7 @@ private:
                     }
                     dispatch(emits, faults, established);
                 } else {
-                    // One info line per outage (#8985): after the single `bus lost (` warning
-                    // an operator would otherwise see nothing until the bus returns. Later
-                    // failed reopens of the same outage log at debug only.
-                    if (!reopen_failure_logged_) {
-                        reopen_failure_logged_ = true;
-                        spdlog::info("spark_service: system bus reopen failed ({}); retrying "
-                                     "every {} s",
-                                     why,
-                                     std::chrono::duration_cast<std::chrono::seconds>(
-                                         absent_retry())
-                                         .count());
-                    }
+                    log_outage_once(why); // the first failure of an outage, info; later debug
                     spdlog::debug("spark_service: system bus reopen attempt failed ({}); staying "
                                   "down",
                                   why);

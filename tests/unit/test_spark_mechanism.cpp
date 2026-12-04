@@ -41,6 +41,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -5169,6 +5170,29 @@ TEST_CASE("Service mechanism (Linux, private bus): a lost system bus reads inert
     "Service 8985 child: a reopen with zero units recovers and logs the reconnect"
 
 namespace {
+/// What a child case saw from one mechanism: emits, fault edges, and the coverage values.
+struct Observed8985 {
+    std::mutex mu;
+    std::vector<std::pair<std::string, SparkData>> emits;
+    std::vector<std::tuple<std::string, bool, std::string>> faults;
+    std::atomic<bool> poll{false};
+    std::atomic<bool> none{false};
+
+    std::size_t emit_count() {
+        std::lock_guard lk(mu);
+        return emits.size();
+    }
+    bool fault_edge(bool faulted, std::string_view reason_part = {}) {
+        std::lock_guard lk(mu);
+        for (const auto& [k, f, r] : faults)
+            if (f == faulted && r.find(reason_part) != std::string::npos)
+                return true;
+        return false;
+    }
+};
+} // namespace
+
+namespace {
 double process_cpu_seconds_8985() {
     timespec ts{};
     ::clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts);
@@ -5178,6 +5202,7 @@ double process_cpu_seconds_8985() {
 /// The mechanism, armed on one absent unit with absent_retry lowered, reading healthy.
 struct ReopenChild8985 {
     std::atomic<bool> poll_coverage{false};
+    Observed8985 obs; // declared before `mech`: the worker's callbacks use it until stop()
     std::unique_ptr<ISparkMechanism> mech;
     int report_fd{-1};
 
@@ -5191,11 +5216,21 @@ struct ReopenChild8985 {
                                                   SparkCoverage c) {
             if (c == SparkCoverage::Poll)
                 poll_coverage.store(true, std::memory_order_release);
+            else if (c == SparkCoverage::None)
+                obs.none.store(true, std::memory_order_release);
         }));
         ServiceMechanismTestControls c;
         c.absent_retry = 200ms;
         REQUIRE(set_service_test_controls_for_test(*mech, std::move(c)));
-        start_mechanism_8985(*mech);
+        mech->start(
+            [this](const std::string& k, SparkData d) {
+                std::lock_guard lk(obs.mu);
+                obs.emits.emplace_back(k, std::move(d));
+            },
+            [this](const std::string& k, bool f, std::string_view r) {
+                std::lock_guard lk(obs.mu);
+                obs.faults.emplace_back(k, f, std::string{r});
+            });
         if (mech->stats().boot_inert) {
             deaf_child_report(report_fd, "I\n");
             mech->stop();
@@ -5386,12 +5421,19 @@ TEST_CASE("Service mechanism (Linux, private bus): a reopen with zero units reco
 // ── #8985: a system bus with no org.freedesktop.systemd1 owner is not capable ─────────────────
 //
 // A bus that answers but has no systemd on it cannot serve a Service spark: every unit would read
-// Stopped (absent) for ever, and `service` would be advertised as a capability. Two hidden
-// children on a private bus whose fake systemd1 owner the parent controls.
+// Stopped (absent) for ever, and `service` would be advertised as a capability. The worker asks
+// the bus daemon whether org.freedesktop.systemd1 has an owner as its first act and on every
+// reopen; no owner (or no answer) is a bus fault, retried every absent_retry, never boot-inert,
+// so a boot race or a systemd that starts late heals. Three hidden children on a private bus
+// whose fake systemd1 owner the parent controls.
 //
-// At start (no owner): start() is boot-inert, exactly as for a bus that cannot be opened, and
-// watch() is refused. Tokens: "N" boot_inert and inert with the three runtime fields false, "W"
-// watch refused with the unsupported reason, "T" stop() returned and every stat cleared.
+// No owner at start: start() returns promptly (it makes no bus call), the mechanism reads inert
+// and backend_down but not boot_inert, a watch() is accepted and its key is faulted, never
+// reported Stopped, and when the owner appears the bus is accepted, the key arms and coverage
+// returns. Tokens: "N" backend_down and inert, not boot_inert, start() prompt; "W" a watch was
+// accepted; "F" the key was faulted with the bus-lost reason; "H" down, inert and no Stopped
+// across the whole no-owner window; "C" recovered; "P" Poll coverage and the key's Stopped
+// returned and the fault cleared; "T" stop() returned and every stat cleared.
 //
 // On reopen (no owner): the daemon returns WITHOUT an owner, so the reopened connection answers
 // but is not accepted: the mechanism stays down and inert, retrying every absent_retry, until the
@@ -5400,29 +5442,98 @@ TEST_CASE("Service mechanism (Linux, private bus): a reopen with zero units reco
 // healthy, "B" bus lost, "H" backend_down and inert held across the whole no-owner window,
 // "C" recovered once the owner returned, "P" Poll coverage returned, "T" stop() returned.
 #define YUZU_SPARK_8985_NOOWNER_CHILD_CASE_NAME \
-    "Service 8985 child: start() on a bus with no systemd1 owner is boot-inert"
+    "Service 8985 child: no systemd1 owner at start reads as a bus fault and self-heals"
 #define YUZU_SPARK_8985_REOPEN_NOOWNER_CHILD_CASE_NAME \
     "Service 8985 child: a reopened bus with no systemd1 owner stays down until one appears"
 
 TEST_CASE(YUZU_SPARK_8985_NOOWNER_CHILD_CASE_NAME, "[.][8985-noowner-child]") {
     const int report_fd = private_bus_child_report_fd();
+    Observed8985 obs; // outlives the mechanism: its callbacks run on the worker until stop()
     auto mech = make_service_mechanism();
     REQUIRE(mech);
-    start_mechanism_8985(*mech);
+    REQUIRE(mech->set_established_sink([&obs](const std::string&, SparkIncarnation,
+                                              std::chrono::steady_clock::time_point,
+                                              SparkCoverage c) {
+        (c == SparkCoverage::Poll ? obs.poll : obs.none).store(true, std::memory_order_release);
+    }));
+    ServiceMechanismTestControls c;
+    c.absent_retry = 200ms;
+    REQUIRE(set_service_test_controls_for_test(*mech, std::move(c)));
+
+    // start() makes no bus call, so it returns promptly whether or not systemd is on the bus.
+    const auto t0 = std::chrono::steady_clock::now();
+    mech->start(
+        [&obs](const std::string& k, SparkData d) {
+            std::lock_guard lk(obs.mu);
+            obs.emits.emplace_back(k, std::move(d));
+        },
+        [&obs](const std::string& k, bool f, std::string_view r) {
+            std::lock_guard lk(obs.mu);
+            obs.faults.emplace_back(k, f, std::string{r});
+        });
+    const auto took = std::chrono::steady_clock::now() - t0;
+    CHECK(took < std::chrono::milliseconds{1000} * yuzu::test::kSpinScale);
+
+    // The worker's first probe finds no owner: a bus fault, not a boot-inert mechanism.
+    const bool down = eventually_8985([&] {
+        const auto s = mech->stats();
+        return s.backend_down && s.inert;
+    });
     const auto s = mech->stats();
-    CHECK(s.boot_inert);
-    CHECK(s.inert);
-    CHECK_FALSE(s.stalled);
+    CHECK(down);
+    CHECK_FALSE(s.boot_inert);
     CHECK_FALSE(s.worker_dead);
-    CHECK_FALSE(s.backend_down);
-    if (s.boot_inert && s.inert && !s.stalled && !s.worker_dead && !s.backend_down)
+    CHECK_FALSE(s.stalled);
+    if (down && !s.boot_inert && !s.worker_dead && !s.stalled)
         deaf_child_report(report_fd, "N\n");
+
+    // A watch is accepted (a late systemd is expected to appear) and its key is faulted at once.
     const auto r = mech->watch("k-8985-noowner", absent_unit_params_8985("noowner"));
-    CHECK_FALSE(r.has_value());
-    if (!r.has_value()) {
-        CHECK(r.error().find("service sparks unsupported") != std::string::npos);
+    CHECK(r.has_value());
+    if (r.has_value())
         deaf_child_report(report_fd, "W\n");
+    REQUIRE(r.has_value());
+    const bool faulted =
+        eventually_8985([&] { return obs.fault_edge(true, "system bus lost"); });
+    CHECK(faulted);
+    if (faulted)
+        deaf_child_report(report_fd, "F\n");
+
+    // Held for at least three retry periods: still down and inert, and no Stopped is invented.
+    const auto until = std::chrono::steady_clock::now() + 700ms * yuzu::test::kSpinScale;
+    bool held = true;
+    while (std::chrono::steady_clock::now() < until) {
+        const auto h = mech->stats();
+        if (!(h.backend_down && h.inert && !h.boot_inert && !h.worker_dead))
+            held = false;
+        std::this_thread::sleep_for(5ms);
     }
+    CHECK(held);
+    CHECK(obs.emit_count() == 0);
+    CHECK_FALSE(obs.poll.load(std::memory_order_acquire));
+    if (held && obs.emit_count() == 0)
+        deaf_child_report(report_fd, "H\n");
+
+    // The owner appears (the parent starts it after "H"): the next retry accepts the bus.
+    const bool recovered = eventually_8985(
+        [&] {
+            const auto h = mech->stats();
+            return !h.backend_down && !h.inert;
+        },
+        60000ms);
+    CHECK(recovered);
+    if (recovered)
+        deaf_child_report(report_fd, "C\n");
+    const bool back = eventually_8985(
+        [&] {
+            return obs.poll.load(std::memory_order_acquire) && obs.emit_count() == 1 &&
+                   obs.fault_edge(false);
+        },
+        20000ms);
+    CHECK(back);
+    if (back)
+        deaf_child_report(report_fd, "P\n");
+
     mech->stop();
     deaf_child_report(report_fd, "T\n");
     expect_all_stats_false_8985(mech->stats());
@@ -5502,21 +5613,28 @@ TEST_CASE(YUZU_SPARK_8985_REOPEN_NOOWNER_CHILD_CASE_NAME, "[.][8985-reopen-noown
     expect_all_stats_false_8985(ch.mech->stats());
 }
 
-TEST_CASE("Service mechanism (Linux, private bus): a bus with no systemd1 owner is boot-inert at "
-          "start and refuses watches (#8985)",
+TEST_CASE("Service mechanism (Linux, private bus): no systemd1 owner at start reads as a bus "
+          "fault, faults a watch, and self-heals when the owner appears (#8985)",
           "[spark][mechanism][linux][8985][noowner]") {
     ReopenRig8985 rig;
     rig.start(YUZU_SPARK_8985_NOOWNER_CHILD_CASE_NAME, /*with_systemd1=*/false);
-    rig.await('T', 40000ms);
+    REQUIRE(rig.await('H', 30000ms));
+    // The first failure was the no-owner one: the once-per-outage info line names that reason.
+    const std::string before = slurp(rig.child_log);
+    CHECK(count_lines_8985(before, "system bus reopen failed (no org.freedesktop.systemd1 owner") ==
+          1);
+    CHECK(count_lines_8985(before, "system bus reconnected") == 0);
+    REQUIRE(rig.bus->start_systemd1()); // systemd registers late
+    rig.await('T', 70000ms);
     int status = 0;
     const bool exited = yuzu::test::spin_until([&] { return rig.child.try_reap(status); }, 10000ms);
     const std::string log = slurp(rig.child_log);
     INFO("child tokens: " << rig.reports << "\nchild output:\n" << log);
-    CHECK(rig.reports.find('N') != std::string::npos);
-    CHECK(rig.reports.find('W') != std::string::npos);
-    CHECK(rig.reports.find('T') != std::string::npos);
-    // The operator is told why, once, in words that name the missing owner.
-    CHECK(count_lines_8985(log, "no org.freedesktop.systemd1 owner") == 1);
+    for (const char t : {'N', 'W', 'F', 'H', 'C', 'P', 'T'})
+        CHECK(rig.reports.find(t) != std::string::npos);
+    // One outage, one info line, one recovery.
+    CHECK(count_lines_8985(log, "system bus reopen failed") == 1);
+    CHECK(count_lines_8985(log, "system bus reconnected") == 1);
     REQUIRE(exited);
     CHECK(WIFEXITED(status));
     CHECK(WEXITSTATUS(status) == 0);
@@ -5549,7 +5667,7 @@ TEST_CASE("Service mechanism (Linux, private bus): a reopened bus with no system
         CHECK(rig.reports.find(t) != std::string::npos);
     // The no-owner window held at least three retry periods, so at least three attempts were
     // refused for that reason (each is a debug line naming the cause).
-    CHECK(count_lines_8985(before, "no systemd1 owner on the reopened bus") >= 3);
+    CHECK(count_lines_8985(before, "no org.freedesktop.systemd1 owner on the system bus") >= 3);
     // One outage, one info line, one recovery.
     CHECK(count_lines_8985(log, "system bus reopen failed") == 1);
     CHECK(count_lines_8985(log, "system bus reconnected") == 1);
