@@ -417,6 +417,12 @@ TEST_CASE("protocols ipsec: every CA directive is a trust anchor and every certi
                                       ctx("win.wlan", "wlansvc", Family::tls, "p.xml"), out));
     });
     CHECK(uses(wlan) == std::vector<std::string>{"trust_anchor"});
+    // The wired (dot3) profile is the same walk.
+    const auto dot3 = run([&](Emitter& out) {
+        REQUIRE(parse_eap_profile_xml("<LANProfile><TrustedRootCA>0102030405060708090a0b0c0d0e0f1011121314</TrustedRootCA></LANProfile>",
+                                      ctx("win.dot3", "dot3svc", Family::tls, "p.xml"), out));
+    });
+    CHECK(uses(dot3) == std::vector<std::string>{"trust_anchor"});
 }
 
 TEST_CASE("protocols ipsec: wpa_supplicant network blocks keep their own scope", "[protocols][ipsec]") {
