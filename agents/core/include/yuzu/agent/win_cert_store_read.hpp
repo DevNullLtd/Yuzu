@@ -144,6 +144,25 @@ inline constexpr std::uint32_t kRefusedCertPropIds[] = {
     return true;
 }
 
+/// The UTF-16 string that a CRYPT_KEY_PROV_INFO pointer names inside the property buffer `buf`, whose first
+/// byte is at address `base`. Empty unless the pointer lies inside the buffer at an even offset and a NUL ends
+/// the string before the buffer does. The property is read from a store a user can write (an imported blob,
+/// a profile's store), so the pointers are data and nothing in the SDK promises the strings are terminated:
+/// an unbounded read from one would run past the buffer. Pure, so it is tested on every OS.
+[[nodiscard]] inline std::u16string key_prov_string(std::span<const std::uint8_t> buf, std::uintptr_t base,
+                                                    std::uintptr_t ptr) {
+    if (ptr < base || ptr - base >= buf.size() || (ptr - base) % 2 != 0)
+        return {};
+    std::u16string out;
+    for (std::size_t at = static_cast<std::size_t>(ptr - base); at + 1 < buf.size(); at += 2) {
+        const char16_t c = static_cast<char16_t>(buf[at] | (buf[at + 1] << 8)); // little-endian: the only Windows
+        if (c == 0)
+            return out;
+        out.push_back(c);
+    }
+    return {}; // no terminator inside the buffer: the field is left empty, never read past the end
+}
+
 // ---- results ----
 
 struct CertStoreNames {

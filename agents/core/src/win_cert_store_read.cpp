@@ -131,10 +131,16 @@ struct OpenStore {
         if (!CertGetCertificateContextProperty(current, CERT_KEY_PROV_INFO_PROP_ID, buf.data(), &cb) ||
             cb < sizeof(CRYPT_KEY_PROV_INFO))
             return;
+        // `buf` comes from operator new, so it is aligned for the struct; the strings are pointers into `buf`
+        // that a planted blob can aim anywhere, so each is read only as far as `buf` runs (key_prov_string).
         const auto* info = reinterpret_cast<const CRYPT_KEY_PROV_INFO*>(buf.data());
-        // the strings point into `buf`
-        item.key_provider = yuzu::win::from_wide(info->pwszProvName);
-        item.key_container = yuzu::win::from_wide(info->pwszContainerName);
+        const auto base = reinterpret_cast<std::uintptr_t>(buf.data());
+        const auto text = [&](const wchar_t* p) {
+            const std::u16string s = key_prov_string(buf, base, reinterpret_cast<std::uintptr_t>(p));
+            return yuzu::win::from_wide(reinterpret_cast<const wchar_t*>(s.c_str()));
+        };
+        item.key_provider = text(info->pwszProvName);
+        item.key_container = text(info->pwszContainerName);
         item.key_type = info->dwProvType;
         item.key_spec = info->dwKeySpec;
     }

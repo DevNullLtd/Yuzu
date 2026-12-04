@@ -39,6 +39,7 @@
 #include <future>
 #include <memory>
 #include <set>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -122,6 +123,26 @@ TEST_CASE("cert_prop_readable refuses every id that yields or transfers a key ha
     CHECK(win::cert_prop_readable(pid::kKeyProvInfo)); // read once and flattened, never copied raw
     CHECK(win::kMaxCertPropBytes == 64u * 1024);
     CHECK(win::kMaxCertObjectBytes == 4u * 1024 * 1024);
+}
+
+TEST_CASE("a key provider string is read only as far as its buffer runs",
+          "[bounded_os_call][agent][cert_store]") {
+    // "AB" then NUL, then "C" with no terminator
+    const std::vector<std::uint8_t> buf = {'A', 0, 'B', 0, 0, 0, 'C', 0};
+    const std::uintptr_t base = 0x1000;
+    const std::span<const std::uint8_t> span(buf);
+    CHECK(win::key_prov_string(span, base, base) == u"AB");
+    CHECK(win::key_prov_string(span, base, base + 2) == u"B");
+    CHECK(win::key_prov_string(span, base, base + 4).empty()); // an empty string is empty
+    // the last string has no terminator inside the buffer: left empty, not read to wherever a NUL lies
+    CHECK(win::key_prov_string(span, base, base + 6).empty());
+    // a pointer outside the buffer, before it, at its end, or at an odd offset names nothing
+    CHECK(win::key_prov_string(span, base, 0).empty());
+    CHECK(win::key_prov_string(span, base, base - 2).empty());
+    CHECK(win::key_prov_string(span, base, base + buf.size()).empty());
+    CHECK(win::key_prov_string(span, base, base + buf.size() + 100).empty());
+    CHECK(win::key_prov_string(span, base, base + 1).empty());
+    CHECK(win::key_prov_string({}, base, base).empty());
 }
 
 TEST_CASE("a store name of the Users and Services locations is split into the principal and the store",
