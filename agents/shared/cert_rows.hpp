@@ -254,6 +254,7 @@ inline constexpr KeyInfo kKeyTable[] = {
     {"file.birth", FieldType::time, KeyWhere::prop, "file birth time"},
     {"file.modified", FieldType::time, KeyWhere::prop, "file modification time"},
     {"file.changed", FieldType::time, KeyWhere::prop, "file change time"},
+    {"container.format", FieldType::text, KeyWhere::prop, "format of the file a scanned certificate came from: pem, der or pkcs7"},
     {"key.association", FieldType::text, KeyWhere::prop, "present, none or unknown: the key associated with the certificate, never opened"},
     {"key.provider", FieldType::text, KeyWhere::prop, "the key provider's raw name"},
     {"key.exportable", FieldType::text, KeyWhere::prop, "always unknown"},

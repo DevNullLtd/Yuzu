@@ -1,6 +1,6 @@
 // certificates_scan.hpp -- the pure decisions of the certificates `scan` action (ADR-3010): which files are
-// candidates, how a candidate's first bytes are sniffed, and the work budget that stands in front of every key
-// derivation. No OS call, no file, no process: the shells
+// candidates, how a candidate's first bytes are sniffed, the work budget that stands in front of every key
+// derivation, and the one parser that reads a candidate by its magic. No OS call, no file, no process: the shells
 // (certificates_scan_{linux,macos,win}.cpp) build the plan of likely locations and hand each root to the shared
 // file source (certificates_discover.hpp, file_reader) with the rules below.
 //
@@ -20,6 +20,7 @@
 #pragma once
 
 #include "certificates_discover.hpp"
+#include "certificates_keystore_pkcs.hpp"
 
 #include <algorithm>
 #include <array>
@@ -34,6 +35,7 @@
 namespace yuzu::certificates_scan {
 
 namespace cd = ::yuzu::certificates_discover;
+namespace keystore = ::yuzu::certificates_keystore;
 
 // ---- candidates ----
 
@@ -80,6 +82,8 @@ inline constexpr std::string_view kUnsupportedName = "cert8.db";
 // ---- magic ----
 
 inline constexpr std::string_view kPemMarker = "-----BEGIN ";
+/// The property that names the format of the file a certificate came from (a key of cert_rows.hpp's kKeyTable).
+inline constexpr std::string_view kContainerFormatKey = "container.format";
 
 /// What the first bytes of a file are.
 enum class Magic { none, pem, der, jks, jceks, sqlite };
@@ -152,5 +156,52 @@ private:
     std::size_t safes_ = 0;
     std::optional<Verdict> refused_;
 };
+
+// ---- the parser ----
+
+/// A candidate read in full, by its magic: PEM (certificate blocks, and PKCS#7 blocks), a DER certificate, or a
+/// DER PKCS#7. Every other format, and a file that is none of these, is `unsupported|format_unsupported`, never a
+/// silent clean answer. The caller wipes `bytes` (cd::parse_and_wipe).
+[[nodiscard]] inline cd::ParsedFile parse_scan_file(const std::string& name, std::string& bytes) {
+    cd::ParsedFile out;
+    const auto unsupported = [&] { cd::detail::push_unique(out.gaps, {"unsupported", "format_unsupported"}); };
+    const auto format_of = [](cd::ParsedFile& file, std::string_view format) {
+        for (cd::FileObject& o : file.objects)
+            o.props.push_back({std::string(kContainerFormatKey), ::yuzu::shared::cert::FieldType::text,
+                               std::string(format), format.size(), false});
+    };
+    switch (sniff_magic(bytes)) {
+    case Magic::pem: {
+        out = cd::parse_cert_file(name, bytes);
+        format_of(out, "pem");
+        cd::ParsedFile p7 = keystore::parse_pkcs7_pem(bytes);
+        format_of(p7, "pkcs7");
+        for (cd::FileObject& o : p7.objects)
+            out.objects.push_back(std::move(o));
+        for (cd::SourceStatus& g : p7.gaps)
+            cd::detail::push_unique(out.gaps, std::move(g));
+        return out;
+    }
+    case Magic::der: {
+        out = cd::parse_cert_file(name, bytes);
+        if (!out.objects.empty()) {
+            format_of(out, "der");
+            return out;
+        }
+        if (auto p7 = keystore::parse_pkcs7_der(bytes)) {
+            format_of(*p7, "pkcs7");
+            return std::move(*p7);
+        }
+        unsupported();
+        return out;
+    }
+    case Magic::jks:
+    case Magic::jceks:
+    case Magic::sqlite:
+    case Magic::none: unsupported(); return out;
+    }
+    unsupported();
+    return out;
+}
 
 } // namespace yuzu::certificates_scan

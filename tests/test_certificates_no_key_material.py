@@ -25,7 +25,9 @@ the plugin uses (win_cert_store_read, keychain_read) and the shared extractor he
      kSecReturnPersistentRef, no kSecClassIdentity or password class, no SecItem export, import, add,
      update or delete; kSecClassKey appears once, in private_key_hashes, which asks for attributes only
      (no reference, no data); no `security` subcommand other than find-certificate is a literal;
-  4. the extension literals of the candidate table (.p12, .pfx, .jks, .keystore) are allowed in
+  4. a keystore reader is named, not trusted: the PKCS#7 entry points (d2i_PKCS7, PKCS7_free) and i2d_X509 are
+     allowed in certificates_keystore_pkcs.hpp ONLY (PER_FILE_ALLOWED), and no other name of those families is
+     allowed anywhere; the extension literals of the candidate table (.p12, .pfx, .jks, .keystore) are allowed in
      certificates_scan.hpp ONLY (PER_FILE_LITERALS), and the private key labels and `.key` never are;
   5. every OS: no string literal naming a private key PEM label or a key or key-store file extension, no
      PKCS#11 call (C_Login, C_GetAttributeValue, C_Sign*, ...), no dlopen or dlsym (a PKCS#11 module is
@@ -61,6 +63,11 @@ OPENSSL_KEY_FAMILY = re.compile(
     r"PBE|BytesToKey|KDF|MAC|KEYEXCH|KEM|ASYM_CIPHER|SIGNATURE)\w*|RSA_\w+|DSA_\w+|DH_\w+|EC_\w+|ECDSA_\w+|ECDH_\w+|PKCS5_\w+|PKCS7_\w+|PKCS8_\w+|"
     r"PKCS12_\w+|OSSL_(?:STORE|DECODER|ENCODER|PROVIDER)\w*|ENGINE_\w+|CMS_\w+|"
     r"X509_(?:get\w*pubkey|PUBKEY\w*|check_private_key|REQ_\w+))\b")
+# A keystore reader's names, per file: nothing else of the same family is allowed in it, and none of these in any
+# other file. certificates_keystore_pkcs.hpp reads the certificates of a PKCS#7 SignedData and nothing else.
+PER_FILE_ALLOWED = {
+    "certificates_keystore_pkcs.hpp": {"d2i_PKCS7", "PKCS7_free", "i2d_X509"},
+}
 # The candidate table of `scan` names the extensions of keystores it reads or recognises, never a key file.
 PER_FILE_LITERALS = {
     "certificates_scan.hpp": {".p12", ".pfx", ".jks", ".keystore"},
@@ -149,9 +156,11 @@ def findings(name: str, src: str) -> list[str]:
     ident = lexh.lex(src, keep_strings=False)
     out = []
     for m in OPENSSL_DECODER.finditer(ident):
-        if m.group(0) not in OPENSSL_DECODER_ALLOWED:
+        if m.group(0) not in OPENSSL_DECODER_ALLOWED | PER_FILE_ALLOWED.get(name, set()):
             out.append(f"{name}: names {m.group(0)} (only the X509 certificate decoders are allowed)")
     for m in OPENSSL_KEY_FAMILY.finditer(ident):
+        if m.group(0) in PER_FILE_ALLOWED.get(name, set()):
+            continue
         out.append(f"{name}: names {m.group(0)} (no key, no public-key accessor, no key container)")
     for m in PRIVATE_KEY_IDENT.finditer(ident):
         if m.group(0) not in PRIVATE_KEY_IDENT_ALLOWED:
@@ -245,7 +254,7 @@ def scan() -> list[str]:
     files = scanned_files()
     names = {p.name for p in files}
     # non-vacuity: the sources this gate is about exist, and the shells and reads are among what it read
-    for need in ("certificates_scan.hpp", "certificates_discover.hpp",
+    for need in ("certificates_scan.hpp", "certificates_keystore_pkcs.hpp", "certificates_discover.hpp",
                  "certificates_discover_win.cpp", "certificates_discover_linux.cpp",
                  "certificates_discover_macos.cpp", "certificates_plugin.cpp", WIN_READ, KEYCHAIN, *SHARED_NAMES):
         if need not in names:
@@ -333,7 +342,18 @@ def self_check() -> list[str]:
     for lit in banned_literals:
         if not findings("self", f"const char* a[] = {{{lit}}};"):
             errs.append(f"self-check: did not flag the literal {lit}")
-    # the candidate table's extension literals: allowed in its own file, flagged in every other (positive controls first)
+    # a keystore reader's names: allowed in its own file, flagged in every other, and nothing else of the family
+    # is allowed in it (positive controls first, so the negatives cannot pass on a gate that flags everything)
+    for file, names in PER_FILE_ALLOWED.items():
+        for name in sorted(names):
+            if findings(file, f"auto r = {name}(x);"):
+                errs.append(f"self-check: flagged {name!r} in {file}, where it is allowed")
+            if not findings("elsewhere.hpp", f"auto r = {name}(x);"):
+                errs.append(f"self-check: did not flag {name!r} outside {file}")
+        for bad in ("PKCS7_decrypt", "PKCS7_sign", "PKCS12_parse", "PKCS8_decrypt", "d2i_PrivateKey", "d2i_PKCS12",
+                    "i2d_PrivateKey", "EVP_PKEY_new", "PEM_read_bio_PrivateKey"):
+            if not findings(file, f"auto r = {bad}(x);"):
+                errs.append(f"self-check: did not flag {bad!r} inside {file}")
     for file, lits in PER_FILE_LITERALS.items():
         for lit in sorted(lits):
             if findings(file, f'const char* a[] = {{"{lit}"}};'):

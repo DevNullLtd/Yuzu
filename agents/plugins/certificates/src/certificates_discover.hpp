@@ -535,6 +535,8 @@ inline constexpr std::size_t kFileChunkBytes = 1024 * 1024;
 inline constexpr std::size_t kWalkDepth = 2;
 /// A tier 2 candidate (certificates_scan.hpp) is first read this far to decide whether it is read at all.
 inline constexpr std::size_t kSniffBytes = 64 * 1024;
+/// The most certificates one container file (a PKCS#7, a keystore) delivers; past it the file is partial.
+inline constexpr std::size_t kMaxCertsPerContainer = 4096;
 
 /// One certificate found in a file: its exact bytes, where its block starts, and its properties.
 struct FileObject {

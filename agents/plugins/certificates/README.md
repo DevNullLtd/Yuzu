@@ -227,6 +227,7 @@ The field, property and column keys a `field`, `prop` or `occ` row carries and a
 | `file.birth` | time | `prop` row | file birth time |
 | `file.modified` | time | `prop` row | file modification time |
 | `file.changed` | time | `prop` row | file change time |
+| `container.format` | text | `prop` row | format of the file a scanned certificate came from: pem, der or pkcs7 |
 | `key.association` | text | `prop` row | present, none or unknown: the key associated with the certificate, never opened |
 | `key.provider` | text | `prop` row | the key provider's raw name |
 | `key.exportable` | text | `prop` row | always unknown |

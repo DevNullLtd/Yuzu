@@ -15,6 +15,9 @@
  *    fails [sniff].
  *  - candidates: a name that is opened without passing `candidate` fails [candidates]; a budget that admits past a
  *    limit, or forgets a refusal, fails [kdf_budget].
+ *  - parser: a PKCS#7 certificate re-encoded instead of delivered as the file holds it, a cap that over-reads, an
+ *    unknown format read as a clean answer, or a buffer left unwiped after a parse or a throw fails [parser], [wipe].
+ *  - keys: a container.format key missing from the key table fails [keys].
  *  - integrity: no second read, a second read keyed on size instead of the chunk-call count, or a mismatch that
  *    still emits fails [integrity].
  */
@@ -28,10 +31,14 @@
 
 #include "cert_corpus_fixtures.hpp"
 
+#include <openssl/pkcs7.h>
+#include <openssl/x509.h>
+
 #include <algorithm>
 #include <functional>
 #include <map>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -541,4 +548,155 @@ TEST_CASE("scan kdf budget: the checks, in order, and the first refusal is final
         scan::KdfBudget c([] { return true; });
         CHECK(c.admit(1) == V::stopped);
     }
+}
+
+namespace {
+
+X509* x509_of(const std::string& hex) {
+    const std::string der = raw_of(hex);
+    const unsigned char* p = reinterpret_cast<const unsigned char*>(der.data());
+    X509* x = d2i_X509(nullptr, &p, static_cast<long>(der.size()));
+    REQUIRE(x != nullptr);
+    return x;
+}
+
+/// A certificates-only PKCS#7 SignedData made by OpenSSL's own encoder: `count` certificates (the corpus leaf and CA
+/// first, then the leaf again).
+std::string pkcs7_of(std::size_t count) {
+    PKCS7* p7 = PKCS7_new();
+    REQUIRE(p7 != nullptr);
+    REQUIRE(PKCS7_set_type(p7, NID_pkcs7_signed) == 1);
+    REQUIRE(PKCS7_content_new(p7, NID_pkcs7_data) == 1);
+    X509* leaf = x509_of(corpus::kRsaLeafHex);
+    X509* ca = x509_of(corpus::kRsaCaHex);
+    for (std::size_t i = 0; i < count; ++i)
+        REQUIRE(PKCS7_add_certificate(p7, i == 1 ? ca : leaf) == 1);
+    unsigned char* out = nullptr;
+    const int n = i2d_PKCS7(p7, &out);
+    REQUIRE(n > 0);
+    std::string der(reinterpret_cast<char*>(out), static_cast<std::size_t>(n));
+    OPENSSL_free(out);
+    PKCS7_free(p7);
+    X509_free(leaf);
+    X509_free(ca);
+    return der;
+}
+
+bool has_format(const cd::FileObject& o, std::string_view format) {
+    return std::ranges::any_of(o.props, [&](const sc::Prop& p) { return p.key == "container.format" && p.value == format; });
+}
+
+std::string pem_block(const std::string& label, const std::string& der) {
+    const std::string b64 = yuzu::shared::base64_encode(der);
+    std::string out = "-----BEGIN " + label + "-----\n";
+    for (std::size_t i = 0; i < b64.size(); i += 64)
+        out += b64.substr(i, 64) + "\n";
+    return out + "-----END " + label + "-----\n";
+}
+
+} // namespace
+
+TEST_CASE("scan parser: PEM and DER certificates carry their format", "[certificates_scan][parser]") {
+    const std::string leaf = raw_of(corpus::kRsaLeafHex);
+    std::string pem_bytes = pem_of(leaf);
+    const auto from_pem = scan::parse_scan_file("c.pem", pem_bytes);
+    REQUIRE(from_pem.objects.size() == 1);
+    CHECK(std::string(from_pem.objects[0].der.begin(), from_pem.objects[0].der.end()) == leaf);
+    CHECK(has_format(from_pem.objects[0], "pem"));
+    CHECK(from_pem.gaps.empty());
+
+    std::string der_bytes = leaf;
+    const auto from_der = scan::parse_scan_file("c.der", der_bytes);
+    REQUIRE(from_der.objects.size() == 1);
+    CHECK(has_format(from_der.objects[0], "der"));
+    CHECK_FALSE(has_format(from_der.objects[0], "pem")); // the control: the label is the format
+}
+
+TEST_CASE("scan parser: PKCS#7 yields the exact certificates, and none when it holds none", "[certificates_scan][parser]") {
+    const std::string leaf = raw_of(corpus::kRsaLeafHex);
+    const std::string ca = raw_of(corpus::kRsaCaHex);
+
+    std::string two = pkcs7_of(2);
+    const auto got = scan::parse_scan_file("chain.p7b", two);
+    REQUIRE(got.objects.size() == 2);
+    CHECK(std::string(got.objects[0].der.begin(), got.objects[0].der.end()) == leaf); // the bytes in the file, exactly
+    CHECK(std::string(got.objects[1].der.begin(), got.objects[1].der.end()) == ca);
+    CHECK(has_format(got.objects[0], "pkcs7"));
+    CHECK(got.gaps.empty());
+
+    // a valid PKCS#7 with no certificates is a clean answer (its few bytes carry a short-form length, so it is read
+    // by the PKCS#7 reader directly, not through the long-form DER sniff of a whole file)
+    const std::string none = pkcs7_of(0);
+    const auto empty = yuzu::certificates_keystore::parse_pkcs7_der(none);
+    REQUIRE(empty.has_value());
+    CHECK(empty->objects.empty());
+    CHECK(empty->gaps.empty());
+    CHECK_FALSE(yuzu::certificates_keystore::parse_pkcs7_der("not a pkcs7").has_value()); // the control
+
+    std::string in_pem = "# exported\n" + pem_block("PKCS7", pkcs7_of(2));
+    const auto from_pem = scan::parse_scan_file("chain.p7b", in_pem);
+    REQUIRE(from_pem.objects.size() == 2);
+    CHECK(has_format(from_pem.objects[1], "pkcs7"));
+    CHECK(from_pem.objects[0].offset == 11); // the block's offset in the file
+}
+
+TEST_CASE("scan parser: more certificates than the cap is partial with walk_budget, never an over-read",
+          "[certificates_scan][parser]") {
+    std::string big = pkcs7_of(cd::kMaxCertsPerContainer + 1);
+    const auto got = scan::parse_scan_file("big.p7b", big);
+    CHECK(got.objects.size() == cd::kMaxCertsPerContainer);
+    REQUIRE(got.gaps.size() == 1);
+    CHECK(got.gaps[0].state == "partial");
+    CHECK(got.gaps[0].reason == "walk_budget");
+    // the control: exactly the cap is complete
+    std::string exact = pkcs7_of(cd::kMaxCertsPerContainer);
+    const auto full = scan::parse_scan_file("exact.p7b", exact);
+    CHECK(full.objects.size() == cd::kMaxCertsPerContainer);
+    CHECK(full.gaps.empty());
+}
+
+TEST_CASE("scan parser: an unknown or unreadable format is format_unsupported, never a clean answer",
+          "[certificates_scan][parser]") {
+    const auto unsupported = [](std::string bytes) {
+        const auto got = scan::parse_scan_file("x.bin", bytes);
+        return got.objects.empty() && got.gaps.size() == 1 && got.gaps[0].state == "unsupported" &&
+               got.gaps[0].reason == "format_unsupported";
+    };
+    CHECK(unsupported(std::string("\x30\x82\x00\x04\xde\xad\xbe\xef", 8)));       // DER-shaped, neither certificate nor PKCS#7
+    CHECK(unsupported(std::string("\xFE\xED\xFE\xED\x00\x00\x00\x02", 8)));       // JKS: no reader yet
+    CHECK(unsupported(std::string("\xCE\xCE\xCE\xCE\x00\x00\x00\x02", 8)));       // JCEKS: no reader yet
+    CHECK(unsupported(std::string("SQLite format 3\0rest", 20)));                  // cert9: no reader yet
+    CHECK(unsupported("plain text with no marker"));
+    // the control: a certificate is not unsupported
+    CHECK_FALSE(unsupported(pem_of(raw_of(corpus::kRsaLeafHex))));
+}
+
+TEST_CASE("scan parser: the file buffer is zero after the parse, and after a throw", "[certificates_scan][wipe]") {
+    const std::string text = pem_of(raw_of(corpus::kRsaLeafHex));
+    const auto all_zero = [](const std::string& s) {
+        return std::ranges::all_of(s, [](char c) { return c == '\0'; });
+    };
+    // returns: read the buffer AFTER parse_and_wipe came back
+    std::string bytes = text;
+    REQUIRE_FALSE(all_zero(bytes)); // the control: it held something
+    const auto parsed = cd::parse_and_wipe(
+        [](const std::string& name, std::string& b) { return scan::parse_scan_file(name, b); }, "c.pem", bytes);
+    CHECK(parsed.objects.size() == 1);
+    CHECK(bytes.size() == text.size());
+    CHECK(all_zero(bytes));
+    // throws: the same, observed in the buffer after the exception left the function
+    std::string thrown = text;
+    CHECK_THROWS_AS(cd::parse_and_wipe([](const std::string&, std::string&) -> cd::ParsedFile { throw std::runtime_error("x"); },
+                                       "c.pem", thrown),
+                    std::runtime_error);
+    CHECK(thrown.size() == text.size());
+    CHECK(all_zero(thrown));
+}
+
+TEST_CASE("scan keys: container.format is a filter key and a typo is unknown_key", "[certificates_scan][keys]") {
+    const auto where = sc::parse_where("container.format eq pkcs7");
+    CHECK(where.error.empty());
+    REQUIRE(where.predicates.size() == 1);
+    CHECK(where.predicates[0].key == "container.format");
+    CHECK(sc::parse_where("container.formt eq pkcs7").error == "unknown_key");
 }
