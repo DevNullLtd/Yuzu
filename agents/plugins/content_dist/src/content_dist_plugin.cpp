@@ -29,6 +29,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <atomic>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -63,6 +64,10 @@ namespace up = yuzu::content_dist::upload;
 namespace {
 
 YuzuPluginContext* g_ctx = nullptr;
+
+// The endpoint-wide loopback opt-in (`agent.allow_loopback_destinations`), read ONCE in init() like
+// the other four destination sinks (#8277).
+std::atomic<bool> g_allow_loopback{false};
 
 fs::path staging_dir() {
     yuzu::PluginContext pctx{g_ctx};
@@ -314,9 +319,8 @@ bool parse_url(std::string_view url, ParsedUrl& out) {
 // routine) and the connect is pinned to a judged address. Redirects are never followed (a 3xx would
 // hop to an address that was not judged). The refusal text is a closed token, never the address.
 yuzu::shared::outbound::DestinationPolicy stage_destination_policy() {
-    yuzu::PluginContext pctx{g_ctx};
     return yuzu::shared::outbound::DestinationPolicy::never_probeable_tier(
-        yuzu::shared::outbound::loopback_opt_in(pctx.get_config("agent.allow_loopback_destinations")));
+        g_allow_loopback.load(std::memory_order_relaxed));
 }
 
 // Download via httplib — no shell invocation
@@ -397,7 +401,8 @@ int download_file(std::string_view url, const fs::path& dest, std::string& error
     }
 
     ofs.close();
-    if (!res || res->status < 200 || res->status >= 400) {
+    // Redirects are never followed, so a 3xx answer is a failure, never a staged artifact.
+    if (!res || res->status < 200 || res->status >= 300) {
         error = "download failed: HTTP " + (res ? std::to_string(res->status) : "connection error");
         return 1;
     }
@@ -527,9 +532,15 @@ public:
 
     yuzu::Result<void> init(yuzu::PluginContext& ctx) override {
         g_ctx = ctx.raw();
+        g_allow_loopback.store(
+            yuzu::shared::outbound::loopback_opt_in(ctx.get_config("agent.allow_loopback_destinations")),
+            std::memory_order_relaxed);
         return {};
     }
-    void shutdown(yuzu::PluginContext&) noexcept override { g_ctx = nullptr; }
+    void shutdown(yuzu::PluginContext&) noexcept override {
+        g_ctx = nullptr;
+        g_allow_loopback.store(false, std::memory_order_relaxed);
+    }
 
     int execute(yuzu::CommandContext& ctx, std::string_view action, yuzu::Params params) override {
         if (action == "stage")
@@ -564,6 +575,8 @@ private:
         auto dest = staging_dir() / std::string{filename};
         std::string error;
         if (download_file(url, dest, error) != 0) {
+            std::error_code rm_ec;
+            fs::remove(dest, rm_ec); // a refused, redirected or half-written download is never kept
             ctx.write_output(std::format("error|{}", error));
             return 1;
         }

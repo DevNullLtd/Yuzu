@@ -8,15 +8,21 @@
 //   second lookup is the DNS-rebinding window). An empty or failed lookup fails CLOSED.
 //
 // EXTEND outbound_address_policy.hpp for a new class or tier, never classify a sockaddr here.
-// No thread is started: the lookup is a blocking getaddrinfo on the command worker, the same
-// residual `http_client` documents (ADR-3008: a plugin never bounds a blocking OS call with a
-// detached thread).
+// No thread is started: the lookup is a blocking getaddrinfo on the command worker with NO
+// deadline of its own (ADR-3008: a plugin never bounds a blocking OS call with a detached thread),
+// so a blackholed resolver holds that worker for the resolver's timeout, once per lookup. That is
+// the residual `http_client` documents; for `network_actions.ping` it is a wait the tool's own
+// bounded subprocess did not have. On Windows the caller's process must already have started
+// Winsock (netprobe and wol start it themselves; the others rely on the agent process): without
+// it the lookup fails and reads as `unresolved`, which fails closed.
 #pragma once
 
 #include "outbound_address_policy.hpp"
 
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -66,6 +72,11 @@ struct VettedTargets {
 };
 
 namespace detail {
+/// Deleter for the one `getaddrinfo` list (paired with the ANSI `getaddrinfo` on every OS).
+struct AddrInfoFree {
+    void operator()(addrinfo* p) const noexcept { ::freeaddrinfo(p); }
+};
+
 [[nodiscard]] inline bool to_resolved_address(const sockaddr_storage& ss, ResolvedAddress& out) {
     out = ResolvedAddress{};
     if (ss.ss_family == AF_INET) {
@@ -122,8 +133,10 @@ namespace detail {
     addrinfo* raw = nullptr;
     if (host.empty() || ::getaddrinfo(host.c_str(), nullptr, &hints, &raw) != 0 || raw == nullptr)
         return {};
+    // Adopted immediately: the copy loop below allocates and may throw, and the list must not leak.
+    const std::unique_ptr<addrinfo, detail::AddrInfoFree> list{raw};
     std::vector<VettedSock> answers;
-    for (const addrinfo* p = raw; p != nullptr; p = p->ai_next) {
+    for (const addrinfo* p = list.get(); p != nullptr; p = p->ai_next) {
         if (p->ai_addr == nullptr || p->ai_addrlen == 0 ||
             static_cast<std::size_t>(p->ai_addrlen) > sizeof(sockaddr_storage))
             continue;
@@ -133,7 +146,6 @@ namespace detail {
         v.family = p->ai_family;
         answers.push_back(v);
     }
-    ::freeaddrinfo(raw);
     return vet_sockaddrs(policy, answers);
 }
 

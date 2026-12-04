@@ -905,7 +905,9 @@ int main(int argc, char* argv[]) {
     // per-agent HMAC key (k_agent) is NEVER logged (roadmap R16), only the mode.
     spdlog::info("software_licensing user_ref mode: {}", cfg.license_scan_user_ref);
     spdlog::info("outbound destination guard: loopback destinations {}",
-                 cfg.allow_loopback_destinations ? "allowed (operator opt-in)" : "refused");
+                 cfg.allow_loopback_destinations
+                     ? "allowed (operator opt-in)"
+                     : "refused (start the agent with --allow-loopback-destinations to allow)");
 #ifdef __linux__
     // virtualization.runtime_posture: record the opt-in ONCE at startup, never the path and no I/O
     // (the plugin validates the value and reports a refusal on its own endpoint row).

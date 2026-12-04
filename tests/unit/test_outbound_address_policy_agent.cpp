@@ -11,11 +11,26 @@
 #include <array>
 #include <cstring>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace ob = yuzu::shared::outbound;
 
+// A caller states its tier: the policy has no default constructor (a new caller cannot inherit one).
+static_assert(!std::is_default_constructible_v<ob::DestinationPolicy>);
+
 namespace {
+
+#ifdef _WIN32
+// getaddrinfo needs Winsock started even for a numeric literal.
+struct WinsockForTest {
+    WinsockForTest() {
+        WSADATA d;
+        (void)::WSAStartup(MAKEWORD(2, 2), &d);
+    }
+    ~WinsockForTest() { ::WSACleanup(); }
+};
+#endif
 
 ob::VettedSock v4(std::uint8_t a, std::uint8_t b, std::uint8_t c, std::uint8_t d) {
     ob::VettedSock v;
@@ -131,6 +146,9 @@ TEST_CASE("agent destination policy: vetted answers come back IPv4 first, in res
 
 TEST_CASE("agent destination policy: literal numeric hosts resolve without DNS and are judged",
           "[agent][outbound][destination][security][8277]") {
+#ifdef _WIN32
+    const WinsockForTest winsock;
+#endif
     CHECK(ob::vet_destination("127.0.0.1", kStrict).status == ob::DestStatus::refused);
     CHECK(ob::vet_destination("127.0.0.1", kLoop).status == ob::DestStatus::ok);
     CHECK(ob::vet_destination("169.254.169.254", kLoop).status == ob::DestStatus::refused);
@@ -145,4 +163,15 @@ TEST_CASE("agent destination policy: opt-in parsing and refusal tokens are close
         CHECK_FALSE(ob::loopback_opt_in(off));
     CHECK(std::string(ob::cause_token(ob::DestStatus::refused)) == "destination_refused");
     CHECK(std::string(ob::cause_token(ob::DestStatus::unresolved)) == "destination_unresolved");
+}
+
+TEST_CASE("agent destination policy: IPv4-mapped IPv6 answers are judged by the embedded address",
+          "[agent][outbound][destination][security][8277]") {
+    const auto mapped = [](std::uint8_t a, std::uint8_t b, std::uint8_t c, std::uint8_t d) {
+        return v6({0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, a, b, c, d});
+    };
+    CHECK(ob::vet_sockaddrs(kStrict, {mapped(127, 0, 0, 1)}).status == ob::DestStatus::refused);
+    CHECK(ob::vet_sockaddrs(kLoop, {mapped(127, 0, 0, 1)}).status == ob::DestStatus::ok);
+    CHECK(ob::vet_sockaddrs(kLoop, {mapped(169, 254, 169, 254)}).status == ob::DestStatus::refused);
+    CHECK(ob::vet_sockaddrs(kStrict, {mapped(10, 0, 0, 1)}).status == ob::DestStatus::ok);
 }

@@ -199,7 +199,7 @@
       "author_roles": [
         "content-author"
       ],
-      "description": "Download a file to the agent's staging directory and verify its SHA256 hash.",
+      "description": "Download a file to the agent's staging directory and verify its SHA256 hash. The URL host is resolved once and every answer is judged: a loopback address is refused unless the agent runs with --allow-loopback-destinations, and a link-local, cloud-metadata, unspecified, multicast or reserved address is always refused (\"error|destination_refused\"; an unresolvable host is \"error|destination_unresolved\"). Redirects are never followed: a 3xx answer fails the stage.",
       "display_name": "Stage Content",
       "execute_roles": [
         "endpoint-admin"

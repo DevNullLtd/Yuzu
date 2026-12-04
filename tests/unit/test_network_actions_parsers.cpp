@@ -135,7 +135,6 @@ TEST_CASE("decide_dns_flush: both candidates found but both fail -> attempted, n
 TEST_CASE("network_actions: ping gets the first vetted address, never the name",
           "[agent][network_actions][destination][8277]") {
     using yuzu::network_actions::choose_ping_target;
-    using yuzu::network_actions::PingCandidate;
     const auto pick = choose_ping_target({{"1.1.1.1", false}, {"2001:db8::1", true}}, false);
     CHECK(pick.ok);
     CHECK(pick.address == "1.1.1.1");
