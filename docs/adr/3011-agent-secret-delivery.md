@@ -285,5 +285,5 @@ found and did not fix.
 - #9472 secrets for init-time and background plugin work.
 - #9473 locked, non-dumpable agent memory for the bag.
 - #9474 `/api/command` words a kill-switched or anonymous-operator denial as `permission denied` (a defect found beside this work, not fixed by it).
-- #9475 the dashboard execute console words every chokepoint denial as `Not permitted`.
-- #9476 prove an enrolled agent on a certificate-less session is refused a secret, end to end.
+- #9475 the dashboard execute console words every chokepoint denial as `Not permitted`: fixed by this change, which words a secret denial by its class on that console.
+- #9476 prove an enrolled agent on a certificate-less session is refused a secret, end to end: covered by this change's integration phase (a second extra agent started without a client certificate; if the listener refuses it, the run logs that and the PR body says so).
