@@ -808,3 +808,77 @@ TEST_CASE("protocols servers: valid_sql_instance_key refuses a separator, a NUL,
     CHECK(valid_sql_instance_key(std::string(64, 'a')));
     CHECK_FALSE(valid_sql_instance_key(std::string(65, 'a')));
 }
+
+TEST_CASE("protocols servers: an ssl_conf_command or SSLOpenSSLConfCmd value that names a PIN is withheld",
+          "[protocols][servers]") {
+    // One setting row, its value `-`, origin explicit, the source complete; nothing of the PIN, its source, the
+    // query or the words around them in any formatted row or raw field.
+    const auto check = [](const Run& r, std::string_view key, std::string_view where) {
+        INFO(where);
+        REQUIRE(r.rows.size() == 1);
+        CHECK(r.end.state == CoverageState::complete);
+        const auto& s = S(r.rows[0]);
+        CHECK(s.key == key);
+        CHECK(s.value == "-");
+        CHECK(s.origin == Origin::explicit_);
+        const auto all = format_row(r.rows[0]) + s.scope + s.key + s.value + s.locator;
+        for (const auto* needle : {"pin-value", "pin-source", "PIN-Value", "PIN-VALUE", "S3CRET", "?", "pkcs11"})
+            CHECK(all.find(needle) == std::string::npos);
+    };
+    const auto nginx = [](const std::string& directive) {
+        NginxState st;
+        const auto f = ctx("linux.nginx", "nginx", "/etc/nginx/nginx.conf");
+        return run([&](Emitter& out) {
+            REQUIRE(parse_nginx_conf("http { " + directive + "; }\n", f, st, out, nullptr));
+            REQUIRE(finish_nginx_conf(f, st, out));
+        });
+    };
+    const auto apache = [](const std::string& directive) {
+        ApacheState st;
+        const auto f = ctx("linux.apache", "apache", "/etc/apache2/apache2.conf");
+        return run([&](Emitter& out) {
+            REQUIRE(parse_apache_conf(directive + "\n", f, st, out, nullptr));
+            REQUIRE(finish_apache_conf(f, st, out));
+        });
+    };
+    // nginx ends an unquoted word at `;`, so the PIN spellings that reach the value are the quoted one and the
+    // query one.
+    check(nginx("ssl_conf_command PrivateKey \"pkcs11:token=x;object=k;pin-value=S3CRET\""), "ssl_conf_command", "nginx quoted");
+    check(nginx("ssl_conf_command PrivateKey pkcs11:token=x?pin-value=S3CRET&pin-source=file:/etc/pin"), "ssl_conf_command",
+          "nginx query form");
+    check(nginx("ssl_conf_command Certificate \"pkcs11:token=x;PIN-Value=S3CRET\""), "ssl_conf_command", "nginx upper case");
+    check(apache("SSLOpenSSLConfCmd PrivateKey \"pkcs11:token=x;object=k;pin-value=S3CRET\""), "sslopensslconfcmd", "Apache quoted");
+    check(apache("SSLOpenSSLConfCmd PrivateKey pkcs11:token=x;pin-value=S3CRET"), "sslopensslconfcmd", "Apache unquoted");
+    check(apache("SSLOpenSSLConfCmd PrivateKey pkcs11:token=x?pin-value=S3CRET&pin-source=file:/etc/pin"), "sslopensslconfcmd",
+          "Apache query form");
+    check(apache("SSLOpenSSLConfCmd Certificate pkcs11:token=x;PIN-VALUE=S3CRET"), "sslopensslconfcmd", "Apache upper case");
+
+    // Controls, shown as written: a value that names no PIN is never cut, and a colon list is not a scheme.
+    const auto value_of = [](const Run& r) {
+        REQUIRE(r.rows.size() == 1);
+        return S(r.rows[0]).value;
+    };
+    CHECK(value_of(nginx("ssl_conf_command Options PrioritizeChaCha")) == "Options PrioritizeChaCha");
+    CHECK(value_of(nginx("ssl_conf_command PrivateKey /etc/ssl/k.pem")) == "PrivateKey /etc/ssl/k.pem");
+    CHECK(value_of(nginx("ssl_ciphers HIGH:!aNULL:!MD5")) == "HIGH:!aNULL:!MD5");
+    CHECK(value_of(apache("SSLOpenSSLConfCmd Protocol \"-ALL, TLSv1.2\"")) == "Protocol -ALL, TLSv1.2");
+}
+
+TEST_CASE("protocols servers: make_setting withholds a value that names a PIN and releases its buffer",
+          "[protocols][servers]") {
+    const auto f = ctx("linux.nginx", "nginx", "/etc/nginx/nginx.conf");
+    std::string big(4 * kMaxProtoValueBytes, 'x');
+    big += ";PIN-SOURCE=file:/etc/pin";
+    const auto s = make_setting(f, Role::server, Origin::explicit_, 7, "http", "ssl_conf_command", std::move(big));
+    CHECK(s.value == "-");
+    CHECK(s.value.capacity() < 64); // the 64 KiB token's heap buffer is gone, not just shortened
+    // Everything but the value is untouched.
+    CHECK(s.origin == Origin::explicit_);
+    CHECK(s.scope == "http");
+    CHECK(s.key == "ssl_conf_command");
+    CHECK(s.locator == "/etc/nginx/nginx.conf:7");
+    // A value that names neither PIN word is unchanged, and so is a bare URI scheme.
+    CHECK(make_setting(f, Role::server, Origin::explicit_, 1, "http", "k", "TLSv1.2 TLSv1.3").value == "TLSv1.2 TLSv1.3");
+    CHECK(make_setting(f, Role::server, Origin::explicit_, 1, "http", "k", "pkcs11:token=x;object=k").value ==
+          "pkcs11:token=x;object=k");
+}

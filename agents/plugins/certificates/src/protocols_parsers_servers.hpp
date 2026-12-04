@@ -11,7 +11,8 @@
 // `data:` literal) is a binding whose resolve is `unsupported_ref`. A private-key directive
 // (`ssl_certificate_key`, `SSLCertificateKeyFile`) is never followed and never emitted, and a private-key file
 // is never opened. A key path inside an `ssl_conf_command` or `SSLOpenSSLConfCmd` value is emitted as written,
-// like every allow-listed value.
+// like every allow-listed value, unless the value names a PIN (`pin-value`, `pin-source`): make_setting then
+// withholds the whole value as `-`.
 
 #include "protocols_model.hpp"
 #include "protocols_parsers_tls.hpp" // the shared registry readers: reg_probe, reg_number, reg_sha1

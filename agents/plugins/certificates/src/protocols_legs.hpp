@@ -40,7 +40,7 @@
 // SSLCertificateKeyFile) is never followed: the parsers drop it. Two things still put a key's PATH in a
 // row, as written: ssh `HostKey` appears as a path reference (a binding whose resolve is unsupported_ref,
 // never read), and a key path inside an `ssl_conf_command` or `SSLOpenSSLConfCmd` value is emitted as the
-// value says.
+// value says (a value that names a PIN is `-`).
 //
 // ORDER. Rows reach the sink in file order; include matches in byte order of the entry name FOR A LISTING
 // THAT WAS NOT CUT: a listing cut at kMaxListEntries holds whichever entries the OS returned first, so its

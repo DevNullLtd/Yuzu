@@ -23,7 +23,9 @@
 // partial (reason value_over_bound), so kMaxProtoRowBytes bounds the largest row a source can emit.
 //
 // Secrets: a parser copies only the keys of its constexpr allow-list into a Setting; nothing else of a
-// file reaches the model (see AllowList).
+// file reaches the model (see AllowList). Of what is copied, a certificate reference is cut by make_binding
+// and a setting value that names a PIN is withheld by make_setting, the one constructor of each, so no
+// emitter shows either.
 
 #include <row_field.hpp>
 #include <wire_utf8.hpp>
@@ -278,6 +280,17 @@ inline void wipe(std::string& s) {
     s.clear();
 }
 
+/// True when `text` names a PKCS#11 PIN (`pin-value` or `pin-source`, ASCII case folded) anywhere in it. The one
+/// spelling list: opaque_ref (references) and make_setting (setting values) both test it here.
+[[nodiscard]] inline bool names_pin(std::string_view text) {
+    const auto names = [&](std::string_view lower_needle) {
+        return std::search(text.begin(), text.end(), lower_needle.begin(), lower_needle.end(), [](char a, char b) {
+                   return std::tolower(static_cast<unsigned char>(a)) == b;
+               }) != text.end();
+    };
+    return names("pin-value") || names("pin-source");
+}
+
 /// Wipes a buffer when the scope ends, by return or by an exception.
 struct WipeOnExit {
     std::string& s;
@@ -442,8 +455,18 @@ using IncludeFn = std::function<bool(std::string_view pattern, const IncludePars
     return line == 0 ? f.path : f.path + ":" + std::to_string(line);
 }
 
+/// EVERY setting passes here (`s.value =` is written nowhere else), so no emitter can show a value that names a
+/// PIN: a value naming `pin-value` or `pin-source` (a PKCS#11 URI inside an ssl_conf_command value, say) is
+/// withheld as `-`, its buffer wiped first and then released with its capacity. Origin, scope and the
+/// source's coverage are untouched: the row keeps its key and locator, and `-` is the model's spelling for a
+/// value not shown. Only a PIN name withholds; a URI-form value without one (a key path, a cipher list) is
+/// shown as written.
 [[nodiscard]] inline Setting make_setting(const FileCtx& f, Role role, Origin origin, std::size_t line,
                                           std::string scope, std::string key, std::string value) {
+    if (detail::names_pin(value)) {
+        detail::wipe(value);
+        std::string("-").swap(value);
+    }
     Setting s;
     s.family = f.family;
     s.implementation = std::string(f.implementation);
@@ -483,12 +506,7 @@ namespace detail {
 [[nodiscard]] inline std::optional<std::string> opaque_ref(std::string_view ref) {
     if (const auto scheme = uri_scheme(ref); !scheme.empty())
         return std::string(scheme) + ":";
-    const auto names = [&](std::string_view lower_needle) {
-        return std::search(ref.begin(), ref.end(), lower_needle.begin(), lower_needle.end(), [](char a, char b) {
-                   return std::tolower(static_cast<unsigned char>(a)) == b;
-               }) != ref.end();
-    };
-    if (names("pin-value") || names("pin-source"))
+    if (names_pin(ref))
         return std::string("-");
     return std::nullopt;
 }
