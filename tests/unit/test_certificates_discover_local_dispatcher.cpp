@@ -152,7 +152,7 @@ TEST_CASE("certificates plugin: discover is declared on all three legs and liste
     std::vector<std::string> actions;
     for (const char* const* a = d->actions; *a != nullptr; ++a)
         actions.emplace_back(*a);
-    CHECK(actions == std::vector<std::string>{"list", "details", "delete", "discover"});
+    CHECK(actions == std::vector<std::string>{"list", "details", "delete", "discover", "protocols"});
     const YuzuActionDescriptor* found = nullptr;
     for (std::size_t i = 0; i < d->action_descriptor_count; ++i)
         if (std::string_view{d->action_descriptors[i].action} == "discover")

@@ -13,7 +13,8 @@
 /// gained its own fragment.
 ///
 /// `list` and `details` read one store or keychain; `discover` reads every store, keychain and trust
-/// directory of the device (ADR-3010); `delete` removes a certificate from a system/user store or keychain.
+/// directory of the device (ADR-3010); `protocols` reads the protocol and certificate-binding configuration of
+/// the device (ADR-3010); `delete` removes a certificate from a system/user store or keychain.
 ///
 /// STORED-ROW read tier: EVERY row is `StoredRowTier::ForensicsRead`. A certificate's subject,
 /// issuer, thumbprint and store are device inventory a non-administrator has no need to read
@@ -29,7 +30,7 @@ namespace yuzu::server::capdecls {
 
 namespace detail {
 
-inline constexpr std::array<CommandCapability, 4> kPluginActionCatalogueCertificates{{
+inline constexpr std::array<CommandCapability, 5> kPluginActionCatalogueCertificates{{
     {
         .plugin = "certificates",
         .action = "list",
@@ -60,6 +61,23 @@ inline constexpr std::array<CommandCapability, 4> kPluginActionCatalogueCertific
         // opens no key. It declares NO continuation_param: its sealed `cursor` is agent-issued and checked by
         // the agent, the server never retains the `cursor` request parameter, and the action is an ordinary
         // read at `Security:Read`.
+        .dispatch_class = DispatchClass::ReadOnly,
+        .mutability = Mutability::None,
+        .securable = "Security",
+        .operation = authz::Operation::Read,
+        .risk_tier = authz::RiskTier::Low,
+        .execute_gate = ExecuteGate::None,
+        .stored_rows = StoredRowTier::ForensicsRead,
+    },
+    {
+        .plugin = "certificates",
+        .action = "protocols",
+        // Reads the protocol configuration of the device that runs it (OpenSSL, crypto-policies, SCHANNEL, sshd,
+        // nginx, IPsec, VPN and the like) and the certificate each service names, and reports what it is
+        // configured to speak and present. It writes nothing, opens no key and never follows a link. Like
+        // `discover` it declares NO continuation_param: its sealed `cursor` is agent-issued and checked by the
+        // agent, the server never retains the `cursor` request parameter, and the action is an ordinary read at
+        // `Security:Read`.
         .dispatch_class = DispatchClass::ReadOnly,
         .mutability = Mutability::None,
         .securable = "Security",

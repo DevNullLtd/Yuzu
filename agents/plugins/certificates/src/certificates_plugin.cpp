@@ -120,6 +120,7 @@ using namespace yuzu::certificates_linux;
 // builds it (the Windows leg links libcrypto for the same extractor).
 #include "certificates_contained.hpp"
 #include "certificates_discover.hpp"
+#include "protocols_action.hpp" // the `protocols` action (ADR-3010): its driver, over the three OS shells
 #include <device_load_read.hpp> // agents/core/src: one device load reading
 #include <file_search_load.hpp> // judge_load: the limits the file search already holds
 #include <openssl/rand.h>
@@ -2324,6 +2325,46 @@ int run_discover(yuzu::CommandContext& ctx, yuzu::Params params) {
     return cd::run_slice(env, [&](std::string_view row) { ctx.write_output(std::string(row)); }).exit_code;
 }
 
+/// The protocols action: the sources of this OS, one slice at a time under a sealed cursor (protocols_action.hpp).
+/// The cursor key and the device-load reading are discover's: one key per process, one reading per slice.
+int run_protocols(yuzu::CommandContext& ctx, yuzu::Params params) {
+    namespace cp = yuzu::certificates_protocols;
+    const cp::ProtoRequest req =
+        cp::parse_protocols_request([&](std::string_view name) { return std::string(params.get(name)); });
+    cp::ProtoEnv env;
+    env.request = &req;
+#if defined(_WIN32)
+    env.plan = cp::plan_windows();
+    env.windows = true;
+#elif defined(__APPLE__)
+    env.plan = cp::plan_macos();
+    env.macos = true;
+#else
+    env.plan = cp::plan_linux();
+#endif
+    env.key = discover_key(); // a draw that failed at init is tried again here
+    env.device_busy = [] { return discover_device_busy(); };
+    env.make_boundaries = [](std::chrono::steady_clock::time_point deadline) { return cp::make_os_boundaries(deadline); };
+    env.clock = [] { return std::chrono::steady_clock::now(); };
+    return cp::run_protocols_slice(env, [&](std::string_view row) { ctx.write_output(std::string(row)); }).exit_code;
+}
+
+/// The protocols action's containment (certificates_contained.hpp): the trailer is `internal_error`, reason
+/// `action_failed`, and the typed result status `certificates:protocols:internal_error`.
+int run_protocols_contained(yuzu::CommandContext& ctx, yuzu::Params params) noexcept {
+    return yuzu::certificates::run_contained(
+        [&] { return run_protocols(ctx, params); },
+        [&] {
+            ctx.write_output(yuzu::certificates_protocols::protocols_trailer_row("internal_error", "action_failed", 0,
+                                                                                "00000000", false));
+        },
+        [&] {
+            ctx.set_result_status(YUZU_RESULT_STATUS_UNAVAILABLE, YUZU_RESULT_COMPLETENESS_UNKNOWN,
+                                  "certificates:protocols:internal_error");
+        },
+        "protocols");
+}
+
 /// The discover action's containment (certificates_contained.hpp): the trailer is `internal_error`, reason
 /// `action_failed`, and the typed result status `certificates:discover:internal_error`.
 int run_discover_contained(yuzu::CommandContext& ctx, yuzu::Params params) noexcept {
@@ -2408,6 +2449,30 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "the stores of a profile whose hive is not loaded are not read and are reported not_attempted"},
     },
     {
+        /* .action      = */ "protocols",
+        /* .linux_leg   = */
+        {YUZU_SUPPORT_CONSTRAINED, 1,
+         "bounded content read + no-link walker over the fixed configuration paths of OpenSSL, crypto-policies, "
+         "GnuTLS, nginx, Apache, Java, sshd and ssh, strongSwan, ipsec.conf, OpenVPN, NetworkManager and "
+         "wpa_supplicant; certificates a binding names are read through the same bounded reader; no subprocess",
+         "a distribution default that is a link (nginx and Apache sites-enabled, the crypto-policies back-ends, a "
+         "JDK conf directory, a certbot certificate path) is named link_not_followed and never read"},
+        /* .macos_leg   = */
+        {YUZU_SUPPORT_CONSTRAINED, 1,
+         "bounded content read + no-link walker over the fixed configuration paths of OpenSSL, nginx, Apache, Java, "
+         "sshd and ssh, strongSwan and OpenVPN; certificates a binding names are read through the same bounded "
+         "reader; no subprocess",
+         "mac.profiles and mac.managed_prefs are not yet read (their coverage rows say why); a link is named "
+         "link_not_followed and never read"},
+        /* .windows_leg = */
+        {YUZU_SUPPORT_CONSTRAINED, 1,
+         "bounded registry reads (SCHANNEL, HTTP.sys, RDP, SQL Server), the bounded content read over IIS, WLAN and "
+         "dot3 profiles, sshd, OpenVPN and Java, and one bounded system-store find by thumbprint per binding; no "
+         "subprocess",
+         "win.ldaps, win.nginx and win.apache are unsupported (closed reasons in their coverage rows); a link is "
+         "named link_not_followed and never read"},
+    },
+    {
         /* .action      = */ "delete",
         /* .linux_leg   = */
         {YUZU_SUPPORT_SUPPORTED, 1,
@@ -2439,7 +2504,7 @@ public:
     }
 
     const char* const* actions() const noexcept override {
-        static const char* acts[] = {"list", "details", "delete", "discover", nullptr};
+        static const char* acts[] = {"list", "details", "delete", "discover", "protocols", nullptr};
         return acts;
     }
 
@@ -2548,6 +2613,9 @@ public:
 
         if (action == "discover")
             return run_discover_contained(ctx, params);
+
+        if (action == "protocols")
+            return run_protocols_contained(ctx, params);
 
         ctx.write_output(std::format("unknown action: {}", action));
         return 1;
