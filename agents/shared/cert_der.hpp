@@ -800,6 +800,60 @@ inline constexpr std::string_view kOidSha1 = "1.3.14.3.2.26";
 inline constexpr std::string_view kOidEc = "1.2.840.10045.2.1";
 inline constexpr std::string_view kOidDsa = "1.2.840.10040.4.1";
 
+/// A name for an algorithm, hash or curve OID from a fixed table (so a name is the same on every OS leg
+/// whatever library is linked), or the dotted OID itself when the table does not know it.
+[[nodiscard]] inline std::string oid_name(std::string_view oid) {
+    struct Entry {
+        std::string_view oid, name;
+    };
+    static constexpr Entry kNames[] = {
+        {"1.2.840.113549.1.1.1", "rsaEncryption"},
+        {"1.2.840.113549.1.1.4", "md5WithRSAEncryption"},
+        {"1.2.840.113549.1.1.5", "sha1WithRSAEncryption"},
+        {"1.2.840.113549.1.1.10", "rsassaPss"},
+        {"1.2.840.113549.1.1.11", "sha256WithRSAEncryption"},
+        {"1.2.840.113549.1.1.12", "sha384WithRSAEncryption"},
+        {"1.2.840.113549.1.1.13", "sha512WithRSAEncryption"},
+        {"1.2.840.113549.1.1.14", "sha224WithRSAEncryption"},
+        {"1.2.840.10045.2.1", "ecPublicKey"},
+        {"1.2.840.10045.4.1", "ecdsa-with-SHA1"},
+        {"1.2.840.10045.4.3.1", "ecdsa-with-SHA224"},
+        {"1.2.840.10045.4.3.2", "ecdsa-with-SHA256"},
+        {"1.2.840.10045.4.3.3", "ecdsa-with-SHA384"},
+        {"1.2.840.10045.4.3.4", "ecdsa-with-SHA512"},
+        {"1.2.840.10040.4.1", "dsa"},
+        {"1.2.840.10040.4.3", "dsa-with-SHA1"},
+        {"2.16.840.1.101.3.4.3.1", "dsa-with-SHA224"},
+        {"2.16.840.1.101.3.4.3.2", "dsa-with-SHA256"},
+        {"1.2.840.10046.2.1", "dhPublicNumber"},
+        {"1.3.101.110", "X25519"},
+        {"1.3.101.111", "X448"},
+        {"1.3.101.112", "Ed25519"},
+        {"1.3.101.113", "Ed448"},
+        {"2.16.840.1.101.3.4.3.17", "ML-DSA-44"},
+        {"2.16.840.1.101.3.4.3.18", "ML-DSA-65"},
+        {"2.16.840.1.101.3.4.3.19", "ML-DSA-87"},
+        {"1.3.14.3.2.26", "sha1"},
+        {"2.16.840.1.101.3.4.2.4", "sha224"},
+        {"2.16.840.1.101.3.4.2.1", "sha256"},
+        {"2.16.840.1.101.3.4.2.2", "sha384"},
+        {"2.16.840.1.101.3.4.2.3", "sha512"},
+        {"1.2.840.10045.3.1.1", "prime192v1"},
+        {"1.3.132.0.33", "secp224r1"},
+        {"1.2.840.10045.3.1.7", "prime256v1"},
+        {"1.3.132.0.34", "secp384r1"},
+        {"1.3.132.0.35", "secp521r1"},
+        {"1.3.132.0.10", "secp256k1"},
+        {"1.3.36.3.3.2.8.1.1.7", "brainpoolP256r1"},
+        {"1.3.36.3.3.2.8.1.1.11", "brainpoolP384r1"},
+        {"1.3.36.3.3.2.8.1.1.13", "brainpoolP512r1"},
+    };
+    for (const auto& e : kNames)
+        if (e.oid == oid)
+            return std::string(e.name);
+    return std::string(oid);
+}
+
 /// The bit length of a named curve's group order; 0 for a curve this table does not know.
 [[nodiscard]] inline std::size_t curve_order_bits(std::string_view oid) noexcept {
     struct Entry {
@@ -1687,6 +1741,7 @@ struct CertWalk {
     std::string not_before, not_after;              // RFC 3339, "unknown" when the time does not parse
     std::optional<std::int64_t> not_before_epoch, not_after_epoch;
     std::string key_alg_oid, sig_alg_oid;
+    std::string key_alg_name, sig_alg_name; // oid_name of the two, the dotted OID when unknown
     std::optional<std::size_t> key_bits;
     bool self_issued{false};                        // the issuer Name and the subject Name are the same bytes
 };
@@ -1726,7 +1781,9 @@ inline void walk_spki(Builder& bd, CertWalk& w, const d::Tlv& spki) {
     if (!a)
         return;
     w.key_alg_oid = a->oid;
+    w.key_alg_name = d::oid_name(a->oid);
     algid_fields(bd, *a, "x509.key.alg_oid", "x509.key.params", "x509.key");
+    bd.add("x509.key.alg", FieldType::text, w.key_alg_name, std::nullopt);
     if (!pub)
         return;
     const auto pubspan = bd.b.subspan(pub->off, pub->len);
@@ -1755,6 +1812,7 @@ inline void walk_spki(Builder& bd, CertWalk& w, const d::Tlv& spki) {
         if (named) {
             if (const auto curve = d::oid_to_string(d::content_of(bd.b, *a->params))) {
                 bd.add_content("x509.key.ec.curve_oid", FieldType::oid, *curve, *a->params);
+                bd.add("x509.key.ec.curve", FieldType::text, d::oid_name(*curve), std::nullopt);
                 key_bits = d::curve_order_bits(*curve);
             }
         }
@@ -1930,7 +1988,9 @@ inline void walk_spki(Builder& bd, CertWalk& w, const d::Tlv& spki) {
     if (!algid)
         return fail("signature_algorithm");
     w.sig_alg_oid = algid->oid;
+    w.sig_alg_name = d::oid_name(algid->oid);
     detail::algid_fields(bd, *algid, "x509.sig_alg", "x509.sig_alg.params", "x509.sig_alg");
+    bd.add("x509.sig_alg.name", FieldType::text, w.sig_alg_name, std::nullopt);
     const auto sig = sigval ? detail::bit_string_bits(obj, *sigval) : std::nullopt;
     if (!sig)
         return fail("signature_value");

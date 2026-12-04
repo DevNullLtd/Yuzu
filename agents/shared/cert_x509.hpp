@@ -38,6 +38,12 @@
 // PEM_read_bio_X509/d2i_X509 call as "no more certificates here", never a
 // thrown exception.
 
+// DECODE (decode_x509, at the end): the lossless reading the `discover` action reports. The DER walk of
+// agents/shared/cert_der.hpp reads every value and its span; libcrypto is asked three things only: does
+// d2i_X509 accept the object, do its structures (version, serial, validity, extension count) agree with the
+// walk, and what are the SHA-1 and MD5 digests and the OpenSSL name hashes. Disagreement or a rejection is
+// decode `failed` with a note, never a silently trusted walk. No text printer of libcrypto is used.
+
 // Include order per docs/cpp-conventions.md: STL -> third-party -> project.
 #include <climits>
 #include <cstddef>
@@ -49,6 +55,8 @@
 #include <string>
 #include <string_view>
 #include <vector>
+
+#include <cert_object.hpp>
 
 #include <openssl/bio.h>
 #include <openssl/err.h>
@@ -339,6 +347,163 @@ inline std::optional<CertFields> parse_der_cert(std::span<const unsigned char> d
         return std::nullopt;
     }
     return detail::extract_all(cert.get());
+}
+
+namespace detail {
+
+[[nodiscard]] inline std::optional<std::string> digest_hex(const EVP_MD* md, std::span<const unsigned char> der) {
+    unsigned char out[EVP_MAX_MD_SIZE];
+    unsigned len = 0;
+    if (md == nullptr || EVP_Digest(der.data(), der.size(), out, &len, md, nullptr) != 1) {
+        ERR_clear_error(); // MD5 is absent under a FIPS provider
+        return std::nullopt;
+    }
+    return yuzu::shared::cert::der::hex({out, len});
+}
+
+[[nodiscard]] inline std::int64_t floor_div(std::int64_t a, std::int64_t b) noexcept {
+    const std::int64_t q = a / b;
+    return (a % b != 0 && ((a < 0) != (b < 0))) ? q - 1 : q;
+}
+
+} // namespace detail
+
+/// The lossless decode of one DER certificate: its identity, the common columns, every field, extension
+/// record, name attribute and alternative name, with the Span of each value inside `der`, and the derived
+/// values (validity and self-signed always; age and time to expiry only with `as_of`, a Unix time).
+/// Never throws. decode is `ok` only when the walk completed, d2i_X509 accepted the object and its
+/// structures agree with the walk; otherwise `failed`, with notes that say which, and everything read up
+/// to the failure is still returned. An unparseable time is "unknown", never valid.
+[[nodiscard]] inline yuzu::shared::cert::ObjectRecord decode_x509(std::span<const unsigned char> der,
+                                                                  std::optional<std::int64_t> as_of) {
+    namespace sc = yuzu::shared::cert;
+    sc::ObjectRecord rec;
+    rec.id = sc::object_id(der);
+    sc::CertWalk w = sc::walk_certificate(der);
+    rec.notes = std::move(w.notes);
+    const auto note = [&rec](std::string_view n) {
+        if (std::ranges::find(rec.notes, n) == rec.notes.end())
+            rec.notes.emplace_back(n);
+    };
+
+    // libcrypto: acceptance and the cross-check of its structures against the walk
+    bool accepted = false;
+    bool agrees = true;
+    detail::X509Ptr x;
+    if (!der.empty() && der.size() <= static_cast<std::size_t>(LONG_MAX)) {
+        const unsigned char* p = der.data();
+        x.reset(d2i_X509(nullptr, &p, static_cast<long>(der.size())));
+        accepted = x != nullptr;
+        if (!accepted)
+            ERR_clear_error();
+    }
+    const auto field_value = [&w](std::string_view key) -> const sc::Field* {
+        for (const auto& f : w.fields)
+            if (f.key == key)
+                return &f;
+        return nullptr;
+    };
+    if (accepted && w.complete) {
+        if (const auto* v = field_value("x509.version"); !v || v->value != std::to_string(X509_get_version(x.get()) + 1))
+            agrees = false;
+        if (X509_get_ext_count(x.get()) != static_cast<int>(w.exts.size()))
+            agrees = false;
+        const ASN1_INTEGER* serial = X509_get0_serialNumber(x.get());
+        if (serial && serial->type != V_ASN1_NEG_INTEGER) {
+            const auto* sf = field_value("x509.serial.raw");
+            const std::string mine = sf ? sf->value : "";
+            const auto mag = sc::der::magnitude(std::span<const unsigned char>(
+                serial->data, static_cast<std::size_t>(serial->length)));
+            const auto raw_mag = [&]() {
+                std::string out;
+                for (std::size_t i = 0; i + 1 < mine.size(); i += 2)
+                    out += static_cast<char>(std::stoi(mine.substr(i, 2), nullptr, 16));
+                return out;
+            }();
+            const std::string raw_trim = std::string(raw_mag.begin() + static_cast<std::ptrdiff_t>(
+                                                         std::ranges::find_if(raw_mag, [](char c) { return c != 0; }) - raw_mag.begin()),
+                                                     raw_mag.end());
+            if (std::string(mag.begin(), mag.end()) != raw_trim)
+                agrees = false;
+        }
+        const auto time_matches = [&](const ASN1_TIME* t, std::string_view key) {
+            const auto* rf = field_value(key);
+            if (!t || !rf)
+                return false;
+            const auto* data = ASN1_STRING_get0_data(t);
+            return std::string_view(reinterpret_cast<const char*>(data), static_cast<std::size_t>(ASN1_STRING_length(t))) ==
+                   rf->value;
+        };
+        const auto printable = [&](std::string_view key) {
+            const auto* rf = field_value(key);
+            return rf && !rf->value.starts_with("#");
+        };
+        if (printable("x509.not_before.raw") && !time_matches(X509_get0_notBefore(x.get()), "x509.not_before.raw"))
+            agrees = false;
+        if (printable("x509.not_after.raw") && !time_matches(X509_get0_notAfter(x.get()), "x509.not_after.raw"))
+            agrees = false;
+    }
+    if (!accepted)
+        note("libcrypto_rejected");
+    if (!w.framed || !w.complete) {
+        note("walk_incomplete");
+        if (!w.error.empty())
+            note("walk_stopped:" + w.error);
+    }
+    if (!agrees)
+        note("walk_mismatch");
+    rec.decode = (accepted && agrees && w.framed && w.complete) ? sc::DecodeStatus::ok : sc::DecodeStatus::failed;
+
+    // the common columns
+    rec.subject = w.subject;
+    rec.issuer = w.issuer;
+    rec.not_before = w.not_before;
+    rec.not_after = w.not_after;
+    rec.key_alg = w.key_alg_name;
+    rec.sig_alg = w.sig_alg_name;
+    rec.key_bits = w.key_bits;
+    rec.exts = std::move(w.exts);
+    rec.names = std::move(w.names);
+    rec.sans = std::move(w.sans);
+    rec.fields = std::move(w.fields);
+
+    // computed values: no span
+    const auto add = [&rec](std::string key, sc::FieldType t, std::string value) {
+        rec.fields.push_back({std::move(key), t, std::move(value), std::nullopt});
+    };
+    add("x509.sha256", sc::FieldType::text, rec.id);
+    if (auto h = detail::digest_hex(EVP_sha1(), der))
+        add("x509.sha1", sc::FieldType::text, *h);
+    if (auto h = detail::digest_hex(EVP_md5(), der))
+        add("x509.md5", sc::FieldType::text, *h);
+    else
+        note("md5_unavailable");
+    if (x) {
+        char buf[16];
+        std::snprintf(buf, sizeof buf, "%08lx", X509_subject_name_hash(x.get()));
+        add("x509.subject_hash", sc::FieldType::text, buf);
+        std::snprintf(buf, sizeof buf, "%08lx", X509_issuer_name_hash(x.get()));
+        add("x509.issuer_hash", sc::FieldType::text, buf);
+    }
+    constexpr std::int64_t kDay = 86400;
+    if (w.not_before_epoch && w.not_after_epoch)
+        add("x509.validity_days", sc::FieldType::integer,
+            std::to_string(detail::floor_div(*w.not_after_epoch - *w.not_before_epoch, kDay)));
+    else
+        add("x509.validity_days", sc::FieldType::text, "unknown");
+    add("x509.self_signed", sc::FieldType::boolean, w.self_issued ? "true" : "false");
+    if (as_of) {
+        if (w.not_before_epoch)
+            add("x509.age_days", sc::FieldType::integer, std::to_string(detail::floor_div(*as_of - *w.not_before_epoch, kDay)));
+        else
+            add("x509.age_days", sc::FieldType::text, "unknown");
+        if (w.not_after_epoch)
+            add("x509.expires_in_days", sc::FieldType::integer,
+                std::to_string(detail::floor_div(*w.not_after_epoch - *as_of, kDay)));
+        else
+            add("x509.expires_in_days", sc::FieldType::text, "unknown");
+    }
+    return rec;
 }
 
 } // namespace yuzu::certificates_x509
