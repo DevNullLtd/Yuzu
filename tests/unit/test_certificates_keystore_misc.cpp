@@ -1,0 +1,185 @@
+/**
+ * test_certificates_keystore_misc.cpp -- the NSS cert9 reader of the certificates `scan` action
+ * (certificates_keystore_nss.hpp) and the formats that are recognised by name and never read.
+ *
+ * THE ORACLE for cert9 is a database written by NSS 3.134's own certutil and pk12util
+ * (tests/unit/certificates_keystore_fixtures.hpp, kCert9). The trust mapping the reader applies was measured with
+ * `certutil -M` against that tool, not assumed. The key database (key4.db) is not committed, not read, and a
+ * reader that selected a key row would find none to fail on: the lexical gate names that rule.
+ *
+ * MUTATION NOTES (each case FAILS if the named rule is removed):
+ *  - cert9: a certificate or nickname not read, a trust flag mapped wrongly, a trust record joined to the wrong
+ *    certificate, or a WAL-mode header read as a clean file fails [cert9].
+ *  - bounds: a corrupt or cut image that reads as complete, a stop predicate that is not asked, or more
+ *    certificates than the cap that are delivered fails [cert9][bounds].
+ *  - recognised: a name that is parsed instead of reported, or an SST file read as certificates, fails
+ *    [unsupported].
+ */
+
+#include <catch2/catch_test_macros.hpp>
+
+#include "certificates_keystore_nss.hpp"
+#include "certificates_scan.hpp"
+
+#include "certificates_keystore_fixtures.hpp"
+
+#include <sqlite3.h>
+
+#include <algorithm>
+#include <map>
+#include <string>
+#include <vector>
+
+namespace ks = yuzu::certificates_keystore;
+namespace cd = yuzu::certificates_discover;
+namespace sc = yuzu::shared::cert;
+namespace scan = yuzu::certificates_scan;
+namespace fx = yuzu::test::certkeystore;
+
+namespace {
+
+std::string sha_of(const cd::FileObject& o) {
+    return sc::object_id({o.der.data(), o.der.size()});
+}
+
+std::string prop(const cd::FileObject& o, std::string_view key) {
+    const auto it = std::ranges::find_if(o.props, [&](const sc::Prop& p) { return p.key == key; });
+    return it == o.props.end() ? std::string("<none>") : it->value;
+}
+
+bool has_gap(const cd::ParsedFile& f, std::string_view reason) {
+    return std::ranges::any_of(f.gaps, [&](const cd::SourceStatus& g) { return g.state == "partial" && g.reason == reason; });
+}
+
+const std::string& cert9() {
+    static const std::string bytes = fx::kCert9;
+    return bytes;
+}
+
+} // namespace
+
+TEST_CASE("cert9: the certificates, their nicknames and the trust flags of a database written by NSS", "[certificates_keystore][cert9]") {
+    std::string bytes = cert9();
+    const auto got = scan::parse_scan_file("cert9.db", bytes);
+    REQUIRE(got.objects.size() == 3);
+    CHECK(got.gaps.empty());
+    std::map<std::string, const cd::FileObject*> by_sha;
+    for (const cd::FileObject& o : got.objects) {
+        by_sha[sha_of(o)] = &o;
+        CHECK(prop(o, "container.format") == "cert9");
+        CHECK(o.key_association == "unknown"); // the key database is not read: no answer, not "none"
+    }
+    REQUIRE(by_sha.contains(fx::kCa2Sha256));
+    REQUIRE(by_sha.contains(fx::kCa3Sha256));
+    REQUIRE(by_sha.contains(fx::kLeaf4Sha256));
+    CHECK(by_sha[fx::kCa2Sha256]->alias == "ca2");
+    CHECK(prop(*by_sha[fx::kCa2Sha256], "nss.trust") == "CT,C,C");
+    CHECK(by_sha[fx::kCa3Sha256]->alias == "ca3");
+    CHECK(prop(*by_sha[fx::kCa3Sha256], "nss.trust") == "C,,");
+    CHECK(by_sha[fx::kLeaf4Sha256]->alias == "server");
+    CHECK(prop(*by_sha[fx::kLeaf4Sha256], "nss.trust") == "<none>"); // no trust record: no flags, never a guess
+}
+
+TEST_CASE("cert9: the trust values certutil wrote map to its flag letters", "[certificates_keystore][cert9]") {
+    // measured with `certutil -M -t` on NSS 3.134: the four columns server, client, code signing, e-mail
+    namespace d = ks::nss_detail;
+    CHECK(d::trust_flags(2, 2, 2, 2) == "CT,C,C"); // CT,C,C
+    CHECK(d::trust_flags(2, 4, 4, 4) == "C,,");    // C,,
+    CHECK(d::trust_flags(4, 2, 4, 4) == "T,,");    // T,,
+    CHECK(d::trust_flags(4, 4, 4, 2) == ",C,");    // ,C,
+    CHECK(d::trust_flags(4, 4, 2, 4) == ",,C");    // ,,C
+    CHECK(d::trust_flags(1, 1, 1, 1) == "P,P,P");  // P,P,P
+    CHECK(d::trust_flags(3, 3, 3, 3) == "p,p,p");  // p,p,p
+    CHECK(d::trust_flags(4, 4, 4, 4) == ",,");     // no trust
+}
+
+TEST_CASE("cert9: a WAL-mode header is partial, whatever SQLite then reads of the image", "[certificates_keystore][cert9][bounds]") {
+    // the control: the untouched file says rollback mode and is clean
+    std::string clean = cert9();
+    CHECK_FALSE(ks::read_cert9(clean, cd::kMaxCertsPerContainer)->wal_mode);
+    CHECK_FALSE(has_gap(scan::parse_scan_file("cert9.db", clean), "format_unsupported"));
+    std::string bytes = cert9();
+    bytes[18] = 2; // file format write version: WAL
+    bytes[19] = 2; // file format read version: WAL
+    const auto read = ks::read_cert9(bytes, cd::kMaxCertsPerContainer);
+    REQUIRE(read.has_value());
+    CHECK(read->wal_mode);
+    const auto got = scan::parse_scan_file("cert9.db", bytes);
+    CHECK(has_gap(got, "format_unsupported")); // never a clean answer: the log may hold what the image does not
+    CHECK(got.objects.size() <= 3);
+}
+
+TEST_CASE("cert9: a cut image is a gap, never a clean answer", "[certificates_keystore][cert9][bounds]") {
+    const std::string& whole = cert9();
+    const auto whole_read = ks::read_cert9(whole, cd::kMaxCertsPerContainer);
+    REQUIRE(whole_read.has_value());
+    CHECK(whole_read->end == ks::NssEnd::complete); // the control
+    for (const std::size_t cut : {whole.size() / 2, whole.size() * 3 / 4, whole.size() - 512}) {
+        const auto got = ks::read_cert9(std::string_view(whole).substr(0, cut), cd::kMaxCertsPerContainer);
+        if (got)
+            CHECK(got->end != ks::NssEnd::complete);
+    }
+}
+
+TEST_CASE("cert9: the stop predicate ends the read and what was read is kept", "[certificates_keystore][cert9][bounds]") {
+    const std::string& whole = cert9();
+    // the control: no stop, everything
+    CHECK(ks::read_cert9(whole, cd::kMaxCertsPerContainer)->certs.size() == 3);
+    // stop from the start: nothing is read, and the answer says it was stopped
+    const auto at_once = ks::read_cert9(whole, cd::kMaxCertsPerContainer, [] { return true; });
+    REQUIRE(at_once.has_value());
+    CHECK(at_once->end == ks::NssEnd::stopped);
+    CHECK(at_once->certs.empty());
+    // stop after one row: that row is kept
+    int asked = 0;
+    const auto partway = ks::read_cert9(whole, cd::kMaxCertsPerContainer, [&] { return ++asked > 2; });
+    REQUIRE(partway.has_value());
+    CHECK(partway->end == ks::NssEnd::stopped);
+    CHECK(partway->certs.size() < 3);
+    // a predicate that throws is a stop, never an escape from the C callback
+    const auto thrown = ks::read_cert9(whole, cd::kMaxCertsPerContainer, []() -> bool { throw 1; });
+    REQUIRE(thrown.has_value());
+    CHECK(thrown->end == ks::NssEnd::stopped);
+}
+
+TEST_CASE("cert9: more certificates than the cap is over_cap, and a SQLite file that is not NSS is a gap", "[certificates_keystore][cert9][bounds]") {
+    const auto capped = ks::read_cert9(cert9(), 2);
+    REQUIRE(capped.has_value());
+    CHECK(capped->certs.size() == 2);
+    CHECK(capped->end == ks::NssEnd::over_cap);
+    CHECK(ks::read_cert9(cert9(), 3)->end == ks::NssEnd::complete); // the control: room for exactly three
+
+    sqlite3* db = nullptr;
+    REQUIRE(sqlite3_open(":memory:", &db) == SQLITE_OK);
+    REQUIRE(sqlite3_exec(db, "CREATE TABLE t (a); INSERT INTO t VALUES (1)", nullptr, nullptr, nullptr) == SQLITE_OK);
+    sqlite3_int64 size = 0;
+    unsigned char* image = sqlite3_serialize(db, "main", &size, 0);
+    REQUIRE(image != nullptr);
+    std::string other(reinterpret_cast<char*>(image), static_cast<std::size_t>(size));
+    sqlite3_free(image);
+    sqlite3_close(db);
+    const auto got = scan::parse_scan_file("cert9.db", other);
+    CHECK(got.objects.empty());
+    CHECK(has_gap(got, "unreadable_file")); // an unreadable schema is a gap, never "no certificates"
+
+    std::string not_sqlite = "SQLite format 3 but not really";
+    const auto no = scan::parse_scan_file("cert9.db", not_sqlite);
+    CHECK(no.objects.empty());
+    REQUIRE(no.gaps.size() == 1);
+    CHECK(no.gaps[0].reason == "format_unsupported");
+}
+
+TEST_CASE("unsupported formats: recognised by name and reported without a read, on every OS", "[certificates_keystore][unsupported]") {
+    for (const char* name : {"cert8.db", "a.bcfks", "a.uber", "a.kdb", "CERT8.DB"})
+        CHECK(scan::candidate(name) == cd::Admit::unsupported);
+    // the control: a name the readers handle is not
+    for (const char* name : {"cert9.db", "a.jks", "a.bks", "a.p12"})
+        CHECK(scan::candidate(name) == cd::Admit::read);
+    // a Windows serialized store has no reader (no real Windows-written fixture exists): format_unsupported, whatever its bytes
+    std::string sst = std::string("\x00\x00\x00\x00\x00\x00\x00\x00", 8) + "SST bytes";
+    const auto got = scan::parse_scan_file("store.sst", sst);
+    CHECK(got.objects.empty());
+    REQUIRE(got.gaps.size() == 1);
+    CHECK(got.gaps[0].state == "unsupported");
+    CHECK(got.gaps[0].reason == "format_unsupported");
+}

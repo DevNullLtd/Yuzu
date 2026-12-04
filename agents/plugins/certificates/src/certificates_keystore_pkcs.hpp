@@ -108,6 +108,9 @@ public:
         return Verdict::ok;
     }
 
+    /// The action's stop predicate, for a reader that has no derivation to gate but must end between two rows.
+    [[nodiscard]] const std::function<bool()>& stop() const noexcept { return stop_; }
+
     /// How many derivations were admitted: the work actually done, since a reader derives only after an `ok`.
     [[nodiscard]] std::size_t derivations() const noexcept { return derivations_; }
 

@@ -22,6 +22,7 @@
 #include "certificates_discover.hpp"
 #include "certificates_keystore_bks.hpp"
 #include "certificates_keystore_java.hpp"
+#include "certificates_keystore_nss.hpp"
 #include "certificates_keystore_pkcs.hpp"
 
 #include <algorithm>
@@ -230,7 +231,31 @@ inline void gap_of_refusal(cd::ParsedFile& out, const KdfBudget& budget) {
         detail::gap_of_end(out, store->end);
         return out;
     }
-    case Magic::sqlite:
+    case Magic::sqlite: {
+        const auto nss = keystore::read_cert9(bytes, cd::kMaxCertsPerContainer, budget.stop());
+        if (!nss) {
+            unsupported();
+            return out;
+        }
+        for (const keystore::NssCert& c : nss->certs) {
+            cd::FileObject o;
+            o.der.assign(c.der.begin(), c.der.end());
+            o.alias = c.nickname;
+            if (!c.trust.empty())
+                o.props.push_back(keystore::text_prop("nss.trust", c.trust));
+            out.objects.push_back(std::move(o));
+        }
+        detail::set_format(out, "cert9");
+        if (nss->wal_mode) // pages still in the write-ahead log are not in the image
+            cd::detail::push_unique(out.gaps, {"partial", "format_unsupported"});
+        switch (nss->end) {
+        case keystore::NssEnd::complete: break;
+        case keystore::NssEnd::unreadable: cd::detail::push_unique(out.gaps, {"partial", "unreadable_file"}); break;
+        case keystore::NssEnd::stopped: cd::detail::push_unique(out.gaps, {"partial", "deadline_exceeded"}); break;
+        case keystore::NssEnd::over_cap: cd::detail::push_unique(out.gaps, {"partial", "walk_budget"}); break;
+        }
+        return out;
+    }
     case Magic::none: break;
     }
     if (detail::has_keystore_extension(name)) {

@@ -385,8 +385,8 @@ def scan() -> list[str]:
     names = {p.name for p in files}
     # non-vacuity: the sources this gate is about exist, and the shells and reads are among what it read
     for need in ("certificates_scan.hpp", "certificates_keystore_pkcs.hpp", "certificates_keystore_java.hpp",
-                 "certificates_keystore_bks.hpp", "certificates_file_leg.hpp", "certificates_discover.hpp",
-                 "certificates_discover_win.cpp", "certificates_discover_linux.cpp",
+                 "certificates_keystore_bks.hpp", "certificates_keystore_nss.hpp", "certificates_file_leg.hpp",
+                 "certificates_discover.hpp", "certificates_discover_win.cpp", "certificates_discover_linux.cpp",
                  "certificates_discover_macos.cpp", "certificates_plugin.cpp", WIN_READ, KEYCHAIN, *SHARED_NAMES):
         if need not in names:
             out.append(f"{need}: expected among the scanned files and missing (renamed? update this gate)")
