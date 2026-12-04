@@ -2323,6 +2323,24 @@ int run_discover(yuzu::CommandContext& ctx, yuzu::Params params) {
     return cd::run_slice(env, [&](std::string_view row) { ctx.write_output(std::string(row)); }).exit_code;
 }
 
+/// The discover action's ONE containment at the plugin ABI seam: nothing leaves `execute` through the C
+/// boundary. `run_discover` parses the request before the slice's own catch and `run_slice` writes its
+/// coverage, cursor and trailer rows outside the source loop's catch, so an allocation failure or a throwing
+/// output callback could otherwise cross. The recovery is itself no-throw: if even the trailer cannot be
+/// written the call ends with exit code 1 and no row, which reads as a failure, never as an empty sweep.
+int run_discover_contained(yuzu::CommandContext& ctx, yuzu::Params params) noexcept {
+    try {
+        return run_discover(ctx, params);
+    } catch (...) {
+        try {
+            ctx.write_output(::yuzu::shared::cert::trailer_row("internal_error", "action_failed", 0, "00000000",
+                                                                std::nullopt, false));
+        } catch (...) { // NOLINT(bugprone-empty-catch): the answer is the exit code alone now
+        }
+        return 1;
+    }
+}
+
 // ── ABI4 capability declarations (#2204) ────────────────────────────────────
 //
 // Windows enumerates/deletes via CryptoAPI natively (rung 1). Linux (WP-B)
@@ -2530,7 +2548,7 @@ public:
         }
 
         if (action == "discover")
-            return run_discover(ctx, params);
+            return run_discover_contained(ctx, params);
 
         ctx.write_output(std::format("unknown action: {}", action));
         return 1;
