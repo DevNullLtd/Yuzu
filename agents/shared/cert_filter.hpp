@@ -21,11 +21,12 @@
  * table (`kConvenience`), so nothing is filterable only by a convenience parameter.
  *
  * A key must be one the plugin can produce: a key of the table, or a member of a dynamic family
- * (`ext.<oid>`, `ext.<oid>.critical`, `name.<subject|issuer>.<oid>`, `x509.ext.aia.<name>`,
- * `x509.ext.sia.<name>`, `win.prop.<id>`). Any other key is refused, because a mistyped key would otherwise
+ * (`ext.<oid>`, `ext.<oid>.critical`, `name.<subject|issuer>.<oid>`, `x509.ext.aia.<oid>`,
+ * `x509.ext.sia.<oid>`, `win.prop.<id>`). Any other key is refused, because a mistyped key would otherwise
  * match nothing, and an empty answer that read complete looks like a clean sweep. The families are typed:
- * `ext.<oid>` is bytes, `ext.<oid>.critical` boolean, a name attribute and an access-method key text; a
- * `win.prop.<id>` key is typed by the property it names, so it is accepted untyped here.
+ * `ext.<oid>` is bytes, `ext.<oid>.critical` boolean, a name attribute and an access-method key text, and
+ * `win.prop.<id>` bytes (a decimal property id). The part inside a family is checked for FORM (a dotted OID, a
+ * decimal id), not for existence: a well-formed OID or id that names nothing is accepted and matches nothing.
  *
  * Every refusal is a closed token: too_many_predicates, unknown_operator, unknown_key, bad_predicate,
  * bad_escape, bad_value, operator_not_for_type, where_too_long.
@@ -173,8 +174,7 @@ namespace detail {
     return std::ranges::all_of(s, [](char c) { return (c >= '0' && c <= '9') || c == '.'; });
 }
 
-/// What a filter key resolves to: not a key the plugin can produce (`known` false), or a key and its type
-/// (`typed` false when the property it names decides the type at run time).
+/// What a filter key resolves to: not a key the plugin can produce (`known` false), or a key and its type.
 struct KeyType {
     bool known{false};
     bool typed{false};
@@ -206,10 +206,12 @@ struct KeyType {
             return {};
         return {true, true, FieldType::text};
     }
-    if ((key.starts_with(kAia) && key.size() > kAia.size()) || (key.starts_with(kSia) && key.size() > kSia.size()))
+    // The four names of the table are table keys (found above); any other access method is a dotted OID.
+    if ((key.starts_with(kAia) && is_dotted_oid(key.substr(kAia.size()))) ||
+        (key.starts_with(kSia) && is_dotted_oid(key.substr(kSia.size()))))
         return {true, true, FieldType::text};
-    if (key.starts_with(kWin) && key.size() > kWin.size())
-        return {true, false, FieldType::text};
+    if (key.starts_with(kWin) && all_digits(key.substr(kWin.size())))
+        return {true, true, FieldType::bytes};
     return {};
 }
 

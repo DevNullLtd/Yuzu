@@ -511,6 +511,12 @@ TEST_CASE("cert_filter: each operator on each field type, a repeated key matches
         REQUIRE(p.error.empty());
         return cert::matches_all(p.predicates, rec, {}, {});
     };
+    // The parser refuses an operator a key's type cannot take, so the matcher's own safety for such a predicate
+    // is driven with hand-built ones: it must never match one that did not come from the parser.
+    const auto raw_hit = [&](const std::string& key, cert::Op op, const std::string& value) {
+        const std::vector<cert::Predicate> preds = {cert::Predicate{key, op, value, {}}};
+        return cert::matches_all(preds, rec, {}, {});
+    };
     // exists and absent
     CHECK(hit("x509.subject_name exists"));
     CHECK_FALSE(hit("x509.ian exists"));
@@ -531,7 +537,7 @@ TEST_CASE("cert_filter: each operator on each field type, a repeated key matches
     CHECK(hit("x509.key.bits gt 1024"));
     CHECK_FALSE(hit("x509.key.bits gt 2048"));
     CHECK(hit("x509.key.bits in 1,2048"));
-    CHECK_FALSE(hit("x509.key.bits contains 20")); // contains is not for integers
+    CHECK_FALSE(raw_hit("x509.key.bits", cert::Op::contains, "20")); // contains is not for integers (the parser refuses it)
     // time: ordered text
     CHECK(hit("x509.not_after lt 2026-07-01T00:00:00Z"));
     CHECK(hit("x509.not_after gt 2026-01-01T00:00:00Z"));
@@ -557,15 +563,11 @@ TEST_CASE("cert_filter: each operator on each field type, a repeated key matches
     // all must hold
     CHECK(hit("x509.subject_name exists;x509.key.bits gt 1;x509.san eq alpha"));
     CHECK_FALSE(hit("x509.subject_name exists;x509.key.bits gt 1;x509.san eq delta"));
-    // a type mismatch never matches. The parser refuses these combinations (below), so the matcher is
-    // driven with hand-built predicates: it must stay safe for a predicate that did not come from the parser.
-    const auto raw_hit = [&](const std::string& key, cert::Op op, const std::string& value) {
-        const std::vector<cert::Predicate> preds = {cert::Predicate{key, op, value, {}}};
-        return cert::matches_all(preds, rec, {}, {});
-    };
-    CHECK_FALSE(raw_hit("x509.subject_name", cert::Op::lt, "5"));
+    // a type mismatch never matches (hand-built predicates, see raw_hit): "Hello World" is below "Zzz" as text,
+    // so a lexical compare would match the first one; "true" is above "1"
+    CHECK_FALSE(raw_hit("x509.subject_name", cert::Op::lt, "Zzz"));
     CHECK_FALSE(raw_hit("x509.self_signed", cert::Op::gt, "1"));
-    CHECK_FALSE(raw_hit("x509.key.bits", cert::Op::eq, "notanumber"));
+    CHECK_FALSE(raw_hit("x509.key.bits", cert::Op::lt, "notanumber"));
 }
 
 TEST_CASE("cert_filter: two different requests never share a canonical form", "[cert_filter]") {
@@ -689,6 +691,9 @@ TEST_CASE("cert_filter: the dynamic key families are accepted, typed, and refuse
     CHECK(cert::parse_where("ext.not-an-oid exists").error == "unknown_key");
     CHECK(cert::parse_where("ext.2..5 exists").error == "unknown_key");
     CHECK(cert::parse_where("ext..critical exists").error == "unknown_key");
+    CHECK(cert::parse_where("ext..2.5 exists").error == "unknown_key");   // a leading dot
+    CHECK(cert::parse_where("ext.2.5. exists").error == "unknown_key");   // a trailing dot
+    CHECK(cert::parse_where("ext.2.5..critical exists").error == "unknown_key");
     // name.<subject|issuer>.<oid> is text
     CHECK(cert::parse_where("name.subject.2.5.4.3 contains Example").error.empty());
     CHECK(cert::parse_where("name.issuer.2.5.4.10 eq Example Corp").error.empty());
@@ -697,16 +702,31 @@ TEST_CASE("cert_filter: the dynamic key families are accepted, typed, and refuse
     CHECK(cert::parse_where("name.subject exists").error == "unknown_key");
     CHECK(cert::parse_where("name.subject. exists").error == "unknown_key");
     CHECK(cert::parse_where("name.subject.cn exists").error == "unknown_key");
+    CHECK(cert::parse_where("name.subject..2.5.4.3 exists").error == "unknown_key");
+    CHECK(cert::parse_where("name.subject.2.5.4. exists").error == "unknown_key");
     // access-method keys beyond the four in the table are text; a bare prefix is not a key
-    CHECK(cert::parse_where("x509.ext.aia.other eq http://x.test").error.empty());
-    CHECK(cert::parse_where("x509.ext.sia.other exists").error.empty());
+    CHECK(cert::parse_where("x509.ext.aia.ocsp eq http://x.test").error.empty()); // a table key
+    CHECK(cert::parse_where("x509.ext.aia.1.3.6.1.5.5.7.48.9 eq http://x.test").error.empty()); // another method, by OID
+    CHECK(cert::parse_where("x509.ext.sia.1.3.6.1.5.5.7.48.5 exists").error.empty());
+    CHECK(cert::parse_where("x509.ext.aia.ocspp exists").error == "unknown_key"); // a typo of ocsp
+    CHECK(cert::parse_where("x509.ext.sia.ca_repo exists").error == "unknown_key");
     CHECK(cert::parse_where("x509.ext.aia. exists").error == "unknown_key");
     CHECK(cert::parse_where("x509.ext.sia. exists").error == "unknown_key");
-    // win.prop.<id> is typed by the property it names, so it is accepted with any operator here
+    CHECK(cert::parse_where("x509.ext.aia.1.3.6.1.5.5.7.48.9 lt 5").error == "operator_not_for_type");
+    // win.prop.<id> is a decimal id and its value bytes
     CHECK(cert::parse_where("win.prop.11 exists").error.empty());
-    CHECK(cert::parse_where("win.prop.11 lt 5").error.empty());
+    CHECK(cert::parse_where("win.prop.4001 eq aabb").error.empty());
+    CHECK(cert::parse_where("win.prop.4001 eq xyz").error == "bad_value");
+    CHECK(cert::parse_where("win.prop.11 lt 5").error == "operator_not_for_type");
     CHECK(cert::parse_where("win.prop. exists").error == "unknown_key");
-    // the refusal comes before the predicate cap and before any value check of the key's type
+    CHECK(cert::parse_where("win.prop.abc exists").error == "unknown_key");
+    CHECK(cert::parse_where("win.prop.1a exists").error == "unknown_key");
+    // the key check runs before the predicate cap: a 17th predicate with an unknown key answers unknown_key
+    std::string sixteen_ok;
+    for (int i = 0; i < 16; ++i)
+        sixteen_ok += "occ.alias exists;";
+    CHECK(cert::parse_where(sixteen_ok + "nope exists").error == "unknown_key");
+    CHECK(cert::parse_where(sixteen_ok + "occ.alias exists").error == "too_many_predicates");
     CHECK(cert::parse_where("nope eq x").error == "unknown_key");
 }
 
