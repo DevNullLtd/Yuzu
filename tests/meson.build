@@ -5530,6 +5530,15 @@ test('same-site gate production wiring lexical gate',
   suite: 'docs',
   timeout: 30,
 )
+# ManagementGroupStore::set_commit_fault_for_test is a test-only fault injection into the group
+# delete transaction: nothing outside tests/ may call it (source-text only, so Python; carries its
+# own self-test).
+test('management group commit fault hook has no production caller lexical gate',
+  _python3_test,
+  args: [files('test_commit_fault_hook_callers_lexical.py')],
+  suite: 'docs',
+  timeout: 60,
+)
 # The filesystem plugin's reserved-path decision keeps its NUL, /dev/fd, macOS /.vol/ and re-resolution
 # calls (not reachable through the plugin seam on Linux): source-text only, so Python.
 test('filesystem reserved path wiring lexical gate',

@@ -2724,6 +2724,16 @@ public:
                           "counter");
         for (const auto reason : {"store_not_open", "pool_acquire_timeout", "query_error"})
             metrics_.counter("yuzu_server_mgmt_group_read_degrade_total", {{"reason", reason}});
+        // A management-group delete whose COMMIT the database did not acknowledge, by how it was
+        // settled (pg_xact_status): `unknown` is the one that needs an operator. Pre-seeded so the
+        // family and its HELP/TYPE exist before the first event and absent()/increase() work.
+        metrics_.describe("yuzu_server_mgmt_group_delete_unconfirmed_total",
+                          "Management-group deletes whose COMMIT was not acknowledged, by how the "
+                          "outcome was settled (committed/rolled_back/unknown)",
+                          "counter");
+        for (const auto outcome : {"committed", "rolled_back", "unknown"})
+            metrics_.counter("yuzu_server_mgmt_group_delete_unconfirmed_total",
+                             {{"outcome", outcome}});
         // Fleet file search job store (ADR-0006). Every read or write that could not answer,
         // by reason, so a store outage is distinguishable from an idle runner. Pre-seeded so
         // the series exist before the first fault.
@@ -16117,55 +16127,6 @@ private:
             registry_.to_json_obj(), rbac_store_.get(), mgmt_group_store_.get(), username);
     }
 
-    /// Auto-create a dynamic management group for a service tag value. Membership is a
-    /// SNAPSHOT taken once, when the group is created: if the group already exists this returns
-    /// early, so a later `service` tag write never adds or removes members.
-    void ensure_service_management_group(const std::string& service_value) {
-        if (!mgmt_group_store_ || service_value.empty())
-            return;
-
-        std::string group_name = "Service: " + service_value;
-        auto existing = mgmt_group_store_->find_group_by_name(group_name);
-        if (existing)
-            return;
-
-        ManagementGroup g;
-        g.name = group_name;
-        g.description = "Auto-created for IT service: " + service_value;
-        g.membership_type = "dynamic";
-        g.scope_expression = "tag:service == \"" + service_value + "\"";
-        g.created_by = "system";
-
-        auto result = mgmt_group_store_->create_group(g);
-        if (result) {
-            // Populate with agents that have this service tag. Degrade
-            // fails CLOSED: dynamic-group membership is confinement input,
-            // so a degraded tag read must never refresh the group to empty.
-            // Prior membership is retained; there is NO automatic
-            // repopulation pass (governance UP-5 — an earlier comment here
-            // claimed one), and this is the ONLY call to
-            // refresh_dynamic_membership: the helper returns early once the
-            // group exists, so a skipped refresh here leaves the group
-            // without those members until an operator adds them with
-            // POST /api/v1/management-groups/{id}/members, or the group is
-            // deleted and re-created. There is no dedicated recovery
-            // runbook for this; a degraded tag store is a
-            // `TagStore::agents_with_tag` failure, diagnosed the same way as
-            // any other store-degrade log line.
-            if (tag_store_) {
-                if (auto agents = tag_store_->agents_with_tag("service", service_value)) {
-                    mgmt_group_store_->refresh_dynamic_membership(*result, *agents);
-                } else {
-                    spdlog::error("Auto-group '{}': tag store degraded resolving service '{}' — "
-                                  "skipping membership refresh (fail-closed)",
-                                  group_name, service_value);
-                }
-            }
-            spdlog::info("Auto-created management group '{}' for service '{}'", group_name,
-                         service_value);
-        }
-    }
-
     /// #4672: apply a terminal FAILURE `CommandResponse` (built by
     /// `yuzu::server::build_gateway_forward_terminal_failure`, the free function in the
     /// gateway-forward response header) for a
@@ -19587,12 +19548,6 @@ private:
             return auth_routes_->deny_service_scoped_service_tag_mutation(req, res, action,
                                                                            agent_id, key);
         };
-        // #2542 PR-11: wraps ServerImpl::ensure_service_management_group —
-        // POST /api/tags/set's side effect when the `service` tag changes.
-        // Only tag_routes.cpp calls this today.
-        auto ensure_service_management_group_fn = [this](const std::string& service_value) {
-            ensure_service_management_group(service_value);
-        };
         // #2542 PR-11: wraps ServerImpl::push_asset_tags_to_agent — POST
         // /api/tags/set's side effect when a structured category tag
         // changes. Only tag_routes.cpp calls this today.
@@ -19602,7 +19557,7 @@ private:
 
         // #2542 PR-11: the 4-route Tags API (/api/tags[/set|/delete|/query]),
         // extracted onto the same inline_sink seam. Needs
-        // scoped_perm_fn/auth_fn (defined above) plus the three
+        // scoped_perm_fn/auth_fn (defined above) plus the two
         // just-defined closures.
         yuzu::server::tag::register_tag_routes(
             inline_sink, yuzu::server::tag::Deps{
@@ -19612,8 +19567,6 @@ private:
                              .deny_service_scoped_tag_mutation_fn =
                                  deny_service_scoped_tag_mutation_fn,
                              .audit_fn = audit_fn,
-                             .ensure_service_management_group_fn =
-                                 ensure_service_management_group_fn,
                              .push_asset_tags_to_agent_fn = push_asset_tags_to_agent_fn,
                              .store = tag_store_.get(),
                          });
@@ -25284,9 +25237,6 @@ private:
             quarantine_store_.get(), response_store_.get(), instruction_store_.get(),
             execution_tracker_.get(), schedule_engine_.get(), approval_manager_.get(),
             tag_store_.get(), audit_store_.get(),
-            [this](const std::string& service_value) {
-                ensure_service_management_group(service_value);
-            },
             [this](const std::string& agent_id, const std::string& key) {
                 // Push asset tags to agent when a structured category changes
                 // Case-insensitive match: API may receive "Role" but kCategoryKeys are lowercase
