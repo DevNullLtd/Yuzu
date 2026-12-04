@@ -189,7 +189,6 @@ inline constexpr std::string_view implicit_certificate_selection = "implicit_cer
 inline constexpr std::string_view no_system_policy_file = "no_system_policy_file";
 inline constexpr std::string_view ipsec_policy_format = "ipsec_policy_format";
 inline constexpr std::string_view profiles_not_readable = "profiles_not_readable";
-inline constexpr std::string_view no_tls_keys_found = "no_tls_keys_found";
 } // namespace reason
 
 /// How one parser (or one source) ended. A non-complete state keeps its FIRST reason.

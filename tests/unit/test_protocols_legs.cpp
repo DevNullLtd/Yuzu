@@ -38,8 +38,7 @@ struct Fake {
     std::vector<std::string> truncated_dirs;
     std::map<std::string, win::RegRead> regs;
     Bounded reg_status = Bounded::Completed; ///< how a registry call ends; anything else answers nothing
-    RunResult run_result;
-    std::vector<std::string> calls; ///< "read <path>", "list <dir>", "reg <subkey>", "run <argv0>"
+    std::vector<std::string> calls; ///< "read <path>", "list <dir>", "reg <subkey>"
     std::vector<char> events;       ///< 'R' a read, 'W' a row
     std::size_t out_of_time_after = static_cast<std::size_t>(-1); ///< calls made before the clock runs out
 
@@ -105,10 +104,6 @@ struct Fake {
                 return it->second;
             r.win_error = 2;
             return r;
-        };
-        b.run = [this](const std::vector<std::string>& argv) {
-            calls.push_back("run " + argv[0]);
-            return run_result;
         };
         b.out_of_time = [this] { return calls.size() >= out_of_time_after; };
         b.windir = "C:\\Windows";
@@ -861,22 +856,15 @@ TEST_CASE("protocols legs: macOS reads a config-named path under /etc, /var or /
     CHECK(std::count(f.calls.begin(), f.calls.end(), "read /etc/ssl/extra.cnf") == 0);
 }
 
-TEST_CASE("protocols legs: the macOS profiles command and the managed preferences", "[protocols][legs]") {
+TEST_CASE("protocols legs: mac.profiles makes no call and ends inaccessible, and the managed preferences are read",
+          "[protocols][legs]") {
     Fake f;
-    f.run_result.ran = false;
-    auto g = collect(find(plan_macos(), "mac.profiles"), f);
+    const auto g = collect(find(plan_macos(), "mac.profiles"), f);
     CHECK(g.end.state == CoverageState::inaccessible);
     CHECK(g.end.reason == reason::profiles_not_readable);
-    CHECK(f.calls == std::vector<std::string>{"run /usr/bin/profiles"});
-
-    f.run_result = {true, true,
-                    "<plist><dict><key>TLSMinimumVersion</key><string>1.2</string></dict></plist>"};
-    g = collect(find(plan_macos(), "mac.profiles"), f);
-    CHECK(g.end.state == CoverageState::complete);
-    REQUIRE(g.rows.size() == 1);
-
-    f.run_result = {true, true, "<plist><dict/></plist>"};
-    CHECK(collect(find(plan_macos(), "mac.profiles"), f).end.reason == reason::no_tls_keys_found);
+    CHECK_FALSE(g.end.interrupted);
+    CHECK(g.rows.empty());
+    CHECK(f.calls.empty()); // no runner exists in stage A: the source never touches a boundary
 
     Fake m;
     m.dirs["/Library/Managed Preferences"] = {"com.example.plist", "bin.plist", "notes.txt"};
@@ -1230,16 +1218,6 @@ TEST_CASE("protocols legs: a wildcard directory component lists directories, the
     REQUIRE(reads.size() == 3);
     CHECK(reads[0] == "read " + base + "\\{a-guid}\\p1.xml");
     CHECK(reads[2] == "read " + base + "\\{b-guid}\\p3.xml");
-}
-
-TEST_CASE("protocols legs: a shell with no argv runner reports the profiles source as not readable", "[protocols][legs]") {
-    Fake f;
-    auto b = f.boundaries();
-    b.run = nullptr;
-    const RowSink sink = [](const Row&) { return true; };
-    const auto end = collect_source(find(plan_macos(), "mac.profiles"), b, sink);
-    CHECK(end.state == CoverageState::inaccessible);
-    CHECK(end.reason == reason::profiles_not_readable);
 }
 
 TEST_CASE("protocols legs: candidates that are not there do not spend the file bound", "[protocols][legs]") {

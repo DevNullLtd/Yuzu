@@ -97,9 +97,9 @@ inline constexpr std::size_t kMaxSourceFiles = 64;  ///< files one source reads
 ///                     ipsec_policy_format
 ///   mac.profiles      (lab Mac, a profile installed) that `/usr/bin/profiles show -output stdout-xml` run as
 ///                     the root daemon prints the device profiles with no prompt and exits 0, and the real
-///                     payload keys in its output; then the argv runner is bound in protocols_macos.cpp
-///                     with its row in docs/agent-spawn-sink-manifest.md. Until then the source ends
-///                     `inaccessible`, reason profiles_not_readable
+///                     payload keys in its output; then the argv runner, its Boundaries entry and the parse of
+///                     its output are added with its row in docs/agent-spawn-sink-manifest.md. Until then the
+///                     source makes no call and ends `inaccessible`, reason profiles_not_readable
 ///   mac.managed_prefs (lab Mac, the same profile) the keys the profile writes under
 ///                     /Library/Managed Preferences, and whether those files are binary plists: the parser
 ///                     reads XML plists only, so a `bplist00` file ends the source `partial`, reason
@@ -154,18 +154,10 @@ using ListDirFn = std::function<ListResult(const std::string& dir, std::size_t m
 
 using ReadRegFn = std::function<yuzu::agent::win::RegRead(const yuzu::agent::win::RegRequest&)>;
 
-struct RunResult {
-    bool ran = false;      ///< the program started
-    bool complete = false; ///< it exited 0 within its deadline and its output was not cut
-    std::string out;
-};
-using RunArgvFn = std::function<RunResult(const std::vector<std::string>& argv)>;
-
 struct Boundaries {
     ReadFileFn read_file;
     ListDirFn list_dir;
     ReadRegFn read_reg;
-    RunArgvFn run;
     std::function<bool()> out_of_time;
     /// Windows directories the shell resolved (empty elsewhere): `%windir%`, `%ProgramData%`,
     /// `%ProgramFiles%` in a source's path.
@@ -735,13 +727,6 @@ public:
         return r;
     }
 
-    /// A command run on the bounded runner; nullopt when it was not made. The caller judges the result.
-    [[nodiscard]] std::optional<RunResult> run(const std::vector<std::string>& argv) {
-        if (!alive() || !b_.run)
-            return std::nullopt;
-        return b_.run(argv);
-    }
-
     /// Closes the source: no candidate present and nothing else wrong is a complete source whose
     /// reason is `absent`.
     [[nodiscard]] SourceEnd finish(bool file_source) {
@@ -1085,24 +1070,13 @@ inline SourceSpec sqlserver() {
 
 namespace detail {
 
+/// No call is made in stage A: the argv runner is added, with its row in docs/agent-spawn-sink-manifest.md,
+/// together with the spike that proves `profiles show` (kUnverifiedSources), so until then the source says it
+/// could not read the profiles.
 inline SourceSpec mac_profiles() {
     auto spec = spec_of("mac.profiles", Family::tls, "profiles", "command");
-    spec.collect = [spec](const Boundaries& b, const RowSink& sink) {
-        Src s(b, sink, spec, true, false);
-        const auto r = s.run({"/usr/bin/profiles", "show", "-output", "stdout-xml"});
-        if (!r) { // interrupted, or the shell has no argv runner (it is bound with the spike's sink row)
-            if (!s.end().interrupted)
-                s.end().note(CoverageState::inaccessible, reason::profiles_not_readable);
-            return s.finish(false);
-        }
-        if (!r->ran || !r->complete || r->out.empty()) {
-            s.end().note(CoverageState::inaccessible, reason::profiles_not_readable);
-            return s.finish(false);
-        }
-        (void)parse_plist_tls_keys(r->out, s.ctx("profiles show -output stdout-xml"), "profile", s.out());
-        if (s.out().rows() == 0 && s.end().state == CoverageState::complete)
-            s.end().reason = reason::no_tls_keys_found;
-        return s.finish(false);
+    spec.collect = [](const Boundaries&, const RowSink&) {
+        return SourceEnd{CoverageState::inaccessible, reason::profiles_not_readable, false, 0, 0};
     };
     return spec;
 }
