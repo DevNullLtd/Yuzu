@@ -88,7 +88,13 @@ metadata:
     injection (alphanumeric, dots, hyphens, and colons only). The
     count parameter controls the number of ICMP echo requests. On
     Windows uses ping -n, on Linux/macOS uses ping -c. Returns the
-    raw ping output line by line for diagnostics.
+    raw ping output line by line for diagnostics. The host is resolved
+    once and every answer is judged: a loopback address is refused unless
+    the agent runs with --allow-loopback-destinations, and a link-local,
+    cloud-metadata, unspecified, multicast or reserved address is always
+    refused. A refusal is one "error|destination_refused" line, an
+    unresolvable host "error|destination_unresolved", and on macOS a host
+    that answers only IPv6 "error|ping_ipv6_unsupported".
   tags: [network, diagnostics, action, connectivity]
 
 spec:
