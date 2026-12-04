@@ -27,6 +27,14 @@
 #   --user NAME           — admin username (default: testadmin)
 #   --password PASS       — admin password (default: random per run)
 #
+# Environment:
+#   GHCR_TOKEN            — optional; a GitHub token with read:packages. When
+#                           set, log in to ghcr.io into a throwaway owner-only
+#                           DOCKER_CONFIG (deleted on exit) before pulling, for
+#                           sessions that cannot read the macOS keychain.
+#   GHCR_USER             — optional username for that login (default:
+#                           ghcr-token; ghcr.io accepts any with a token).
+#
 # Records the following timings (gate=phase2):
 #   pull-old-images, stack-up-old, fixtures-write,
 #   image-swap, ready-after-upgrade, fixtures-verify,
@@ -96,6 +104,9 @@ fi
 # Cross-platform helpers (docker_available, ensure_docker_path).
 # shellcheck source=scripts/test/_portable.sh
 . "$HERE/_portable.sh"
+# Opt-in ghcr.io login from GHCR_TOKEN (ghcr_auth_begin / _end / _keychain_hint).
+# shellcheck source=scripts/test/_ghcr_auth.sh
+. "$HERE/_ghcr_auth.sh"
 
 # The api_token_count helper decides whether a token list is EMPTY or UNREADABLE,
 # and fixtures-verify reads "empty" as a PASS on a cutover edge. If that helper is
@@ -218,26 +229,41 @@ GATE_START=$(now_ms)
 LOG_FILE="$PHASE2_DIR/upgrade.log"
 exec > >(tee -a "$LOG_FILE") 2>&1
 
-# Cleanup hook
+# Cleanup hook. Runs on every exit: the compose teardown first (it still
+# needs the throwaway DOCKER_CONFIG's context), then the ghcr.io login dir.
 cleanup() {
     if [[ $KEEP_STACK -eq 1 ]]; then
         warn "leaving stack up: $PROJECT_NAME (--keep-stack)"
-        return
+    else
+        info "tearing down compose project $PROJECT_NAME"
+        YUZU_VERSION="$NEW_VERSION" YUZU_TEST_CONFIG="$CONFIG_FILE" \
+            docker compose -f "$HERE/docker-compose.upgrade-test.yml" \
+            --project-name "$PROJECT_NAME" \
+            down -v >/dev/null 2>&1 || true
     fi
-    info "tearing down compose project $PROJECT_NAME"
-    YUZU_VERSION="$NEW_VERSION" YUZU_TEST_CONFIG="$CONFIG_FILE" \
-        docker compose -f "$HERE/docker-compose.upgrade-test.yml" \
-        --project-name "$PROJECT_NAME" \
-        down -v >/dev/null 2>&1 || true
+    ghcr_auth_end
 }
-if [[ $KEEP_STACK -eq 0 ]]; then
-    trap cleanup EXIT
-fi
+trap cleanup EXIT
+# Turn INT/TERM/HUP into a normal exit so the EXIT trap above always runs
+# and the ghcr.io login dir (a plaintext auth entry) is never left behind.
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 phase "Phase 2 — Upgrade Test (${OLD_VERSION} -> ${NEW_VERSION})"
 info "RUN_ID=$RUN_ID  PROJECT=$PROJECT_NAME  TEST_DIR=$TEST_DIR"
 info "admin user: $USERNAME (random password, ${#PASSWORD} chars, not logged)"
 info "compose: $HERE/docker-compose.upgrade-test.yml"
+
+# --- Step 0: optional ghcr.io login from GHCR_TOKEN ------------------------
+# No-op without GHCR_TOKEN. With it, every docker call below runs against a
+# throwaway owner-only DOCKER_CONFIG (removed by the EXIT trap), so the pull
+# works where the macOS keychain cannot be read. See _ghcr_auth.sh.
+if ! ghcr_auth_begin; then
+    fl "ghcr.io login from GHCR_TOKEN failed"
+    record_gate "FAIL" "$(($(elapsed_ms "$GATE_START") / 1000))" "ghcr login from GHCR_TOKEN failed"
+    exit 1
+fi
 
 # --- Step 1: pull old images ----------------------------------------------
 
@@ -248,6 +274,7 @@ if ! YUZU_VERSION="$OLD_VERSION" YUZU_TEST_CONFIG="$CONFIG_FILE" \
     --project-name "$PROJECT_NAME" \
     pull >> "$LOG_FILE" 2>&1; then
     fl "docker compose pull failed for ${OLD_VERSION}"
+    ghcr_auth_keychain_hint "$LOG_FILE"
     record_timing "pull-old-images" "$(elapsed_ms "$T_START")"
     record_gate "FAIL" "$(($(elapsed_ms "$GATE_START") / 1000))" "pull failed"
     exit 1
@@ -344,6 +371,7 @@ if [[ "$NEW_IMAGE_LOADED" != "1" ]]; then
     info "pulling new image (--new-image-loaded 0)"
     if ! docker pull "ghcr.io/devnullltd/yuzu-server:${NEW_VERSION}" >> "$LOG_FILE" 2>&1; then
         fl "docker pull of new image failed"
+        ghcr_auth_keychain_hint "$LOG_FILE"
         record_gate "FAIL" "$(($(elapsed_ms "$GATE_START") / 1000))" "new image pull failed"
         exit 1
     fi

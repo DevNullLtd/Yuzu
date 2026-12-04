@@ -130,6 +130,15 @@ registry or the Chrome CDN) stops the run before the build, and so does a gcovr 
 missing or its lockfile stamp is absent or different.
 Details, recovery and the integrity posture: `tests/puppeteer/README.md` and `docs/ci-architecture.md`.
 
+Phase 2 (the upgrade test) pulls the previous release from ghcr.io. Where docker cannot read its
+credential store — on macOS, any session without a GUI login (Claude Code, ssh, launchd) cannot read the
+`osxkeychain` store — set **`GHCR_TOKEN`** to a GitHub token with only the `read:packages` scope (for
+example `gh auth refresh -h github.com -s read:packages` once in your own Terminal, then
+`GHCR_TOKEN="$(gh auth token)"` in the environment that runs `/test`). Phase 2 then logs in to ghcr.io
+into a throwaway owner-only `DOCKER_CONFIG` that is deleted on exit, keeping your docker context; your
+`~/.docker/config.json` is never touched. Unset, nothing changes. Details: `.claude/skills/test/SKILL.md`
+Phase 2, "Registry credentials".
+
 Tests require `-Dbuild_tests=true`. vcpkg installs Catch2 (the default-on `tests` feature, see "Dependency features") only on `x64 | arm64`; the ARM64 cross-compile CI job intentionally skips tests.
 
 ### Direct binary invocation
