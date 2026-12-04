@@ -38,6 +38,7 @@ x-server-command: &server-command
   - "--cert-san=dns:gw-vip.ha.test"
   - "--cert-san=dns:gw-mgmt.ha.test"
   - "--cert-san=dns:gw-srv.ha.test"
+  - "--cert-san=dns:server-2"
   - "--cert-san=dns:gateway-1"
   - "--cert-san=dns:gateway-2"
   - "--cert-san=dns:gateway-3"
