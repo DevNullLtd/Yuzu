@@ -4,6 +4,7 @@
 #include "command_capability.hpp"        // CommandCapability / ClassificationError / CommandCapabilityRegistry
 #include "compliance_eval.hpp"
 #include "query_int_parse.hpp" // strict_stoi/strict_stoll (#4644)
+#include "dispatch_denial_text.hpp" // describe_dispatch_denial: the shared wording of a build-time denial (ADR-3011)
 #include "dispatch_destructive_gate.hpp" // BR-001: evaluate_destructive_targeting / requires_explicit_targets
 #include "dispatch_target_shape.hpp" // check_targeting_shape — the omitted-vs-supplied rule (#2500)
 #include "dispatch_zero_reach.hpp"   // #2673: the shared no-targets wording
@@ -4047,6 +4048,10 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
         std::optional<std::size_t> intended_count;
         bool resolution_failed = false;
         std::optional<std::string> scope_parse_error;
+        // ADR-3011: mirrors the fields above. The chokepoint refused at BUILD time (a secret
+        // reference that is not configured, a secret that could not be read); this cascade used
+        // to read that as the generic no-agents answer below.
+        std::optional<detail::DispatchDenial> build_denial;
         try {
             // #2500: NAME the broadcast rather than expressing it as "both
             // fields happen to be empty". The shape check above guarantees that
@@ -4142,6 +4147,7 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             intended_count = dispatch_outcome.intended_count;
             resolution_failed = dispatch_outcome.resolution_failed;
             scope_parse_error = dispatch_outcome.scope_parse_error;
+            build_denial = dispatch_outcome.denied;
         } catch (const std::exception& e) {
             spdlog::error("instruction dispatch failed: {}", e.what());
             // Pattern C / hardening regression close: the pre-created
@@ -4169,6 +4175,32 @@ void WorkflowRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             // excluded by an already-open concurrency claim rather than being
             // unreachable at all — check yuzu_server_dispatch_concurrency_skipped_total
             // too, same as before, folded into the generic catch-all below.
+            if (build_denial) {
+                // The shared classifier's entry 0 (`dispatch_zero_reach.hpp`): worded by
+                // describe_dispatch_denial, never by hand, with the machine-readable reason. A
+                // failed read is retryable; every other reason is a refusal that will not change.
+                const auto text = describe_dispatch_denial(build_denial->reason, def.plugin,
+                                                           def.action, *build_denial,
+                                                           DenialSurface::kRest);
+                const bool internal = text.cls == DispatchDenialClass::kInternal;
+                const int denial_status =
+                    internal ? 500
+                             : (text.cls == DispatchDenialClass::kInvalidParams ? 400 : 403);
+                res.status = denial_status;
+                res.set_content(
+                    nlohmann::json(
+                        {{"error",
+                          {{"code", denial_status},
+                           {"message", text.message},
+                           {"remediation", text.remediation},
+                           {"reason", std::string(detail::to_string(build_denial->reason))},
+                           {"retry_after_ms", internal ? nlohmann::json(5000) : nlohmann::json(nullptr)},
+                           {"correlation_id", detail::ensure_correlation_id(res)}}},
+                         {"meta", {{"api_version", "v1"}}}})
+                        .dump(),
+                    "application/json");
+                return;
+            }
             if (scope_parse_error) {
                 // #3424/#3511 PR review fix round: this route accepts a
                 // scope expression (dispatch_scope, above) and reaches the

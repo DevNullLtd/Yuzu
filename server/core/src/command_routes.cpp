@@ -3,6 +3,7 @@
 #include "agent_registry.hpp"            // AgentRegistry, ClassifiedCommand, DispatchDenial(Reason)
 #include "authz_model.hpp"                // yuzu::server::authz::to_string(Operation)
 #include "command_capability.hpp"         // CommandCapabilityRegistry (full definition — classify())
+#include "dispatch_denial_text.hpp"       // describe_dispatch_denial: the wording of a secret denial (ADR-3011)
 #include "dispatch_destructive_gate.hpp"  // evaluate_destructive_targeting / confine_destructive_targets
 #include "dispatch_scope_ladder.hpp"      // ScopeLadderAudit / resolve_scope_targets
 #include "dispatch_target_shape.hpp"      // check_targeting_shape / targeting_supplied / classify_dispatch_arm
@@ -648,9 +649,27 @@ void register_command_routes(HttpRouteSink& sink, Deps deps) {
             // deny+redirect, no new ticket-mint surface on this route).
             const bool is_approval_required =
                 denial.reason == yuzu::server::detail::DispatchDenialReason::ApprovalRequired;
-            const int status = is_classification_error ? 400 : 403;
+            // ADR-3011: the two secret refusals are not authorization verdicts. Every other
+            // reason that reaches the generic arm below is worded `permission denied: ...` with
+            // 403, which would tell an operator whose secret reference is unknown that they
+            // lack a grant. These take class, message and remediation from the one shared
+            // wording and carry their machine-readable `reason`.
+            const bool is_secret_denial =
+                denial.reason == yuzu::server::detail::DispatchDenialReason::SecretNotConfigured ||
+                denial.reason == yuzu::server::detail::DispatchDenialReason::SecretUnavailable;
+            const auto secret_text =
+                is_secret_denial
+                    ? yuzu::server::describe_dispatch_denial(denial.reason, plugin, action, denial,
+                                                             yuzu::server::DenialSurface::kRest)
+                    : yuzu::server::DispatchDenialText{};
+            const int status =
+                is_secret_denial
+                    ? (secret_text.cls == yuzu::server::DispatchDenialClass::kInternal ? 500 : 400)
+                    : (is_classification_error ? 400 : 403);
             const std::string message =
-                is_classification_error
+                is_secret_denial
+                    ? secret_text.message
+                : is_classification_error
                     ? std::string{"unknown or ambiguous plugin.action"}
                     : is_approval_required
                           ? "approval required for " + plugin + "." + action +
@@ -674,6 +693,10 @@ void register_command_routes(HttpRouteSink& sink, Deps deps) {
             res.status = status;
             nlohmann::json err{{"error", {{"code", status}, {"message", message}}},
                                {"meta", {{"api_version", "v1"}}}};
+            if (is_secret_denial) {
+                err["error"]["reason"] = std::string(yuzu::server::detail::to_string(denial.reason));
+                err["error"]["remediation"] = secret_text.remediation;
+            }
             if (deps.audit_store_configured_fn())
                 err["audit_emitted"] = audit_ok;
             res.set_content(err.dump(), "application/json");

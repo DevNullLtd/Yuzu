@@ -24641,6 +24641,46 @@ TEST_CASE("MCP execute_instruction: a plugin absent from every target's inventor
     CHECK(ts.audit_details.back().find("plugin_not_found") != std::string::npos);
 }
 
+TEST_CASE("MCP execute_instruction: a build-time denial reports status=dispatch_denied with its "
+          "reason and the shared text, not no_agents_reached",
+          "[mcp][integration][execute][dispatch_secrets]") {
+    for (const auto reason : {yuzu::server::detail::DispatchDenialReason::SecretNotConfigured,
+                              yuzu::server::detail::DispatchDenialReason::SecretUnavailable}) {
+        McpTestServer ts; // a fresh server per reason: start_with_dispatch is once per server
+        auto dispatch = [reason](const std::string&, const std::string&,
+                                 const std::vector<std::string>&, const std::string&,
+                                 const std::unordered_map<std::string, std::string>&,
+                                 const std::string&, const yuzu::server::DispatchCaller&)
+            -> yuzu::server::ConfinedDispatchOutcome {
+            yuzu::server::ConfinedDispatchOutcome o;
+            o.sent = 0;
+            o.command_id = "cmd-denied";
+            o.denied = yuzu::server::detail::DispatchDenial{reason, "PluginSecret",
+                                                            yuzu::server::authz::Operation::Read};
+            return o;
+        };
+        ts.start_with_dispatch(dispatch, "operator");
+        auto res = ts.call(
+            R"({"jsonrpc":"2.0","method":"tools/call","id":31,"params":{"name":"execute_instruction","arguments":{"plugin":"example","action":"secret_check"}}})");
+        REQUIRE(res);
+        CHECK(res->status == 200);
+        auto body = nlohmann::json::parse(res->body);
+        auto& sc = body["result"]["structuredContent"];
+        CHECK(sc["status"] == "dispatch_denied");
+        CHECK(sc["reason"] == std::string(yuzu::server::detail::to_string(reason)));
+        CHECK(sc["agents_reached"] == 0);
+        const auto message = sc["message"].get<std::string>();
+        CHECK(message.find("example.secret_check") != std::string::npos);
+        CHECK(message.find("no agents") == std::string::npos);
+        if (reason == yuzu::server::detail::DispatchDenialReason::SecretUnavailable)
+            CHECK(sc["retry_after_ms"] == 5000);
+        else
+            CHECK(sc["retry_after_ms"].is_null());
+        REQUIRE_FALSE(ts.audit_details.empty());
+        CHECK(ts.audit_details.back().find("dispatch_denied") != std::string::npos);
+    }
+}
+
 TEST_CASE("MCP execute_instruction: targets withheld by a per-OS kill switch report "
           "status=kill_switched_os, non-retryable, with agents_kill_switched_os",
           "[mcp][integration][execute][5294]") {

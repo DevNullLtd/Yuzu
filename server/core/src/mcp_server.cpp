@@ -26418,7 +26418,22 @@ McpServer::HandlerFn McpServer::build_handler(
                     std::string zero_status;
                     std::string zero_message;
                     std::string zero_retry_after_ms_json = "null";
-                    if (dispatch_outcome.scope_parse_error) {
+                    if (dispatch_outcome.denied) {
+                        // The shared classifier's entry 0 (`dispatch_zero_reach.hpp`): the
+                        // chokepoint refused at BUILD time, which this cascade used to read as
+                        // the no-agents catch-all. The dry run above evaluates no parameters, so
+                        // a refusal that depends on one (ADR-3011: a secret reference that is not
+                        // configured, or a secret that could not be read) arrives only here. It is
+                        // worded by the shared describe_dispatch_denial, never by hand. A failed
+                        // read is retryable; every other reason is a permanent refusal.
+                        const auto& denial = *dispatch_outcome.denied;
+                        const auto text = describe_dispatch_denial(denial.reason, plugin, action,
+                                                                   denial, DenialSurface::kMcp);
+                        zero_status = "dispatch_denied";
+                        zero_message = text.message + ". " + text.remediation;
+                        zero_retry_after_ms_json =
+                            text.cls == DispatchDenialClass::kInternal ? "5000" : "null";
+                    } else if (dispatch_outcome.scope_parse_error) {
                         // #3424/#3511 fix-round (PR review): this field has
                         // existed since #881/dispatch_scope_ladder.hpp, set by
                         // wire_and_dispatch_confined for a malformed Scope-arm
@@ -26557,23 +26572,26 @@ McpServer::HandlerFn McpServer::build_handler(
                     // branch (not only the branch each count "belongs" to)
                     // so `status` is a hint a caller can act on immediately,
                     // never the only source of truth for a mixed failure.
-                    const std::string zero_payload =
-                        JObj()
-                            .add("status", zero_status)
-                            .add("command_id", command_id)
-                            .add("execution_id", execution_id)
-                            .add("agents_reached", 0)
-                            .add("plugin", plugin)
-                            .add("action", action)
-                            .add("message", zero_message)
-                            .raw("retry_after_ms", zero_retry_after_ms_json)
-                            .add("agents_quarantined",
-                                 static_cast<int64_t>(dispatch_outcome.denied_quarantined_count))
-                            .add("agents_unknown_plugin",
-                                 static_cast<int64_t>(dispatch_outcome.unknown_plugin_count))
-                            .add("agents_kill_switched_os",
-                                 static_cast<int64_t>(dispatch_outcome.kill_switched_os_count))
-                            .str();
+                    JObj zero_obj;
+                    zero_obj.add("status", zero_status)
+                        .add("command_id", command_id)
+                        .add("execution_id", execution_id)
+                        .add("agents_reached", 0)
+                        .add("plugin", plugin)
+                        .add("action", action)
+                        .add("message", zero_message)
+                        .raw("retry_after_ms", zero_retry_after_ms_json)
+                        .add("agents_quarantined",
+                             static_cast<int64_t>(dispatch_outcome.denied_quarantined_count))
+                        .add("agents_unknown_plugin",
+                             static_cast<int64_t>(dispatch_outcome.unknown_plugin_count))
+                        .add("agents_kill_switched_os",
+                             static_cast<int64_t>(dispatch_outcome.kill_switched_os_count));
+                    if (dispatch_outcome.denied)
+                        zero_obj.add("reason",
+                                     std::string(yuzu::server::detail::to_string(
+                                         dispatch_outcome.denied->reason)));
+                    const std::string zero_payload = zero_obj.str();
                     mcp_audit("failure",
                               zero_status + " execution_id=" + execution_id + approval_audit_join);
                     res.set_content(
