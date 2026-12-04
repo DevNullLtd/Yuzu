@@ -15,7 +15,7 @@ scope: >-
   every read keeps
 builds-on: >-
   ADR-3008 (bounded OS calls in agent core), ADR-0033 (restricted tier for stored rows)
-related: ["3008-bounded-os-calls-in-agent-core", "0070-certificate-inventory-daily-sync"]
+related: ["3008-bounded-os-calls-in-agent-core", "0070-cryptographic-asset-inventory-placement"]
 context-refs: ["agents/plugins/certificates/README.md", "agents/shared/cert_object.hpp", "agents/shared/cert_rows.hpp", "agents/core/include/yuzu/agent/win_cert_store_read.hpp", "agents/core/include/yuzu/agent/keychain_read.hpp", "server/core/src/capability_decls/plugin_action_catalogue_certificates.hpp", "docs/crypto-slice2-certificate-design.md"]
 ---
 
@@ -39,8 +39,11 @@ sync's collector is rebased on `cert_x509.hpp` in a later change. This is the de
 for.
 
 The action is `ReadOnly`, `Security:Read`, risk `Low`, with no approval gate, and ships on with no
-kill-switch seed. It declares no `continuation_param`: the answer is paged by a sealed `cursor`
-that the agent issues and checks, and that the server never retains.
+kill-switch seed (an operator can still turn it off through the plugin-config kill switch, as for
+`file_search`; the plugin README says how). It declares no `continuation_param`: the answer is paged by a
+sealed `cursor` that the agent issues and checks. The server never retains the `cursor` request
+parameter (it erases it from the execution record and from approval arguments). The `cursor` row an
+answer carries is the sealed token, stored like every other row of the plugin, in the restricted tier.
 
 ### D2. Access: every certificates result is restricted
 
@@ -49,8 +52,19 @@ Every row of the plugin (`list`, `details`, `delete`, `discover`) carries
 plugin, not the action, and `derive_forensics_plugin_set` refuses a plugin whose rows disagree. No
 new read path, permission or audit verb is added: a stored certificates result is read through
 the paths every restricted plugin uses, which need the global `Forensics:Read` permission and
-write `response.forensics.read`. The change applies to results already stored. With RBAC off,
-which is how it ships, the reader is an Administrator. RBAC controls are out of scope here.
+write `response.forensics.read`. The tier of a stored row is decided when the row is read, by the
+plugin that wrote it. With RBAC off, which is how it ships, the reader is an Administrator. RBAC controls
+are out of scope here.
+
+What the tier means for a certificates action, stated once:
+
+- Nothing is published to the live output stream for any caller, and the text of a failure is reduced
+  before it reaches a sink.
+- A policy check on a certificates action is dispatched, but its answer is withheld from the evaluator, so
+  the target reads `unknown`; a refusal reason that shows such a check as `blocked` is a separate change
+  to the policy engine.
+- A certificates result cannot seed a result set.
+- The demo pack's certificates chart is empty for a reader without `Forensics:Read`.
 
 ### D3. Retention
 
@@ -67,7 +81,7 @@ content and are stored as read. Properties are bounded and never include key mat
 
 | OS | Read | Not attempted, and its coverage reason |
 |---|---|---|
-| Windows | Every system store of every location the system enumerates (`CertEnumSystemStore`), opened read-only and existing-only; the `My` store on disk of each profile whose hive is not loaded | The other hive-backed stores of an unloaded profile: `not_attempted: profile_hive_not_loaded`. No hive is ever mounted. |
+| Windows | Every system store of every location the system enumerates (`CertEnumSystemStore`), opened read-only and existing-only; the `My` store on disk of each profile whose hive is not loaded, and of each profile HKEY_USERS calls loaded that the Users location did not carry | The other hive-backed stores of an unloaded profile: `not_attempted: profile_hive_not_loaded`. No hive is ever mounted. A profile that cannot be read says why (a cut list, an unreadable key or path, an empty path, a path that is not a plain absolute one): never a silent skip. |
 | Linux | The trust roots of `docs/crypto-slice2-certificate-design.md` and the p11-kit source directories, depth 2, links never followed, network mounts refused | A root that is a link: `not_attempted: root_is_link`. An absent root: complete, reason `absent`. |
 | macOS | System and common keychains, and every `*.keychain`, `*.keychain-db` under `/Library/Keychains`; the console user's login keychain through the existing helper hop; trust settings of the system and admin domains | Other users' login keychains and the user trust domain: `not_attempted: needs_user_session`. |
 
@@ -106,14 +120,25 @@ operating system.
 
 - An object over 4 MiB (`kMaxObjectBytes`) is the most the agent holds in memory to hash and
   decode. It is reported with decode `skipped`, note `over_object_bound`, no `bytes` rows, and
-  makes its source's coverage `partial`.
+  makes its source's coverage `partial`. An object up to that size is delivered with its exact bytes.
+- One walk keeps at most 65,536 records (`kMaxWalkRecords`: fields, name attributes, alternative
+  names and extension records counted together), because a record costs several times the bytes it
+  came from. Past it the walk stops with note `walk_stopped:record_cap`, decode is `failed`, and the
+  object is still delivered with what was read and its exact bytes. The limit is one constant.
 - A property over 64 KiB (`kMaxPropBytes`) is a `prop` row with value `-`, its real length and
   note `prop_over_bound`, and makes coverage `partial`.
 - A slice is 8 MiB less a 1 MiB tail reserve (`kSliceBytes`, `kTailReserve`); the largest row is
   192 KiB, and a `static_assert` proves a fresh slice always writes at least one row, so no
   cursor can repeat forever.
-- Every new blocking read is an exported agent-core function on `detail::bounded_single_flight`
-  with its own slot and deadline (ADR-3008 D1, D2); the D6 table of that ADR lists them.
+- Every new blocking read of a store or a keychain, and the read of a file's content, is an exported
+  agent-core function on `detail::bounded_single_flight` with its own slot and deadline (ADR-3008 D1, D2);
+  the D6 table of that ADR lists them. Two kinds of read are not on the driver and run on the action
+  thread under the action's cooperative 60 second deadline: the Windows registry reads that list the
+  profiles (`enumerate_profile_list`, `enumerate_hku_subkeys_checked`, shared with twelve other plugins)
+  and the walker's directory listings (the trust roots, and `/Library/Keychains` on macOS). A shared
+  bounded profile and HKEY_USERS reader in agent-core is a follow-up, not part of this decision.
+- A property over its bound on any occurrence, whichever shell produced it, makes its source `partial`
+  with reason `prop_over_bound`; an object that does not walk as a certificate is not delivered (D9).
 
 Streaming delivery of objects over 4 MiB and of properties over 64 KiB is a follow-up.
 
@@ -121,10 +146,32 @@ Streaming delivery of objects over 4 MiB and of properties over 64 KiB is a foll
 
 A cursor is valid only in the agent process that issued it. A keyed source (a store, a keychain)
 resumes strictly above the floor identity it last delivered, so a certificate added below the floor
-between two slices is missed and one added above it is seen. A directory that is paged keeps its
-identity only while it is unchanged: an entry created below the cursor floor between two pages is
+between two slices is missed and one added above it is seen. Inside a run of identical certificates
+the position carries the run's identity and length with the count already delivered; the count is
+used only while the run is still that run at that length, and otherwise the whole run is delivered
+again (a duplicate, never a skip). The console user's login keychain resumes by object identity and
+restarts from its first certificate when the recorded one is gone. A directory that is paged keeps
+its identity only while it is unchanged: an entry created below the cursor floor between two pages is
 not visited, and nothing reports a gap. A replayed cursor repeats its slice and never skips. The
 `(id, occ_id)` pair is the dedupe key of an `occ` row and the join key of its `prop` rows.
+
+### D9. Where the extractor lives, and how it decodes
+
+`agents/shared/cert_x509.hpp` includes OpenSSL, which `docs/cpp-conventions.md` does not otherwise
+allow in `agents/shared`; that file names it as the one exception. It sits there because the
+certificates plugin and the later daily-sync collector both consume it, and `agents/shared` is the one
+root both include. A pure DER walk (`cert_der.hpp`, no library) sits beside it and reads every value,
+span and typed extension from one read of the bytes, so spans and values agree, the whole decode is
+fuzzed, rows are the same on every OS, and the no-key gate can ban the key families of libcrypto
+outright. libcrypto accepts or rejects the object, cross-checks four structures against the walk (version,
+extension count, serial, validity times) and gives the digests and name hashes. A walk and libcrypto that
+disagree give decode `failed` with note `walk_mismatch`, and the rows read are still written. The cost is
+two hand-kept tables (algorithm names, named curves), each checked against libcrypto by a unit test. To
+reverse the choice, re-base the typed fields on libcrypto's structures and keep the walk for spans.
+
+A block that a PEM label or a store frames as a certificate but that does not walk as one (framed, and
+complete or stopped only by the record cap) is not delivered: no row and no byte of it leaves the device, its
+buffer is wiped, and its source is `partial` with reason `unreadable_file`.
 
 ## Consequences
 
