@@ -56,7 +56,8 @@ ALLOWED = {("firewall/src/firewall_plugin.cpp", "GetAdaptersAddresses"),
            ("installed_apps/src/installed_apps_pkgdb_read.hpp", "read_host_packages"),
            # the consumers of the bounded content read (certificates `discover` and `scan`, ADR-3010): the POSIX
            # leg both shells share, and the Windows leg of `scan`; one file at a time through fs_read::read_bounded
-           ("certificates/src/certificates_file_leg.hpp", "read_file_content_chunk")}
+           ("certificates/src/certificates_file_leg.hpp", "read_file_content_chunk"),
+           ("certificates/src/certificates_scan_win.cpp", "read_file_content_chunk")}
 
 # Frozen plugin-local sites, relative to agents/plugins: definitions of bounded_call* wrappers
 # count too. Lower a number when a site moves to agent-core; never raise one (ADR-3008 D7 repeats

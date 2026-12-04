@@ -287,4 +287,203 @@ inline void gap_of_refusal(cd::ParsedFile& out, const KdfBudget& budget) {
     };
 }
 
+// ---- the location tables ----
+//
+// Where `scan` looks. Each root is one walk of one directory tree to a fixed depth, and a root that is not there is a
+// complete coverage row with reason `absent`. The tables are plain data so every OS's table is checked on every OS;
+// the shells (certificates_scan_{linux,macos,win}.cpp) only resolve what the OS has to resolve (the mount table, the
+// known folders, the local users) and hand the roots to scan_source.
+
+/// One directory tree to walk: an absolute path in the walker's form (`/` separated, `X:/...` on Windows) and how
+/// many directory levels below it are walked.
+struct ScanRoot {
+    std::string path;
+    std::size_t depth = 0;
+};
+
+struct RootSpec {
+    std::string_view path;
+    std::size_t depth;
+};
+
+/// A root is absolute, has no NUL, and no `.`, `..` or empty component: a table never holds one and a root spelled
+/// that way is never opened (scan_source).
+[[nodiscard]] inline bool valid_root(std::string_view p) noexcept {
+    const bool drive = p.size() >= 3 && ((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) && p[1] == ':' && p[2] == '/';
+    if (p.empty() || p.find('\0') != std::string_view::npos || p.size() > cd::kMaxPositionBytes || !(p[0] == '/' || drive))
+        return false;
+    std::string_view rest = drive ? p.substr(3) : p.substr(1);
+    if (rest.empty())
+        return p.size() == 1; // "/" and nothing shorter than a drive root
+    while (!rest.empty()) {
+        const std::size_t slash = rest.find('/');
+        const std::string_view part = rest.substr(0, slash);
+        if (part.empty() || part == "." || part == "..")
+            return false;
+        rest = slash == std::string_view::npos ? std::string_view{} : rest.substr(slash + 1);
+    }
+    return true;
+}
+
+inline constexpr std::array<RootSpec, 7> kLinuxRoots = {{
+    {"/etc", 4},
+    {"/etc/pki/ca-trust/extracted/java", 1},
+    {"/opt", 4},
+    {"/srv", 4},
+    {"/usr/local/etc", 3},
+    {"/usr/lib/jvm", 4},
+    {"/usr/java", 4},
+}};
+/// Below each local user's home (Linux only: D6 leaves the per-user profiles of Windows and macOS unread).
+inline constexpr std::array<RootSpec, 4> kLinuxUserRoots = {{
+    {".pki/nssdb", 1},
+    {".mozilla/firefox", 2},
+    {"snap/firefox/common/.mozilla/firefox", 2},
+    {".thunderbird", 2},
+}};
+inline constexpr std::array<RootSpec, 5> kMacosRoots = {{
+    {"/private/etc", 4},
+    {"/opt", 4},
+    {"/usr/local/etc", 3},
+    {"/Library/Java/JavaVirtualMachines", 6},
+    {"/Library/Application Support", 3},
+}};
+/// Below `Program Files` and `Program Files (x86)`.
+inline constexpr std::array<RootSpec, 8> kWindowsProgramFilesRoots = {{
+    {"Java", 4},
+    {"Eclipse Adoptium", 4},
+    {"Amazon Corretto", 4},
+    {"Zulu", 4},
+    {"OpenJDK", 4},
+    {"Apache Software Foundation", 4},
+    {"OpenVPN/config", 2},
+    {"PostgreSQL", 3},
+}};
+/// Below the system drive's root.
+inline constexpr std::array<RootSpec, 3> kWindowsSystemDriveRoots = {{
+    {"nginx/conf", 2},
+    {"Apache24/conf", 3},
+    {"xampp/apache/conf", 3},
+}};
+/// The most local users whose homes are scanned; the rest are a `walk_budget` gap.
+inline constexpr std::size_t kMaxScanUsers = 64;
+
+/// The roots a Windows plan holds, from the known folders the shell resolved (in the walker's form, nothing from an
+/// environment variable). A folder that did not resolve contributes nothing; the shell says so. No path is ever
+/// built under the users directory: the per-user profiles are `not_attempted|user_dir_unmeasured` (D6).
+[[nodiscard]] inline std::vector<ScanRoot> windows_roots(const std::optional<std::string>& program_data,
+                                                         const std::optional<std::string>& program_files,
+                                                         const std::optional<std::string>& program_files_x86,
+                                                         const std::optional<std::string>& system_drive) {
+    std::vector<ScanRoot> out;
+    if (program_data)
+        out.push_back({*program_data, 4});
+    for (const auto* base : {&program_files, &program_files_x86})
+        if (*base)
+            for (const RootSpec& r : kWindowsProgramFilesRoots)
+                out.push_back({**base + "/" + std::string(r.path), r.depth});
+    if (system_drive)
+        for (const RootSpec& r : kWindowsSystemDriveRoots)
+            out.push_back({*system_drive + "/" + std::string(r.path), r.depth});
+    return out;
+}
+
+/// The Linux roots: the fixed table, then each given home's browser and NSS profile directories.
+[[nodiscard]] inline std::vector<ScanRoot> linux_roots(const std::vector<std::string>& homes) {
+    std::vector<ScanRoot> out;
+    for (const RootSpec& r : kLinuxRoots)
+        out.push_back({std::string(r.path), r.depth});
+    for (const std::string& home : homes)
+        for (const RootSpec& r : kLinuxUserRoots)
+            out.push_back({home + "/" + std::string(r.path), r.depth});
+    return out;
+}
+
+/// The homes of the local users of an /etc/passwd text: uid 0 and every uid from 1000, each home once, and only a
+/// home that is a valid root (an absolute path with no `.` or `..` component) that is not `/` and not the
+/// `/nonexistent` of an account with no home. At most `max_users` homes; past it `truncated` is set and the rest are
+/// not read. Pure: the shell reads the file (a bounded no-follow read: this host has no enumeration call that
+/// avoids a name-service lookup).
+struct LocalUsers {
+    std::vector<std::string> homes;
+    bool truncated = false;
+};
+
+[[nodiscard]] inline LocalUsers local_user_homes(std::string_view passwd, std::size_t max_users = kMaxScanUsers) {
+    LocalUsers out;
+    while (!passwd.empty()) {
+        const std::size_t eol = passwd.find('\n');
+        std::string_view line = passwd.substr(0, eol);
+        passwd = eol == std::string_view::npos ? std::string_view{} : passwd.substr(eol + 1);
+        std::array<std::string_view, 7> f{};
+        std::size_t n = 0;
+        while (n < f.size()) {
+            const std::size_t colon = line.find(':');
+            f[n++] = line.substr(0, colon);
+            if (colon == std::string_view::npos)
+                break;
+            line = line.substr(colon + 1);
+        }
+        if (n < 7 || f[2].empty() || f[2].size() > 10 || !std::ranges::all_of(f[2], [](char c) { return c >= '0' && c <= '9'; }))
+            continue;
+        const unsigned long long uid = std::stoull(std::string(f[2]));
+        const std::string_view home = f[5];
+        if ((uid != 0 && uid < 1000) || home == "/" || home == "/nonexistent" || !valid_root(home) ||
+            std::ranges::find(out.homes, home) != out.homes.end())
+            continue;
+        if (out.homes.size() >= max_users) {
+            out.truncated = true;
+            break;
+        }
+        out.homes.emplace_back(home);
+    }
+    return out;
+}
+
+/// A source that only answers with a coverage status: a root or a step the shell could not take.
+[[nodiscard]] inline cd::Source status_source(std::string id, cd::SourceStatus status, bool finished_gap = false) {
+    cd::Source s;
+    s.id = std::move(id);
+    s.kind = std::string(cd::kScanSourceKinds[0]);
+    s.read = [status = std::move(status), finished_gap](const std::string&, std::size_t, std::size_t) {
+        cd::Chunk c;
+        if (finished_gap)
+            c.gaps.push_back(status); // answered, with a gap: the source is partial
+        else {
+            c.ok = false;
+            c.failure = status;
+        }
+        return c;
+    };
+    return s;
+}
+
+/// The source of one root: a walk over the shared file source with the scan's candidate rule, sniff, parser and the
+/// #9364 control. A root that is not a valid root (a `..` component, a relative path) opens nothing: it is a
+/// failed source, never a walk of wherever it resolves.
+[[nodiscard]] inline cd::Source scan_source(const ScanRoot& root, const cd::FileLeg& leg) {
+    const std::string id = "scan:" + root.path;
+    if (!valid_root(root.path))
+        return status_source(id, {"inaccessible", "read_failed"});
+    cd::FileRoot fr;
+    fr.id = id;
+    fr.kind = std::string(cd::kScanSourceKinds[0]);
+    fr.root = root.path;
+    fr.store_id = root.path;
+    fr.parse = scan_parser(leg.stop);
+    fr.depth = root.depth;
+    fr.admit = candidate;
+    fr.sniff_hit = sniff_hit;
+    fr.verify_multi_chunk = true;
+    cd::Source s;
+    s.id = id;
+    s.kind = fr.kind;
+    s.read = cd::file_reader(std::move(fr), leg);
+    return s;
+}
+
+/// The sources of this OS, in plan order. Defined by the one shell compiled for it
+/// (certificates_scan_{linux,macos,win}.cpp). Reads only names and listings (bounded), never an object.
+[[nodiscard]] std::vector<cd::Source> build_scan_plan(const cd::PlatformCtx& ctx);
+
 } // namespace yuzu::certificates_scan

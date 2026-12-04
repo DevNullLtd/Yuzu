@@ -18,6 +18,11 @@
  *  - parser: a PKCS#7 certificate re-encoded instead of delivered as the file holds it, a cap that over-reads, an
  *    unknown format read as a clean answer, or a buffer left unwiped after a parse or a throw fails [parser], [wipe].
  *  - keys: a container.format key missing from the key table fails [keys].
+ *  - roots: a root with a `.` or `..` component that is opened, a table entry that is not a valid root, a Windows or
+ *    macOS plan that reads a per-user path, or a user list past the cap that is not a gap fails [roots].
+ *  - rows: a keystore opened with the default password whose rows (or cursor) hold the password's text, an alias
+ *    with | or a newline or a control byte that reaches a row raw, a read failure that is not a gap, or a scan cursor
+ *    that discover believes fails [rows].
  *  - integrity: no second read, a second read keyed on size instead of the chunk-call count, or a mismatch that
  *    still emits fails [integrity].
  */
@@ -30,13 +35,25 @@
 #include <base64.hpp>
 
 #include "cert_corpus_fixtures.hpp"
+#include "certificates_keystore_fixtures.hpp"
+
+#include <yuzu/agent/plugin_loader.hpp>
+#include <yuzu/plugin.h>
+#include <yuzu/plugin.hpp>
+
+#include "local_dispatcher.hpp"
 
 #include <openssl/pkcs7.h>
 #include <openssl/x509.h>
 
 #include <algorithm>
+#include <cctype>
+#include <cstdlib>
+#include <filesystem>
+#include <sstream>
 #include <functional>
 #include <map>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -45,6 +62,7 @@
 namespace cd = yuzu::certificates_discover;
 namespace sc = yuzu::shared::cert;
 namespace corpus = yuzu::test::certcorpus;
+namespace fx = yuzu::test::certkeystore;
 
 namespace {
 
@@ -707,3 +725,296 @@ TEST_CASE("scan keys: every property key a scan reader sets is a filter key and 
     }
 }
 
+// ---- the location tables ----
+
+TEST_CASE("scan roots: every root of every OS table is a valid root, and the invalid spellings are not", "[certificates_scan][roots]") {
+    for (const auto& r : scan::kLinuxRoots)
+        CHECK(scan::valid_root(r.path));
+    for (const auto& r : scan::kMacosRoots)
+        CHECK(scan::valid_root(r.path));
+    for (const auto& r : scan::linux_roots({"/root", "/home/alice"}))
+        CHECK(scan::valid_root(r.path));
+    const auto windows = scan::windows_roots("C:/ProgramData", "C:/Program Files", "C:/Program Files (x86)", "C:");
+    CHECK(windows.size() == 1 + 8 * 2 + 3);
+    for (const auto& r : windows)
+        CHECK(scan::valid_root(r.path));
+    for (const char* bad : {"", "relative/path", "/a/../refused", "/a/./b", "/a//b", "C:/", "C:/a/../b", "C:relative"})
+        CHECK_FALSE(scan::valid_root(std::string_view(bad, std::char_traits<char>::length(bad))));
+    CHECK_FALSE(scan::valid_root(std::string_view("/a\0b", 4)));
+    // the controls: ordinary roots, with a space and a dot inside a component, are valid
+    CHECK(scan::valid_root("/Library/Application Support"));
+    CHECK(scan::valid_root("/home/u/.mozilla/firefox"));
+    CHECK(scan::valid_root("D:/Program Files (x86)/Java"));
+}
+
+TEST_CASE("scan roots: a root spelled /a/../refused opens nothing", "[certificates_scan][roots]") {
+    FakeTree tree;
+    tree.files["/a/../refused/c.pem"] = pem_of(raw_of(corpus::kRsaLeafHex)); // would be listed by a walk of that spelling
+    const cd::Source bad = scan::scan_source({"/a/../refused", 2}, tree.leg());
+    const cd::Chunk chunk = bad.read("", 256, 1u << 20);
+    CHECK_FALSE(chunk.ok);
+    CHECK(chunk.failure.state == "inaccessible");
+    CHECK(chunk.failure.reason == "read_failed");
+    CHECK(tree.reads.empty()); // nothing was opened
+    // the control: the same tree under a valid spelling is walked and read
+    FakeTree good;
+    good.files["/refused/c.pem"] = pem_of(raw_of(corpus::kRsaLeafHex));
+    const Walked walked = walk_all(scan::scan_source({"/refused", 2}, good.leg()).read);
+    CHECK(walked.items.size() == 1);
+    CHECK(good.reads.contains("/refused/c.pem"));
+}
+
+TEST_CASE("scan roots: the Windows plan holds no per-user path, and a lookup that failed contributes nothing", "[certificates_scan][roots]") {
+    const auto contains_users = [](const std::vector<scan::ScanRoot>& roots) {
+        return std::ranges::any_of(roots, [](const scan::ScanRoot& r) {
+            std::string lower = r.path;
+            std::ranges::transform(lower, lower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            return lower.find("/users") != std::string::npos || lower.find("appdata") != std::string::npos;
+        });
+    };
+    CHECK_FALSE(contains_users(scan::windows_roots("C:/ProgramData", "C:/Program Files", "C:/Program Files (x86)", "C:")));
+    CHECK(scan::windows_roots(std::nullopt, std::nullopt, std::nullopt, std::nullopt).empty());
+    const auto partial = scan::windows_roots("C:/ProgramData", std::nullopt, std::nullopt, "C:");
+    CHECK(partial.size() == 1 + 3);
+    // the control: the detector sees a users path when there is one
+    CHECK(contains_users({{"C:/Users/a/AppData", 2}}));
+    for (const auto& r : scan::kMacosRoots)
+        CHECK(std::string(r.path).find("/Users") == std::string::npos);
+}
+
+
+TEST_CASE("scan roots: the local users of a passwd text, capped and filtered", "[certificates_scan][roots]") {
+    const std::string passwd =
+        "root:x:0:0:root:/root:/bin/bash\n"
+        "daemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin\n"
+        "svc:x:999:999::/var/lib/svc:/bin/false\n"
+        "alice:x:1000:1000:Alice:/home/alice:/bin/bash\n"
+        "alias:x:1001:1001::/home/alice:/bin/bash\n"       // the same home twice: once
+        "nobody:x:65534:65534:nobody:/nonexistent:/bin/false\n"
+        "bad:x:1002:1002::/home/../etc:/bin/sh\n"            // an invalid home
+        "rel:x:1003:1003::home/rel:/bin/sh\n"                // a relative home
+        "short:x:1004\n"                                      // not a passwd line
+        "nouid:x:abc:1000::/home/nouid:/bin/sh\n"
+        "rootfs:x:1005:1005::/:/bin/sh\n"                     // the root directory is no home
+        "bob:x:1006:1006::/home/bob:/bin/sh";                 // no final newline
+    const auto users = scan::local_user_homes(passwd);
+    CHECK(users.homes == std::vector<std::string>{"/root", "/home/alice", "/home/bob"});
+    CHECK_FALSE(users.truncated);
+    // more than the cap: exactly the cap is kept and the rest is a gap
+    std::string many;
+    for (int i = 0; i < 70; ++i)
+        many += "u" + std::to_string(i) + ":x:" + std::to_string(2000 + i) + ":1::/home/u" + std::to_string(i) + ":/bin/sh\n";
+    const auto capped = scan::local_user_homes(many);
+    CHECK(capped.homes.size() == scan::kMaxScanUsers);
+    CHECK(capped.truncated);
+    // the control: exactly the cap is not truncated
+    std::string exact;
+    for (std::size_t i = 0; i < scan::kMaxScanUsers; ++i)
+        exact += "u" + std::to_string(i) + ":x:" + std::to_string(2000 + i) + ":1::/home/u" + std::to_string(i) + ":/bin/sh\n";
+    CHECK_FALSE(scan::local_user_homes(exact).truncated);
+    // each home gets the four browser and NSS directories, and only Linux has them
+    const auto roots = scan::linux_roots({"/home/alice"});
+    CHECK(roots.size() == scan::kLinuxRoots.size() + 4);
+    CHECK(roots.back().path == "/home/alice/.thunderbird");
+    CHECK(roots.back().depth == 2);
+}
+
+TEST_CASE("scan roots: a status source answers its status and nothing else", "[certificates_scan][roots]") {
+    const cd::Source failing = scan::status_source("scan:x", {"inaccessible", "read_failed"});
+    const cd::Chunk f = failing.read("", 256, 1u << 20);
+    CHECK_FALSE(f.ok);
+    CHECK(f.failure.reason == "read_failed");
+    const cd::Source gap = scan::status_source("scan:users", {"partial", "walk_budget"}, true);
+    const cd::Chunk g = gap.read("", 256, 1u << 20);
+    CHECK(g.ok);
+    CHECK(g.finished);
+    REQUIRE(g.gaps.size() == 1);
+    CHECK(g.gaps[0].reason == "walk_budget");
+}
+
+// ---- the rows a scan writes ----
+
+namespace {
+
+struct Slice {
+    std::vector<std::string> rows;
+    std::string trailer;
+    int exit_code = 0;
+};
+
+Slice run_slice_rows(std::vector<cd::Source> plan, const cd::Request& req, std::size_t slice_bytes = sc::kSliceBytes,
+                     std::size_t tail_reserve = sc::kTailReserve) {
+    cd::SliceEnv env;
+    env.request = &req;
+    env.make_plan = [&plan] { return std::move(plan); };
+    env.key.fill(0x42);
+    env.slice_bytes = slice_bytes;
+    env.tail_reserve = tail_reserve;
+    env.decode = [](std::span<const unsigned char> der, std::optional<std::int64_t> as_of) {
+        return yuzu::certificates_x509::decode_x509(der, as_of);
+    };
+    Slice out;
+    const auto result = cd::run_slice(env, [&](std::string_view row) { out.rows.emplace_back(row); });
+    out.exit_code = result.exit_code;
+    if (!out.rows.empty())
+        out.trailer = out.rows.back();
+    return out;
+}
+
+std::vector<cd::Source> one_root(FakeTree& tree) {
+    std::vector<cd::Source> plan;
+    plan.push_back(scan::scan_source({"/r", 2}, tree.leg()));
+    return plan;
+}
+
+bool any_row_has(const Slice& s, std::string_view text) {
+    return std::ranges::any_of(s.rows, [&](const std::string& r) { return r.find(text) != std::string::npos; });
+}
+
+} // namespace
+
+TEST_CASE("scan rows: a keystore opened with the default password says how, and never says the password",
+          "[certificates_scan][rows]") {
+    FakeTree tree;
+    tree.files["/r/store.jks"] = fx::kJksChangeit;
+    tree.files["/r/ignored.key"] = "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n";
+    const cd::Request req = request_with({}, cd::kScanSourceKinds);
+    const Slice slice = run_slice_rows(one_root(tree), req);
+    REQUIRE(slice.exit_code == 0);
+    CHECK(slice.trailer.starts_with("discover|ok|"));
+    // the control: the rows do carry the keystore's answer, so the negative below is not a run that read nothing
+    CHECK(any_row_has(slice, "ks.opened_with"));
+    CHECK(any_row_has(slice, "default_password"));
+    CHECK(any_row_has(slice, "trusted-ca3"));
+    CHECK(any_row_has(slice, "container.format"));
+    CHECK_FALSE(any_row_has(slice, "changeit")); // no row (coverage, cursor and trailer included) holds the text
+    CHECK_FALSE(tree.reads.contains("/r/ignored.key")); // a key file is never opened
+}
+
+TEST_CASE("scan rows: an alias with | a newline or a control byte reaches no row raw", "[certificates_scan][rows]") {
+    std::string jks = fx::kJksChangeit;
+    const std::string alias = "trusted-ca3";
+    const std::size_t at = jks.find(alias);
+    REQUIRE(at != std::string::npos);
+    // the same length, so the layout holds: a pipe, a newline, a control byte and an escape in an alias
+    jks.replace(at, alias.size(), std::string("a|b\nc\x01" "d\x1b" "e.f", alias.size()));
+    FakeTree tree;
+    tree.files["/r/store.jks"] = jks;
+    const cd::Request req = request_with({}, cd::kScanSourceKinds);
+    const Slice slice = run_slice_rows(one_root(tree), req);
+    REQUIRE(slice.exit_code == 0);
+    CHECK(any_row_has(slice, "a\\|b")); // the pipe is escaped, not a column separator
+    for (const std::string& row : slice.rows) {
+        CHECK(row.find('\n') == std::string::npos);
+        CHECK(std::ranges::none_of(row, [](char c) { return static_cast<unsigned char>(c) < 0x20; }));
+    }
+    // the control: the untouched alias is written as it is
+    FakeTree plain;
+    plain.files["/r/store.jks"] = fx::kJksChangeit;
+    CHECK(any_row_has(run_slice_rows(one_root(plain), req), "trusted-ca3"));
+}
+
+TEST_CASE("scan rows: a read failure and an unreadable directory are gaps, never an absent or complete root",
+          "[certificates_scan][rows]") {
+    const std::string der = raw_of(corpus::kRsaLeafHex);
+    const cd::Request req = request_with({}, cd::kScanSourceKinds);
+    FakeTree denied;
+    denied.files["/r/a.pem"] = pem_of(der);
+    denied.deny.insert("/r/a.pem");
+    const Slice d = run_slice_rows(one_root(denied), req);
+    CHECK(any_row_has(d, "partial|permission_denied"));
+    CHECK_FALSE(any_row_has(d, "complete|absent"));
+    // an unreadable directory
+    FakeTree unreadable;
+    unreadable.files["/r/a.pem"] = pem_of(der);
+    cd::FileLeg leg = unreadable.leg();
+    leg.fs.list = [](const std::string&, std::size_t) {
+        cd::fsw::ListResult r;
+        r.error = true;
+        return r;
+    };
+    std::vector<cd::Source> plan;
+    plan.push_back(scan::scan_source({"/r", 2}, leg));
+    CHECK(any_row_has(run_slice_rows(std::move(plan), req), "partial|unreadable_directory"));
+    // a directory over the entry cap
+    FakeTree capped;
+    cd::FileLeg cap_leg = capped.leg();
+    cap_leg.fs.list = [](const std::string&, std::size_t) {
+        cd::fsw::ListResult r;
+        r.truncated = true;
+        return r;
+    };
+    std::vector<cd::Source> capped_plan;
+    capped_plan.push_back(scan::scan_source({"/r", 2}, cap_leg));
+    const Slice c = run_slice_rows(std::move(capped_plan), req);
+    CHECK(any_row_has(c, "partial|walk_budget"));
+    CHECK_FALSE(any_row_has(c, "|complete|"));
+    // the control: an intact tree is complete
+    FakeTree intact;
+    intact.files["/r/a.pem"] = pem_of(der);
+    CHECK(any_row_has(run_slice_rows(one_root(intact), req), "complete"));
+}
+
+TEST_CASE("scan rows: a scan cursor is refused by discover and a discover cursor by scan", "[certificates_scan][rows]") {
+    const std::string der = raw_of(corpus::kRsaLeafHex);
+    FakeTree tree;
+    for (int i = 0; i < 3; ++i)
+        tree.files["/r/c" + std::to_string(i) + ".pem"] = pem_of(der);
+    // a slice small enough to hold one certificate: the first slice ends with a cursor row
+    const cd::Request scan_req = request_with({}, cd::kScanSourceKinds);
+    const Slice first = run_slice_rows(one_root(tree), scan_req, 24u << 10, 8u << 10);
+    std::string cursor;
+    for (const std::string& row : first.rows)
+        if (row.starts_with("cursor|"))
+            cursor = row.substr(7, row.find('|', 7) - 7);
+    REQUIRE_FALSE(cursor.empty());
+    const auto fake_discover_plan = [] {
+        std::vector<cd::Source> plan;
+        cd::Source s;
+        s.id = "linux:/etc/ssl/certs";
+        s.kind = "trust";
+        s.read = [](const std::string&, std::size_t, std::size_t) { return cd::Chunk{}; };
+        plan.push_back(std::move(s));
+        return plan;
+    };
+    // discover refuses the scan cursor (the plan it names is not discover's) and reads nothing
+    const cd::Request discover_req = request_with({{"cursor", cursor}}, cd::kSourceKinds);
+    const Slice refused = run_slice_rows(fake_discover_plan(), discover_req);
+    CHECK(refused.exit_code == 1);
+    CHECK(refused.trailer.starts_with("discover|invalid|bad_cursor|"));
+    // the control: scan resumes its own cursor
+    FakeTree again;
+    for (int i = 0; i < 3; ++i)
+        again.files["/r/c" + std::to_string(i) + ".pem"] = pem_of(der);
+    const cd::Request resume_req = request_with({{"cursor", cursor}}, cd::kScanSourceKinds);
+    const Slice resumed = run_slice_rows(one_root(again), resume_req, 24u << 10, 8u << 10);
+    CHECK(resumed.exit_code == 0);
+    CHECK(resumed.trailer.starts_with("discover|ok|"));
+    // and scan refuses a discover cursor the same way: take one from a one-object discover slice
+    std::vector<cd::Source> discover_plan = fake_discover_plan();
+    discover_plan[0].read = [der](const std::string&, std::size_t, std::size_t) {
+        cd::Chunk c;
+        for (int i = 0; i < 2; ++i) {
+            cd::Item item;
+            item.id = sc::object_id({reinterpret_cast<const unsigned char*>(der.data()), der.size()});
+            item.bytes.assign(der.begin(), der.end());
+            item.der_len = der.size();
+            item.occ.source_kind = "trust";
+            item.occ.source_id = "linux:/etc/ssl/certs";
+            item.occ.store_id = "x";
+            item.occ.store_or_path = "/x/" + std::to_string(i);
+            item.occ.ordinal = static_cast<std::uint64_t>(i);
+            c.items.push_back(std::move(item));
+        }
+        return c;
+    };
+    const Slice d_first = run_slice_rows(std::move(discover_plan), request_with({}, cd::kSourceKinds), 24u << 10, 8u << 10);
+    std::string d_cursor;
+    for (const std::string& row : d_first.rows)
+        if (row.starts_with("cursor|"))
+            d_cursor = row.substr(7, row.find('|', 7) - 7);
+    REQUIRE_FALSE(d_cursor.empty());
+    const Slice back = run_slice_rows(one_root(tree), request_with({{"cursor", d_cursor}}, cd::kScanSourceKinds));
+    CHECK(back.exit_code == 1);
+    CHECK(back.trailer.starts_with("discover|invalid|bad_cursor|"));
+}

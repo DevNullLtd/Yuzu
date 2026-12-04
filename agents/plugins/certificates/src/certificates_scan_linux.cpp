@@ -1,0 +1,55 @@
+// certificates_scan_linux.cpp -- the Linux shell of the certificates `scan` action (ADR-3010): the roots of
+// certificates_scan.hpp's tables, the local users' browser and NSS profile directories, each a walk source over the
+// shared file source. The mount table is read once; a table that cannot be had in full refuses every root rather
+// than read as "no network mounts". The candidate rule, the readers and the budget are in certificates_scan.hpp.
+
+#include "certificates_scan.hpp"
+
+#if defined(__linux__)
+
+#include "certificates_file_leg.hpp"
+
+#include <network_fstype.hpp>
+#include <posix_secure_read.hpp>
+
+namespace yuzu::certificates_scan {
+
+namespace {
+
+constexpr std::size_t kMountTableCap = 16u * 1024 * 1024;
+constexpr std::size_t kPasswdCap = 4u * 1024 * 1024;
+
+} // namespace
+
+std::vector<cd::Source> build_scan_plan(const cd::PlatformCtx& ctx) {
+    std::vector<cd::Source> plan;
+
+    const auto table = yuzu::shared::read_file_no_follow("/proc/self/mountinfo", kMountTableCap);
+    const bool table_ok = table.ok();
+    std::vector<std::string> mounts;
+    if (table_ok)
+        mounts = yuzu::shared::network_mount_points(table.data, /*strict=*/true);
+    const cd::FileLeg leg = cd::make_posix_file_leg(std::move(mounts), ctx.stop);
+
+    // The local users: a bounded no-follow read of /etc/passwd (uid 0 and from 1000, at most kMaxScanUsers). A file
+    // that cannot be read is one failed source; past the limit the rest is a gap on a source of its own.
+    LocalUsers users;
+    std::optional<cd::Source> users_gap;
+    if (const auto passwd = yuzu::shared::read_file_no_follow("/etc/passwd", kPasswdCap); passwd.ok()) {
+        users = local_user_homes(passwd.data);
+        if (users.truncated)
+            users_gap = status_source("scan:users", {"partial", "walk_budget"}, /*finished_gap=*/true);
+    } else {
+        users_gap = status_source("scan:users", {"inaccessible", "read_failed"});
+    }
+
+    for (const ScanRoot& root : linux_roots(users.homes))
+        plan.push_back(table_ok ? scan_source(root, leg) : status_source("scan:" + root.path, {"inaccessible", "read_failed"}));
+    if (users_gap)
+        plan.push_back(std::move(*users_gap));
+    return plan;
+}
+
+} // namespace yuzu::certificates_scan
+
+#endif // __linux__
