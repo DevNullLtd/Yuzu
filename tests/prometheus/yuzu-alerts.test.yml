@@ -12912,8 +12912,9 @@ tests:
   # rule keyed on a different reason would fire for CASE C and not for CASE A; `> 0` on the bare
   # counter would stay firing forever after one old refusal (CASE B).
 
-  # CASE A -- refusals from minute 5 on: pending at 6m (the `for:` clock has run for one minute),
-  # firing at 15m, with the instance and reason labels aggregated away.
+  # CASE A -- the count first rises at 6m (zero until 5m): the alert turns pending at 6m and,
+  # after the 2m `for:`, fires from 8m. The 6m read asserts it is not firing yet and the 15m read
+  # that it is, with the instance and reason labels aggregated away.
   - interval: 1m
     name: secret delivery unavailable - a rising secret_unavailable count fires after for
     input_series:
