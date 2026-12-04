@@ -23,6 +23,15 @@ the properties the threat model depends on:
      comment).
   7. The gateway's vendored agent.proto copies and generated .erl do not declare the secrets field:
      D4 (a gateway cannot carry a secret, even by accident) holds until its follow-up lands.
+  8. `build_classified_command` writes the `plugin_secret.deliver` evidence row BEFORE
+     `record_command_dispatch(` and fails closed (`if (!recorded)` returns a denial): no delivery
+     without evidence (ADR-3011 D6.4).
+  9. Both dispatch sites that audit a refused secret route make the call: `dispatch_confined` calls
+     `audit_secret_route_refused(` with the command's tally, and `/api/command` calls the guarded
+     `audit_secret_route_refused_fn(` (a refusal is audited as well as counted).
+ 10. The two wipe-on-destruction bodies are intact: `~ClassifiedCommand` calls `wipe_secrets(cmd_)` and
+     `~CommandSecrets` calls `zero()`. Nothing else tests a destructor body, so either could be emptied
+     with every test green.
 
 Robustness: `//` comments are stripped and whitespace collapsed before matching, so wrapping and
 comment text cannot satisfy or break a check. Patterns anchor on distinctive tokens, never line
@@ -32,6 +41,7 @@ non-empty on each; a mutation whose pattern no longer matches fails loudly rathe
 
 Usage: python3 tests/test_secret_delivery_wiring_lexical.py
 """
+import functools
 import re
 import sys
 import unittest
@@ -50,8 +60,12 @@ def read(path):
     return Path(path).read_text(encoding="utf-8", errors="replace")
 
 
+@functools.lru_cache(maxsize=None)
 def normalise(src):
-    """Strip // comments, join lines, collapse whitespace (/* */ deliberately not stripped)."""
+    """Strip // comments, join lines, collapse whitespace (/* */ deliberately not stripped).
+
+    Cached: the gate normalises every server source twice and its self-tests re-run it on the same
+    text many times (about 10 s uncached, which shared CI amplifies toward the 60 s test timeout)."""
     return re.sub(r"[ \t\n\r\f\v]+", " ", re.sub(r"//.*", "", src))
 
 
@@ -95,16 +109,23 @@ def problems(files):
         if not reset:
             out.append("2: the hook must be cleared BEFORE plugin_config_secret_codec_.reset()")
 
-    # 3. every gateway queue push is preceded by the refusal check
+    # 3. every gateway queue push is preceded, in its own block, by the refusal CALL
+    #    `if (refuse_secret_route(...)) return false;` (the function's definition has no `if (`
+    #    before the name, so it never satisfies this), and the unbound-stream refusal comes before
+    #    the one stream Write.
     reg = normalise(files["agent_registry.cpp"])
     pushes = [m.start() for m in re.finditer(r"gw_pending_\.push_back\(", reg)]
     if len(pushes) != 3:
         out.append(f"3: expected exactly 3 gw_pending_.push_back sites in agent_registry.cpp, found {len(pushes)}")
     for at in pushes:
-        window = reg[max(0, at - 1800):at]
-        if "refuse_secret_route(" not in window:
-            out.append("3: a gw_pending_.push_back is not preceded by refuse_secret_route( "
-                       f"(site at offset {at})")
+        block = reg[max(reg.rfind("{", 0, at), reg.rfind("}", 0, at)) + 1:at]
+        if not re.search(r"if \(refuse_secret_route\([^;]*\)\) return false;", block):
+            out.append("3: a gw_pending_.push_back has no `if (refuse_secret_route(...)) return false;` "
+                       f"in its own block (site at offset {at})")
+    unbound = re.search(r'if \(!identity_bound && refuse_secret_route\([^;]*"unbound_stream"\)\) return false;', reg)
+    write = reg.find("stream->Write(cmd.wire()")
+    if not unbound or write < 0 or unbound.end() > write:
+        out.append("3: the unbound_stream refusal must precede stream->Write(cmd.wire() in deliver")
 
     # 4. set_stream: one production caller, passing the computed flag
     set_stream_callers = {}
@@ -130,11 +151,10 @@ def problems(files):
 
     # 5. no spdlog call formats a value
     bad = re.compile(r"\.value\(\)|->value\(\)|bytes|opened|secret_value|\bvalue\b")
-    for name in ("dispatch_secrets.hpp",):
-        for call in spdlog_calls(normalise(files[name])):
-            # the call may name the KEY and the plugin.action, never the value
-            if bad.search(re.sub(r'"[^"]*"', '""', call)):
-                out.append(f"5: a spdlog call in {name} formats a value: {call[:120]}")
+    for call in spdlog_calls(normalise(files["dispatch_secrets.hpp"])):
+        # the call may name the KEY and the plugin.action, never the value
+        if bad.search(re.sub(r'"[^"]*"', '""', call)):
+            out.append(f"5: a spdlog call in dispatch_secrets.hpp formats a value: {call[:120]}")
     for name in ("command_secrets.hpp", "command_secrets.cpp"):
         if "spdlog" in files[name]:
             out.append(f"5: {name} must not log at all")
@@ -157,6 +177,20 @@ def problems(files):
         ("ADR-3005 stale cite", files["adr3005"], r"agent\.cpp:463"),
         ("plugin.h comment", files["plugin_h"], r"injected by the server\.\s*\n\s*\* Returns NULL if not present"),
         ("plugin_config_routes.hpp comment", files["routes_hpp"], r"needs no read operation to gate"),
+        # CF-1-3 / GOV-B6: the statements this change made false, wherever they were served or kept.
+        ("served REST good-to-know sentence", files["rest_api_v1.cpp"], r"Nothing delivers a stored secret"),
+        ("server-admin plugin panel sentence", files["server_admin"], r"no agent reads these values yet"),
+        ("ADR-3005 write-only sentence", files["adr3005"], r"returns a secret's plaintext"),
+        ("authz_model.hpp PluginSecret:Read meaning", files["authz_model_hpp"], r"reveals whether one is set"),
+        ("zero-reach banner: a denial is only a race / reads no cause", files["zero_reach_hpp"],
+         r"reads no cause, so a denial\s+there is the generic no-agents"),
+        ("ConfinedDispatchOutcome banner: workflow reads no cause", files["confined_arms_hpp"],
+         r"reads no cause"),
+        ("ADR-3011 D1: only during execute()", files["adr3011"], r"only for the duration of that command"),
+        ("upgrading note: kept only until the plugin call returns", files["upgrading"],
+         r"keeps it only until the plugin call returns"),
+        ("changelog fragment: kept only until the plugin call returns", files["fragment"],
+         r"keeps it only until the plugin call returns"),
     ]
     for what, text, pat in stale:
         if re.search(pat, text):
@@ -174,6 +208,39 @@ def problems(files):
     for rel in ("gateway/apps/yuzu_gw/src/agent_pb.erl", "gateway/apps/yuzu_gw/src/gateway_pb.erl"):
         if re.search(r"DeliveredSecret|delivered_secret", files["gateway:" + rel]):
             out.append(f"7: {rel} mentions DeliveredSecret: D4 (no gateway carriage) no longer holds")
+
+    # 8. the evidence row: written before the dispatch is recorded, and failing closed
+    end = server.find("return std::move(*finalized);")
+    start = server.rfind("build_classified_command(", 0, end) if end >= 0 else -1
+    body = server[start:end] if 0 <= start < end else ""
+    at_secrets = body.find("carries_secrets(")
+    at_record = body.find("record_command_dispatch(")
+    seg = body[at_secrets:at_record] if 0 <= at_secrets < at_record else ""
+    if not seg:
+        out.append("8: build_classified_command no longer has a carries_secrets( block before record_command_dispatch(")
+    else:
+        if "audit_store_->log(" not in seg:
+            out.append("8: the carries_secrets( block does not write the evidence row (audit_store_->log()")
+        if not re.search(r"if \(!recorded\) \{.*?return std::unexpected\(", seg):
+            out.append("8: the carries_secrets( block does not refuse when the evidence row was not "
+                       "recorded (`if (!recorded) { ... return std::unexpected(`)")
+
+    # 9. a refused secret route is audited at both dispatch sites
+    if len(re.findall(r'audit_secret_route_refused\(\s*"dispatch_closure"[^;]*classified->secret_refusals\(\)\s*\)',
+                      server)) != 1:
+        out.append("9: dispatch_confined must call audit_secret_route_refused(\"dispatch_closure\", ..., "
+                   "classified->secret_refusals()) exactly once")
+    routes = normalise(files["command_routes.cpp"])
+    if len(re.findall(r"deps\.audit_secret_route_refused_fn\(", routes)) != 1 or \
+            "classified->secret_refusals() > 0" not in routes:
+        out.append("9: /api/command must call deps.audit_secret_route_refused_fn( once, when "
+                   "classified->secret_refusals() > 0")
+
+    # 10. the wipe-on-destruction bodies
+    if not re.search(r"~ClassifiedCommand\(\) \{ wipe_secrets\(cmd_\); \}", normalise(files["agent_registry.hpp"])):
+        out.append("10: ~ClassifiedCommand must be `{ wipe_secrets(cmd_); }`")
+    if not re.search(r"~CommandSecrets\(\) \{ zero\(\); \}", normalise(files["command_secrets.hpp"])):
+        out.append("10: ~CommandSecrets must be `{ zero(); }`")
     return out
 
 
@@ -181,8 +248,16 @@ def load():
     files = {"server_sources": {}}
     for p in sorted(SRC.glob("*.cpp")) + sorted(SRC.glob("*.hpp")):
         files["server_sources"][p.name] = read(p)
-    for name in ("server.cpp", "agent_registry.cpp", "agent_service_impl.cpp", "dispatch_secrets.hpp"):
+    for name in ("server.cpp", "agent_registry.cpp", "agent_registry.hpp", "agent_service_impl.cpp",
+                 "dispatch_secrets.hpp", "command_routes.cpp", "rest_api_v1.cpp"):
         files[name] = files["server_sources"][name]
+    files["authz_model_hpp"] = files["server_sources"]["authz_model.hpp"]
+    files["zero_reach_hpp"] = files["server_sources"]["dispatch_zero_reach.hpp"]
+    files["confined_arms_hpp"] = files["server_sources"]["dispatch_confined_arms.hpp"]
+    files["server_admin"] = read(ROOT / "docs" / "user-manual" / "server-admin.md")
+    files["adr3011"] = read(ROOT / "docs" / "adr" / "3011-agent-secret-delivery.md")
+    files["upgrading"] = read(ROOT / "docs" / "user-manual" / "upgrading.md")
+    files["fragment"] = read(ROOT / "changelog.d" / "9310-agent-secret-delivery.added.md")
     files["command_secrets.hpp"] = read(ROOT / "agents" / "core" / "src" / "command_secrets.hpp")
     files["command_secrets.cpp"] = read(ROOT / "agents" / "core" / "src" / "command_secrets.cpp")
     files["agent.cpp"] = read(ROOT / "agents" / "core" / "src" / "agent.cpp")
@@ -206,10 +281,8 @@ class WiringGate(unittest.TestCase):
 class SelfTest(unittest.TestCase):
     """Each mutation must make problems() non-empty; a stale pattern fails loudly."""
 
-    def mutate(self, key, old, new, nth=0):
+    def mutate(self, key, old, new):
         files = load()
-        if key == "server_sources":
-            raise AssertionError("mutate a named file")
         text = files[key]
         if old not in text:
             self.fail(f"stale mutation: {old!r} not found in {key}")
@@ -257,6 +330,43 @@ class SelfTest(unittest.TestCase):
         files = load()
         files["status_readme"] += " always returns `nullptr` on this agent build"
         self.assertTrue(any(p.startswith("6:") for p in problems(files)))
+
+    def test_removing_ONE_gateway_refusal_is_caught(self):
+        # Each of the three sites in turn: the old gate renamed every site at once, so removing one
+        # passed (a neighbouring site or the function definition satisfied a wide window).
+        marker = 'if (refuse_secret_route(cmd, metrics_, agent_id, "gateway_route"))'
+        for n in range(3):
+            files = load()
+            text = files["agent_registry.cpp"]
+            at = -1
+            for _ in range(n + 1):
+                at = text.index(marker, at + 1)  # raises (a loud, stale mutation) when a site is gone
+            files["agent_registry.cpp"] = text[:at] + "if (false)" + text[at + len(marker):]
+            self.assertTrue(any(p.startswith("3:") for p in problems(files)),
+                            f"removing gateway refusal site {n + 1} was not caught")
+
+    def test_unbound_refusal_after_the_write(self):
+        files = self.mutate("agent_registry.cpp", "if (!identity_bound && refuse_secret_route(",
+                            "if (!identity_bound && refuse_other(")
+        self.assertTrue(any(p.startswith("3:") for p in problems(files)))
+
+    def test_evidence_row_not_failing_closed(self):
+        files = self.mutate("server.cpp", "if (!recorded) {", "if (false) {")
+        self.assertTrue(any(p.startswith("8:") for p in problems(files)))
+
+    def test_refused_route_not_audited(self):
+        files = self.mutate("server.cpp", "classified->secret_refusals());", "0);")
+        self.assertTrue(any(p.startswith("9:") for p in problems(files)))
+        files = self.mutate("command_routes.cpp", "deps.audit_secret_route_refused_fn(",
+                            "deps.audit_unknown_plugin_dispatch_fn(")
+        self.assertTrue(any(p.startswith("9:") for p in problems(files)))
+
+    def test_emptied_destructors(self):
+        files = self.mutate("agent_registry.hpp", "~ClassifiedCommand() { wipe_secrets(cmd_); }",
+                            "~ClassifiedCommand() {}")
+        self.assertTrue(any(p.startswith("10:") for p in problems(files)))
+        files = self.mutate("command_secrets.hpp", "~CommandSecrets() { zero(); }", "~CommandSecrets() {}")
+        self.assertTrue(any(p.startswith("10:") for p in problems(files)))
 
     def test_gateway_proto_mirrors_the_field(self):
         files = load()
