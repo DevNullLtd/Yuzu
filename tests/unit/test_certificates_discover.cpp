@@ -910,6 +910,9 @@ TEST_CASE("discover slices: a busy device answers busy with the cursor it was gi
     const Answer busy_first = run(env, req);
     CHECK(busy_first.cursor().empty());
     CHECK(busy_first.trailer().starts_with("discover|busy|device_busy|"));
+    // a busy answer read nothing, so it never claims the search complete: not with a cursor, not without
+    CHECK(busy.trailer().ends_with("|coverage=partial"));
+    CHECK(busy_first.trailer().ends_with("|coverage=partial"));
 }
 
 TEST_CASE("discover slices: a deadline ends the slice between two objects with a cursor, and a slice with no time reads nothing new",
