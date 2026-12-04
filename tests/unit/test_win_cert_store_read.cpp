@@ -32,11 +32,13 @@
 #include <sha256.hpp>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <functional>
 #include <future>
+#include <map>
 #include <memory>
 #include <set>
 #include <span>
@@ -477,6 +479,136 @@ TEST_CASE("a healthy overlapping page read waits inside its deadline instead of 
     CHECK_FALSE(b.more);
 }
 
+namespace {
+
+/// An injected find over a map of store name -> thumbprint -> encoding: what the worker does, minus the SDK.
+win::CertStoreFind find_in(const std::map<std::string, std::map<std::string, Der>>& stores, const std::string& store,
+                           const std::array<std::uint8_t, 20>& sha1) {
+    win::CertStoreFind out;
+    out.status = BoundedStatus::Completed;
+    const auto s = stores.find(store);
+    if (s == stores.end()) {
+        out.win_error = 2; // the store does not exist
+        return out;
+    }
+    const std::string key(sha1.begin(), sha1.end());
+    const auto it = s->second.find(key);
+    if (it == s->second.end())
+        return out;
+    out.found = true;
+    if (it->second.size() > win::kMaxCertObjectBytes)
+        out.over_object_bound = true;
+    else
+        out.id = id_of(it->second);
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("a find by thumbprint answers the identity only, and tells absent from a missing store",
+          "[bounded_os_call][agent][cert_store]") {
+    const std::array<std::uint8_t, 20> thumb{1, 2, 3};
+    const Der cert = der_of("certificate-bytes");
+    const std::string key(thumb.begin(), thumb.end());
+    const std::map<std::string, std::map<std::string, Der>> stores{{"MY", {{key, cert}}}, {"Root", {}}};
+    const auto run = [&](const std::string& store) {
+        return win::read_cert_store_item_by_sha1_for_test(5000ms, [&stores, store, thumb] {
+            return find_in(stores, store, thumb);
+        });
+    };
+
+    const auto found = run("MY");
+    REQUIRE(found.status == BoundedStatus::Completed);
+    CHECK(found.found);
+    CHECK(found.id == id_of(cert));
+    CHECK(found.id.size() == 64);
+
+    const auto missing = run("Root"); // an existing store without the thumbprint
+    CHECK(missing.status == BoundedStatus::Completed);
+    CHECK_FALSE(missing.found);
+    CHECK(missing.win_error == 0);
+
+    const auto absent = run("Remote Desktop"); // the control: the same thumbprint in an existing store IS found
+    CHECK(absent.status == BoundedStatus::Completed);
+    CHECK_FALSE(absent.found);
+    CHECK(absent.win_error == 2);
+}
+
+TEST_CASE("a find over an encoding past the object bound is found, over the bound and carries no id",
+          "[bounded_os_call][agent][cert_store]") {
+    const std::array<std::uint8_t, 20> thumb{9};
+    const std::string key(thumb.begin(), thumb.end());
+    const std::map<std::string, std::map<std::string, Der>> stores{
+        {"MY", {{key, Der(win::kMaxCertObjectBytes + 1, 0x30)}}}};
+    const auto r = win::read_cert_store_item_by_sha1_for_test(5000ms, [&] { return find_in(stores, "MY", thumb); });
+    REQUIRE(r.status == BoundedStatus::Completed);
+    CHECK(r.found);
+    CHECK(r.over_object_bound);
+    CHECK(r.id.empty());
+}
+
+TEST_CASE("a never-returning find times out, and a second find answers on its own slot without waiting on the page slot",
+          "[bounded_os_call][agent][cert_store]") {
+    std::promise<void> gate;
+    bool gate_open = false;
+    const auto release = [&] {
+        if (!gate_open) {
+            gate_open = true;
+            gate.set_value();
+        }
+    };
+    yuzu::test::ScopeExit opener{release};
+    auto entered = std::make_shared<std::promise<void>>();
+    auto entered_f = entered->get_future();
+    const std::function<win::CertStorePage()> stalled_page = [opened = gate.get_future().share(), entered] {
+        entered->set_value();
+        opened.wait();
+        return win::CertStorePage{};
+    };
+    const auto parked = win::read_cert_store_page_for_test(200ms, stalled_page);
+    CHECK(parked.status == BoundedStatus::TimedOut);
+    REQUIRE(entered_f.wait_for(5s) == std::future_status::ready);
+
+    // the page slot is wedged; the find has a slot of its own and answers at once
+    const auto f = win::read_cert_store_item_by_sha1_for_test(5000ms, [] {
+        win::CertStoreFind out;
+        out.status = BoundedStatus::Completed;
+        out.found = true;
+        return out;
+    });
+    CHECK(f.status == BoundedStatus::Completed);
+    CHECK(f.found);
+
+    // a stalled find itself times out, then answers Abandoned without a second worker
+    std::promise<void> find_gate;
+    bool find_open = false;
+    const auto release_find = [&] {
+        if (!find_open) {
+            find_open = true;
+            find_gate.set_value();
+        }
+    };
+    yuzu::test::ScopeExit find_opener{release_find};
+    auto calls = std::make_shared<std::atomic<int>>(0);
+    const std::function<win::CertStoreFind()> stalled_find = [opened = find_gate.get_future().share(), calls] {
+        ++*calls;
+        opened.wait();
+        return win::CertStoreFind{};
+    };
+    CHECK(win::read_cert_store_item_by_sha1_for_test(200ms, stalled_find).status == BoundedStatus::TimedOut);
+    CHECK(win::read_cert_store_item_by_sha1_for_test(5000ms, stalled_find).status == BoundedStatus::Abandoned);
+    CHECK(calls->load() == 1);
+    release_find();
+    release();
+    CHECK(yuzu::test::spin_until([] {
+        return win::read_cert_store_item_by_sha1_for_test(5000ms, [] {
+                   win::CertStoreFind out;
+                   out.status = BoundedStatus::Completed;
+                   return out;
+               }).status == BoundedStatus::Completed;
+    }));
+}
+
 TEST_CASE("the shipped reads answer with this OS's answer", "[bounded_os_call][agent][cert_store]") {
     const auto names = win::read_cert_store_names(win::CertStoreLocation::LocalMachine, win::kCertStoreNamesDeadline);
     REQUIRE(names.status == BoundedStatus::Completed);
@@ -498,5 +630,11 @@ TEST_CASE("the shipped reads answer with this OS's answer", "[bounded_os_call][a
     CHECK(names.names.empty());
     CHECK(page.win_error == 120);
     CHECK(page.items.empty());
+    const auto find =
+        win::read_cert_store_item_by_sha1(win::CertStoreLocation::LocalMachine, "MY", std::array<std::uint8_t, 20>{},
+                                          win::kCertStoreFindDeadline);
+    REQUIRE(find.status == BoundedStatus::Completed);
+    CHECK(find.win_error == 120);
+    CHECK_FALSE(find.found);
 #endif
 }

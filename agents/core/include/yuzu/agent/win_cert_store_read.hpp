@@ -11,11 +11,14 @@
  * whose code must not live in a plugin the agent can unload (bounded_single_flight.hpp, ADR-3008 D1).
  * Plugins call the two exported functions and never the driver.
  *
- * TWO READS, ONE SLOT EACH
- * ------------------------
+ * THREE READS, ONE SLOT EACH
+ * --------------------------
  * `read_cert_store_names` lists the system store names of one location (slot g_cert_names_slot).
  * `read_cert_store_page` opens one store read-only and existing-only, and returns one page of its
- * certificates in identity order (slot g_cert_page_slot). Each waits behind a healthy read inside its
+ * certificates in identity order (slot g_cert_page_slot). `read_cert_store_item_by_sha1` opens one store
+ * the same way and finds ONE certificate by its SHA-1 thumbprint, answering only its SHA-256 identity: no
+ * encoded bytes leave agent-core (slot g_cert_find_slot; the protocols action resolves a binding's
+ * thumbprint with it and never pages a store per binding). Each waits behind a healthy read inside its
  * own deadline, answers Abandoned after a deadline hit until the blocked worker returns, and takes no
  * slot on the shared bounded_call ceiling. The worker owns every handle; the caller gets copies.
  * Every field of a result but `status` is meaningful only when status == Completed.
@@ -43,6 +46,7 @@
  */
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -75,6 +79,7 @@ enum class CertStoreLocation {
 
 inline constexpr std::chrono::milliseconds kCertStoreNamesDeadline{5000};
 inline constexpr std::chrono::milliseconds kCertStorePageDeadline{15000};
+inline constexpr std::chrono::milliseconds kCertStoreFindDeadline{5000};
 inline constexpr std::size_t kMaxCertStoreNames = 1024;
 inline constexpr std::size_t kMaxCertProps = 64;
 inline constexpr std::size_t kMaxCertPropBytes = 64u * 1024;
@@ -202,6 +207,15 @@ struct CertStorePage {
     std::vector<CertStoreItem> items; ///< in id order, a run of identical ids in dup_index order
 };
 
+/// The answer of a find by thumbprint. `win_error` and `found` are meaningful only when status == Completed.
+struct CertStoreFind {
+    BoundedStatus status = BoundedStatus::Rejected;
+    std::uint32_t win_error = 0; ///< the store could not be opened (2: it does not exist), or the find failed; 120 off Windows
+    bool found = false;
+    std::string id;                  ///< SHA-256 of the encoded bytes, 64 lowercase hex digits; empty unless found and not over the bound
+    bool over_object_bound = false;  ///< found, but the encoding is over kMaxCertObjectBytes: no id
+};
+
 /// The names of the system stores of `location`, in ONE bounded call. Off Windows: Completed with
 /// win_error 120 (ERROR_CALL_NOT_IMPLEMENTED).
 YUZU_EXPORT CertStoreNames read_cert_store_names(CertStoreLocation location, std::chrono::milliseconds deadline);
@@ -213,12 +227,20 @@ YUZU_EXPORT CertStorePage read_cert_store_page(CertStoreLocation location, const
                                                const std::string& floor_id, std::size_t max_items,
                                                std::size_t max_bytes, std::chrono::milliseconds deadline);
 
+/// The certificate of `store_name` in `location` (opened read-only and existing-only) whose SHA-1 thumbprint
+/// is `sha1`, in ONE bounded call. Off Windows: Completed with win_error 120.
+YUZU_EXPORT CertStoreFind read_cert_store_item_by_sha1(CertStoreLocation location, const std::string& store_name,
+                                                       const std::array<std::uint8_t, 20>& sha1,
+                                                       std::chrono::milliseconds deadline);
+
 /// Test seams: same driver and process-wide slots, injected reader. The reader must own everything it
 /// touches. No default arguments (see keychain_read.hpp).
 YUZU_EXPORT CertStoreNames read_cert_store_names_for_test(std::chrono::milliseconds deadline,
                                                           const std::function<CertStoreNames()>& reader);
 YUZU_EXPORT CertStorePage read_cert_store_page_for_test(std::chrono::milliseconds deadline,
                                                         const std::function<CertStorePage()>& reader);
+YUZU_EXPORT CertStoreFind read_cert_store_item_by_sha1_for_test(std::chrono::milliseconds deadline,
+                                                                const std::function<CertStoreFind()>& reader);
 
 // ---- the two-pass paging, over an injected store walk ----
 

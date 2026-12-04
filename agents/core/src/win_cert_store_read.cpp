@@ -32,6 +32,7 @@ namespace {
 // Process-wide: one read of each kind in flight, each in a slot of its own.
 SingleFlightSlot& g_cert_names_slot = detail::new_slot();
 SingleFlightSlot& g_cert_page_slot = detail::new_slot();
+SingleFlightSlot& g_cert_find_slot = detail::new_slot();
 
 #ifdef _WIN32
 
@@ -206,7 +207,45 @@ CertStorePage read_page_raw(CertStoreLocation location, const std::string& store
     return page;
 }
 
+CertStoreFind find_by_sha1_raw(CertStoreLocation location, const std::string& store_name,
+                               const std::array<std::uint8_t, 20>& sha1) {
+    CertStoreFind out;
+    out.status = BoundedStatus::Completed;
+    OpenStore store;
+    store.handle = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0,
+                                 location_flag(location) | CERT_STORE_READONLY_FLAG | CERT_STORE_OPEN_EXISTING_FLAG,
+                                 yuzu::win::to_wide(store_name).c_str());
+    if (store.handle == nullptr) {
+        out.win_error = static_cast<std::uint32_t>(GetLastError());
+        return out;
+    }
+    CRYPT_HASH_BLOB blob{static_cast<DWORD>(sha1.size()), const_cast<BYTE*>(sha1.data())};
+    SetLastError(0);
+    store.current = CertFindCertificateInStore(store.handle, X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, 0,
+                                               CERT_FIND_SHA1_HASH, &blob, nullptr);
+    if (store.current == nullptr) {
+        const DWORD err = GetLastError();
+        if (err != CRYPT_E_NOT_FOUND)
+            out.win_error = static_cast<std::uint32_t>(err); // a real fault, not "no such certificate"
+        return out;
+    }
+    out.found = true;
+    if (store.current->cbCertEncoded > kMaxCertObjectBytes)
+        out.over_object_bound = true;
+    else
+        out.id = ::yuzu::shared::sha256_hex(std::string_view(reinterpret_cast<const char*>(store.current->pbCertEncoded),
+                                                             store.current->cbCertEncoded));
+    return out;
+}
+
 #else
+
+CertStoreFind find_by_sha1_raw(CertStoreLocation, const std::string&, const std::array<std::uint8_t, 20>&) {
+    CertStoreFind out;
+    out.status = BoundedStatus::Completed;
+    out.win_error = 120;
+    return out;
+}
 
 CertStoreNames read_names_raw(CertStoreLocation) {
     CertStoreNames out;
@@ -244,6 +283,14 @@ CertStorePage read_cert_store_page(CertStoreLocation location, const std::string
         });
 }
 
+CertStoreFind read_cert_store_item_by_sha1(CertStoreLocation location, const std::string& store_name,
+                                           const std::array<std::uint8_t, 20>& sha1,
+                                           std::chrono::milliseconds deadline) {
+    return detail::run_bounded_read<CertStoreFind>(
+        g_cert_find_slot, deadline, "cert_store_find",
+        [location, store = store_name, sha1] { return find_by_sha1_raw(location, store, sha1); });
+}
+
 CertStoreNames read_cert_store_names_for_test(std::chrono::milliseconds deadline,
                                               const std::function<CertStoreNames()>& reader) {
     return detail::run_bounded_read<CertStoreNames>(g_cert_names_slot, deadline, "cert_store_names", reader);
@@ -252,6 +299,11 @@ CertStoreNames read_cert_store_names_for_test(std::chrono::milliseconds deadline
 CertStorePage read_cert_store_page_for_test(std::chrono::milliseconds deadline,
                                             const std::function<CertStorePage()>& reader) {
     return detail::run_bounded_read<CertStorePage>(g_cert_page_slot, deadline, "cert_store_page", reader);
+}
+
+CertStoreFind read_cert_store_item_by_sha1_for_test(std::chrono::milliseconds deadline,
+                                                    const std::function<CertStoreFind()>& reader) {
+    return detail::run_bounded_read<CertStoreFind>(g_cert_find_slot, deadline, "cert_store_find", reader);
 }
 
 } // namespace yuzu::agent::win
