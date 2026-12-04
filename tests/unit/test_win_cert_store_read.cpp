@@ -255,6 +255,20 @@ TEST_CASE("a store that changes between the two passes copies nothing under an i
         CHECK(page.changed);
         CHECK(page.items.size() == 5); // the arrival was not selected in pass 1
     }
+    SECTION("a copy of a selected context appended is never copied past the count pass 1 saw") {
+        FakeStore store;
+        store.first = store_of(5);
+        store.second = store.first;
+        store.second->push_back(store.first[2]);
+        store.second->push_back(store.first[2]);
+        auto ops = store.ops();
+        const auto page = win::detail::page_cert_store(ops, "", 256, 1u << 20);
+        CHECK(page.changed);
+        CHECK(page.items.size() == 5); // not 7: the page is bounded by what pass 1 selected
+        std::set<std::string> ids;
+        for (const auto& it : page.items)
+            CHECK(ids.insert(it.id).second);
+    }
     SECTION("a context removed") {
         FakeStore store;
         store.first = store_of(5);

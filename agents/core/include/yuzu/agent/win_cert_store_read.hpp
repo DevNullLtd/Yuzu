@@ -290,12 +290,18 @@ namespace detail {
     ops.rewind();
     std::map<std::string, std::uint32_t> seen;
     std::size_t counted_again = 0;
+    bool surplus = false;
     while (const auto der = ops.next()) {
         ++counted_again;
         const std::string id = ::yuzu::shared::sha256_hex(
             std::string_view(reinterpret_cast<const char*>(der->data()), der->size()));
-        if (!expected.contains(id))
+        const auto want = expected.find(id);
+        if (want == expected.end())
             continue;
+        if (seen[id] >= want->second) { // more copies than pass 1 counted: never copied, so the page stays bounded
+            surplus = true;
+            continue;
+        }
         CertStoreItem item;
         item.id = id;
         item.dup_index = seen[id]++;
@@ -307,7 +313,7 @@ namespace detail {
         ops.read_props(item);
         page.items.push_back(std::move(item));
     }
-    page.changed = counted_again != counted;
+    page.changed = counted_again != counted || surplus;
     for (const auto& [id, want] : expected)
         if (seen[id] != want)
             page.changed = true;
