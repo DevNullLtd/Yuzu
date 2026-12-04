@@ -5441,10 +5441,16 @@ TEST_CASE("Service mechanism (Linux, private bus): a reopen with zero units reco
 // (YUZU_8985_GATE_DIR); the child has no other channel from the parent. Tokens: "R" armed and
 // healthy, "B" bus lost, "H" backend_down and inert held across the whole no-owner window,
 // "C" recovered once the owner returned, "P" Poll coverage returned, "T" stop() returned.
+//
+// Owner lost on a live connection (the daemon stays up): the unit's next resolve reads
+// ServiceUnknown, which is a bus fault, never the unit's absence, so no Stopped is fabricated.
+// Tokens as for the reopen case.
 #define YUZU_SPARK_8985_NOOWNER_CHILD_CASE_NAME \
     "Service 8985 child: no systemd1 owner at start reads as a bus fault and self-heals"
 #define YUZU_SPARK_8985_REOPEN_NOOWNER_CHILD_CASE_NAME \
     "Service 8985 child: a reopened bus with no systemd1 owner stays down until one appears"
+#define YUZU_SPARK_8985_OWNERLOSS_CHILD_CASE_NAME \
+    "Service 8985 child: a systemd1 owner lost on a live connection is a bus fault"
 
 TEST_CASE(YUZU_SPARK_8985_NOOWNER_CHILD_CASE_NAME, "[.][8985-noowner-child]") {
     const int report_fd = private_bus_child_report_fd();
@@ -5670,6 +5676,83 @@ TEST_CASE("Service mechanism (Linux, private bus): a reopened bus with no system
     CHECK(count_lines_8985(before, "no org.freedesktop.systemd1 owner on the system bus") >= 3);
     // One outage, one info line, one recovery.
     CHECK(count_lines_8985(log, "system bus reopen failed") == 1);
+    CHECK(count_lines_8985(log, "system bus reconnected") == 1);
+    REQUIRE(exited);
+    CHECK(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == 0);
+}
+
+TEST_CASE(YUZU_SPARK_8985_OWNERLOSS_CHILD_CASE_NAME, "[.][8985-ownerloss-child]") {
+    ReopenChild8985 ch;
+    ch.arm_and_report("k-8985-ownerloss");
+    // The unit's own Stopped (the fake answers NoSuchUnit) has been reported once.
+    REQUIRE(eventually_8985([&] { return ch.obs.emit_count() == 1; }));
+
+    // The parent stops the fake owner; the daemon stays up. The next resolve reads
+    // ServiceUnknown, which must be a bus fault and not the unit's absence.
+    REQUIRE(ch.await_lost());
+    ch.poll_coverage.store(false, std::memory_order_release);
+    CHECK(ch.obs.fault_edge(true, "system bus lost"));
+    const auto until = std::chrono::steady_clock::now() + 1000ms * yuzu::test::kSpinScale;
+    bool held = true;
+    while (std::chrono::steady_clock::now() < until) {
+        const auto s = ch.mech->stats();
+        if (!(s.backend_down && s.inert && !s.worker_dead && !s.boot_inert))
+            held = false;
+        std::this_thread::sleep_for(5ms);
+    }
+    CHECK(held);
+    // No Stopped was reported again, and no Poll coverage came back while the owner was gone.
+    CHECK(ch.obs.emit_count() == 1);
+    CHECK_FALSE(ch.poll_coverage.load(std::memory_order_acquire));
+    if (held)
+        deaf_child_report(ch.report_fd, "H\n");
+
+    const bool recovered = eventually_8985(
+        [&] {
+            const auto s = ch.mech->stats();
+            return !s.backend_down && !s.inert;
+        },
+        60000ms);
+    CHECK(recovered);
+    if (recovered)
+        deaf_child_report(ch.report_fd, "C\n");
+    const bool covered = eventually_8985(
+        [&] {
+            return ch.poll_coverage.load(std::memory_order_acquire) && ch.obs.fault_edge(false);
+        },
+        20000ms);
+    CHECK(covered);
+    if (covered)
+        deaf_child_report(ch.report_fd, "P\n");
+
+    ch.mech->stop();
+    deaf_child_report(ch.report_fd, "T\n");
+    expect_all_stats_false_8985(ch.mech->stats());
+}
+
+TEST_CASE("Service mechanism (Linux, private bus): a systemd1 owner lost on a live connection is a "
+          "bus fault, not unit absence, and recovers when the owner returns (#8985)",
+          "[spark][mechanism][linux][8985][ownerloss]") {
+    ReopenRig8985 rig;
+    rig.start(YUZU_SPARK_8985_OWNERLOSS_CHILD_CASE_NAME);
+    REQUIRE(rig.await('R', 15000ms));
+    rig.bus->stop_systemd1(); // the daemon stays up: only the owner of the name goes
+    REQUIRE(rig.await('B', 20000ms));
+    REQUIRE(rig.await('H', 30000ms));
+    const std::string before = slurp(rig.child_log);
+    CHECK(count_lines_8985(before, "system bus reconnected") == 0);
+    REQUIRE(rig.bus->start_systemd1()); // the owner returns
+    rig.await('T', 70000ms);
+    int status = 0;
+    const bool exited = yuzu::test::spin_until([&] { return rig.child.try_reap(status); }, 10000ms);
+    const std::string log = slurp(rig.child_log);
+    INFO("child tokens: " << rig.reports << "\nchild output:\n" << log);
+    for (const char t : {'R', 'B', 'H', 'C', 'P', 'T'})
+        CHECK(rig.reports.find(t) != std::string::npos);
+    // One outage, one info line (naming the missing owner), one recovery.
+    CHECK(count_lines_8985(log, "system bus reopen failed (no org.freedesktop.systemd1 owner") ==
+          1);
     CHECK(count_lines_8985(log, "system bus reconnected") == 1);
     REQUIRE(exited);
     CHECK(WIFEXITED(status));

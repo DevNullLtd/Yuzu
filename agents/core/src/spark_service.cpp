@@ -100,6 +100,15 @@ constexpr std::uint64_t kHealthyReconcileMs = 60000;
 
 std::string err_str(int e) { return std::generic_category().message(e); }
 
+/// The bus daemon's answer when the destination (org.freedesktop.systemd1) has no owner (#8985).
+/// On a live connection that is the systemd1 owner going away (a daemon-reexec, a systemd that
+/// died), a BUS fault, never the absence of a unit. The shared systemd_error_name_is_absence
+/// still lists it, for guard_systemd.cpp, so this file checks it first.
+bool is_destination_ownerless(const char* error_name) {
+    return error_name != nullptr &&
+           std::string_view{error_name} == "org.freedesktop.DBus.Error.ServiceUnknown";
+}
+
 /// Owns an `sd_bus_error` (#8985): the destructor frees it on every path, including an
 /// exception between the call and the end of the scope. Not copyable or movable.
 struct ScopedBusError {
@@ -556,8 +565,9 @@ private:
             } else {
                 res = ResolveResult::NotFound;
             }
-        } else if (systemd_error_name_is_absence(err.name ? err.name : "")) {
-            res = ResolveResult::NotFound;
+        } else if (!is_destination_ownerless(err.name) &&
+                   systemd_error_name_is_absence(err.name ? err.name : "")) {
+            res = ResolveResult::NotFound; // unit-level absence on a bus that HAS an owner
         } else {
             spdlog::warn("spark_service: LoadUnit '{}' transient error (name='{}', {}) — "
                          "reopening, no false Stopped",
@@ -571,8 +581,9 @@ private:
         return res;
     }
 
-    // nullopt only on a bare TRANSPORT failure (bus gone) — never on a genuine
-    // Absent, which is a real terminal state (mirrors guard_systemd.cpp).
+    // nullopt only on a TRANSPORT failure (bus gone, or the systemd1 destination has no owner:
+    // ServiceUnknown, #8985) — never on a genuine Absent, which is a real terminal state
+    // (mirrors guard_systemd.cpp, except that ServiceUnknown is a bus fault here).
     std::optional<SystemdState> read_state(sd_bus* bus, UnitWatch& uw) {
         if (uw.path.empty())
             return SystemdState::Absent;
@@ -583,7 +594,8 @@ private:
                                            &err, &s);
         if (r >= 0 && s) {
             st = parse_active_state(s);
-        } else if (systemd_error_name_is_absence(err.name ? err.name : "")) {
+        } else if (!is_destination_ownerless(err.name) &&
+                   systemd_error_name_is_absence(err.name ? err.name : "")) {
             st = SystemdState::Absent;
         } else {
             spdlog::warn("spark_service: ActiveState read transient error for '{}' (name='{}') — "
