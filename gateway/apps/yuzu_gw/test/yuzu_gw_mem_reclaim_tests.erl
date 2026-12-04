@@ -115,6 +115,7 @@ server_test_() ->
       fun followup_ms_zero_arms_no_turnover/1,
       fun old_state_is_filled_in/1,
       fun old_state_is_filled_in_on_a_call/1,
+      fun current_state_options_are_rechecked/1,
       fun turnover_arms_the_settled_pass/1,
       fun small_turnover_arms_nothing/1,
       fun turnover_does_not_rearm_a_pending_followup/1,
@@ -317,6 +318,18 @@ old_state_is_filled_in_on_a_call(Counter) ->
      ?_assertMatch(#{followup := none, followups := 0, turnover_arms := 0}, S),
      ?_assertMatch(#{trigger := manual}, R),
      ?_assertMatch(#{trim_interval_ms := 300000}, Opts)].
+
+%% A current-shape state (every key present, as this branch's earlier
+%% builds left it) has its options re-checked too.
+current_state_options_are_rechecked(Counter) ->
+    Pid = start(Counter, #{}),
+    _ = tick(Pid, Counter, 5000),
+    _ = sys:replace_state(Pid, fun(#{opts := O} = St) ->
+                                       St#{opts := O#{followup_ms => 16#FFFFFFFF + 1}}
+                               end),
+    _ = yuzu_gw_mem_reclaim:stats(),
+    #{opts := Opts} = sys:get_state(Pid),
+    [?_assertMatch(#{followup_ms := 30000}, Opts)].
 
 %% A storm the ticks never saw as a drop: the count is the same on both
 %% sides, but 5,000 agents registered in between. No pass at once; the
