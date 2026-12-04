@@ -4943,6 +4943,16 @@ test('plugin bounded OS call lexical gate (ADR-3008)',
   timeout: 30,
 )
 
+# #8985: the Spark mechanism test-control exports (`*_for_test` in spark_mechanism.hpp) are
+# YUZU_EXPORT; no production file may name one except the three that define them. Lexical; carries
+# its own mutation self-test.
+test('spark test-control export lexical gate (#8985)',
+  _python3_test,
+  args: [files('test_spark_test_control_export_lexical.py')],
+  suite: 'agent',
+  timeout: 30,
+)
+
 # ADR-3008: the NTFS volume reads are new agent-core code, outside the file_search plugin tripwire, and no
 # plugin calls them yet. This pins the control codes, the two path opens and the rights win_ntfs_enum.cpp
 # may spell. Lexical; the second entry runs its own mutation self-test.
