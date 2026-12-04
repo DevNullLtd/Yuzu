@@ -81,9 +81,6 @@ settle_validate_test_() ->
     [?_assertEqual(2, maps:get(settle_ticks, D)),
      ?_assertEqual(0.02, maps:get(settle_fraction, D)),
      ?_assertEqual(90000, maps:get(followup_max_ms, D)),
-     ?_assertEqual(32768, maps:get(followup_gc_min_bytes, D)),
-     ?_assertEqual(2, maps:get(followup_passes, D)),
-     ?_assertEqual(2, maps:get(followup_passes, V(#{followup_passes => -1}))),
      ?_assert(is_function(maps:get(turnover_fun, V(#{turnover_fun => fun() -> 0 end})), 1)),
      ?_assertEqual(0, maps:get(settle_fraction, V(#{settle_fraction => 0}))),
      ?_assertEqual(0.02, maps:get(settle_fraction, V(#{settle_fraction => 2}))),
@@ -108,9 +105,6 @@ server_test_() ->
       fun turnover_does_not_rearm_a_pending_followup/1,
       fun min_gap_holds_back_a_turnover/1,
       fun raising_turnover_fun_counts_zero/1,
-      fun followup_uses_followup_gc_min_bytes/1,
-      fun second_settled_pass_follows_the_first/1,
-      fun followup_passes_zero_runs_no_followup/1,
       fun min_gap_holds_back_a_second_pass/1,
       fun ordinary_churn_runs_no_pass/1,
       fun raising_count_fun_keeps_the_peak/1,
@@ -154,7 +148,6 @@ start(Counter, Opts) ->
     {ok, Pid} = yuzu_gw_mem_reclaim:start_link(
                   maps:merge(#{interval_ms => 3600000, trim_interval_ms => 0,
                                followup_ms => 0, followup_max_ms => 3600000,
-                               followup_passes => 1,
                                min_gap_ms => 0,
                                count_fun => CountFun, turnover_fun => TurnFun}, Opts)),
     unlink(Pid),
@@ -300,53 +293,6 @@ raising_turnover_fun_counts_zero(Counter) ->
     S = turn_tick(Pid, Counter, 5000, -1),
     [?_assert(is_process_alive(Pid)),
      ?_assertMatch(#{reclaims := 0, turnover_arms := 0, peak := 5000}, S)].
-
-%% The settled pass collects at followup_gc_min_bytes, not gc_min_bytes.
-followup_uses_followup_gc_min_bytes(Counter) ->
-    Self = self(),
-    Big = spawn(fun() -> _ = lists:seq(1, 200000), Self ! grown,
-                         receive stop -> ok end end),
-    receive grown -> ok end,
-    {memory, Before} = erlang:process_info(Big, memory),
-    Pid = start(Counter, #{followup_ms => 1, gc_min_bytes => 1 bsl 40,
-                           followup_gc_min_bytes => 65536}),
-    _ = tick(Pid, Counter, 5000),
-    _ = turn_tick(Pid, Counter, 5000, 5000),
-    timer:sleep(2),
-    _ = tick(Pid, Counter, 5000),
-    S = tick(Pid, Counter, 5000),
-    {memory, After} = erlang:process_info(Big, memory),
-    Big ! stop,
-    [?_assertMatch(#{followups := 1, last_result := #{gc_processes := N}} when N >= 1, S),
-     ?_assert(After < Before div 4)].
-
-%% followup_passes 2: the first settled pass arms a second, which waits for
-%% followup_ms and settle_ticks again from the first pass's end; then none.
-second_settled_pass_follows_the_first(Counter) ->
-    Pid = start(Counter, #{followup_ms => 1, followup_passes => 2}),
-    _ = tick(Pid, Counter, 5000),
-    _ = turn_tick(Pid, Counter, 5000, 5000),
-    timer:sleep(2),
-    _ = tick(Pid, Counter, 5000),
-    S1 = tick(Pid, Counter, 5000),           % first settled pass
-    timer:sleep(2),
-    S2 = tick(Pid, Counter, 5000),           % 2 readings since: not yet
-    S3 = tick(Pid, Counter, 5000),           % second settled pass
-    S4 = lists:last([tick(Pid, Counter, 5000) || _ <- lists:seq(1, 4)]),
-    [?_assertMatch(#{reclaims := 1, followups := 1,
-                     followup := #{left := 1, counts := [5000]}}, S1),
-     ?_assertMatch(#{reclaims := 1, followups := 1}, S2),
-     ?_assertMatch(#{reclaims := 2, followups := 2, followup := none}, S3),
-     ?_assertMatch(#{reclaims := 2, followups := 2, followup := none}, S4)].
-
-followup_passes_zero_runs_no_followup(Counter) ->
-    Pid = start(Counter, #{followup_ms => 1, followup_passes => 0}),
-    _ = tick(Pid, Counter, 5000),
-    S1 = tick(Pid, Counter, 0),              % the drop pass
-    timer:sleep(2),
-    S2 = lists:last([tick(Pid, Counter, 0) || _ <- lists:seq(1, 4)]),
-    [?_assertMatch(#{reclaims := 1, followup := none}, S1),
-     ?_assertMatch(#{reclaims := 1, followups := 0}, S2)].
 
 turn_tick(Pid, Counter, N, Turnover) ->
     atomics:put(Counter, 2, Turnover),
