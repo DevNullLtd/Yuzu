@@ -1,0 +1,259 @@
+/**
+ * test_certificates_scan.cpp -- the certificates `scan` action below the driver: the source-kind vocabulary,
+ * the file source's admit rule, depth and container answer.
+ *
+ * Every test runs over an injected listing and reader (no temp tree, no OS call, no process), so the suite costs
+ * the same on every host and counts the calls it cares about.
+ *
+ * MUTATION NOTES (each case FAILS if the named rule is removed):
+ *  - kinds: discover accepting `file`, or scan accepting one of discover's six, fails [kinds].
+ *  - admit: a skipped name that is opened, an unsupported name that is read, or a read that ignores the depth
+ *    fails [admit].
+ */
+
+#include <catch2/catch_test_macros.hpp>
+
+#include "certificates_discover.hpp"
+
+#include <base64.hpp>
+
+#include "cert_corpus_fixtures.hpp"
+
+#include <algorithm>
+#include <functional>
+#include <map>
+#include <string>
+#include <vector>
+
+namespace cd = yuzu::certificates_discover;
+namespace sc = yuzu::shared::cert;
+namespace corpus = yuzu::test::certcorpus;
+
+namespace {
+
+std::string raw_of(const std::string& hex) {
+    std::string out;
+    for (std::size_t i = 0; i + 1 < hex.size(); i += 2)
+        out += static_cast<char>(std::stoi(hex.substr(i, 2), nullptr, 16));
+    return out;
+}
+
+std::string pem_of(const std::string& der) {
+    const std::string b64 = yuzu::shared::base64_encode(der);
+    std::string out = "-----BEGIN CERTIFICATE-----\n";
+    for (std::size_t i = 0; i < b64.size(); i += 64)
+        out += b64.substr(i, 64) + "\n";
+    return out + "-----END CERTIFICATE-----\n";
+}
+
+/// An injected tree: absolute file path -> bytes. Counts every chunk call that reached a file.
+struct FakeTree {
+    std::map<std::string, std::string> files;
+    std::map<std::string, std::size_t> reads; ///< path -> chunk calls
+    std::size_t reads_from_zero = 0;          ///< chunk calls at offset 0: one per read of a file
+    /// Called for every chunk call, with the read number of the file (1 for the first read from offset 0, 2 for the
+    /// second), so a test can change what a later read sees.
+    std::function<void(const std::string& path, std::size_t read_number, std::string& served)> mutate;
+    std::map<std::string, std::size_t> read_number;
+    std::size_t chunk_limit = 1024 * 1024; ///< the most one call serves: the real reader's chunk size
+
+    [[nodiscard]] cd::FileLeg leg() {
+        cd::FileLeg l;
+        l.fs.list = [this](const std::string& dir, std::size_t) {
+            cd::fsw::ListResult r;
+            std::vector<std::string> dirs;
+            for (const auto& [path, bytes] : files) {
+                if (!path.starts_with(dir + "/"))
+                    continue;
+                const std::string rest = path.substr(dir.size() + 1);
+                cd::fsw::DirEntry e;
+                if (const auto slash = rest.find('/'); slash != std::string::npos) {
+                    const std::string sub = rest.substr(0, slash);
+                    if (std::ranges::find(dirs, sub) != dirs.end())
+                        continue;
+                    dirs.push_back(sub);
+                    e.name = sub;
+                    e.type = cd::fsw::DirEntry::Type::dir;
+                } else {
+                    e.name = rest;
+                    e.type = cd::fsw::DirEntry::Type::file;
+                }
+                r.entries.push_back(std::move(e));
+            }
+            return r;
+        };
+        l.root_state = [](const std::string&) { return cd::fsw::RootState::ok; };
+        l.read_chunk = [this](const std::string& path, std::uint64_t offset, std::size_t max_bytes) {
+            cd::rd::Chunk c;
+            const auto it = files.find(path);
+            if (it == files.end()) {
+                c.status = cd::rd::ReadStatus::not_found;
+                return c;
+            }
+            ++reads[path];
+            if (offset == 0) {
+                ++reads_from_zero;
+                ++read_number[path];
+            }
+            std::string served = it->second;
+            if (mutate)
+                mutate(path, read_number[path], served);
+            const std::size_t at = static_cast<std::size_t>(std::min<std::uint64_t>(offset, served.size()));
+            const std::size_t n = std::min({max_bytes, chunk_limit, served.size() - at});
+            c.status = cd::rd::ReadStatus::ok;
+            c.bytes = served.substr(at, n);
+            c.eof = n < max_bytes; // a short read: fewer bytes than asked
+            c.stamp.size = it->second.size(); // the stamp never moves: only the content does
+            c.stamp.mtime_s = 1;
+            return c;
+        };
+        l.now = [] { return std::chrono::steady_clock::now(); };
+        l.fs.now = l.now;
+        return l;
+    }
+};
+
+cd::FileRoot root_over(const std::string& root, std::function<cd::Admit(const std::string&)> admit = {}) {
+    cd::FileRoot r;
+    r.id = "test:" + root;
+    r.kind = "file";
+    r.root = root;
+    r.store_id = root;
+    r.parse = [](const std::string& name, std::string& bytes) { return cd::parse_cert_file(name, bytes); };
+    r.admit = std::move(admit);
+    return r;
+}
+
+struct Walked {
+    std::vector<cd::Item> items;
+    std::vector<cd::SourceStatus> gaps;
+};
+
+Walked walk_all(const cd::ReadFn& read) {
+    Walked out;
+    std::string position;
+    for (int guard = 0; guard < 1000; ++guard) {
+        cd::Chunk c = read(position, 256, 1u << 24);
+        REQUIRE(c.ok);
+        for (auto& g : c.gaps)
+            out.gaps.push_back(g);
+        for (auto& i : c.items)
+            out.items.push_back(std::move(i));
+        if (c.finished)
+            return out;
+        position = c.end_position;
+    }
+    FAIL("the walk did not finish");
+    return out;
+}
+
+cd::Request request_with(std::map<std::string, std::string> params, std::span<const std::string_view> kinds) {
+    return cd::parse_request([&](std::string_view name) {
+        const auto it = params.find(std::string(name));
+        return it == params.end() ? std::string{} : it->second;
+    }, kinds);
+}
+
+} // namespace
+
+TEST_CASE("scan request: source_kinds is a closed vocabulary per action, never a silent empty answer",
+          "[certificates_scan][kinds]") {
+    // positive controls: each action accepts its own vocabulary
+    CHECK(request_with({{"source_kinds", "trust,machine"}}, cd::kSourceKinds).error.empty());
+    const cd::Request scan_ok = request_with({{"source_kinds", "file"}}, cd::kScanSourceKinds);
+    CHECK(scan_ok.error.empty());
+    REQUIRE(scan_ok.source_kinds.size() == 1);
+    CHECK(scan_ok.source_kinds[0] == "file");
+    // the negatives
+    CHECK(request_with({{"source_kinds", "file"}}, cd::kSourceKinds).error == "bad_source_kinds");
+    CHECK(request_with({{"source_kinds", "trust"}}, cd::kScanSourceKinds).error == "bad_source_kinds");
+    CHECK(request_with({{"source_kinds", "file,machine"}}, cd::kScanSourceKinds).error == "bad_source_kinds");
+}
+
+TEST_CASE("scan coverage: the four reasons a keystore read can give are in the closed table", "[certificates_scan][kinds]") {
+    for (const auto r : {"keystore_locked", "format_unsupported", "kdf_over_bound", "user_dir_unmeasured"})
+        CHECK(cd::known_reason(r));
+    CHECK_FALSE(cd::known_reason("keystore_locked "));
+}
+
+TEST_CASE("scan file source: the admit rule decides what is opened, and an unsupported name is reported without a read",
+          "[certificates_scan][admit]") {
+    const std::string der = raw_of(corpus::kRsaLeafHex);
+    FakeTree tree;
+    tree.files["/r/a.pem"] = pem_of(der);
+    tree.files["/r/skipped.txt"] = pem_of(der); // would parse, but the rule never admits it
+    tree.files["/r/old.kdb"] = "kdb bytes";
+    const auto admit = [](const std::string& name) {
+        if (name == "skipped.txt")
+            return cd::Admit::skip;
+        if (name == "old.kdb")
+            return cd::Admit::unsupported;
+        return cd::Admit::read;
+    };
+    const Walked walked = walk_all(cd::file_reader(root_over("/r", admit), tree.leg()));
+    REQUIRE(walked.items.size() == 1);
+    CHECK(walked.items[0].occ.store_or_path == "/r/a.pem");
+    REQUIRE(walked.gaps.size() == 1);
+    CHECK(walked.gaps[0].state == "unsupported");
+    CHECK(walked.gaps[0].reason == "format_unsupported");
+    CHECK(tree.reads.contains("/r/a.pem"));
+    CHECK_FALSE(tree.reads.contains("/r/skipped.txt")); // never opened
+    CHECK_FALSE(tree.reads.contains("/r/old.kdb"));     // recognised by name, never read
+
+    // positive control: with no rule (discover) every file is read, so the same two files are opened
+    FakeTree open;
+    open.files = tree.files;
+    (void)walk_all(cd::file_reader(root_over("/r"), open.leg()));
+    CHECK(open.reads.contains("/r/skipped.txt"));
+    CHECK(open.reads.contains("/r/old.kdb"));
+}
+
+TEST_CASE("scan file source: the root's depth is the walk's depth", "[certificates_scan][admit]") {
+    const std::string der = raw_of(corpus::kRsaLeafHex);
+    const auto found_with = [&](std::size_t depth) {
+        FakeTree tree;
+        tree.files["/r/top.pem"] = pem_of(der);
+        tree.files["/r/one/mid.pem"] = pem_of(der);
+        tree.files["/r/one/two/low.pem"] = pem_of(der);
+        cd::FileRoot root = root_over("/r");
+        root.depth = depth;
+        std::vector<std::string> paths;
+        for (const auto& item : walk_all(cd::file_reader(root, tree.leg())).items)
+            paths.push_back(item.occ.store_or_path);
+        std::ranges::sort(paths);
+        return paths;
+    };
+    CHECK(found_with(0) == std::vector<std::string>{"/r/top.pem"});
+    CHECK(found_with(1) == std::vector<std::string>{"/r/one/mid.pem", "/r/top.pem"});
+    CHECK(found_with(2).size() == 3);
+}
+
+TEST_CASE("scan file source: a container's alias and key answer reach the occurrence", "[certificates_scan][admit]") {
+    const std::string der = raw_of(corpus::kRsaLeafHex);
+    FakeTree tree;
+    tree.files["/r/a.pem"] = pem_of(der);
+    cd::FileRoot root = root_over("/r");
+    root.parse = [&](const std::string&, std::string&) {
+        cd::ParsedFile p;
+        cd::FileObject o;
+        o.der.assign(der.begin(), der.end());
+        o.alias = "my|alias\nline"; // escaped by the row layer, never here
+        o.key_association = "present";
+        p.objects.push_back(std::move(o));
+        return p;
+    };
+    const Walked walked = walk_all(cd::file_reader(root, tree.leg()));
+    REQUIRE(walked.items.size() == 1);
+    CHECK(walked.items[0].occ.alias == "my|alias\nline");
+    const auto& props = walked.items[0].occ.props;
+    CHECK(std::ranges::any_of(props, [](const sc::Prop& p) { return p.key == "key.association" && p.value == "present"; }));
+
+    // positive control: the default answer is the one discover always gave
+    FakeTree plain;
+    plain.files["/r/a.pem"] = pem_of(der);
+    const Walked def = walk_all(cd::file_reader(root_over("/r"), plain.leg()));
+    REQUIRE(def.items.size() == 1);
+    CHECK(def.items[0].occ.alias.empty());
+    CHECK(std::ranges::any_of(def.items[0].occ.props,
+                              [](const sc::Prop& p) { return p.key == "key.association" && p.value == "unknown"; }));
+}

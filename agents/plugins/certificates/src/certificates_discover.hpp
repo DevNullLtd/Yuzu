@@ -88,11 +88,16 @@ namespace st = ::yuzu::shared::sealed_token;
 inline constexpr std::array<std::string_view, 6> kSourceKinds = {"machine", "user",       "service",
                                                                  "policy",  "enterprise", "trust"};
 
+/// The one source kind of `scan` (certificates_scan.hpp): a root holds files of mixed formats, the format is the
+/// property `container.format`. `source_kinds` is a closed vocabulary per action: `discover` refuses `file` and
+/// `scan` refuses the six above (both answer `bad_source_kinds`), so neither silently reads nothing.
+inline constexpr std::array<std::string_view, 1> kScanSourceKinds = {"file"};
+
 /// The states of a coverage row, and every reason a shell may give one. Closed: a token not in these tables
 /// is a defect (tests/unit/test_certificates_discover*.cpp pin each shell's reasons to the table).
 inline constexpr std::array<std::string_view, 5> kCoverageStates = {"complete", "partial", "inaccessible",
                                                                     "unsupported", "not_attempted"};
-inline constexpr std::array<std::string_view, 25> kCoverageReasons = {
+inline constexpr std::array<std::string_view, 29> kCoverageReasons = {
     "absent",
     "permission_denied",
     "root_is_link",
@@ -118,6 +123,10 @@ inline constexpr std::array<std::string_view, 25> kCoverageReasons = {
     "no_progress",
     "slice_continues",
     "refused_mount",
+    "keystore_locked",
+    "format_unsupported",
+    "kdf_over_bound",
+    "user_dir_unmeasured",
 };
 
 [[nodiscard]] constexpr bool known_reason(std::string_view r) noexcept {
@@ -218,7 +227,8 @@ namespace detail {
 } // namespace detail
 
 /// Reads and validates the parameters. `get(name)` returns the parameter's text, empty when it is absent.
-[[nodiscard]] inline Request parse_request(const ParamFn& get) {
+/// `vocabulary` is the action's `source_kinds` vocabulary (discover's six by default, `kScanSourceKinds` for scan).
+[[nodiscard]] inline Request parse_request(const ParamFn& get, std::span<const std::string_view> vocabulary = kSourceKinds) {
     Request r;
     r.cursor = get("cursor");
     if (const std::string kinds = get("source_kinds"); !kinds.empty()) {
@@ -231,7 +241,7 @@ namespace detail {
                 k.erase(k.begin());
             while (!k.empty() && k.back() == ' ')
                 k.pop_back();
-            if (std::ranges::find(kSourceKinds, k) == kSourceKinds.end()) {
+            if (std::ranges::find(vocabulary, k) == vocabulary.end()) {
                 r.error = "bad_source_kinds";
                 return r;
             }
@@ -529,6 +539,8 @@ struct FileObject {
     std::vector<unsigned char> der;
     std::uint64_t offset = 0;
     std::vector<sc::Prop> props;
+    std::string alias{};                      ///< the container's own name for it (a keystore alias); empty for a file
+    std::string key_association = "unknown";  ///< `present`, `none` or `unknown`: the container's own answer, no key is opened
 };
 
 struct ParsedFile {
@@ -559,12 +571,21 @@ struct FileLeg {
     std::function<bool()> stop; ///< empty: never
 };
 
+/// What a root makes of one file from its name alone (FileRoot::admit).
+enum class Admit {
+    skip,        ///< not a candidate: never opened
+    read,        ///< read in full and parsed
+    unsupported, ///< a format recognised by name and never read: one `unsupported|format_unsupported` gap
+};
+
 struct FileRoot {
     std::string id;
     std::string kind;
     std::string root; ///< absolute, no `..`
     std::string store_id;
     FileParser parse;
+    std::size_t depth = kWalkDepth;                      ///< directory levels walked below the root
+    std::function<Admit(const std::string& name)> admit{}; ///< empty: every file is read (discover)
 };
 
 namespace detail {
@@ -699,11 +720,21 @@ inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
         };
         std::optional<Found> found;
         fsw::WalkLimits limits;
-        limits.max_depth = kWalkDepth; // a directory is listed whole: paged_dirs waits for #9314
+        limits.max_depth = root.depth; // a directory is listed whole: paged_dirs waits for #9314
         const auto visit = [&](const std::string& dir, const fsw::DirEntry& entry, std::uint64_t) {
             if (entry.type != fsw::DirEntry::Type::file)
                 return false;
+            const Admit admit = root.admit ? root.admit(entry.name) : Admit::read;
+            if (admit == Admit::skip)
+                return false;
             const std::string path = fsw::walk_detail::join(dir, entry.name);
+            if (admit == Admit::unsupported) { // recognised by name, never read
+                Found u;
+                u.path = path;
+                u.parsed.gaps.push_back({"unsupported", "format_unsupported"});
+                found = std::move(u);
+                return true;
+            }
             rd::ReadBudget budget;
             budget.max_bytes = kFileWindowBytes;
             budget.chunk_bytes = kFileChunkBytes;
@@ -770,6 +801,7 @@ inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
             item.occ.offset = o.offset;
             item.occ.discriminator = std::to_string(o.offset);
             item.occ.props = std::move(o.props);
+            item.occ.alias = std::move(o.alias);
             if (found->stamp) {
                 const auto time_prop = [&](const char* key, std::int64_t secs) {
                     const std::string t = sc::der::rfc3339_from_epoch(secs);
@@ -780,7 +812,7 @@ inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
                 if (found->stamp->birth_s) // only where the OS reported one, never a stand-in
                     time_prop("file.birth", *found->stamp->birth_s);
             }
-            for (auto& p : key_answer("unknown")) // a file says nothing about a key
+            for (auto& p : key_answer(o.key_association)) // a file says nothing about a key unless its container does
                 item.occ.props.push_back(std::move(p));
             item.position_before = k == 0 ? detail::encode_file_pos({resume->pos, 0, std::nullopt})
                                           : detail::encode_file_pos({resume->pos, k, found->stamp});
@@ -808,7 +840,11 @@ inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
                 detail::push_unique(out.gaps, {"partial", "unreadable_file"});
                 continue;
             }
-            out.objects.push_back({{o.der.begin(), o.der.end()}, o.offset, std::move(o.props)});
+            FileObject object;
+            object.der.assign(o.der.begin(), o.der.end());
+            object.offset = o.offset;
+            object.props = std::move(o.props);
+            out.objects.push_back(std::move(object));
         }
         if (parsed.cut)
             detail::push_unique(out.gaps, {"partial", "walk_budget"});
