@@ -711,9 +711,10 @@ void WebhookStore::deliver_single(const WebhookDeliveryTarget& wh, const std::st
             status_code = outcome.status;
             if (outcome.body_discarded)
                 spdlog::warn("WebhookStore: delivery to {} (webhook {}): status {} received, response "
-                             "body discarded (over the {} byte cap, or the read failed)",
+                             "body discarded (over the {} byte cap, or the read failed): {}",
                              url_log_host(wh.url), wh.id, outcome.status,
-                             static_cast<std::size_t>(OutboundBodyCap::StatusOnly));
+                             static_cast<std::size_t>(OutboundBodyCap::StatusOnly),
+                             httplib::to_string(outcome.error));
         } else {
             error = "connection_failed";
             spdlog::warn("WebhookStore: delivery to {} (webhook {}) failed: {}",

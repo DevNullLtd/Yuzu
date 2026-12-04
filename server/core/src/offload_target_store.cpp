@@ -950,9 +950,10 @@ void OffloadTargetStore::deliver_single(const OffloadDeliveryTarget& tgt,
             status_code = outcome.status;
             if (outcome.body_discarded)
                 spdlog::warn("OffloadTargetStore: delivery to {} (target {}): status {} received, response "
-                             "body discarded (over the {} byte cap, or the read failed)",
+                             "body discarded (over the {} byte cap, or the read failed): {}",
                              url_log_host(tgt.url), tgt.id, outcome.status,
-                             static_cast<std::size_t>(OutboundBodyCap::StatusOnly));
+                             static_cast<std::size_t>(OutboundBodyCap::StatusOnly),
+                             httplib::to_string(outcome.error));
         } else {
             error = "connection_failed";
             spdlog::warn("OffloadTargetStore: delivery to {} (target {}) failed: {}",
