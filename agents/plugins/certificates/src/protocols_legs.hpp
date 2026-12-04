@@ -32,6 +32,7 @@
 
 #include <fs_read.hpp>
 #include <fs_walk.hpp>
+#include <network_fstype.hpp>
 
 #include <yuzu/agent/bounded_status.hpp>
 #include <yuzu/agent/win_registry_read.hpp>
@@ -73,7 +74,7 @@ inline constexpr std::array<std::string_view, 4> kUnverifiedSources = {"win.winr
 // The injected boundaries
 // ---------------------------------------------------------------------------
 
-enum class ReadStatus { ok, absent, unreadable, refused_mount, over_bound };
+enum class ReadStatus { ok, absent, unreadable, refused_mount, mount_table_unreadable, over_bound };
 
 struct FileRead {
     ReadStatus status = ReadStatus::unreadable;
@@ -82,7 +83,7 @@ struct FileRead {
 /// Reads one regular file whole, up to kMaxConfigBytes, following no link.
 using ReadFileFn = std::function<FileRead(const std::string& path)>;
 
-enum class ListStatus { ok, absent, unreadable, refused_mount };
+enum class ListStatus { ok, absent, unreadable, refused_mount, mount_table_unreadable };
 struct ListResult {
     ListStatus status = ListStatus::unreadable;
     std::vector<std::string> names; ///< regular files, one level (no link, no directory)
@@ -238,15 +239,32 @@ using ReaderFn = std::function<ReaderCall(const std::string& path, const std::ve
                                           std::uint64_t offset, std::size_t max_bytes)>;
 using Clock = std::function<std::chrono::steady_clock::time_point()>;
 
+/// The network mounts the reader and the walker must refuse; nullopt when the host's mount table could not
+/// be read in full. An unreadable table is NOT an empty host: nothing is read or listed without one.
+using RefusedMounts = std::optional<std::vector<std::string>>;
+
+/// Linux: the strict reading of /proc/self/mountinfo `text` (every FUSE client the list does not know to be
+/// local, and an overlay over a network mount, are refused too); nullopt when the table was not read in full.
+[[nodiscard]] inline RefusedMounts linux_refused_mounts(bool table_read, std::string_view text) {
+    if (!table_read)
+        return std::nullopt;
+    return yuzu::shared::network_mount_points(text, /*strict=*/true);
+}
+
 /// One regular file, read whole through `reader` up to kMaxConfigBytes, every chunk against `deadline`;
-/// the bytes of a read that did not complete are wiped, never returned.
-[[nodiscard]] inline FileRead read_config_file(const std::string& path, const std::vector<std::string>& refused_mounts,
+/// the bytes of a read that did not complete are wiped, never returned. Answers
+/// mount_table_unreadable, with no call, when the mount table could not be read.
+[[nodiscard]] inline FileRead read_config_file(const std::string& path, const RefusedMounts& refused_mounts,
                                                std::chrono::steady_clock::time_point deadline, const ReaderFn& reader,
                                                const Clock& now) {
     namespace fr = yuzu::shared::fs_read;
     FileRead out;
+    if (!refused_mounts) { // no mount table, no call: the reader would judge the path against an empty host
+        out.status = ReadStatus::mount_table_unreadable;
+        return out;
+    }
     const fr::ReadChunkFn chunk = [&](std::uint64_t offset, std::size_t max_bytes) {
-        return reader(path, refused_mounts, offset, max_bytes).chunk;
+        return reader(path, *refused_mounts, offset, max_bytes).chunk;
     };
     fr::ReadBudget budget;
     budget.max_bytes = kMaxConfigBytes + 1; // one byte more than allowed: its arrival is the proof of over-size
@@ -287,13 +305,17 @@ using Clock = std::function<std::chrono::steady_clock::time_point()>;
 }
 
 /// One directory level through the walker leg `ops`: files and directories only; a path at or under a
-/// refused mount is refused before any call.
+/// refused mount is refused before any call, and with no mount table nothing is listed.
 [[nodiscard]] inline ListResult list_config_dir(const yuzu::shared::fs_walk::FsOps& ops, const std::string& dir,
-                                                std::size_t max_entries, const std::vector<std::string>& refused_mounts) {
+                                                std::size_t max_entries, const RefusedMounts& refused_mounts) {
     using yuzu::shared::fs_walk::DirEntry;
     using yuzu::shared::fs_walk::ListError;
     ListResult out;
-    if (under_mount(dir, refused_mounts)) {
+    if (!refused_mounts) {
+        out.status = ListStatus::mount_table_unreadable;
+        return out;
+    }
+    if (under_mount(dir, *refused_mounts)) {
         out.status = ListStatus::refused_mount;
         return out;
     }
@@ -396,6 +418,9 @@ public:
         case ReadStatus::refused_mount:
             end_.note(CoverageState::inaccessible, reason::refused_mount);
             return true;
+        case ReadStatus::mount_table_unreadable:
+            end_.note(CoverageState::inaccessible, reason::mount_table_unreadable);
+            return true;
         case ReadStatus::over_bound:
             end_.note(CoverageState::partial, reason::config_over_parse_bound);
             return true;
@@ -430,6 +455,9 @@ public:
             return std::nullopt;
         case ListStatus::refused_mount:
             end_.note(CoverageState::inaccessible, reason::refused_mount);
+            return std::nullopt;
+        case ListStatus::mount_table_unreadable:
+            end_.note(CoverageState::inaccessible, reason::mount_table_unreadable);
             return std::nullopt;
         case ListStatus::ok:
             break;

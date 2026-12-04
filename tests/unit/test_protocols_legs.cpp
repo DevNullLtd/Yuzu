@@ -277,10 +277,23 @@ TEST_CASE("protocols legs: an absent file is complete with reason absent, an unr
     f.file_status["/etc/ssh/sshd_config"] = ReadStatus::refused_mount;
     CHECK(collect(sshd, f).end.reason == reason::refused_mount);
 
+    f.file_status["/etc/ssh/sshd_config"] = ReadStatus::mount_table_unreadable;
+    g = collect(sshd, f);
+    CHECK(g.end.state == CoverageState::inaccessible);
+    CHECK(g.end.reason == reason::mount_table_unreadable);
+
     f.file_status["/etc/ssh/sshd_config"] = ReadStatus::over_bound;
     g = collect(sshd, f);
     CHECK(g.end.state == CoverageState::partial);
     CHECK(g.end.reason == reason::config_over_parse_bound);
+
+    // a listing refused for want of a mount table is its own reason too
+    Fake d;
+    d.files["/etc/nginx/nginx.conf"] = nginx_with_include("conf.d/*.conf");
+    d.dir_status["/etc/nginx/conf.d"] = ListStatus::mount_table_unreadable;
+    g = collect(find(plan_linux(), "linux.nginx"), d);
+    CHECK(g.end.state == CoverageState::inaccessible);
+    CHECK(g.end.reason == reason::mount_table_unreadable);
 }
 
 TEST_CASE("protocols legs: crypto-policies absent everywhere is not attempted with its own reason", "[protocols][legs]") {
@@ -580,7 +593,7 @@ TEST_CASE("protocols legs: the macOS profiles command and the managed preference
 TEST_CASE("protocols legs: a file read maps every reader answer to one leg status", "[protocols][legs][boundary]") {
     using S = fr::ReadStatus;
     const auto read = [](FakeReader& r, TimePoint deadline = kNever, const Clock& now = kFrozenClock) {
-        return read_config_file("/etc/ssh/sshd_config", {}, deadline, r.fn(), now);
+        return read_config_file("/etc/ssh/sshd_config", std::vector<std::string>{}, deadline, r.fn(), now);
     };
 
     FakeReader whole;
@@ -644,7 +657,8 @@ TEST_CASE("protocols legs: a directory listing keeps files and directories and s
     canned.entries = {entry("a.conf", T::file), entry("sub", T::dir), entry("l.conf", T::link),
                       entry("m", T::network_mount), entry("fifo", T::other)};
     canned.truncated = true;
-    auto got = list_config_dir(ops, "/etc/nginx/conf.d", kMaxListEntries, {});
+    const RefusedMounts none = std::vector<std::string>{};
+    auto got = list_config_dir(ops, "/etc/nginx/conf.d", kMaxListEntries, none);
     CHECK(got.status == ListStatus::ok);
     CHECK(got.truncated);
     CHECK(got.names == std::vector<std::string>{"a.conf"});
@@ -652,19 +666,82 @@ TEST_CASE("protocols legs: a directory listing keeps files and directories and s
 
     // a refused mount is answered before the walker is asked
     listed.clear();
-    got = list_config_dir(ops, "/mnt/nfs/conf.d", kMaxListEntries, {"/mnt/nfs"});
+    const RefusedMounts nfs = std::vector<std::string>{"/mnt/nfs"};
+    got = list_config_dir(ops, "/mnt/nfs/conf.d", kMaxListEntries, nfs);
     CHECK(got.status == ListStatus::refused_mount);
     CHECK(listed.empty());
-    CHECK(list_config_dir(ops, "/mnt/nfsx/conf.d", kMaxListEntries, {"/mnt/nfs"}).status == ListStatus::ok); // component boundary
+    CHECK(list_config_dir(ops, "/mnt/nfsx/conf.d", kMaxListEntries, nfs).status == ListStatus::ok); // component boundary
 
     canned = {};
     canned.error = true;
     canned.cause = fsw::ListError::permission_denied;
-    CHECK(list_config_dir(ops, "/etc/x", kMaxListEntries, {}).status == ListStatus::unreadable);
+    CHECK(list_config_dir(ops, "/etc/x", kMaxListEntries, none).status == ListStatus::unreadable);
     canned.cause = fsw::ListError::dataless;
-    CHECK(list_config_dir(ops, "/etc/x", kMaxListEntries, {}).status == ListStatus::unreadable);
+    CHECK(list_config_dir(ops, "/etc/x", kMaxListEntries, none).status == ListStatus::unreadable);
     canned.cause = fsw::ListError::unreadable;
-    CHECK(list_config_dir(ops, "/etc/x", kMaxListEntries, {}).status == ListStatus::absent);
+    CHECK(list_config_dir(ops, "/etc/x", kMaxListEntries, none).status == ListStatus::absent);
+}
+
+TEST_CASE("protocols legs: a mount table that could not be read refuses every read and listing, with no call",
+          "[protocols][legs][boundary]") {
+    FakeReader reader;
+    reader.bytes = "Ciphers a\n";
+    fsw::FsOps ops;
+    int listed = 0;
+    ops.list = [&](const std::string&, std::size_t) {
+        ++listed;
+        return fsw::ListResult{};
+    };
+
+    // the decision: the table text is read strictly, and a table not read in full is no table
+    CHECK_FALSE(linux_refused_mounts(false, "").has_value());
+    CHECK_FALSE(linux_refused_mounts(false, "22 1 8:1 / / rw - ext4 /dev/sda1 rw\n").has_value());
+    const RefusedMounts empty_host = linux_refused_mounts(true, "22 1 8:1 / / rw - ext4 /dev/sda1 rw\n");
+    REQUIRE(empty_host.has_value()); // a table that was read and names no network mount is an answer
+    CHECK(empty_host->empty());
+
+    // the read and the listing answer without any OS call
+    const auto file = read_config_file("/mnt/nfs/x.conf", std::nullopt, kNever, reader.fn(), kFrozenClock);
+    CHECK(file.status == ReadStatus::mount_table_unreadable);
+    CHECK(file.text.empty());
+    CHECK(list_config_dir(ops, "/mnt/nfs/conf.d", kMaxListEntries, std::nullopt).status == ListStatus::mount_table_unreadable);
+    CHECK(reader.paths.empty());
+    CHECK(listed == 0);
+
+    // end to end through the same wiring the shells use: the source is inaccessible, with its own reason
+    Boundaries b;
+    b.read_file = [&](const std::string& path) {
+        return read_config_file(path, std::nullopt, kNever, reader.fn(), kFrozenClock);
+    };
+    b.list_dir = [&](const std::string& dir, std::size_t max) { return list_config_dir(ops, dir, max, std::nullopt); };
+    b.out_of_time = [] { return false; };
+    const RowSink sink = [](const Row&) { return true; };
+    const auto end = collect_source(find(plan_linux(), "linux.sshd"), b, sink);
+    CHECK(end.state == CoverageState::inaccessible);
+    CHECK(end.reason == reason::mount_table_unreadable);
+    CHECK(reader.paths.empty());
+    CHECK(listed == 0);
+}
+
+TEST_CASE("protocols legs: the mount table is read strictly and its entries reach the reader", "[protocols][legs][boundary]") {
+    const std::string table =
+        "22 1 8:1 / / rw - ext4 /dev/sda1 rw\n"
+        "36 22 0:30 / /mnt/nfs rw,relatime shared:1 - nfs4 server:/export rw,vers=4.2\n"
+        "40 22 0:35 / /mnt/fuse rw - fuse.unknownfs unknown rw\n"
+        "41 22 0:36 / /var/lib/overlay rw - overlay overlay rw,lowerdir=/mnt/nfs/lower,upperdir=/var/u,workdir=/var/w\n";
+    const RefusedMounts mounts = linux_refused_mounts(true, table);
+    REQUIRE(mounts.has_value());
+    // strict: the unlisted FUSE client and the overlay over a network mount are refused as well
+    CHECK(mounts == std::vector<std::string>{"/mnt/nfs", "/mnt/fuse", "/var/lib/overlay"});
+    CHECK(yuzu::shared::network_mount_points(table) == std::vector<std::string>{"/mnt/nfs"});
+
+    FakeReader reader;
+    reader.bytes = "Ciphers a\n";
+    const auto got = read_config_file("/etc/ssh/sshd_config", mounts, kNever, reader.fn(), kFrozenClock);
+    CHECK(got.status == ReadStatus::ok);
+    REQUIRE_FALSE(reader.mounts_seen.empty());
+    for (const auto& seen : reader.mounts_seen)
+        CHECK(seen == *mounts); // the reader judges the path and the opened file against exactly these
 }
 
 TEST_CASE("protocols legs: glob_match follows fnmatch for one component", "[protocols][legs]") {

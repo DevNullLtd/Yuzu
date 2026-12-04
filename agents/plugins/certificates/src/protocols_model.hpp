@@ -178,6 +178,7 @@ namespace reason {
 inline constexpr std::string_view absent = "absent";
 inline constexpr std::string_view unreadable = "unreadable";
 inline constexpr std::string_view refused_mount = "refused_mount";
+inline constexpr std::string_view mount_table_unreadable = "mount_table_unreadable";
 inline constexpr std::string_view config_over_parse_bound = "config_over_parse_bound";
 inline constexpr std::string_view value_over_bound = "value_over_bound";
 inline constexpr std::string_view include_depth = "include_depth";

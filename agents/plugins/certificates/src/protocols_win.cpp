@@ -42,7 +42,7 @@ std::string env_dir(const wchar_t* name) {
 Boundaries make_os_boundaries(std::chrono::steady_clock::time_point deadline) {
     const auto ops = std::make_shared<const yuzu::shared::fs_walk::FsOps>(
         yuzu::shared::fs_walk::make_fs_ops(yuzu::shared::fs_walk::live_drive_class));
-    const std::vector<std::string> no_mounts; // Windows reads fixed local volumes only
+    const RefusedMounts no_mounts = std::vector<std::string>{}; // Windows reads fixed local volumes only
     Boundaries b;
     b.read_file = [no_mounts, deadline](const std::string& path) {
         return read_config_file(walk_form(path), no_mounts, deadline, read_chunk_call, steady_now);

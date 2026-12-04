@@ -17,8 +17,11 @@
 namespace yuzu::certificates_protocols {
 
 Boundaries make_os_boundaries(std::chrono::steady_clock::time_point deadline) {
-    const auto mounts = yuzu::shared::read_macos_network_mounts().value_or(std::vector<std::string>{});
-    const auto ops = std::make_shared<const yuzu::shared::fs_walk::FsOps>(yuzu::shared::fs_walk::make_fs_ops(mounts));
+    // A table that reads zero entries is a failed read: nullopt refuses every read and listing
+    // (mount_table_unreadable), it is not an empty host.
+    const RefusedMounts mounts = yuzu::shared::read_macos_network_mounts();
+    const auto ops = std::make_shared<const yuzu::shared::fs_walk::FsOps>(
+        yuzu::shared::fs_walk::make_fs_ops(mounts.value_or(std::vector<std::string>{})));
     Boundaries b;
     b.read_file = [mounts, deadline](const std::string& path) {
         return read_config_file(path, mounts, deadline, read_chunk_call, steady_now);

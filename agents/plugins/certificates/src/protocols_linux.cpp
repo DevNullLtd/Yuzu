@@ -19,7 +19,6 @@
 
 #if defined(__linux__)
 #include <fs_walk_posix.hpp>
-#include <network_fstype.hpp>
 #include <posix_secure_read.hpp>
 #endif
 
@@ -35,12 +34,12 @@ ReaderCall read_chunk_call(const std::string& path, const std::vector<std::strin
 #if defined(__linux__)
 
 Boundaries make_os_boundaries(std::chrono::steady_clock::time_point deadline) {
-    // The network mounts of this process's mount table; an unreadable table leaves the list empty (the
-    // content reader still judges the filesystem of the file it opens).
-    std::vector<std::string> mounts;
-    if (const auto table = yuzu::shared::read_file_no_follow("/proc/self/mountinfo", 16 * 1024 * 1024); table.ok())
-        mounts = yuzu::shared::network_mount_points(table.data);
-    const auto ops = std::make_shared<const yuzu::shared::fs_walk::FsOps>(yuzu::shared::fs_walk::make_fs_ops(mounts));
+    // The network mounts of this process's mount table. A table that cannot be read in full refuses every
+    // read and listing (mount_table_unreadable): it is not an empty host.
+    const auto table = yuzu::shared::read_file_no_follow("/proc/self/mountinfo", 16 * 1024 * 1024);
+    const RefusedMounts mounts = linux_refused_mounts(table.ok(), table.data);
+    const auto ops = std::make_shared<const yuzu::shared::fs_walk::FsOps>(
+        yuzu::shared::fs_walk::make_fs_ops(mounts.value_or(std::vector<std::string>{})));
     Boundaries b;
     b.read_file = [mounts, deadline](const std::string& path) {
         return read_config_file(path, mounts, deadline, read_chunk_call, steady_now);
