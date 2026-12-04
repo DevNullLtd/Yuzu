@@ -288,6 +288,9 @@ implementation is.
 | certificates | delete | linux | supported | 1 | libcrypto X509 match + held-dirfd openat/fstatat/unlinkat with pre-unlink identity recheck | - |
 | certificates | delete | macos | constrained | 2 | security delete-certificate via subprocess runner | SystemRootCertificates.keychain is sealed under SIP and rejected outright; only System/MY store deletes are supported |
 | certificates | delete | windows | supported | 1 | CryptoAPI (CertDeleteCertificateFromStore) | - |
+| certificates | discover | linux | supported | 1 | bounded content read + ordered walker over the fixed trust roots, libcrypto + the in-tree DER walk | - |
+| certificates | discover | macos | constrained | 2 | SecItem keychain pages + trust settings (in-process, bounded) + security find-certificate argv via subprocess runner (login) | other users' login keychains and the user trust domain need a user session and are reported not_attempted |
+| certificates | discover | windows | constrained | 1 | CryptoAPI (CertEnumSystemStore, CertEnumCertificatesInStore, bounded) | the hive-backed stores of a profile whose hive is not loaded are reported not_attempted; only its My store is read from disk |
 | chargen | chargen_start | linux | supported | 1 | in-process | - |
 | chargen | chargen_start | macos | supported | 1 | in-process | - |
 | chargen | chargen_start | windows | supported | 1 | in-process | - |
