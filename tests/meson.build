@@ -3930,9 +3930,11 @@ test('server feature option lint',
   timeout: 300,
 )
 
-# Three shards of one selftest (`<index>/<count>` picks every count-th case): it runs the real runner
-# in a fresh set of shells per case, which takes about 19 s on an idle Windows runner and passed the
-# 30 s limit on a loaded one (#8207), the split the CI guard's own warning asks for.
+# Three shards of one selftest: it runs the real runner in a fresh set of shells per case, which takes
+# about 28 s in all on an idle Windows runner, and passed the 30 s limit as one test on a loaded one
+# (#8207). The cases go to shards by measured cost (SHARD_COST and assign_shards in the test file;
+# costliest first, each into the cheapest shard so far), not every third case by name, which put the
+# costly Common Test cases in one shard (#8371). A new case needs a SHARD_COST entry or every shard fails.
 test('local test runner platform selftest 1 of 3',
   _python3_test,
   args: [files('test_run_tests_platform.py'), '0/3'],
