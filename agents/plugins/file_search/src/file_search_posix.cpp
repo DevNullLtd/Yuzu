@@ -34,7 +34,7 @@
 
 #if !defined(_WIN32)
 
-#include "component_legs.hpp"
+#include <fs_walk_posix.hpp>
 
 #include <linux_thread_caps.hpp>
 #include <macos_dataless_off.hpp>
@@ -88,7 +88,7 @@ const std::string_view kExceptionProvenance = "linux:file_search:exception";
 namespace {
 
 /// The mounts one search reads: those at or under the root and those that contain it.
-[[nodiscard]] ci::MountKeep keep_for(const std::string& root) {
+[[nodiscard]] fsw::MountKeep keep_for(const std::string& root) {
     return [&root](const yuzu::shared::MountEntry& e) { return under(e.mount_point, root) || under(root, e.mount_point); };
 }
 
@@ -113,7 +113,7 @@ std::optional<yuzu::shared::MountTable> os_read_mounts(const std::string& root) 
     const sh::FileOpen table = sh::open_file_no_follow_at(mine.dir.fd(), "mountinfo");
     if (!table.opened())
         return std::nullopt;
-    return ci::read_mount_entries_stream([fd = table.file.fd()](char* buf, std::size_t len) { return ::read(fd, buf, len); },
+    return fsw::read_mount_entries_stream([fd = table.file.fd()](char* buf, std::size_t len) { return ::read(fd, buf, len); },
                                          keep_for(root));
 }
 
@@ -122,7 +122,7 @@ std::optional<yuzu::shared::MountTable> os_read_mounts(const std::string& root) 
 /// getmntinfo_r_np(MNT_NOWAIT): the kernel's cache, answered without a call into any server. The same keep
 /// rule as the Linux read; the plan itself lets a later entry for a mount point cover an earlier one. A
 /// table of zero entries is a failed read (the root mount is always listed), as is one with more kept
-/// mounts than ci::kMaxKeptMounts.
+/// mounts than fsw::kMaxKeptMounts.
 std::optional<yuzu::shared::MountTable> os_read_mounts(const std::string& root) {
     struct statfs* raw = nullptr;
     const int n = ::getmntinfo_r_np(&raw, MNT_NOWAIT);
@@ -130,9 +130,9 @@ std::optional<yuzu::shared::MountTable> os_read_mounts(const std::string& root) 
     if (n <= 0 || raw == nullptr)
         return std::nullopt;
     yuzu::shared::MountTable table = yuzu::shared::macos_mount_entries(raw, n);
-    const ci::MountKeep keep = keep_for(root);
+    const fsw::MountKeep keep = keep_for(root);
     std::erase_if(table.entries, [&keep](const yuzu::shared::MountEntry& e) { return !keep(e); });
-    if (table.entries.size() > ci::kMaxKeptMounts)
+    if (table.entries.size() > fsw::kMaxKeptMounts)
         return std::nullopt;
     return table;
 }
@@ -143,7 +143,7 @@ std::optional<yuzu::shared::MountTable> os_read_mounts(const std::string& root) 
 
 /// The hook the leg wraps around every lookup that may need the capability. Linux: raise it for the lookup
 /// and drop it after. macOS: none. Declared in file_search_execute.hpp: the shell test runs this one.
-ci::AroundLookup around_lookup_hook() {
+fsw::AroundLookup around_lookup_hook() {
 #if defined(__linux__)
     return [](const std::function<void()>& lookup) {
         const yuzu::shared::thread_caps::ScopedCapRaise raise;
@@ -158,24 +158,24 @@ UnitLeg os_make_leg(const Unit& unit) {
     // The cell the extent hook fills while the leaf is open; the facts wrapper below reads it back. One walk
     // runs one leg at a time on one worker, so no lock is needed.
     const auto cell = std::make_shared<FileExtents>();
-    ci::SearchHooks hooks;
+    fsw::SearchHooks hooks;
     hooks.around_lookup = around_lookup_hook();
     hooks.read_extents = [cell](int fd, const struct stat& st) { *cell = read_file_extents(fd, st); };
-    ci::SearchLeg leg = ci::make_search_leg(unit.prune, {}, std::move(hooks));
+    fsw::SearchLeg leg = fsw::make_search_leg(unit.prune, {}, std::move(hooks));
 
     UnitLeg out;
     out.ops = std::move(leg.ops);
     out.root_state = std::move(leg.root_state);
     // The header read of a name match, when the search carries a filter: the absolute path and the identity the
     // listing gave the file, handed to the one bounded agent-core read, which re-opens the file itself.
-    out.version = [](const std::string& dir, const ci::DirEntry& entry, fsr::FileIdentity id) {
+    out.version = [](const std::string& dir, const fsw::DirEntry& entry, fsr::FileIdentity id) {
         yuzu::agent::BinaryVersionRequest request;
-        request.path = ci::walk_detail::join(dir, entry.name);
+        request.path = fsw::walk_detail::join(dir, entry.name);
         request.expected_dev = id.dev;
         request.expected_id = id.file_id;
         return version_facts_of(yuzu::agent::read_binary_version(request, yuzu::agent::kBinaryVersionDeadline));
     };
-    out.facts = [facts = std::move(leg.facts), cell](const std::string& dir, const ci::DirEntry& entry) {
+    out.facts = [facts = std::move(leg.facts), cell](const std::string& dir, const fsw::DirEntry& entry) {
         *cell = FileExtents{};
         cell->state = ExtentsState::failed; // stays so when the leg never reached the extent reader
         FileFacts f;

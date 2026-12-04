@@ -83,9 +83,9 @@ confined_fs_win.cpp (the definition) and binary_version_read.cpp. A second calle
 recorded in the confined_fs row of .claude/routed-concerns.md.
 
 GREP LIMIT: lexical, and the forbidden list is exact spellings, not the whole class: a write, sync or read
-call spelled any other way is not seen. The match open is `PosixFs::match_facts` in component_fs_posix.cpp,
+call spelled any other way is not seen. The match open is `PosixFs::match_facts` in agents/shared/fs_walk_posix.hpp,
 which opens the leaf through `shared::open_file_no_follow_at` (`kFileFlags` in posix_secure_read.hpp); that
-file also holds the scan leg's `PosixFs::open_file` and `pread_range`, so it is outside the scope above, and the facts
+header also holds the scan leg's `PosixFs::open_file` and `pread_range`, so it is outside the scope above, and the facts
 tests of that file and `tests/unit/test_posix_secure_read.cpp` (the open flags are read-only, checked with
 `O_ACCMODE`) cover it. The gate cannot see a call built at run time, a function pointer to `read`, a
 syscall reached by number (the plugin's own `syscall(SYS_ioprio_set)` is one), an aliased store to
@@ -176,6 +176,8 @@ SRC_FORBIDDEN: list[tuple[str, str, str]] = [
      "a search reads no file, writes nothing, deletes nothing, moves nothing and maps nothing"),
     ("win-path-open", _ID + r"(?:CreateFile[AW2]?\(|NtCreateFile\b|NtOpenFile\b|FindFirstFile\w*)",
      "the plugin opens nothing by path: every open goes through confined_fs, parent-handle-relative"),
+    ("content-read-api", _ID + r"(?:read_file_content_chunk|set_file_content_for_test|open_checked|open_for_content|fs_read)\b",
+     "the bounded content reader and its content opens are not a file_search surface: file_search must not gain a content read"),
     ("confined-destructive", _ID + r"(?:unlink_at|delete_matching)\b",
      "the destructive members of confined_fs are never reachable from a search"),
     ("confined-data-open", _ID + r"open_file_read_at\b",
@@ -524,6 +526,11 @@ def selftest() -> int:
                           ("bounded-reader", "auto r = sh::read_file_no_follow_at(d, n, 4);"),
                           ("bounded-reader", "auto r = sh::read_file_bounded(d, n, 4);"),
                           ("bounded-reader", "auto r = sh::open_no_reparse(p);"),
+                          ("content-read-api", "auto r = yuzu::agent::read_file_content_chunk(p, {}, 0, 4, d);"),
+                          ("content-read-api", "yuzu::agent::detail::set_file_content_for_test(f, true);"),
+                          ("content-read-api", "auto o = fs.open_checked(p);"),
+                          ("content-read-api", "auto o = sh::open_for_content(p, c);"),
+                          ("content-read-api", "auto c = yuzu::shared::fs_read::stamped_chunk(s, r, 4);"),
                           ("win-io-call", "ReadFile(h, b, 4, &n, nullptr);"),
                           ("win-io-call", "::ReadFileEx(h, b, 4, &o, cb);"),
                           ("win-io-call", "ReadFileScatter(h, s, 4, nullptr, &o);"),
@@ -646,7 +653,10 @@ def selftest() -> int:
            "positional-read: an identifier that merely contains `pread` must not count")
     # The plugin's own names that begin with a pinned one are not the pinned call: exact spellings only.
     own = canonical("write_output(a); write_row = 1; read_file_extents(p); sync_state(1); recv_buf = 2; "
-                    "fwrite_x(1); ifstream_like = 3; O_CREATED = 1; async(f); prewrite(1);")
+                    "fwrite_x(1); ifstream_like = 3; O_CREATED = 1; async(f); prewrite(1); "
+                    "auto o = open_checked_x(p); auto m = my_fs_read; auto r = fs_reader(p); "
+                    "auto c = read_file_content_chunks(p); auto u = unset_file_content_for_test(1); "
+                    "auto v = reopen_for_content_x(p);")
     own_ids = {r for r, _ in source_problems(dict(src, **{driver: src[driver] + own}))}
     expect(own_ids == set(), f"scope: write_output(, read_file_extents( and the like must not count: {sorted(own_ids)}")
 
@@ -791,9 +801,9 @@ def selftest() -> int:
         "HANDLE h = CreateFileW(p, FILE_LIST_DIRECTORY, 0, 0, 3, 0, 0); DeleteFileW(p); DWORD d = DELETE;")})) == [],
            "scope: forbidden spellings in confined_fs_win.cpp must not count (it is pinned, not scanned)")
 
-    # A file out of scope is not scanned: the match open and pread_range live in component_fs_posix.cpp.
-    expect(os.path.join("agents", "plugins", "component_inventory", "src", "component_fs_posix.cpp") not in src,
-           "scope: component_fs_posix.cpp must stay outside the lexical scope (it holds pread_range)")
+    # A file out of scope is not scanned: the match open and pread_range live in fs_walk_posix.hpp.
+    expect(os.path.join("agents", "shared", "fs_walk_posix.hpp") not in src,
+           "scope: fs_walk_posix.hpp must stay outside the lexical scope (it holds pread_range)")
 
     # Part 2.
     def srv_ids(texts: dict[str, str]) -> set[str]:

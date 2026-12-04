@@ -109,7 +109,7 @@ bool on_ntfs(const Unit& u) {
     return u.fstype == "NTFS";
 }
 
-const ci::DirEntry* entry_named(const ci::ListResult& r, const std::string& name) {
+const fsw::DirEntry* entry_named(const fsw::ListResult& r, const std::string& name) {
     for (const auto& e : r.entries)
         if (e.name == name)
             return &e;
@@ -122,9 +122,9 @@ struct Probe {
     std::string dir;
     Probe(const Unit& u, const std::string& dir_label) : leg(os_make_leg(u)), dir(dir_label) {}
     [[nodiscard]] FileFacts facts(const std::string& name) {
-        const ci::ListResult listed = leg.ops.list(dir, 1000);
+        const fsw::ListResult listed = leg.ops.list(dir, 1000);
         REQUIRE_FALSE(listed.error);
-        const ci::DirEntry* e = entry_named(listed, name);
+        const fsw::DirEntry* e = entry_named(listed, name);
         REQUIRE(e != nullptr);
         return leg.facts(dir, *e);
     }
@@ -170,10 +170,10 @@ TEST_CASE("file_search windows shell: the leg is allocation only, and a volume t
     u.fstype = "NTFS";
     UnitLeg leg = os_make_leg(u); // no system call: this returns for any unit
     const auto state = leg.root_state(u.walk_root);
-    CHECK((state == ci::RootState::not_found || state == ci::RootState::other));
-    const ci::ListResult listed = leg.ops.list(u.walk_root, 10);
+    CHECK((state == fsw::RootState::not_found || state == fsw::RootState::other));
+    const fsw::ListResult listed = leg.ops.list(u.walk_root, 10);
     CHECK(listed.error);
-    ci::DirEntry e;
+    fsw::DirEntry e;
     e.name = "x";
     const FileFacts f = leg.facts(u.walk_root, e);
     CHECK_FALSE(f.facts.opened);
@@ -189,13 +189,13 @@ TEST_CASE("file_search windows shell: a listing names its entries and types, has
     const Unit u = unit_for(fx.root);
     const std::string label = label_of(fx.root);
     UnitLeg leg = os_make_leg(u);
-    const ci::ListResult top = leg.ops.list(label, 100);
+    const fsw::ListResult top = leg.ops.list(label, 100);
     REQUIRE_FALSE(top.error);
     CHECK(top.dev != 0);
     REQUIRE(top.entries.size() == 3);
     REQUIRE(entry_named(top, "a.txt") != nullptr);
-    CHECK(entry_named(top, "a.txt")->type == ci::DirEntry::Type::file);
-    CHECK(entry_named(top, "sub")->type == ci::DirEntry::Type::dir);
+    CHECK(entry_named(top, "a.txt")->type == fsw::DirEntry::Type::file);
+    CHECK(entry_named(top, "sub")->type == fsw::DirEntry::Type::dir);
     for (const auto& e : top.entries)
         CHECK_FALSE(e.gap.has_value());
     if (!on_ntfs(u)) {
@@ -208,7 +208,7 @@ TEST_CASE("file_search windows shell: a listing names its entries and types, has
         CHECK(e.file_id != 0);
     // the id a parent's listing gives a sub-directory is the id list() reports for that sub-directory itself
     // (the listing id against the FileIdInfo low half)
-    const ci::ListResult sub = leg.ops.list(label + "/sub", 100);
+    const fsw::ListResult sub = leg.ops.list(label + "/sub", 100);
     REQUIRE_FALSE(sub.error);
     CHECK(sub.file_id == entry_named(top, "sub")->file_id);
     CHECK(sub.dev == top.dev);
@@ -227,16 +227,16 @@ TEST_CASE("file_search windows shell: a name that cannot round-trip UTF-8 lists 
         SKIP("a lone-surrogate file name cannot be created on this volume");
     const Unit u = unit_for(fx.root);
     UnitLeg leg = os_make_leg(u);
-    const ci::ListResult top = leg.ops.list(label_of(fx.root), 100);
+    const fsw::ListResult top = leg.ops.list(label_of(fx.root), 100);
     REQUIRE_FALSE(top.error);
     REQUIRE(top.entries.size() == 2);
-    const ci::DirEntry* ordinary = entry_named(top, "ordinary.txt");
+    const fsw::DirEntry* ordinary = entry_named(top, "ordinary.txt");
     REQUIRE(ordinary != nullptr);
     CHECK_FALSE(ordinary->gap.has_value());
-    const auto lossy = std::ranges::find_if(top.entries, [](const ci::DirEntry& e) { return e.gap.has_value(); });
+    const auto lossy = std::ranges::find_if(top.entries, [](const fsw::DirEntry& e) { return e.gap.has_value(); });
     REQUIRE(lossy != top.entries.end());
     CHECK(*lossy->gap == fsr::GapCause::name_too_long); // never searched: its lossy name may equal a real sibling
-    CHECK(lossy->type == ci::DirEntry::Type::file);
+    CHECK(lossy->type == fsw::DirEntry::Type::file);
 }
 
 TEST_CASE("file_search windows shell: a junction lists as a link and is never entered, and a root through it is a link",
@@ -248,15 +248,15 @@ TEST_CASE("file_search windows shell: a junction lists as a link and is never en
     const Unit u = unit_for(fx.root);
     const std::string label = label_of(fx.root);
     UnitLeg leg = os_make_leg(u);
-    const ci::ListResult top = leg.ops.list(label, 100);
+    const fsw::ListResult top = leg.ops.list(label, 100);
     REQUIRE_FALSE(top.error);
     REQUIRE(entry_named(top, "junc") != nullptr);
-    CHECK(entry_named(top, "junc")->type == ci::DirEntry::Type::link);
+    CHECK(entry_named(top, "junc")->type == fsw::DirEntry::Type::link);
     CHECK_FALSE(entry_named(top, "junc")->gap.has_value());
     CHECK(leg.ops.list(label + "/junc", 100).error); // never entered
     Unit through = u;
     through.walk_root = label + "/junc";
-    CHECK(os_make_leg(through).root_state(through.walk_root) == ci::RootState::is_link);
+    CHECK(os_make_leg(through).root_state(through.walk_root) == fsw::RootState::is_link);
 }
 
 TEST_CASE("file_search windows shell: the root check says ok, not_found, not_a_directory",
@@ -271,10 +271,10 @@ TEST_CASE("file_search windows shell: the root check says ok, not_found, not_a_d
         v.walk_root = walk_root;
         return os_make_leg(v).root_state(walk_root);
     };
-    CHECK(state(label) == ci::RootState::ok);
-    CHECK(state(label + "/dir") == ci::RootState::ok);
-    CHECK(state(label + "/nope") == ci::RootState::not_found);
-    CHECK(state(label + "/file.txt") == ci::RootState::not_a_directory);
+    CHECK(state(label) == fsw::RootState::ok);
+    CHECK(state(label + "/dir") == fsw::RootState::ok);
+    CHECK(state(label + "/nope") == fsw::RootState::not_found);
+    CHECK(state(label + "/file.txt") == fsw::RootState::not_a_directory);
 }
 
 TEST_CASE("file_search windows shell: facts read size and time from the handle, with real, resident and sparse extents",
@@ -370,9 +370,9 @@ TEST_CASE("file_search windows shell: a file given external backing lists as a p
     if (!backed)
         SKIP("external backing is refused on this volume");
     Probe probe(u, label_of(fx.root));
-    const ci::ListResult listed = probe.leg.ops.list(probe.dir, 100);
+    const fsw::ListResult listed = probe.leg.ops.list(probe.dir, 100);
     REQUIRE(entry_named(listed, "wof.bin") != nullptr);
-    CHECK(entry_named(listed, "wof.bin")->type == ci::DirEntry::Type::file); // a plain file: no reparse attribute
+    CHECK(entry_named(listed, "wof.bin")->type == fsw::DirEntry::Type::file); // a plain file: no reparse attribute
     const FileFacts f = probe.leg.facts(probe.dir, *entry_named(listed, "wof.bin"));
     CHECK(f.facts.opened);
     CHECK(f.extents.state == ExtentsState::unsupported);
@@ -444,9 +444,9 @@ TEST_CASE("file_search windows shell: a directory with a deny ACL is a permissio
     REQUIRE(set == ERROR_SUCCESS);
 
     UnitLeg leg = os_make_leg(u);
-    const ci::ListResult listed = leg.ops.list(label_of(fx.root) + "/locked", 100);
+    const fsw::ListResult listed = leg.ops.list(label_of(fx.root) + "/locked", 100);
     CHECK(listed.error);
-    CHECK(listed.cause == ci::ListError::permission_denied);
+    CHECK(listed.cause == fsw::ListError::permission_denied);
     CHECK(listed.entries.empty());
 }
 
