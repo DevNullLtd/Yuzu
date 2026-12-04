@@ -459,6 +459,13 @@ namespace detail {
     return false;
 }
 
+/// `contains` on a text or OID value folds ASCII case: the same algorithm is spelled sha1WithRSAEncryption,
+/// ecdsa-with-SHA1 and dsa-with-SHA1, and a sweep for `sha1` must find all three.
+[[nodiscard]] inline bool contains_ascii_ci(std::string_view hay, std::string_view needle) noexcept {
+    const auto fold = [](char c) { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c; };
+    return needle.empty() || !std::ranges::search(hay, needle, {}, fold, fold).empty();
+}
+
 [[nodiscard]] inline bool value_matches(const Predicate& p, FieldType type, std::string_view v) {
     const auto eq = [&](std::string_view want) {
         switch (type) {
@@ -477,7 +484,7 @@ namespace detail {
         if (type == FieldType::bytes)
             return hex_contains(v, lower(p.value));
         if (type == FieldType::text || type == FieldType::oid)
-            return v.find(p.value) != std::string_view::npos;
+            return contains_ascii_ci(v, p.value);
         return false;
     case Op::lt:
     case Op::gt: {

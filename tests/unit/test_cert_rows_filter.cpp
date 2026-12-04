@@ -516,6 +516,7 @@ TEST_CASE("cert_filter: each operator on each field type, a repeated key matches
     CHECK(hit("t.text eq Hello World"));
     CHECK_FALSE(hit("t.text eq hello world"));
     CHECK(hit("t.text contains lo Wo"));
+    CHECK(hit("t.text contains LO wO")); // contains folds ASCII case; eq does not
     CHECK_FALSE(hit("t.text contains lo  Wo"));
     CHECK(hit("t.text in x,Hello World,y"));
     CHECK_FALSE(hit("t.text in x,y"));
@@ -579,6 +580,29 @@ TEST_CASE("cert_filter: two different requests never share a canonical form", "[
     // the operator is part of the form
     CHECK(form("occ.alias eq a") != form("occ.alias contains a"));
     CHECK(form("occ.alias exists") != form("occ.alias absent"));
+}
+
+TEST_CASE("cert_filter: sig_alg=sha1 finds every spelling of the SHA-1 signature algorithms", "[cert_filter]") {
+    // the three names the decode emits for a SHA-1 signature (cert_der.hpp oid_name)
+    const auto sweep = [](const std::string& sig_alg_name) {
+        cert::ObjectRecord rec;
+        rec.id = std::string(64, 'a');
+        rec.fields = {{"x509.sig_alg.name", cert::FieldType::text, sig_alg_name, std::nullopt}};
+        const std::vector<std::pair<std::string, std::string>> given = {{"sig_alg", "sha1"}};
+        const auto q = cert::expand_convenience(given);
+        REQUIRE(q.error.empty());
+        return cert::matches_all(q.predicates, rec, {}, {});
+    };
+    for (const char* oid : {"1.2.840.113549.1.1.5", "1.2.840.10045.4.1", "1.2.840.10040.4.3"}) {
+        INFO(oid);
+        CHECK(sweep(cert::der::oid_name(oid)));
+    }
+    CHECK_FALSE(sweep(cert::der::oid_name("1.2.840.113549.1.1.11"))); // sha256WithRSAEncryption
+    CHECK_FALSE(sweep(cert::der::oid_name("1.2.840.10045.4.3.2")));   // ecdsa-with-SHA256
+    // an OID value folds too
+    cert::ObjectRecord rec;
+    rec.fields = {{"t.oid", cert::FieldType::oid, "1.3.6.1.5.5.7.3.1", std::nullopt}};
+    CHECK(cert::matches_all(cert::parse_where("t.oid contains 5.5.7").predicates, rec, {}, {}));
 }
 
 TEST_CASE("cert_filter: lt and gt are refused on a text, oid, bytes or boolean key, and a bad value is refused",
