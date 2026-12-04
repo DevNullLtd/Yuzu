@@ -545,11 +545,16 @@ TEST_CASE("protocols servers: IIS https bindings join HTTP.sys records by endpoi
 
     const std::string xml =
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-        "<configuration><system.applicationHost><sites>\n"
+        "<configuration><system.applicationHost>\n"
+        // Seeded secrets: an application pool identity and a virtual directory's credentials must reach no row.
+        "<applicationPools><add name=\"DefaultAppPool\"><processModel identityType=\"SpecificUser\" userName=\"svc-pool\" "
+        "password=\"S3CRET-pool\" /></add></applicationPools>\n"
+        "<sites>\n"
         "<site name=\"Default Web Site\" id=\"1\"><bindings>\n"
         "<binding protocol=\"http\" bindingInformation=\"*:80:\" />\n"
         "<binding protocol=\"https\" bindingInformation=\"*:443:\" sslFlags=\"0\" />\n"
-        "</bindings></site>\n"
+        "</bindings><application path=\"/\"><virtualDirectory path=\"/\" physicalPath=\"C:\\inetpub\" userName=\"svc-vdir\" "
+        "password=\"S3CRET-vdir\" /></application></site>\n"
         "<site name=\"Shop\" id=\"2\"><bindings>\n"
         "<binding protocol=\"https\" bindingInformation=\"*:443:shop.example.com\" sslFlags=\"1\" />\n"
         "<binding protocol=\"https\" bindingInformation=\"10.0.0.5:8443:\" />\n"
@@ -569,6 +574,13 @@ TEST_CASE("protocols servers: IIS https bindings join HTTP.sys records by endpoi
     CHECK(B(r.rows[2]).scope.find("store=WebHosting") != std::string::npos);
     CHECK(B(r.rows[3]).ref_kind == RefKind::none); // no HTTP.sys record for :9999
     CHECK(B(r.rows[3]).ref == "-");
+    // The seeded passwords and the identities that go with them reach no field of any row.
+    for (const auto& row : r.rows) {
+        const auto& b = B(row);
+        const auto all = format_row(row) + b.scope + b.endpoint + b.ref + b.locator;
+        for (const auto* secret : {"S3CRET", "svc-pool", "svc-vdir"})
+            CHECK(all.find(secret) == std::string::npos);
+    }
 }
 
 TEST_CASE("protocols servers: malformed or hostile XML is a coverage reason, never a partial success", "[protocols][servers]") {

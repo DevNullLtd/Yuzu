@@ -467,7 +467,8 @@ TEST_CASE("protocols ipsec: a WLAN profile gives its EAP type and TrustedRootCA 
         "  <OneX xmlns=\"http://www.microsoft.com/networking/OneX/v1\"><EAPConfig>\n"
         "   <EapHostConfig xmlns=\"http://www.microsoft.com/provisioning/EapHostConfig\">\n"
         "    <EapMethod><Type xmlns=\"http://www.microsoft.com/provisioning/EapCommon\">13</Type></EapMethod>\n"
-        "    <Config><Eap><Type>13</Type><EapType><ServerValidation>\n"
+        "    <Config><Eap><Type>13</Type><Credentials><UserName>alice</UserName><Password>S3CRET-eap</Password></Credentials>"
+        "<EapType><ServerValidation>\n"
         "      <TrustedRootCA>" + thumb + " </TrustedRootCA>\n"
         "    </ServerValidation></EapType></Eap></Config>\n"
         "   </EapHostConfig></EAPConfig></OneX>\n"
@@ -481,8 +482,9 @@ TEST_CASE("protocols ipsec: a WLAN profile gives its EAP type and TrustedRootCA 
     CHECK(S(r.rows[0]).value == "13");
     CHECK(B(r.rows[1]).ref == "0102030405060708090a0b0c0d0e0f1011121314");
     CHECK(B(r.rows[1]).scope == "store=Root;eap");
-    CHECK(everything(r).find(kSecret) == std::string::npos);
+    CHECK(everything(r).find(kSecret) == std::string::npos); // the key material and the EAP <Password>
     CHECK(everything(r).find("CorpWifi") == std::string::npos);
+    CHECK(everything(r).find("alice") == std::string::npos);
 
     const auto bad = run([&](Emitter& out) {
         REQUIRE(parse_eap_profile_xml("<WLANProfile><name>x", ctx("win.wlan", "wlansvc", Family::tls, "p"), out));
