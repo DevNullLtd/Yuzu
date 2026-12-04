@@ -80,3 +80,8 @@ build_target fuzz_file_search_volume_cursor \
 
 build_target fuzz_ntfs_usn \
   "$SRC_DIR/tests/fuzz/fuzz_ntfs_usn.cpp"
+
+# The pure closure of the certificate extractor (cert_der.hpp, cert_object.hpp under agents/shared, already
+# on the include path above). No libcrypto: this container has no OpenSSL.
+build_target fuzz_cert_der \
+  "$SRC_DIR/tests/fuzz/fuzz_cert_der.cpp"

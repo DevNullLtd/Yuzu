@@ -74,6 +74,8 @@
  * mac, rebuilds the plaintext token and checks the mac before fsr::decode_cursor sees a byte, so a fault in
  * the seal can only refuse a token, never admit one. The seal hides names from a reader without the key;
  * it is not a second authenticator, and it protects nothing once the issuing process's key is known.
+ *
+ * The mac, the compare and the keystream live in agents/shared/sealed_token.hpp; the fsv1 format is unchanged.
  */
 #pragma once
 
@@ -83,6 +85,7 @@
 #include <file_search_governor.hpp>
 #include <hmac_sha256.hpp>
 #include <network_fstype.hpp>
+#include <sealed_token.hpp>
 #include <sha256.hpp>
 
 #include "file_search_rows.hpp"
@@ -343,10 +346,10 @@ struct VolumeCursor {
 inline constexpr std::string_view kVolumeCursorPrefix = "fsv1";
 
 /// The per-process key the cursor mac is made under. All zero means "never set": run_slice refuses it.
-inline constexpr std::size_t kCursorKeyBytes = 32;
-using CursorKey = std::array<unsigned char, kCursorKeyBytes>;
+inline constexpr std::size_t kCursorKeyBytes = yuzu::shared::sealed_token::kKeyBytes;
+using CursorKey = yuzu::shared::sealed_token::Key;
 
-inline constexpr std::size_t kCursorMacHexBytes = 32; // 16 bytes of HMAC-SHA-256, lowercase hex
+inline constexpr std::size_t kCursorMacHexBytes = yuzu::shared::sealed_token::kMacHexBytes;
 
 namespace detail {
 
@@ -359,20 +362,11 @@ namespace detail {
 }
 
 [[nodiscard]] inline std::string cursor_mac(const CursorKey& key, std::string_view message) {
-    // unsigned char to char: the aliasing every byte API permits; `key` outlives the call and the view is
-    // not kept.
-    return yuzu::shared::hmac_sha256_hex(std::string_view(reinterpret_cast<const char*>(key.data()), key.size()), message)
-        .substr(0, kCursorMacHexBytes);
+    return yuzu::shared::sealed_token::mac16_hex(key, message);
 }
 
-/// Both strings are kCursorMacHexBytes long when the token split. Every byte is compared: no early exit.
 [[nodiscard]] inline bool mac_equal(std::string_view a, std::string_view b) noexcept {
-    if (a.size() != b.size())
-        return false;
-    unsigned diff = 0;
-    for (std::size_t i = 0; i < a.size(); ++i)
-        diff |= static_cast<unsigned>(static_cast<unsigned char>(a[i]) ^ static_cast<unsigned char>(b[i]));
-    return diff == 0;
+    return yuzu::shared::sealed_token::mac_equal(a, b);
 }
 
 /// The label the sealing key is derived under. It never starts with the token prefix, so no token's mac
@@ -390,15 +384,7 @@ inline constexpr std::string_view kCursorSealLabel = "yuzu.file_search.cursor.se
     auto body = yuzu::shared::base64_decode(inner.substr(fsr::kCursorPrefix.size()));
     if (!body)
         return std::nullopt;
-    const auto seal_key = yuzu::shared::hmac_sha256_raw(
-        std::string_view(reinterpret_cast<const char*>(key.data()), key.size()), kCursorSealLabel);
-    const std::string_view k(reinterpret_cast<const char*>(seal_key.data()), seal_key.size());
-    std::size_t block = 0;
-    for (std::size_t at = 0; at < body->size(); at += seal_key.size(), ++block) {
-        const auto pad = yuzu::shared::hmac_sha256_raw(k, std::string(mac) + "." + std::to_string(block));
-        for (std::size_t i = 0; i < pad.size() && at + i < body->size(); ++i)
-            (*body)[at + i] = static_cast<char>(static_cast<unsigned char>((*body)[at + i]) ^ pad[i]);
-    }
+    yuzu::shared::sealed_token::xor_keystream(key, kCursorSealLabel, mac, *body);
     return std::string(fsr::kCursorPrefix) + yuzu::shared::base64_encode(*body);
 }
 

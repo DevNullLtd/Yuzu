@@ -49325,10 +49325,12 @@ TEST_CASE("MCP create_result_set_from_instruction_result: a column matcher is bo
     std::string instruction_id;
     {
         yuzu::server::InstructionDefinition def;
-        def.name = "Certificates list";
+        // Any plugin outside the Forensics tier: a Forensics plugin (certificates among them) cannot seed a
+        // result set, so the bound-matcher behaviour is pinned on a plugin that can.
+        def.name = "OS version";
         def.version = "1.0";
-        def.plugin = "certificates";
-        def.action = "list";
+        def.plugin = "os_info";
+        def.action = "version";
         def.type = "question";
         def.description = "test";
         def.result_schema =
@@ -49373,7 +49375,7 @@ TEST_CASE("MCP create_result_set_from_instruction_result: a column matcher is bo
     auto m = stored_matchers();
     REQUIRE(m.size() == 1);
     CHECK(m[0]["declared_columns"] == nlohmann::json::array({"subject", "issuer"}));
-    CHECK(m[0]["plugin"] == "certificates");
+    CHECK(m[0]["plugin"] == "os_info");
 
     body = call(R"({"column":"nope","op":"exists"})");
     REQUIRE_FALSE(body.contains("error"));

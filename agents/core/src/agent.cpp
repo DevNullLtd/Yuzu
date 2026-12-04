@@ -1123,6 +1123,8 @@ public:
         plugin_ctx_.config["agent.plugin_trust_bundle"] = cfg_.plugin_trust_bundle.string();
         plugin_ctx_.config["agent.update_trust_bundle"] = cfg_.update_trust_bundle.string();
         plugin_ctx_.config["agent.container_runtime_endpoint"] = cfg_.container_runtime_endpoint;
+        plugin_ctx_.config["agent.allow_loopback_destinations"] =
+            cfg_.allow_loopback_destinations ? "true" : "false";
         plugin_ctx_.config["agent.log_level"] = cfg_.log_level;
         plugin_ctx_.config["agent.debug_mode"] = cfg_.debug_mode ? "true" : "false";
         plugin_ctx_.config["agent.verbose_logging"] = cfg_.verbose_logging ? "true" : "false";

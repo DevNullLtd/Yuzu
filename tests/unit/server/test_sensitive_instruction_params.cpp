@@ -230,6 +230,64 @@ TEST_CASE("redact_sensitive_instruction_params drops the resume token and keeps 
     CHECK(params.count("cursor") == 1);
 }
 
+// The approval subject never holds a resume token, whatever shape carries it (`approvals.scope_expression`
+// is returned by every approvals read). Each shape below is one of the three ways a `cursor` reaches
+// an approval-bound call: a direct `execute_instruction`, a bundle step and a definition run.
+TEST_CASE("redact_tool_args_for_ticket erases the resume token from a direct execute_instruction call",
+          "[server][sensitive_params]") {
+    const nlohmann::json first = {{"plugin", "certificates"},
+                                  {"action", "discover"},
+                                  {"params", {{"sources", "windows_store"}, {"cursor", "cv1.sealed-token-a"}}}};
+    nlohmann::json second = first;
+    second["params"]["cursor"] = "cv1.sealed-token-b";
+    nlohmann::json none = first;
+    none["params"].erase("cursor");
+    const auto a = redact_tool_args_for_ticket(first);
+    REQUIRE(a.has_value());
+    CHECK(a->dump().find("sealed-token") == std::string::npos);
+    CHECK(a->dump().find("cursor") == std::string::npos);
+    CHECK(a->at("params").at("sources") == "windows_store"); // the rest of the request is kept
+    CHECK(a->dump() == redact_tool_args_for_ticket(second)->dump()); // every slice binds one subject
+    CHECK(a->dump() == redact_tool_args_for_ticket(none)->dump());
+}
+
+TEST_CASE("redact_tool_args_for_ticket erases the resume token from a bundle step",
+          "[server][sensitive_params]") {
+    const nlohmann::json bundle = {
+        {"steps",
+         nlohmann::json::array({{{"plugin", "certificates"},
+                                 {"action", "discover"},
+                                 {"params", {{"cursor", "cv1.sealed-token-step"}, {"where", "x509.key.bits lt 2048"}}}},
+                                {{"plugin", "file_search"},
+                                 {"action", "search"},
+                                 {"params", {{"root", "/data"}, {"cursor", "fsv1.sealed-token-step"}}}}})}};
+    const auto out = redact_tool_args_for_ticket(bundle);
+    REQUIRE(out.has_value());
+    CHECK(out->dump().find("sealed-token") == std::string::npos);
+    CHECK(out->dump().find("cursor") == std::string::npos);
+    CHECK(out->at("steps").at(0).at("params").at("where") == "x509.key.bits lt 2048");
+    CHECK(out->at("steps").at(1).at("params").at("root") == "/data");
+}
+
+TEST_CASE("redact_tool_args_for_ticket erases the resume token from a definition run",
+          "[server][sensitive_params]") {
+    const nlohmann::json run = {{"definition_id", "certificates.discover_weak_keys"},
+                                {"params", {{"cursor", "cv1.sealed-token-run"}, {"sources", "linux_files"}}},
+                                {"approval_id", "unused"}};
+    const auto out = redact_tool_args_for_ticket(run);
+    REQUIRE(out.has_value());
+    CHECK(out->dump().find("sealed-token") == std::string::npos);
+    CHECK(out->at("params").at("sources") == "linux_files");
+    // A secret key beside it is still bound by a marker, not erased: the two rules do not mix.
+    nlohmann::json both = run;
+    both["params"]["grant_secret"] = "s3cret";
+    const auto marked = redact_tool_args_for_ticket(both);
+    REQUIRE(marked.has_value());
+    CHECK(marked->dump().find("<redacted:sha256:") != std::string::npos);
+    CHECK(marked->dump().find("s3cret") == std::string::npos);
+    CHECK(marked->dump().find("cursor") == std::string::npos);
+}
+
 TEST_CASE("cursor is an unretained key and NOT a secret key", "[server][sensitive_params]") {
     CHECK(is_unretained_instruction_param_key("cursor"));
     CHECK_FALSE(is_unretained_instruction_param_key("Cursor")); // exact keys only
