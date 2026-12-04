@@ -709,6 +709,12 @@ agent_test_exe = executable(
     'unit/test_remote_access_audit_legs.cpp',            # remote_access_audit: OS-free list_posix decision seam over injected fakes; portable
     'unit/test_remote_access_audit_posix_fs.cpp',        # remote_access_audit: the real POSIX fs binding under a TempDir (symlink/FIFO/cap/dirfd/mountinfo); body #if !defined(_WIN32)
     'unit/test_remote_access_audit_local_dispatcher.cpp',  # remote_access_audit: real plugin via LocalDispatcher + execute seam, unguarded on every OS
+    'unit/test_sshd_config_lex.cpp',                     # shared sshd_config lexer + IncludeContext (Linux/macOS/Windows bases); pure, portable
+    'unit/test_protocols_parsers_tls.cpp',               # certificates protocols: row model, value bound, sink stop rule + OS-level TLS parsers over labelled fixtures; pure, portable
+    'unit/test_protocols_parsers_servers.cpp',           # certificates protocols: nginx/Apache/IIS(libxml2)/HTTP.sys/RDP/WinRM/SQL Server parsers over labelled fixtures; pure, portable
+    'unit/test_protocols_parsers_ssh.cpp',               # certificates protocols: sshd_config/ssh_config parser on the shared lexer (Match/Host scopes, first value wins, references); pure, portable
+    'unit/test_protocols_parsers_ipsec.cpp',             # certificates protocols: swanctl/ipsec.conf/OpenVPN/NetworkManager/wpa_supplicant/WLAN XML/macOS plist parsers + the secret non-disclosure checks; pure, portable
+    'unit/test_protocols_legs.cpp',                      # certificates protocols: OS-free source plans + collect_source over fake file/dir/registry/command/clock boundaries; pure, portable
     'unit/test_process_introspect_parsers.cpp',          # process_introspect: pure /proc parsers, hidepid mount-table check, macOS pure core (facet answer table, boot-session prefix, start number, nice, sched row), Windows pure core (facet answers, priority token, CPU list, start-time token, sched row) and row formatters over REAL CAPTURE + labelled fixtures; portable
     'unit/test_process_introspect_legs.cpp',             # process_introspect: errno and Win32 classifiers + OS-free inspect_linux, inspect_macos and inspect_windows decision seams over an in-memory fake /proc, a fake libproc and a fake agent-core snapshot; portable
     'unit/test_process_introspect_local_dispatcher.cpp', # process_introspect: real plugin via LocalDispatcher, unguarded on every OS

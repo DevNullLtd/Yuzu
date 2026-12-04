@@ -54,9 +54,11 @@ BANNED = (
 BANNED_CODES = ("FSCTL_ENUM_USN_DATA", "FSCTL_QUERY_USN_JOURNAL", "FSCTL_GET_NTFS_VOLUME_DATA")
 ALLOWED = {("firewall/src/firewall_plugin.cpp", "GetAdaptersAddresses"),
            ("installed_apps/src/installed_apps_pkgdb_read.hpp", "read_host_packages"),
-           # the first consumer of the bounded content read (certificates `discover`, ADR-3010): the Linux trust
-           # roots, one file at a time through fs_read::read_bounded
-           ("certificates/src/certificates_discover_linux.cpp", "read_file_content_chunk")}
+           # the consumers of the bounded content read (ADR-3010 and the protocols report): the Linux trust roots of
+           # certificates `discover` (one file at a time through fs_read::read_bounded), and the config files and
+           # directory typing byte of the certificates protocols report
+           ("certificates/src/certificates_discover_linux.cpp", "read_file_content_chunk"),
+           ("certificates/src/protocols_linux.cpp", "read_file_content_chunk")}
 
 # Frozen plugin-local sites, relative to agents/plugins: definitions of bounded_call* wrappers
 # count too. Lower a number when a site moves to agent-core; never raise one (ADR-3008 D7 repeats
