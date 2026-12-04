@@ -198,16 +198,18 @@ struct Pkcs7Deleter {
             cd::detail::push_unique(out.gaps, {"partial", "walk_budget"});
             break;
         }
-        unsigned char* der = nullptr;
-        const int len = i2d_X509(sk_X509_value(certs, i), &der);
-        if (len <= 0 || der == nullptr) {
+        // sized first and encoded into the object's own buffer: no OpenSSL allocation is ever left to free by hand
+        const X509* x = sk_X509_value(certs, i);
+        const int len = i2d_X509(x, nullptr);
+        cd::FileObject o;
+        if (len > 0)
+            o.der.resize(static_cast<std::size_t>(len));
+        unsigned char* at = o.der.data();
+        if (len <= 0 || i2d_X509(x, &at) != len) {
             cd::detail::push_unique(out.gaps, {"partial", "unreadable_file"});
             continue;
         }
-        cd::FileObject o;
-        o.der.assign(der, der + len);
         o.offset = offset;
-        OPENSSL_free(der);
         out.objects.push_back(std::move(o));
     }
     return out;
@@ -305,6 +307,7 @@ struct MdCtxDeleter {
     unsigned char mac[EVP_MAX_MD_SIZE];
     unsigned int mac_len = 0;
     const char* pw = candidate == OpenedWith::empty_password ? nullptr : password_of(candidate);
+    // the salt parameter is not const-qualified in OpenSSL's declaration; the call only reads it (the file's own view)
     const bool keyed = PKCS12_key_gen_utf8_ex(pw, pw ? -1 : 0, const_cast<unsigned char*>(store.salt.data()),
                                               static_cast<int>(store.salt.size()), PKCS12_MAC_ID,
                                               static_cast<int>(store.iterations), static_cast<int>(key_len),
