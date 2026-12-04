@@ -50,6 +50,18 @@ inline std::vector<std::string> split_commas(std::string_view v) {
     return out;
 }
 
+/// True when `value` is a reference opaque_ref cuts. Such a value is ONE reference and is never split, because a
+/// PIN can hold a comma (its tail would read as a path). If it holds a comma it may also have been a LIST of
+/// references, whose other entries then get no row, so the source ends partial (unsupported_layout): a named
+/// gap, never a complete source.
+inline bool cut_list_value(std::string_view value, ParseEnd& end) {
+    if (!opaque_ref(value))
+        return false;
+    if (value.find(',') != std::string_view::npos)
+        end.partial(reason::unsupported_layout);
+    return true;
+}
+
 /// The line without a trailing `#` comment: the `#` ends the line only outside double quotes, as in
 /// strongSwan's settings syntax. Trimmed; a line that is only a comment becomes empty.
 [[nodiscard]] inline std::string_view strip_trailing_comment(std::string_view line) {
@@ -78,7 +90,8 @@ struct SwanctlState {
 };
 
 /// swanctl.conf: connections, their proposals and the certificate files they name. The `secrets`
-/// block is skipped unread.
+/// block is skipped unread. A certs or cacerts value that is cut as one reference and holds a comma ends the
+/// source partial (unsupported_layout): the entries beside the cut one are not read (cut_list_value).
 inline bool parse_swanctl_conf(std::string_view text, const FileCtx& f, SwanctlState& st, Emitter& out,
                                const IncludeFn& inc) {
     return for_each_line(text, [&](std::size_t no, std::string_view raw) {
@@ -137,9 +150,10 @@ inline bool parse_swanctl_conf(std::string_view text, const FileCtx& f, SwanctlS
         const bool remote = lower_ascii(st.path.back()).starts_with("remote");
         if ((kv->key == "certs" && local) || (kv->key == "cacerts" && remote)) {
             const std::string dir = st.root + (kv->key == "certs" ? "/x509" : "/x509ca");
-            // A value opaque_ref cuts is ONE reference: split at its commas, the tail of a PIN would read as a path.
-            const auto files = detail::opaque_ref(kv->value) ? std::vector<std::string>{std::string(kv->value)}
-                                                             : detail::split_commas(kv->value);
+            // A value opaque_ref cuts is ONE reference, not split at its commas (the tail of a PIN would read as a
+            // path), and a comma in it means a list may have hidden: cut_list_value notes the source partial.
+            const auto files = detail::cut_list_value(kv->value, out.end()) ? std::vector<std::string>{std::string(kv->value)}
+                                                                            : detail::split_commas(kv->value);
             for (const auto& file : files)
                 if (!out.emit(detail::path_binding(f, Role::both, no, scope, "-", dir, file,
                                                    kv->key == "certs" ? Use::presented : Use::trust_anchor)))
@@ -162,7 +176,8 @@ inline constexpr std::array<std::string_view, 6> kIpsecConfKeys = {"ike", "esp",
 
 /// ipsec.conf: `conn` sections with their algorithm proposals, `leftcert` as a binding. A Libreswan
 /// `leftcert` is an NSS nickname, not a file: it is a binding whose resolve is `unsupported_ref`.
-/// ipsec.secrets is never opened.
+/// ipsec.secrets is never opened. A `leftcert` is never split, but one that is cut and holds a comma ends the
+/// source partial (unsupported_layout), as in swanctl.conf: a list may have hidden behind the cut.
 inline bool parse_ipsec_conf(std::string_view text, const FileCtx& f, Emitter& out, const IncludeFn& inc) {
     std::string scope = "config";
     return for_each_line(text, [&](std::size_t no, std::string_view raw) {
@@ -192,6 +207,7 @@ inline bool parse_ipsec_conf(std::string_view text, const FileCtx& f, Emitter& o
         if (allow_listed(kIpsecConfKeys, kv->key))
             return out.emit(make_setting(f, Role::both, Origin::explicit_, no, scope, kv->key, std::string(kv->value)));
         if (kv->key == "leftcert") {
+            detail::cut_list_value(kv->value, out.end()); // the value is one reference either way; the call only notes a hidden list
             const bool file = kv->value.find('/') != std::string_view::npos || kv->value.ends_with(".pem") ||
                               kv->value.ends_with(".crt") || kv->value.ends_with(".der") || kv->value.ends_with(".cer");
             if (file)

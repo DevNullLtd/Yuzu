@@ -443,12 +443,15 @@ TEST_CASE("protocols ipsec: a PKCS#11 PIN reaches no row, whichever parser or sp
         SwanctlState st;
         st.root = "/etc/swanctl";
         const auto block = std::string(key) == "certs" ? "local" : "remote";
-        check(run([&](Emitter& out) {
-                  REQUIRE(parse_swanctl_conf(std::string("connections {\n corp {\n  ") + block + " {\n   " + key +
-                                                 " = pkcs11:token=x;pin-value=AB,TAIL99\n  }\n }\n}\n",
-                                             ctx("linux.strongswan", "strongswan", Family::ipsec, "/etc/swanctl/swanctl.conf"), st, out, nullptr));
-              }),
-              std::string("swanctl ") + key + " with a comma in the PIN");
+        const auto r = run([&](Emitter& out) {
+            REQUIRE(parse_swanctl_conf(std::string("connections {\n corp {\n  ") + block + " {\n   " + key +
+                                           " = pkcs11:token=x;pin-value=AB,TAIL99\n  }\n }\n}\n",
+                                       ctx("linux.strongswan", "strongswan", Family::ipsec, "/etc/swanctl/swanctl.conf"), st, out, nullptr));
+        });
+        check(r, std::string("swanctl ") + key + " with a comma in the PIN");
+        // The comma may have split a list the cut hides: the source says so.
+        CHECK(r.end.state == CoverageState::partial);
+        CHECK(r.end.reason == reason::unsupported_layout);
     }
 
     // A URI behind other text has no scheme to cut at: the reference that names a PIN, folded to ASCII lower
@@ -458,6 +461,68 @@ TEST_CASE("protocols ipsec: a PKCS#11 PIN reaches no row, whichever parser or sp
     CHECK(B(behind.rows[0]).ref == "-");
     CHECK(B(behind.rows[0]).resolve == Resolve::unsupported_ref);
     CHECK(everything(behind).find("S3CRET") == std::string::npos);
+}
+
+TEST_CASE("protocols ipsec: a cut certificate value that holds a comma ends the source partial, never complete",
+          "[protocols][ipsec]") {
+    // A value opaque_ref cuts is one reference and is not split (a PIN can hold a comma), so a LIST behind it
+    // would lose its other entries with no row: the comma makes the source partial (unsupported_layout).
+    const auto swanctl = [](const char* key, const std::string& value) {
+        SwanctlState st;
+        st.root = "/etc/swanctl";
+        const auto block = std::string(key) == "certs" ? "local" : "remote";
+        return run([&](Emitter& out) {
+            REQUIRE(parse_swanctl_conf(std::string("connections {\n corp {\n  ") + block + " {\n   " + key + " = " + value +
+                                           "\n  }\n }\n}\n",
+                                       ctx("linux.strongswan", "strongswan", Family::ipsec, "/etc/swanctl/swanctl.conf"), st, out, nullptr));
+        });
+    };
+    const auto leftcert = [](const std::string& value) {
+        return run([&](Emitter& out) {
+            REQUIRE(parse_ipsec_conf("conn a\n  leftcert=" + value + "\n", ctx("linux.strongswan", "strongswan", Family::ipsec, "/etc/ipsec.conf"),
+                                     out, nullptr));
+        });
+    };
+    // One cut binding, the reference as cut, the gap named, and nothing of the PIN in any formatted row.
+    const auto cut = [](const Run& r, std::string_view ref, std::string_view where) {
+        INFO(where);
+        REQUIRE(r.rows.size() == 1);
+        CHECK(B(r.rows[0]).ref == ref);
+        CHECK(B(r.rows[0]).resolve == Resolve::unsupported_ref);
+        CHECK(r.end.state == CoverageState::partial);
+        CHECK(r.end.reason == reason::unsupported_layout);
+        const auto all = everything(r);
+        for (const auto* needle : {"pin-value", "pin-source", "S3CRET", "?"})
+            CHECK(all.find(needle) == std::string::npos);
+    };
+    for (const char* key : {"certs", "cacerts"}) {
+        const std::string k = key;
+        cut(swanctl(key, "pkcs11:token=x, b.pem"), "pkcs11:", "swanctl " + k + ", URI first");
+        cut(swanctl(key, "a.pem, pkcs11:token=x;pin-value=S3CRET"), "-", "swanctl " + k + ", URI last");
+        // Controls: a plain list is two bindings, and a cut value with no comma is one, both complete.
+        const auto plain = swanctl(key, "a.pem, /etc/other/b.pem");
+        REQUIRE(plain.rows.size() == 2);
+        CHECK(B(plain.rows[0]).ref == "/etc/swanctl/" + std::string(k == "certs" ? "x509" : "x509ca") + "/a.pem");
+        CHECK(B(plain.rows[1]).ref == "/etc/other/b.pem");
+        CHECK(plain.end.state == CoverageState::complete);
+        const auto single = swanctl(key, "pkcs11:token=x;pin-value=S3CRET");
+        REQUIRE(single.rows.size() == 1);
+        CHECK(B(single.rows[0]).ref == "pkcs11:");
+        CHECK(single.end.state == CoverageState::complete);
+    }
+    // ipsec.conf leftcert is never split, but the same cut holding a comma is the same gap, on both its branches:
+    // a `.pem` or `/` makes it a file reference, anything else a nickname.
+    cut(leftcert("pkcs11:token=x, b.pem"), "pkcs11:", "leftcert file branch, URI first");
+    cut(leftcert("a.pem, pkcs11:token=x;pin-value=S3CRET"), "-", "leftcert nickname branch, URI last");
+    cut(leftcert("a.pem, pkcs11:token=x;object=k/y;pin-value=S3CRET"), "-", "leftcert file branch, URI last");
+    const auto host = leftcert("host.pem");
+    REQUIRE(host.rows.size() == 1);
+    CHECK(B(host.rows[0]).ref == "/etc/ipsec.d/certs/host.pem");
+    CHECK(host.end.state == CoverageState::complete);
+    const auto nick = leftcert("Corp-Cert");
+    REQUIRE(nick.rows.size() == 1);
+    CHECK(B(nick.rows[0]).ref == "Corp-Cert");
+    CHECK(nick.end.state == CoverageState::complete);
 }
 
 TEST_CASE("protocols ipsec: a reference that names no secret is shown as written", "[protocols][ipsec]") {
