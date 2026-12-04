@@ -10,10 +10,12 @@ Best-effort text pins read through cpp_lex_helper.lex (comments removed, adjacen
 joined): a name built at run time or reached by indirection is not caught. Over every regular file under
 agents/plugins/certificates/src (no extension list: any list is a bypass list), the two agent-core reads
 the plugin uses (win_cert_store_read, keychain_read) and the shared extractor headers:
-  1. OpenSSL: the decoders on the allow-list are the only PEM_read*, PEM_write*, d2i_* and i2d_* names
-     (the X509 certificate decoders); no EVP_PKEY, RSA/DSA/DH/EC/ECDSA/ECDH, PKCS5/7/8/12, OSSL_STORE,
-     OSSL_DECODER, ENGINE or CMS name; no public-key accessor of a certificate; no identifier spelled
-     private key other than the one macOS metadata helper;
+  1. OpenSSL: the decoders on the allow-list are the only PEM_* names and the only names with a d2i or i2d
+     segment, wherever in the name it sits (the X509 certificate decoders); no EVP_PKEY,
+     RSA/DSA/DH/EC/ECDSA/ECDH, PKCS5/7/8/12, OSSL_STORE, OSSL_DECODER, ENGINE, CMS or ASN1_item_* / ASN1_ITEM_* name
+     (the keystore reader's one ASN1_item_d2i_ex of ASN1_ITEM_rptr(PKCS12) excepted); no OSSL_LIB_CTX_load_config
+     or OSSL_LIB_CTX_set0_default; no public-key accessor of a certificate, spelled in any case; no identifier
+     spelled private key other than the one macOS metadata helper;
   2. Windows: no NCrypt, CryptAcquire*, CryptExportKey and kin, PFX*, CertSaveStore or
      CertSetCertificateContextProperty; CertGetCertificateContextProperty only in win_cert_store_read.cpp
      and only for property id CERT_KEY_PROV_INFO_PROP_ID (the key association, read as a struct and
@@ -66,13 +68,16 @@ WIN_READ = WIN_READ_CPP.name
 KEYCHAIN = KEYCHAIN_CPP.name
 
 # ---- 1. OpenSSL ----
-OPENSSL_DECODER = re.compile(r"\b(?:PEM_read\w*|PEM_write\w*|d2i_\w+|i2d_\w+)\b")
+# Every PEM_* name, and every name with a d2i or i2d segment anywhere in it (d2i_X509, ASN1_item_d2i_ex): a `\b`
+# before d2i_ cannot match after an underscore, so the segment is found by its own boundaries instead.
+OPENSSL_DECODER = re.compile(r"\bPEM_\w+\b|\b\w*?(?<![A-Za-z0-9])(?:d2i|i2d)(?![A-Za-z0-9])\w*")
 OPENSSL_DECODER_ALLOWED = {"PEM_read_bio_X509", "d2i_X509", "d2i_X509_AUX"}
 OPENSSL_KEY_FAMILY = re.compile(
     r"\b(?:EVP_PKEY\w*|EVP_(?:Sign|Verify|Open|Seal|Decrypt|Encrypt|Cipher|CIPHER|DigestSign|DigestVerify|"
-    r"PBE|BytesToKey|KDF|MAC|KEYEXCH|KEM|ASYM_CIPHER|SIGNATURE)\w*|RSA_\w+|DSA_\w+|DH_\w+|EC_\w+|ECDSA_\w+|ECDH_\w+|PKCS5_\w+|PKCS7_\w+|PKCS8_\w+|"
-    r"PKCS12_\w+|OSSL_(?:STORE|DECODER|ENCODER|PROVIDER)\w*|ENGINE_\w+|CMS_\w+|"
-    r"X509_(?:get\w*pubkey|PUBKEY\w*|check_private_key|REQ_\w+))\b")
+    r"PBE|BytesToKey|KDF|MAC|KEYEXCH|KEM|ASYM_CIPHER|SIGNATURE|PKCS)\w*|RSA_\w+|DSA_\w+|DH_\w+|EC_\w+|ECDSA_\w+|ECDH_\w+|PKCS5_\w+|PKCS7_\w+|PKCS8_\w+|"
+    r"PKCS12_\w+|OSSL_(?:STORE|DECODER|ENCODER|PROVIDER)\w*|OSSL_LIB_CTX_(?:load_config|set0_default)|ENGINE_\w+|CMS_\w+|"
+    r"ASN1_(?:item|ITEM)_\w+|"
+    r"X509_(?i:get\w*pubkey|pubkey\w*|check_private_key|req_\w+))\b")
 # A keystore reader's names, per file: nothing else of the same family is allowed in it, and none of these in any
 # other file. certificates_keystore_pkcs.hpp reads certificates (PKCS#7, PKCS#12) and verifies the integrity values of
 # the Java keystores; it opens no key.
@@ -80,6 +85,11 @@ KEYSTORE_FILE = "certificates_keystore_pkcs.hpp"
 PER_FILE_ALLOWED = {
     KEYSTORE_FILE: {"d2i_PKCS7", "PKCS7_free", "PKCS7_ENC_CONTENT", "i2d_X509", "PKCS12_free", "PKCS12_MAC_ID",
                     "PKCS12_mac_present", "PKCS12_get0_mac", "PKCS12_unpack_authsafes"},
+}
+# Names allowed in KEYSTORE_FILE only under a CHECK (asn1_item_findings): the one decode of the outer PKCS12 structure
+# in the private context. ASN1_item_d2i_ex takes the item to decode as an argument, so which item it is judged.
+PER_FILE_CHECKED = {
+    KEYSTORE_FILE: {"ASN1_item_d2i_ex", "ASN1_ITEM_rptr"},
 }
 # The key-derivation entry points: allowed in KEYSTORE_FILE only, and only inside a `budgeted_*` wrapper that asks
 # `.admit(` first. Every context-free form is banned outright (it would run in the process's global context).
@@ -266,6 +276,24 @@ def _matching_paren(code: str, open_at: int) -> int:
     return len(code) - 1
 
 
+def asn1_item_findings(name: str, ident: str) -> list[str]:
+    """The keystore reader's one ASN1_item_d2i_ex decodes a PKCS12 and nothing else: a call whose item argument is
+    anything but ASN1_ITEM_rptr(PKCS12), a second call, or an ASN1_ITEM_rptr of another item is a finding."""
+    out = []
+    calls = list(re.finditer(r"\bASN1_item_d2i_ex\s*\(", ident))
+    if len(calls) > 1:
+        out.append(f"{name}: ASN1_item_d2i_ex is called {len(calls)} times (the one call decodes the PKCS12)")
+    for call in calls:
+        args = _call_args(ident, call.start())
+        item = re.sub(r"\s+", "", args[3]) if len(args) > 3 else ""
+        if item != "ASN1_ITEM_rptr(PKCS12)":
+            out.append(f"{name}: ASN1_item_d2i_ex decodes {item!r}: only ASN1_ITEM_rptr(PKCS12) is allowed")
+    for m in re.finditer(r"\bASN1_ITEM_rptr\s*\(([^)]*)\)", ident):
+        if re.sub(r"\s+", "", m.group(1)) != "PKCS12":
+            out.append(f"{name}: ASN1_ITEM_rptr({m.group(1).strip()}): only the PKCS12 item is named")
+    return out
+
+
 def password_constant_findings(src: str) -> list[str]:
     """Once the keystore file holds the default-password constant, its literal appears exactly once (whole-file rule)."""
     code = lexh.lex(src)
@@ -281,11 +309,12 @@ def findings(name: str, src: str) -> list[str]:
     code = lexh.lex(src)
     ident = lexh.lex(src, keep_strings=False)
     out = []
+    checked = PER_FILE_CHECKED.get(name, set())
     for m in OPENSSL_DECODER.finditer(ident):
-        if m.group(0) not in OPENSSL_DECODER_ALLOWED | PER_FILE_ALLOWED.get(name, set()):
+        if m.group(0) not in OPENSSL_DECODER_ALLOWED | PER_FILE_ALLOWED.get(name, set()) | checked:
             out.append(f"{name}: names {m.group(0)} (only the X509 certificate decoders are allowed)")
     for m in OPENSSL_KEY_FAMILY.finditer(ident):
-        if m.group(0) in PER_FILE_ALLOWED.get(name, set()):
+        if m.group(0) in PER_FILE_ALLOWED.get(name, set()) | checked:
             continue
         if name == KEYSTORE_FILE and m.group(0) in DERIVATIONS:
             continue # judged by derivation_findings: only inside a budgeted wrapper
@@ -295,6 +324,7 @@ def findings(name: str, src: str) -> list[str]:
                    "in a private context)")
     if name == KEYSTORE_FILE:
         out.extend(derivation_findings(name, ident))
+        out.extend(asn1_item_findings(name, ident))
     for m in PAGED_DIRS.finditer(ident):
         out.append(f"{name}: names paged_dirs (#9314: an over-cap directory is partial, never paged)")
     for m in SQLITE_OPEN.finditer(code):
@@ -471,6 +501,10 @@ def self_check() -> list[str]:
         "PKCS12_parse", "PKCS12_create", "OSSL_STORE_open", "OSSL_DECODER_CTX_new_for_pkey", "ENGINE_by_id",
         "CMS_decrypt", "X509_get_pubkey", "X509_get0_pubkey", "X509_PUBKEY_get", "X509_check_private_key",
         "X509_REQ_get_pubkey", "has_private_key", "load_private_key",
+        "EVP_PKCS82PKEY", "PKCS12_decrypt_skey", "ASN1_item_d2i", "ASN1_item_d2i_ex", "ASN1_item_i2d", "ASN1_item_new",
+        "ASN1_ITEM_rptr", "ASN1_item_d2i_bio", "PEM_ASN1_read_bio", "PEM_X509_INFO_read_bio", "PEM_read_bio_X509_AUX",
+        "PEM_do_header", "X509_get_X509_PUBKEY", "X509_get0_X509_PUBKEY", "OSSL_LIB_CTX_load_config",
+        "OSSL_LIB_CTX_set0_default", "SSL_d2i_SESSION", "SSL_i2d_SESSION", "ASN1_d2i_bio", "ASN1_i2d_fp",
         "NCryptOpenKey", "NCryptExportKey", "NCryptOpenStorageProvider", "CryptAcquireContextW",
         "CryptAcquireCertificatePrivateKey", "CryptReleaseContext", "CryptExportKey", "CryptGetUserKey",
         "CryptImportKey", "CryptGetKeyParam", "CryptDecrypt", "CryptEncrypt", "CryptSignHash",
@@ -556,9 +590,33 @@ def self_check() -> list[str]:
         wrapper_good.replace("PKCS12_verify_mac", "OSSL_PROVIDER_load"),
         wrapper_good.replace("PKCS12_verify_mac", "OSSL_PROVIDER_add_builtin"),
         wrapper_good.replace("PKCS12_verify_mac", "ossl_legacy_provider_init"),
-        "void g() { PKCS12_decrypt_skey(b, p, 0); EVP_PKCS82PKEY(q); d2i_AutoPrivateKey(0, 0, 0); }\n",
     )
     for bad in derivation_bad:
+        if not findings(KEYSTORE_FILE, bad):
+            errs.append(f"self-check: did not flag {bad!r} in {KEYSTORE_FILE}")
+    # one banned name per snippet, so no name can mask another: a key API is flagged inside the keystore file too
+    for name in ("PKCS12_decrypt_skey", "EVP_PKCS82PKEY", "d2i_AutoPrivateKey", "d2i_PrivateKey", "PKCS8_decrypt",
+                 "PKCS12_parse", "ASN1_item_d2i", "ASN1_item_i2d", "ASN1_item_new", "ASN1_ITEM_new", "ASN1_item_d2i_bio",
+                 "PEM_ASN1_read_bio", "PEM_X509_INFO_read_bio", "X509_get_X509_PUBKEY", "OSSL_LIB_CTX_load_config",
+                 "OSSL_LIB_CTX_set0_default", "OSSL_LIB_CTX_new_from_dispatch"):
+        snippet = f"void g() {{ {name}(a, b, c); }}\n"
+        if name == "OSSL_LIB_CTX_new_from_dispatch":
+            continue  # not a banned name: the positive control below
+        if not findings(KEYSTORE_FILE, snippet):
+            errs.append(f"self-check: did not flag {name!r} alone in {KEYSTORE_FILE}")
+    if findings(KEYSTORE_FILE, "void g() { auto* c = OSSL_LIB_CTX_new(); OSSL_LIB_CTX_free(c); }\n"):
+        errs.append("self-check: flagged OSSL_LIB_CTX_new/free, the private context the reader needs")
+    # the one ASN1_item_d2i_ex: of the PKCS12 item only (positive control first, then each way to widen it)
+    asn1_good = ("void f() {\n  auto* p = ASN1_item_d2i_ex(nullptr, &in, n, ASN1_ITEM_rptr(PKCS12), ctx.get(), nullptr);\n}\n")
+    if findings(KEYSTORE_FILE, asn1_good):
+        errs.append(f"self-check: flagged the one PKCS12 decode: {findings(KEYSTORE_FILE, asn1_good)}")
+    if not findings("elsewhere.hpp", asn1_good):
+        errs.append("self-check: did not flag ASN1_item_d2i_ex outside the keystore file")
+    for bad in (asn1_good.replace("PKCS12", "PKCS8_PRIV_KEY_INFO"),
+                asn1_good.replace("PKCS12", "EVP_PKEY"),
+                asn1_good.replace("ASN1_ITEM_rptr(PKCS12)", "item"),
+                asn1_good + asn1_good,
+                asn1_good + "void h() { auto* i = ASN1_ITEM_rptr(RSAPrivateKey); }\n"):
         if not findings(KEYSTORE_FILE, bad):
             errs.append(f"self-check: did not flag {bad!r} in {KEYSTORE_FILE}")
     for name in DERIVATIONS:  # the wrapper's own exemption does not travel to another file
