@@ -79,72 +79,15 @@ std::string bytes_at(const Bytes& b, cert::Span s) {
 
 using Values = std::vector<std::string>;
 
-// ---- a synthetic certificate of chosen extensions, SANs and subject attributes (an Ed25519 key, no real
-// signature: the walk never verifies one) ----
+// ---- synthetic DER builders (cert_corpus_fixtures.hpp) ----
 
-Bytes cat(std::initializer_list<Bytes> parts) {
-    Bytes out;
-    for (const Bytes& p : parts)
-        out.insert(out.end(), p.begin(), p.end());
-    return out;
-}
-
-Bytes tlv(unsigned char tag, const Bytes& content) {
-    Bytes out{tag};
-    if (content.size() < 128) {
-        out.push_back(static_cast<unsigned char>(content.size()));
-    } else {
-        Bytes len;
-        for (std::size_t n = content.size(); n != 0; n >>= 8)
-            len.insert(len.begin(), static_cast<unsigned char>(n & 0xFF));
-        out.push_back(static_cast<unsigned char>(0x80 | len.size()));
-        out.insert(out.end(), len.begin(), len.end());
-    }
-    out.insert(out.end(), content.begin(), content.end());
-    return out;
-}
-
-Bytes oid_of(std::initializer_list<unsigned char> content) {
-    return tlv(0x06, Bytes(content));
-}
-
-/// One RDN attribute: commonName = "x".
-Bytes cn_attr() {
-    return tlv(0x30, cat({oid_of({0x55, 0x04, 0x03}), tlv(0x0C, Bytes{'x'})}));
-}
-
-/// One extension with an unknown OID (2.5.29.99) and a one-byte value: 10 bytes.
-Bytes plain_ext() {
-    return tlv(0x30, cat({oid_of({0x55, 0x1D, 0x63}), tlv(0x04, Bytes{0})}));
-}
-
-/// A subjectAltName extension of `n` dNSName "a" entries (3 bytes each).
-Bytes san_ext(std::size_t n) {
-    Bytes names;
-    for (std::size_t i = 0; i < n; ++i)
-        names.insert(names.end(), {0x82, 0x01, 'a'});
-    return tlv(0x30, cat({oid_of({0x55, 0x1D, 0x11}), tlv(0x04, tlv(0x30, names))}));
-}
-
-Bytes synthetic_cert(const Bytes& extensions, const Bytes& subject_attrs = cn_attr()) {
-    const Bytes ed25519 = oid_of({0x2B, 0x65, 0x70});
-    const Bytes sigalg = tlv(0x30, ed25519);
-    const Bytes issuer = tlv(0x30, tlv(0x31, cn_attr()));
-    const Bytes subject = tlv(0x30, tlv(0x31, subject_attrs)); // one RDN, however many attributes
-    const Bytes time = tlv(0x17, Bytes{'2', '5', '0', '1', '0', '1', '0', '0', '0', '0', '0', '0', 'Z'});
-    Bytes key{0x00};
-    key.resize(33, 0x11);
-    const Bytes spki = tlv(0x30, cat({sigalg, tlv(0x03, key)}));
-    Bytes tbs_content = cat({tlv(0xA0, tlv(0x02, Bytes{2})), tlv(0x02, Bytes{1}), sigalg, issuer,
-                             tlv(0x30, cat({time, time})), subject, spki});
-    if (!extensions.empty()) {
-        const Bytes wrapped = tlv(0xA3, tlv(0x30, extensions));
-        tbs_content.insert(tbs_content.end(), wrapped.begin(), wrapped.end());
-    }
-    Bytes sig{0x00};
-    sig.resize(65, 0x22);
-    return tlv(0x30, cat({tlv(0x30, tbs_content), sigalg, tlv(0x03, sig)}));
-}
+using corpus::cat;
+using corpus::cn_attr;
+using corpus::oid_of;
+using corpus::plain_ext;
+using corpus::san_ext;
+using corpus::synthetic_cert;
+using corpus::tlv;
 
 std::size_t records_of(const cert::CertWalk& w) {
     return w.fields.size() + w.names.size() + w.sans.size() + w.exts.size();

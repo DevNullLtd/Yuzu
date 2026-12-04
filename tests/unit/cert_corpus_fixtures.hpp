@@ -11,7 +11,10 @@
  * that name the vector (a changed key changes the key, modulus and fingerprint rows).
  */
 
+#include <cstddef>
+#include <initializer_list>
 #include <string>
+#include <vector>
 
 namespace yuzu::test::certcorpus {
 
@@ -206,5 +209,74 @@ inline const std::string kUniqueIdsHex =
 //   2.5.29.31, 2.5.29.46, 2.5.29.32, 1.3.6.1.5.5.7.1.1 and 1.3.6.1.5.5.7.1.11 (the value bytes are in this vector).
 inline const std::string kCdpPolicyVariantsHex =
     "308203ba308202a2a003020102020164300d06092a864886f70d01010b0500303c310b300906035504061302474231143012060355040a0c0b4578616d706c65204c74643117301506035504030c0e4578616d706c6520525341204341301e170d3235303130313030303030305a170d3335303130313030303030305a301f311d301b06035504030c1476617269616e74732e6578616d706c652e636f6d3076301006072a8648ce3d020106052b8104002203620004863b74a159a1183f0f20d6d31659691e7788329af6c5b5fb57d79b6ef76507046aa9cdf34d5f3d7db228fb6cd11982ecb046461f2808278bb1ec728769d6ba6cb85a0e0c1c71bbed1ab34afa0d99c5b1e724d5102e7887c3bb465686cdb14e9fa38201903082018c305e0603551d1f045730553041a020a01e861c687474703a2f2f63726c2e6578616d706c652e636f6d2f612e63726c81020560a219a41730153113301106035504030c0a43524c204973737565723010a00ea10c300a06035504030c0372656c305e0603551d2e045730553041a020a01e861c687474703a2f2f63726c2e6578616d706c652e636f6d2f612e63726c81020560a219a41730153113301106035504030c0a43524c204973737565723010a00ea10c300a06035504030c0372656c301e0603551d2004173015301306042a030409300b300906042a03040a0c0178303406082b0601050507010104283026302406082b060105050730098618687474703a2f2f6169612e6578616d706c652e636f6d2f78303406082b0601050507010b04283026302406082b0601050507300a8618687474703a2f2f7369612e6578616d706c652e636f6d2f79301d0603551d0e04160414100fe2a479d2a99de6efa72252b39b6edacfec35301f0603551d230418301680147887f97d63e56b2349afff80e117bef722785d65300d06092a864886f70d01010b050003820101002b3f33cd42691fc3443ad6f66ae8b97c3c3a9132629d5746f27cd88ee150111765dbd1685d86bcda31353178b53af99bcda08b987c7a467546bd96d11d34e974b12e97b29374d49c5ab8fe6d277542055529617705e702384a7ea739b6c4aa75b860ce1a2d0e2892b4bb970332f719ca66b3b114785113a01a921a170ba2f3a9e06f6edcb42524bddd32531b2233f659fc5433b5bce80a6a60db99144b0a3f57c0e2da8dcfb3187c610692b19574ade5535316242d70963214b1940ff92e183365ab72270b00b52e29a304357429cb9c344f158364f2469929c91785b14c4b0d7dd3e37d27fc980f8a3ea26f20ffc114906126f141df3d18816def097be87bda";
+
+// ---- synthetic DER: a certificate of chosen extensions, SANs and subject attributes (an Ed25519 key, no real
+// signature: the walk never verifies one) ----
+
+using Bytes = std::vector<unsigned char>;
+
+inline Bytes cat(std::initializer_list<Bytes> parts) {
+    Bytes out;
+    for (const Bytes& p : parts)
+        out.insert(out.end(), p.begin(), p.end());
+    return out;
+}
+
+inline Bytes tlv(unsigned char tag, const Bytes& content) {
+    Bytes out{tag};
+    if (content.size() < 128) {
+        out.push_back(static_cast<unsigned char>(content.size()));
+    } else {
+        Bytes len;
+        for (std::size_t n = content.size(); n != 0; n >>= 8)
+            len.insert(len.begin(), static_cast<unsigned char>(n & 0xFF));
+        out.push_back(static_cast<unsigned char>(0x80 | len.size()));
+        out.insert(out.end(), len.begin(), len.end());
+    }
+    out.insert(out.end(), content.begin(), content.end());
+    return out;
+}
+
+inline Bytes oid_of(std::initializer_list<unsigned char> content) {
+    return tlv(0x06, Bytes(content));
+}
+
+/// One RDN attribute: commonName = "x".
+inline Bytes cn_attr() {
+    return tlv(0x30, cat({oid_of({0x55, 0x04, 0x03}), tlv(0x0C, Bytes{'x'})}));
+}
+
+/// One extension with an unknown OID (2.5.29.99) and a one-byte value: 10 bytes.
+inline Bytes plain_ext() {
+    return tlv(0x30, cat({oid_of({0x55, 0x1D, 0x63}), tlv(0x04, Bytes{0})}));
+}
+
+/// A subjectAltName extension of `n` dNSName "a" entries (3 bytes each).
+inline Bytes san_ext(std::size_t n) {
+    Bytes names;
+    for (std::size_t i = 0; i < n; ++i)
+        names.insert(names.end(), {0x82, 0x01, 'a'});
+    return tlv(0x30, cat({oid_of({0x55, 0x1D, 0x11}), tlv(0x04, tlv(0x30, names))}));
+}
+
+inline Bytes synthetic_cert(const Bytes& extensions, const Bytes& subject_attrs = cn_attr()) {
+    const Bytes ed25519 = oid_of({0x2B, 0x65, 0x70});
+    const Bytes sigalg = tlv(0x30, ed25519);
+    const Bytes issuer = tlv(0x30, tlv(0x31, cn_attr()));
+    const Bytes subject = tlv(0x30, tlv(0x31, subject_attrs)); // one RDN, however many attributes
+    const Bytes time = tlv(0x17, Bytes{'2', '5', '0', '1', '0', '1', '0', '0', '0', '0', '0', '0', 'Z'});
+    Bytes key{0x00};
+    key.resize(33, 0x11);
+    const Bytes spki = tlv(0x30, cat({sigalg, tlv(0x03, key)}));
+    Bytes tbs_content = cat({tlv(0xA0, tlv(0x02, Bytes{2})), tlv(0x02, Bytes{1}), sigalg, issuer,
+                             tlv(0x30, cat({time, time})), subject, spki});
+    if (!extensions.empty()) {
+        const Bytes wrapped = tlv(0xA3, tlv(0x30, extensions));
+        tbs_content.insert(tbs_content.end(), wrapped.begin(), wrapped.end());
+    }
+    Bytes sig{0x00};
+    sig.resize(65, 0x22);
+    return tlv(0x30, cat({tlv(0x30, tbs_content), sigalg, tlv(0x03, sig)}));
+}
 
 } // namespace yuzu::test::certcorpus
