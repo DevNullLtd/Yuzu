@@ -10,6 +10,7 @@
  */
 
 #include "result_set_matcher.hpp"
+#include "agent.pb.h"
 #include "live_model.hpp"
 #include "result_parsing.hpp"
 #include "unverified_frame_registry.hpp"
@@ -27,6 +28,10 @@
 using namespace yuzu::server::rs_matcher;
 
 namespace {
+
+static_assert(yuzu::server::rs_matcher::kPluginResultOk == yuzu::agent::v1::CommandResponse::PLUGIN_RESULT_OK);
+static_assert(yuzu::server::rs_matcher::kPluginResultConstrained == yuzu::agent::v1::CommandResponse::PLUGIN_RESULT_CONSTRAINED);
+
 // An echo.sql response: `__schema__` header, `|`-joined rows, `__total__` trailer.
 std::string echo_rows(int n, const std::string& col = "pid") {
     std::string out = "__schema__|" + col;

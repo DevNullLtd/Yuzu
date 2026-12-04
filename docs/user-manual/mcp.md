@@ -840,6 +840,12 @@ admission check now prevents.
 
 > **Approval ticket for the definition authoring tools (#2146 batch C).** The tickets for `create_definition`, `update_definition`, `delete_definition`, `import_definition`, `save_definition_yaml` and `delete_instruction_set` approve the call's arguments, not "the change" in the abstract: for `import_definition` and `save_definition_yaml` the ticket binds the byte length and SHA-256 of the document (not its bytes), and `update_definition` / an id-bearing `save_definition_yaml` also bind the `expected_updated_at` / `updated_at` they carry, so the approver approves one version of the definition (and so does a delete: `delete_definition` also carries `expected_updated_at`). The principal's RBAC grant is checked before a ticket is minted, so a caller without it creates no approval row. The ticket is spent before the tool runs, so a call refused afterwards (a `-32602` conflict on a version that moved after the early check, a `-32603` when the `attempted` audit row cannot be stored) burns the approval and a new one is needed; a missing version token, a version token that no longer matches the stored row (`update_definition`, `delete_definition` and an id-bearing `save_definition_yaml`) and a delete of a referenced definition are refused before a ticket is minted or consumed. **After an outcome-unknown `503`** (the write may have landed), read the definition first; to make a retry safe pass `id` on `create_definition` (a landed create retries as a deterministic `409`), `expected_updated_at` on `update_definition` (a landed update retries as a stale-version `conflict`) and on `delete_definition` (a landed delete retries as `not_found`). A create without an `id` that is retried after a lost commit can create a duplicate. The `success` audit row of the call ends with ` approval_id=<id>`. Product pack installs and the response-templates writes also need a ticket at this tier but have no MCP tool, so a supervised token cannot do them at all: use a credential without an MCP tier or a browser session.
 
+**Quantified result-set producers**
+
+A device absent from a quantified result set can have a false or unknown result. An older Echo SQL agent can provide a witnessed match, but its undeclared terminal status leaves coverage unknown.
+
+The asynchronous Echo and instruction-result producer tools reject malformed matchers with MCP invalid params (−32602) before dispatch. An explicit Echo matcher needs a recognized `kind`. A `where` clause needs a quantified kind. Both legacy kinds accept `kind` and `n`. As before, `any_response` ignores `n`. A device whose answer is undecidable contributes to `agents_failed` and is omitted from membership.
+
 > The `list_echo_*` tools and `create_result_set_from_echo_query` were named `list_tar_*` and `create_result_set_from_tar_query` before 2026-10. There is no alias for the old names; see the Echo section of [Upgrading](upgrading.md).
 
 > **Echo read twins (#4027) — two related fragments deliberately NOT twinned,
@@ -1163,10 +1169,6 @@ succeeded. You now get `-32602` instead.
   (typically 500 or 1000).
 
 ---
-
-A device absent from a quantified result set can have a false or unknown result. An older Echo SQL agent can provide a witnessed match, but its undeclared terminal status leaves coverage unknown.
-
-The asynchronous Echo and instruction-result producer tools reject malformed matchers with MCP invalid params (−32602) before dispatch. An explicit Echo matcher needs a recognized `kind`. A `where` clause needs a quantified kind. Both legacy kinds accept `kind` and `n`. As before, `any_response` ignores `n`. A device whose answer is undecidable contributes to `agents_failed` and is omitted from membership.
 
 ## Resources
 

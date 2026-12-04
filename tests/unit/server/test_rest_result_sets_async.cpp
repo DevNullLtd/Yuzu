@@ -5021,6 +5021,22 @@ TEST_CASE("materialise: the members read pages past the store's default row limi
         CHECK(members->front() == "agent-json");
         CHECK(members->agents_failed == 0);
     }
+    SECTION("one undeclared terminal frame prevents an absence claim in either order") {
+        for (const std::string id : {"old-first", "old-last"}) {
+            const bool old_first = id == "old-first";
+            put_exec_row(responses, exec, id, 1, "__schema__|name\nbeta", 100, old_first ? 0 : 1);
+            put_exec_row(responses, exec, id, 1, "__total__|1", 101, old_first ? 1 : 0);
+        }
+        PendingSet pending;
+        pending.source_execution_id = exec;
+        pending.source_kind = "echo_query";
+        pending.matcher = R"({"kind":"none","where":{"column":"name","op":"eq","value":"alpha"}})";
+        const auto members = result_set_members(
+            responses, &yuzu::server::test::forensics_plugin_set(), pending, 1, 10);
+        REQUIRE(members);
+        CHECK(members->empty());
+        CHECK(members->agents_failed == 2);
+    }
     SECTION("a quantifier spans all frames for a device across page boundaries") {
         put_exec_row(responses, exec, "alpha", 1, "__schema__|name\nbeta", 100, 1);
         put_exec_row(responses, exec, "beta", 1, "__schema__|name\nbeta\n__total__|1", 100, 1);

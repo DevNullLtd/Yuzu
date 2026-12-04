@@ -47628,7 +47628,7 @@ TEST_CASE("MCP result-sets: a supplied-but-empty/wrong-type parent_id is refused
 // include_empty must be a clean kInvalidParams, never an uncaught exception
 // (matches REST's identical fix on the same field, same handler shape).
 TEST_CASE("MCP Echo quantified sets select definite members after the fill",
-          "[mcp][integration][result-sets][echo][quantified]") {
+          "[pg][mcp][integration][result-sets][echo][quantified]") {
     yuzu::test::ExecutionTrackerPg tracker_bundle;
     yuzu::test::ResultSetStorePg rs_bundle;
     yuzu::server::ResponseStore responses(rs_bundle.pool());

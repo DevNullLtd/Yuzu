@@ -1748,6 +1748,24 @@ TEST_CASE("echo plugin: a query over a retired $X_Live name fails as an unknown 
     const auto ok = d.run(desc, "sql", live);
     CHECK(ok.rc == 0);
     CHECK(row_with_prefix(rows_of(ok.captured), "__total__|0").has_value()); // empty, not an error
+    CHECK(ok.result_status == YUZU_RESULT_STATUS_OK);
+    CHECK(ok.result_completeness == YUZU_RESULT_COMPLETENESS_FULL);
+
+    // Both replies end in the same total, but only one query reached SQLITE_DONE.
+    (void)raw_sql(dir_guard.path / "echo.db",
+                  "WITH RECURSIVE nums(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM nums WHERE n < 101) "
+                  "INSERT INTO echo_config(key,value) SELECT 'test-row-' || n, 'a' FROM nums");
+    for (const int limit : {10000, 10001}) {
+        const auto sql = std::format("SELECT a.value FROM echo_config a, echo_config b "
+                                     "WHERE a.key LIKE 'test-row-%' AND b.key LIKE 'test-row-%' LIMIT {}", limit);
+        const YuzuParam params[] = {{"sql", sql.c_str()}};
+        const auto reply = d.run(desc, "sql", params);
+        REQUIRE(reply.rc == 0);
+        CHECK(row_with_prefix(rows_of(reply.captured), "__total__|") == "__total__|10000");
+        CHECK(reply.result_status == (limit == 10000 ? YUZU_RESULT_STATUS_OK : YUZU_RESULT_STATUS_CONSTRAINED));
+        CHECK(reply.result_completeness == (limit == 10000 ? YUZU_RESULT_COMPLETENESS_FULL : YUZU_RESULT_COMPLETENESS_PARTIAL));
+        CHECK(reply.result_provenance == (limit == 10000 ? "" : "echo:sql_row_limit"));
+    }
 }
 
 // #7290: the v10 roll-up migration failed. The plugin must LOAD (init succeeds), answer `status`

@@ -78,8 +78,7 @@ bool response_matches(std::string_view matcher_json, int status, std::string_vie
 /// header that names the column over zero data rows (a legitimate empty answer).
 bool answer_lacks_matcher_column(std::string_view matcher_json, std::string_view output);
 
-/// The typed plugin result status meaning the plugin did only part of what it was asked. Mirrors
-/// `CommandResponse::PLUGIN_RESULT_CONSTRAINED` (= 4) in agent.proto.
+/// Wire values of the typed terminal plugin status (agent.proto).
 inline constexpr int kPluginResultOk = 1;
 inline constexpr int kPluginResultConstrained = 4;
 
