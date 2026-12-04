@@ -65,12 +65,24 @@ settled_test_() ->
      %% K = 0: never settled (the follow-up runs on its timer instead)
      ?_assertNot(S([5], 0, 0.02))].
 
+storm_test_() ->
+    St = fun(T, Peak) -> yuzu_gw_mem_reclaim:storm(T, Peak, ?OPTS) end,
+    [?_assertNot(St(0, 0)),
+     %% under min_drop
+     ?_assertNot(St(999, 2000)),
+     %% min_drop but under a quarter of the peak
+     ?_assertNot(St(1000, 100000)),
+     ?_assert(St(5000, 5000)),
+     ?_assert(St(25000, 100000))].
+
 settle_validate_test_() ->
     V = fun yuzu_gw_mem_reclaim:validate/1,
     D = V(#{}),
     [?_assertEqual(2, maps:get(settle_ticks, D)),
      ?_assertEqual(0.02, maps:get(settle_fraction, D)),
      ?_assertEqual(90000, maps:get(followup_max_ms, D)),
+     ?_assertEqual(32768, maps:get(followup_gc_min_bytes, D)),
+     ?_assert(is_function(maps:get(turnover_fun, V(#{turnover_fun => fun() -> 0 end})), 1)),
      ?_assertEqual(0, maps:get(settle_fraction, V(#{settle_fraction => 0}))),
      ?_assertEqual(0.02, maps:get(settle_fraction, V(#{settle_fraction => 2}))),
      ?_assertEqual(2, maps:get(settle_ticks, V(#{settle_ticks => -1}))),
@@ -89,6 +101,12 @@ server_test_() ->
       fun unsettled_followup_runs_at_the_deadline/1,
       fun new_drop_replaces_a_pending_followup/1,
       fun followup_ms_zero_runs_no_followup/1,
+      fun turnover_arms_the_settled_pass/1,
+      fun small_turnover_arms_nothing/1,
+      fun turnover_does_not_rearm_a_pending_followup/1,
+      fun min_gap_holds_back_a_turnover/1,
+      fun raising_turnover_fun_counts_zero/1,
+      fun followup_uses_followup_gc_min_bytes/1,
       fun min_gap_holds_back_a_second_pass/1,
       fun ordinary_churn_runs_no_pass/1,
       fun raising_count_fun_keeps_the_peak/1,
@@ -98,7 +116,8 @@ server_test_() ->
 
 setup() ->
     stop_named(),
-    atomics:new(1, [{signed, true}]).
+    %% cell 1: the agent count; cell 2: the turnover the next tick reads
+    atomics:new(2, [{signed, true}]).
 
 cleanup(_Counter) ->
     %% Looked up now, not remembered from setup (#336).
@@ -121,11 +140,18 @@ start(Counter, Opts) ->
                            N -> N
                        end
                end,
+    %% the turnover a tick reads is taken (reset to 0) when read; -1 raises
+    TurnFun = fun(_Since) ->
+                      case atomics:exchange(Counter, 2, 0) of
+                          -1 -> error(turnover_broken);
+                          T -> T
+                      end
+              end,
     {ok, Pid} = yuzu_gw_mem_reclaim:start_link(
                   maps:merge(#{interval_ms => 3600000, trim_interval_ms => 0,
                                followup_ms => 0, followup_max_ms => 3600000,
                                min_gap_ms => 0,
-                               count_fun => CountFun}, Opts)),
+                               count_fun => CountFun, turnover_fun => TurnFun}, Opts)),
     unlink(Pid),
     Pid.
 
@@ -224,6 +250,74 @@ followup_ms_zero_runs_no_followup(Counter) ->
     S2 = yuzu_gw_mem_reclaim:stats(),
     [?_assertMatch(#{reclaims := 1, followup := none}, S1),
      ?_assertMatch(#{reclaims := 1, followups := 0}, S2)].
+
+%% A storm the ticks never saw as a drop: the count is the same on both
+%% sides, but 5,000 agents registered in between. No pass at once; the
+%% settled pass runs once the count has held for settle_ticks ticks.
+turnover_arms_the_settled_pass(Counter) ->
+    Pid = start(Counter, #{followup_ms => 1}),
+    _ = tick(Pid, Counter, 5000),
+    S1 = turn_tick(Pid, Counter, 5000, 5000),
+    timer:sleep(2),
+    S2 = tick(Pid, Counter, 5000),
+    S3 = tick(Pid, Counter, 5000),
+    [?_assertMatch(#{reclaims := 0, turnover_arms := 1, followup := #{}}, S1),
+     ?_assertMatch(#{reclaims := 0, followups := 0}, S2),
+     ?_assertMatch(#{reclaims := 1, followups := 1, followup := none,
+                     last_result := #{agents := 5000}}, S3)].
+
+%% Ordinary churn: under a quarter of the peak.
+small_turnover_arms_nothing(Counter) ->
+    Pid = start(Counter, #{followup_ms => 1}),
+    _ = tick(Pid, Counter, 100000),
+    S = turn_tick(Pid, Counter, 100000, 5000),
+    [?_assertMatch(#{reclaims := 0, turnover_arms := 0, followup := none}, S)].
+
+%% While a follow-up is pending, more turnover (the storm still going) does
+%% not re-arm it: the settle watch keeps its readings.
+turnover_does_not_rearm_a_pending_followup(Counter) ->
+    Pid = start(Counter, #{followup_ms => 1}),
+    _ = tick(Pid, Counter, 20000),
+    _ = turn_tick(Pid, Counter, 20000, 20000),
+    S = turn_tick(Pid, Counter, 20000, 20000),
+    [?_assertMatch(#{turnover_arms := 1, followup := #{counts := [20000, 20000]}}, S)].
+
+min_gap_holds_back_a_turnover(Counter) ->
+    Pid = start(Counter, #{min_gap_ms => 3600000}),
+    _ = tick(Pid, Counter, 5000),
+    _ = yuzu_gw_mem_reclaim:reclaim_now(),          % a pass just ran
+    S = turn_tick(Pid, Counter, 5000, 5000),
+    [?_assertMatch(#{reclaims := 1, turnover_arms := 0, followup := none}, S)].
+
+raising_turnover_fun_counts_zero(Counter) ->
+    Pid = start(Counter, #{}),
+    _ = tick(Pid, Counter, 5000),
+    S = turn_tick(Pid, Counter, 5000, -1),
+    [?_assert(is_process_alive(Pid)),
+     ?_assertMatch(#{reclaims := 0, turnover_arms := 0, peak := 5000}, S)].
+
+%% The settled pass collects at followup_gc_min_bytes, not gc_min_bytes.
+followup_uses_followup_gc_min_bytes(Counter) ->
+    Self = self(),
+    Big = spawn(fun() -> _ = lists:seq(1, 200000), Self ! grown,
+                         receive stop -> ok end end),
+    receive grown -> ok end,
+    {memory, Before} = erlang:process_info(Big, memory),
+    Pid = start(Counter, #{followup_ms => 1, gc_min_bytes => 1 bsl 40,
+                           followup_gc_min_bytes => 65536}),
+    _ = tick(Pid, Counter, 5000),
+    _ = turn_tick(Pid, Counter, 5000, 5000),
+    timer:sleep(2),
+    _ = tick(Pid, Counter, 5000),
+    S = tick(Pid, Counter, 5000),
+    {memory, After} = erlang:process_info(Big, memory),
+    Big ! stop,
+    [?_assertMatch(#{followups := 1, last_result := #{gc_processes := N}} when N >= 1, S),
+     ?_assert(After < Before div 4)].
+
+turn_tick(Pid, Counter, N, Turnover) ->
+    atomics:put(Counter, 2, Turnover),
+    tick(Pid, Counter, N).
 
 min_gap_holds_back_a_second_pass(Counter) ->
     Pid = start(Counter, #{min_gap_ms => 3600000}),

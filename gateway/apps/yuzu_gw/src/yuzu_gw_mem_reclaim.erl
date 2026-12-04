@@ -26,6 +26,15 @@
 %%%             gc_min_bytes, then calls malloc_trim(0), logs one notice line,
 %%%             and resets the peak to the current count. A follow-up pass
 %%%             runs once the count has settled (below).
+%%%   turnover  every tick also counts the agents that registered since the
+%%%             previous tick (yuzu_gw_registry:registered_since/1). A storm
+%%%             shorter than interval_ms can drop and restore the count
+%%%             between two ticks, so the drop rule never sees it (at 5,000
+%%%             agents on 2026-12-04 the count was back in 5.5 s and no pass
+%%%             ran). When the turnover is at least min_drop and at least
+%%%             drop_fraction of the peak, and min_gap_ms has passed since the
+%%%             last pass, the settled pass below is armed (no pass runs at
+%%%             once: the storm's garbage is still being made).
 %%%   settle    the follow-up pass waits for the storm to end, not a fixed
 %%%             time: it runs at the first tick at least followup_ms after the
 %%%             first pass at which the count has moved by at most
@@ -36,11 +45,13 @@
 %%%             and can be collected; a drain that stays down gets it after
 %%%             followup_ms as before. Measured 2026-12-04 (reconnect storms
 %%%             at 5,000 and 20,000 agents): see the "Giving memory back after
-%%%             a drop" section of docs/user-manual/gateway.md.
+%%%             a drop" section of docs/user-manual/gateway.md. The follow-up
+%%%             collects processes over followup_gc_min_bytes.
 %%%   trim      every trim_interval_ms it calls malloc_trim(0) whatever the
 %%%             count did.
 %%%
-%%% Cost. A pass walks erlang:processes() and reads process_info(P, memory)
+%%% Cost. The turnover count is one ets:select_count over the agent table
+%%% per tick, O(agents), in this process. A pass walks erlang:processes() and reads process_info(P, memory)
 %%% for each; only processes over gc_min_bytes are collected, so the ~2 KB
 %%% hibernated agent connection processes of a large fleet are skipped. On
 %%% 2026-10-29 a pass over 300,000 idle processes (plus 300 large ones to
@@ -70,7 +81,7 @@
 -export([start_link/0, start_link/1, reclaim_now/0, stats/0]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2]).
 -ifdef(TEST).
--export([decide/3, settled/3, validate/1]).
+-export([decide/3, settled/3, storm/3, validate/1]).
 -endif.
 
 -define(REGISTRY_TABLE, yuzu_gw_agents).
@@ -85,6 +96,8 @@
                   followup_max_ms => non_neg_integer(),
                   settle_ticks => non_neg_integer(),
                   settle_fraction => number(),
+                  followup_gc_min_bytes => non_neg_integer(),
+                  turnover_fun => fun((integer()) -> non_neg_integer()),
                   trim => boolean(),
                   trim_interval_ms => non_neg_integer(),
                   count_fun => fun(() -> non_neg_integer())}.
@@ -113,6 +126,10 @@ defaults() ->
       %% the follow-up runs by this long after the first pass whatever the
       %% count does (a fleet that never settles still gets its second pass)
       followup_max_ms => 90000,
+      %% the settled follow-up pass collects processes over this many bytes
+      followup_gc_min_bytes => 32768,
+      %% registrations at or after a system_time(millisecond)
+      turnover_fun => fun yuzu_gw_registry:registered_since/1,
       %% malloc_trim(0) after each pass (glibc only; a no-op elsewhere)
       trim => true,
       %% malloc_trim(0) on its own every 5 minutes (0: never)
@@ -140,7 +157,8 @@ init(Opts0) ->
     Opts = validate(Opts0),
     St = #{opts => Opts, peak => 0, last => undefined, reclaims => 0, trims => 0,
            count_errors => 0, trim_warned => false, last_result => none,
-           followup => none, followups => 0},
+           followup => none, followups => 0, turnover_arms => 0,
+           last_wall => erlang:system_time(millisecond)},
     case maps:get(enabled, Opts) of
         true ->
             _ = erlang:send_after(maps:get(interval_ms, Opts), self(), tick),
@@ -152,7 +170,7 @@ init(Opts0) ->
 
 handle_call(reclaim_now, _From, St0) ->
     {Agents, St1} = count(St0),
-    {Result, St2} = reclaim(Agents, St1),
+    {Result, St2} = reclaim(Agents, maps:get(gc_min_bytes, maps:get(opts, St1)), St1),
     {reply, Result, St2};
 handle_call(stats, _From, St) ->
     {reply, maps:without([opts], St), St};
@@ -169,11 +187,12 @@ handle_info(tick, #{opts := Opts} = St0) ->
             {noreply, St1};
         {N, St1} ->
             Now = erlang:monotonic_time(millisecond),
-            case followup_due(N, Now, St1) of
-                {true, St2} ->
-                    {noreply, run_followup(N, St2)};
-                {false, St2} ->
-                    {noreply, maybe_reclaim(N, Now, St2)}
+            {Turnover, St2} = turnover(St1),
+            case followup_due(N, Now, St2) of
+                {true, St3} ->
+                    {noreply, run_followup(N, St3)};
+                {false, St3} ->
+                    {noreply, maybe_reclaim(N, Turnover, Now, St3)}
             end
     end;
 handle_info({followup_deadline, Ref}, #{followup := #{ref := Ref}} = St0) ->
@@ -190,24 +209,53 @@ handle_info(_Info, St) ->
 
 %% The drop rule: a pass when the count has fallen far enough below the peak
 %% and min_gap_ms has passed since the last pass; it arms the follow-up.
-maybe_reclaim(N, Now, #{opts := Opts, peak := Peak0, last := Last} = St) ->
+%% The turnover rule: no pass, but the follow-up is armed, when enough agents
+%% registered since the last tick and no follow-up is pending.
+maybe_reclaim(N, Turnover, Now, #{opts := Opts, peak := Peak0, last := Last,
+                                  followup := Pending} = St) ->
     Peak = max(Peak0, N),
     GapOk = Last =:= undefined orelse Now - Last >= maps:get(min_gap_ms, Opts),
     case GapOk andalso decide(N, Peak, Opts) =:= reclaim of
         true ->
-            {_Result, St1} = reclaim(N, St),
-            arm_followup(N, St1);
+            {_Result, #{last := T1} = St1} = reclaim(N, maps:get(gc_min_bytes, Opts), St),
+            arm_followup(N, T1, St1);
+        false when GapOk, Pending =:= none ->
+            case storm(Turnover, Peak, Opts) of
+                true ->
+                    #{turnover_arms := A} = St,
+                    arm_followup(N, Now, St#{peak := Peak, turnover_arms := A + 1});
+                false ->
+                    St#{peak := Peak}
+            end;
         false ->
             St#{peak := Peak}
     end.
+
+%% @doc A turnover is a storm when at least min_drop agents, and at least
+%% drop_fraction of the peak, registered since the last tick.
+-spec storm(non_neg_integer(), non_neg_integer(), map()) -> boolean().
+storm(Turnover, Peak, #{drop_fraction := F, min_drop := Min}) ->
+    Turnover > 0 andalso Turnover >= Min andalso Turnover >= F * Peak.
+
+%% {Registrations since the last tick, State}. A turnover_fun that raises
+%% or returns a non-integer counts 0 (and does not stop the tick).
+turnover(#{opts := #{turnover_fun := F}, last_wall := Since} = St) ->
+    Wall = erlang:system_time(millisecond),
+    T = try F(Since) of
+            X when is_integer(X), X >= 0 -> X;
+            _ -> 0
+        catch
+            _:_ -> 0
+        end,
+    {T, St#{last_wall := Wall}}.
 
 %% Arms the follow-up after a count-triggered pass: a deadline timer at
 %% followup_max_ms (or followup_ms when settle_ticks is 0) and the settle
 %% watch the ticks feed. A pass the count triggers while a follow-up is
 %% pending replaces it (its deadline message is then stale and ignored).
-arm_followup(_N, #{opts := #{followup_ms := 0}} = St) ->
+arm_followup(_N, _T0, #{opts := #{followup_ms := 0}} = St) ->
     St#{followup := none};
-arm_followup(N, #{opts := Opts, last := T0} = St) ->
+arm_followup(N, T0, #{opts := Opts} = St) ->
     Deadline = case maps:get(settle_ticks, Opts) of
                    0 -> maps:get(followup_ms, Opts);
                    _ -> max(maps:get(followup_ms, Opts), maps:get(followup_max_ms, Opts))
@@ -239,8 +287,9 @@ settled(_Counts, _K, _Fraction) ->
 
 %% The follow-up pass. It is not held back by min_gap_ms; it does not move
 %% the peak a later drop is measured from except as any pass does.
-run_followup(Agents, #{followups := Fs} = St) ->
-    {_Result, St1} = reclaim(Agents, St#{followup := none}),
+run_followup(Agents, #{followups := Fs, opts := Opts} = St) ->
+    {_Result, St1} = reclaim(Agents, maps:get(followup_gc_min_bytes, Opts),
+                             St#{followup := none}),
     St1#{followups := Fs + 1}.
 
 %% @doc reclaim when the count N has fallen far enough below the peak.
@@ -254,10 +303,9 @@ decide(N, Peak, #{drop_fraction := F, min_drop := Min}) ->
 
 %% One pass. Agents is the count just read, or undefined when it could not be
 %% read (the peak is then kept as it was).
-reclaim(Agents, #{opts := Opts, reclaims := R, peak := Peak} = St) ->
+reclaim(Agents, Min, #{opts := Opts, reclaims := R, peak := Peak} = St) ->
     T0 = erlang:monotonic_time(millisecond),
     Anon0 = rss_anon_kb(),
-    Min = maps:get(gc_min_bytes, Opts),
     Self = self(),
     Gcd = length([P || P <- erlang:processes(), P =/= Self, big(P, Min),
                        erlang:garbage_collect(P)]),
@@ -359,4 +407,5 @@ valid(interval_ms, V) -> is_integer(V) andalso V > 0;
 valid(drop_fraction, V) -> is_number(V) andalso V > 0 andalso V =< 1;
 valid(settle_fraction, V) -> is_number(V) andalso V >= 0 andalso V =< 1;
 valid(count_fun, V) -> is_function(V, 0);
+valid(turnover_fun, V) -> is_function(V, 1);
 valid(_NonNegInteger, V) -> is_integer(V) andalso V >= 0.
