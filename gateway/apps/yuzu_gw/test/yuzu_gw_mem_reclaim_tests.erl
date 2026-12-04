@@ -307,13 +307,16 @@ old_state_is_filled_in_on_a_call(Counter) ->
     New = [followup, followups, turnover_arms, last_wall],
     NewOpts = [settle_ticks, settle_fraction, followup_max_ms, turnover_fun],
     _ = sys:replace_state(Pid, fun(#{opts := O} = St) ->
-                                       maps:without(New, St#{opts := maps:without(NewOpts, O)})
+                                       O1 = maps:without(NewOpts, O),
+                                       maps:without(New, St#{opts := O1#{trim_interval_ms => 16#FFFFFFFF + 1}})
                                end),
     S = yuzu_gw_mem_reclaim:stats(),
+    #{opts := Opts} = sys:get_state(Pid),
     R = yuzu_gw_mem_reclaim:reclaim_now(),
     [?_assert(is_process_alive(Pid)),
      ?_assertMatch(#{followup := none, followups := 0, turnover_arms := 0}, S),
-     ?_assertMatch(#{trigger := manual}, R)].
+     ?_assertMatch(#{trigger := manual}, R),
+     ?_assertMatch(#{trim_interval_ms := 300000}, Opts)].
 
 %% A storm the ticks never saw as a drop: the count is the same on both
 %% sides, but 5,000 agents registered in between. No pass at once; the

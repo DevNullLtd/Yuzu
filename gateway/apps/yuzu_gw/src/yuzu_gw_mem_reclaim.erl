@@ -207,16 +207,12 @@ handle_info(Info, St) ->
 %% is no appup for it) lacks the keys added since; fill them in, and
 %% re-check its options against this build's rules (the timer ceiling is
 %% newer than some of them), rather than crash at the next tick or arm.
+%% It runs on every message: a valid option set passes validate/1 unchanged
+%% and silently, and an invalid value is replaced (one warning) and stored.
 upgrade(#{opts := Opts} = St) ->
-    case is_map_key(last_wall, St)
-        andalso map_size(Opts) =:= map_size(defaults()) of
-        true ->
-            St;
-        false ->
-            maps:merge(#{followup => none, followups => 0, turnover_arms => 0,
-                         last_wall => erlang:system_time(millisecond)},
-                       St#{opts := validate(Opts)})
-    end.
+    maps:merge(#{followup => none, followups => 0, turnover_arms => 0,
+                 last_wall => erlang:system_time(millisecond)},
+               St#{opts := validate(Opts)}).
 
 info(tick, #{opts := Opts} = St0) ->
     _ = erlang:send_after(maps:get(interval_ms, Opts), self(), tick),
