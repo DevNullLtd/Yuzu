@@ -12903,3 +12903,116 @@ tests:
       - expr: 'ALERTS{alertname="YuzuGatewayForwardUnavailable", instance="s2"}'
         eval_time: 30m
         exp_samples: []
+
+  # ===== yuzu-live-signals (#9221 follow-up): the two live-card counters =====
+  # YuzuLiveResultRecordLookupDegraded: `sum by (instance) (increase(...[15m])) >= 20`, no hold.
+  # YuzuLiveCeilingNoVerdict: `sum by (instance, surface) (increase(...[1h])) > 0`, `for: 2m`.
+
+  # CASE LV-A -- one open card whose lookups all fail (40 in a minute) fires at once and keeps
+  # firing while the burst is inside the 15 minute window, then resolves. RED if the rule lost the
+  # metric name, the by (instance), the `>= 20` bound or the [15m] window.
+  - interval: 1m
+    name: live record lookup degraded - a failed card fires and later resolves
+    input_series:
+      - series: 'yuzu_server_live_result_record_lookup_degraded_total{job="yuzu",instance="s1",reason="query_failed"}'
+        values: "0 0 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuLiveResultRecordLookupDegraded", alertstate="firing"}'
+        eval_time: 1m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuLiveResultRecordLookupDegraded", alertstate="firing"}'
+        eval_time: 5m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuLiveResultRecordLookupDegraded", alertstate="firing", instance="s1", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuLiveResultRecordLookupDegraded", alertstate="firing"}'
+        eval_time: 12m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuLiveResultRecordLookupDegraded", alertstate="firing", instance="s1", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuLiveResultRecordLookupDegraded", alertstate="firing"}'
+        eval_time: 17m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuLiveResultRecordLookupDegraded", alertstate="firing"}'
+        eval_time: 25m
+        exp_samples: []
+
+  # CASE LV-B -- a short blip (5 lookups, well under one failed card) and a flat pre-seeded series
+  # stay quiet. RED if the bound were lowered to `> 0`.
+  - interval: 1m
+    name: live record lookup degraded - a blip and a flat series are quiet
+    input_series:
+      - series: 'yuzu_server_live_result_record_lookup_degraded_total{job="yuzu",instance="s1",reason="pool_exhausted"}'
+        values: "0 0 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5"
+      - series: 'yuzu_server_live_result_record_lookup_degraded_total{job="yuzu",instance="s2",reason="pool_exhausted"}'
+        values: "0x19"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuLiveResultRecordLookupDegraded", alertstate="firing"}'
+        eval_time: 5m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuLiveResultRecordLookupDegraded", alertstate="firing"}'
+        eval_time: 15m
+        exp_samples: []
+
+  # CASE LV-C -- the reasons add up per instance: three reasons at 10 each cross the bound that no
+  # single reason does, and a second instance stays separate. RED if the `sum by (instance)` became
+  # a per-series comparison or lost the instance label.
+  - interval: 1m
+    name: live record lookup degraded - reasons sum per instance
+    input_series:
+      - series: 'yuzu_server_live_result_record_lookup_degraded_total{job="yuzu",instance="s1",reason="pool_exhausted"}'
+        values: "0 0 10 10 10 10 10 10 10 10"
+      - series: 'yuzu_server_live_result_record_lookup_degraded_total{job="yuzu",instance="s1",reason="query_failed"}'
+        values: "0 0 10 10 10 10 10 10 10 10"
+      - series: 'yuzu_server_live_result_record_lookup_degraded_total{job="yuzu",instance="s1",reason="tracker_unavailable"}'
+        values: "0 0 10 10 10 10 10 10 10 10"
+      - series: 'yuzu_server_live_result_record_lookup_degraded_total{job="yuzu",instance="s2",reason="other"}'
+        values: "0 0 10 10 10 10 10 10 10 10"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuLiveResultRecordLookupDegraded", alertstate="firing"}'
+        eval_time: 5m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuLiveResultRecordLookupDegraded", alertstate="firing", instance="s1", severity="warning"}'
+            value: 1
+
+  # CASE LV-D -- a single refusal fires after the 2 minute hold, carries the surface and stays
+  # visible inside the hour. RED if the hold, the by (instance, surface) or the metric name moved.
+  - interval: 1m
+    name: live ceiling no verdict - one refusal fires after the hold
+    input_series:
+      - series: 'yuzu_server_live_ceiling_no_verdict_total{job="yuzu",instance="s1",surface="mcp"}'
+        values: "0 0 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1"
+      - series: 'yuzu_server_live_ceiling_no_verdict_total{job="yuzu",instance="s1",surface="rest"}'
+        values: "0x29"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuLiveCeilingNoVerdict", alertstate="firing"}'
+        eval_time: 3m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuLiveCeilingNoVerdict", alertstate="firing"}'
+        eval_time: 5m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuLiveCeilingNoVerdict", alertstate="firing", instance="s1", surface="mcp", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuLiveCeilingNoVerdict", alertstate="firing"}'
+        eval_time: 29m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuLiveCeilingNoVerdict", alertstate="firing", instance="s1", surface="mcp", severity="warning"}'
+            value: 1
+
+  # CASE LV-E -- a healthy server (every surface pre-seeded at 0, never moving) never alerts, and
+  # an old total that stopped rising resolves once the refusal is an hour old. RED if the rule
+  # fired on a flat series, or the [1h] window were widened to hold an old refusal.
+  - interval: 5m
+    name: live ceiling no verdict - flat zero and an old stopped total are quiet
+    input_series:
+      - series: 'yuzu_server_live_ceiling_no_verdict_total{job="yuzu",instance="s1",surface="dashboard"}'
+        values: "0x40"
+      - series: 'yuzu_server_live_ceiling_no_verdict_total{job="yuzu",instance="s2",surface="rest"}'
+        values: "0 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuLiveCeilingNoVerdict", instance="s1"}'
+        eval_time: 150m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuLiveCeilingNoVerdict", instance="s2"}'
+        eval_time: 150m
+        exp_samples: []
