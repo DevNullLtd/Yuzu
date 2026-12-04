@@ -1114,6 +1114,8 @@ public:
         plugin_ctx_.config["agent.plugin_trust_bundle"] = cfg_.plugin_trust_bundle.string();
         plugin_ctx_.config["agent.update_trust_bundle"] = cfg_.update_trust_bundle.string();
         plugin_ctx_.config["agent.container_runtime_endpoint"] = cfg_.container_runtime_endpoint;
+        plugin_ctx_.config["agent.allow_loopback_destinations"] =
+            cfg_.allow_loopback_destinations ? "true" : "false";
         plugin_ctx_.config["agent.log_level"] = cfg_.log_level;
         plugin_ctx_.config["agent.debug_mode"] = cfg_.debug_mode ? "true" : "false";
         plugin_ctx_.config["agent.verbose_logging"] = cfg_.verbose_logging ? "true" : "false";
@@ -3299,6 +3301,20 @@ public:
                                     std::memory_order_relaxed);
                                 dropped != 0)
                                 tags["yuzu.output_dropped"] = std::to_string(dropped);
+                            // A kv_store.db that was not ours, or that shut the agent account
+                            // out, was moved aside at THIS process start and the store opened
+                            // empty (Windows, kv_store.cpp). Carried on the heartbeat because the
+                            // agent has no /metrics endpoint; absent otherwise, and gone at the
+                            // next restart. It is carried in the heartbeat; what the server
+                            // does with it is #9026.
+                            if (kv_store_ && kv_store_->moved_aside_at_open())
+                                tags["yuzu.kv_store_reset"] = "1";
+                            // kv_store.db failed to open at THIS process start (it is not
+                            // retried), so plugin KV storage is unavailable until a restart.
+                            // Absent otherwise. It is carried in the heartbeat; what the
+                            // server does with it is #9026.
+                            if (!kv_store_)
+                                tags["yuzu.kv_store_unavailable"] = "1";
                             // #5249: the OTA update-signature mode this process
                             // enforces (off / bundle / bundle+require), so a fleet
                             // view CAN find agents that are NOT verifying update

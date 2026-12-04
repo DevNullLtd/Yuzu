@@ -300,6 +300,9 @@
 #include "clock_drift_monitor.hpp" // HA WS-1/1a — backward wall-clock drift detector (ADR-2002 §4)
 #include "session_store.hpp"       // HA WS-1/1a — durable operator sessions (ADR-2002 §4)
 #include "preflight_runner.hpp"
+#include "file_search_job_runner.hpp"
+#include "file_search_job_store.hpp"
+#include "forensics_visibility_stored.hpp" // the file search job tick's creator check
 #include "echo_tree_routes.hpp"
 #include "background_jobs.hpp" // WS-10: pass-classification table + YUZU_ASSERT_BACKGROUND_JOB gate
 #include "coord_dsn.hpp"       // WS-3: build the elector's dedicated coordination DSN (testable)
@@ -2721,6 +2724,26 @@ public:
                           "counter");
         for (const auto reason : {"store_not_open", "pool_acquire_timeout", "query_error"})
             metrics_.counter("yuzu_server_mgmt_group_read_degrade_total", {{"reason", reason}});
+        // Fleet file search job store (ADR-0006). Every read or write that could not answer,
+        // by reason, so a store outage is distinguishable from an idle runner. Pre-seeded so
+        // the series exist before the first fault.
+        metrics_.describe("yuzu_server_file_search_job_store_read_degrade_total",
+                          "File search job store reads that could not answer (list_active, "
+                          "get_job_checked, list_devices, count_in_flight), by reason "
+                          "(store_not_open/pool_acquire_timeout/query_error)",
+                          "counter");
+        metrics_.describe("yuzu_server_file_search_job_store_write_degrade_total",
+                          "File search job store writes that could not run (create_job, "
+                          "claim_for_dispatch, revert_claim, advance_job, finish_job, "
+                          "record_answer), by reason (store_not_open/pool_acquire_timeout/"
+                          "query_error); a guarded miss is not a degrade",
+                          "counter");
+        for (const auto reason : {"store_not_open", "pool_acquire_timeout", "query_error"}) {
+            metrics_.counter("yuzu_server_file_search_job_store_read_degrade_total",
+                             {{"reason", reason}});
+            metrics_.counter("yuzu_server_file_search_job_store_write_degrade_total",
+                             {{"reason", reason}});
+        }
         // DiscoveryStore observability (ADR-0044). The read-degrade counter is
         // the fail-closed signal: a non-zero rate means list_devices could not
         // answer (store_not_open/pool_acquire_timeout/query_error) — /readyz
@@ -2908,6 +2931,11 @@ public:
         metrics_.describe("yuzu_software_facet_duration_ms",
                           "Collection duration of a facet over its measured devices, by quantile "
                           "(0.5, 0.95), fleet-wide, refreshed with the catalogue rollup",
+                          "gauge");
+        metrics_.describe("yuzu_software_facet_devices_at_limit",
+                          "Devices per installed-software collection facet whose enabled full or "
+                          "delta section carries lim=1 (a collection budget was reached), "
+                          "fleet-wide, refreshed with the catalogue rollup. No agent label.",
                           "gauge");
         metrics_.describe("yuzu_software_normalization_pass_total",
                           "Software-title normalisation ticks by outcome (success/error); hourly, "
@@ -6210,6 +6238,19 @@ public:
             }
         }
 
+        // FileSearchJobStore: born-on-PG state of fleet file-search jobs. Same
+        // fail-CLOSED construction posture as PreflightRunStore (ADR-0012 §1).
+        if (pg_pool_ && !startup_failed_) {
+            file_search_job_store_ = std::make_unique<FileSearchJobStore>(*pg_pool_);
+            file_search_job_store_->set_metrics(&metrics_);
+            if (!file_search_job_store_->is_open()) {
+                spdlog::error("[PG] Refusing to start: file-search job store migration/open failed "
+                              "(database reachable but the file_search_job_store schema could not "
+                              "be created/opened)");
+                startup_failed_ = true;
+            }
+        }
+
         // DeploymentRunStore — born-on-PG persistence for the /auto DEPLOY stage
         // (the per-device stage→execute state machine). Same fail-CLOSED
         // construction posture as PreflightRunStore (ADR-0012 §1).
@@ -6662,22 +6703,6 @@ public:
                     "/api/v1/plugin-config/remote_access_audit/kill-switch")) {
                 spdlog::error(
                     "[PG] Refusing to start: remote_access_audit default-off kill-switch "
-                    "seed failed");
-                startup_failed_ = true;
-            }
-        }
-
-        // SAM-22: component_inventory's `native` action ships switched off — an operator must
-        // enable it explicitly via PUT /api/v1/plugin-config/component_inventory/kill-switch with
-        // action=native. An ACTION-level seed: `scan` stays on. ON CONFLICT DO NOTHING, so an
-        // operator's own row is never overwritten on a restart.
-        if (plugin_config_store_ && !startup_failed_) {
-            if (!plugin_config_store_->seed_action_kill_switch_default_off(
-                    "component_inventory", "native",
-                    "default-off: reads every shared library under the application roots; enable per "
-                    "PUT /api/v1/plugin-config/component_inventory/kill-switch with action=native")) {
-                spdlog::error(
-                    "[PG] Refusing to start: component_inventory.native default-off kill-switch "
                     "seed failed");
                 startup_failed_ = true;
             }
@@ -7381,7 +7406,8 @@ public:
             // audit row (the counter and a once-a-minute log line are its whole signal).
             metrics_.describe("yuzu_server_guardian_reconciles_total",
                               "Guardian heartbeat reconcile outcomes by result: sent (re-push "
-                              "dispatched), rate_limited (per-agent 25 s slot), shed (admission "
+                              "dispatched), rate_limited (per-agent 25 s slot, or an earlier "
+                              "push still in flight), shed (admission "
                               "budget or per-second ceiling exhausted, or in-flight cap reached, "
                               "nothing sent, no audit row), degraded "
                               "(a store read failed, re-push aborted, incl. the route directory), "
@@ -7512,12 +7538,13 @@ public:
                 // not operator instruction dispatch - deliberately NOT
                 // quarantine-gated (see dispatch_confined_arms.hpp).
                 .send_push = [this](const std::string& agent_id, const std::string& command_id,
-                                    const std::string& push_bytes) -> GuardianPushOutcome {
+                                    const std::string& push_bytes)
+                    -> yuzu::server::GuardianPushSend {
                     auto classified = build_classified_command(
                         yuzu::server::DispatchCaller{.system = true}, "__guard__", "push_rules",
                         command_id, /*parameters=*/{}, push_bytes);
                     if (!classified)
-                        return GuardianPushOutcome::undelivered;
+                        return {.outcome = GuardianPushOutcome::undelivered};
                     return send_guardian_push(agent_id, *classified);
                 },
                 .audit = [this](const AuditEvent& ev) {
@@ -9544,15 +9571,11 @@ public:
                     tree.push_back(cset::GroupNode{g.id, g.parent_id, g.created_at});
                 return tree;
             };
-            deps.read_killed = [this]() -> std::optional<std::map<std::string, bool>> {
-                std::map<std::string, bool> killed;
-                for (const auto p : cset::kCollectionPlugins) {
-                    const auto ks = plugin_config_store_->get_kill_switch(p, "");
-                    if (!ks) // a degraded read must never read as every collector off
-                        return std::nullopt;
-                    killed[std::string{p}] = !ks->enabled;
-                }
-                return killed;
+            deps.read_killed = [this] {
+                return cset::fold_kill_switches(
+                    [this](std::string_view plugin, std::string_view action) {
+                        return plugin_config_store_->get_kill_switch(plugin, action);
+                    });
             };
             deps.read_membership =
                 [this](const std::string& agent_id) -> std::optional<std::vector<std::string>> {
@@ -11336,8 +11359,9 @@ public:
                 registry_.reap_stale_sessions(cfg_.session_timeout);
                 // #5513: bound the Guardian reconcile per-agent claim map. In-memory,
                 // steady_clock cutoff over no store: a claim older than the 25 s
-                // rate-limit interval can no longer limit anything, so an entry older
-                // than twice that is erased (retention reasoning and the per-call erase
+                // rate-limit interval with no push in flight can no longer limit
+                // anything, so an entry older than twice that is erased unless its push
+                // is in flight (retention reasoning and the per-call erase
                 // and scan caps are in guardian_reconcile_gate.hpp). Not a retention pass
                 // over durable data, and it adds no thread.
                 try {
@@ -12491,8 +12515,9 @@ public:
         // background threads below (policy evaluation, pre-flight runner,
         // quarantine containment reconciler, schedule tick) — all four
         // synchronously call into AgentRegistry::send_to() ->
-        // stream->Write(), which can block indefinitely on an HTTP/2
-        // flow-control window with no bound of its own (PolicyEvaluator via
+        // stream->Write(), which can block on an HTTP/2 flow-control window
+        // until the registry's write deadline (stream_write_deadline, up to 32
+        // minutes), far past this shutdown's budget (PolicyEvaluator via
         // dispatch_instruction() -> the same shared command_dispatch_fn
         // closure the other three use — governance Gate 3 architect,
         // 2026-08-30: the original #3495 fix moved this call ahead of only
@@ -12511,7 +12536,9 @@ public:
         // `deadline`, so every join below is now bounded by `deadline` plus
         // whatever fast-fail unwind/store-call tail follows cancellation
         // (same shape as the fn-null-wait's bound, further down) instead of
-        // unbounded (governance #3495: chaos-injector
+        // by the registry's write deadlines (up to 32 minutes for each write
+        // still to finish)
+        // (governance #3495: chaos-injector
         // HIGH + codex external tie-break, 2026-08-24; found on the
         // three-thread shape while reviewing #3425's addition of the third
         // one; the fourth found in Gate 3 re-review).
@@ -12567,6 +12594,9 @@ public:
             schedule_tick_thread_.join();
         }
         schedule_runner_.reset();
+        // Ticks in the thread just joined; borrows file_search_job_store_, response_store_,
+        // rbac_store_ and auth_db_, all torn down later.
+        file_search_job_runner_.reset();
         // WS-3 3.3: the delivery loop ticks in the schedule thread just joined and
         // borrows execution_tracker_/audit_store_/command_outbox_store_/
         // leader_elector_ — drop it here so it can't be ticked again before those
@@ -12926,6 +12956,9 @@ public:
         // PreflightRunStore borrows pg_pool_ — drop before the pool (the runner
         // thread that leased it is already joined above).
         preflight_run_store_.reset();
+        // FileSearchJobStore borrows pg_pool_ — drop before the pool (its runner is already
+        // reset above).
+        file_search_job_store_.reset();
         // DeploymentRunStore likewise borrows pg_pool_ — drop before the pool
         // (no background thread in slice 1, but keep the ADR-0012 teardown
         // discipline so a future DeploymentRunner can't UAF).
@@ -15145,8 +15178,8 @@ private:
     /// switch, but `__guard__.push_rules` is a protective action (`is_protective_action`), so it
     /// is exempt and nothing is ever withheld here: do not count on a kill switch to stop this
     /// push. Both replicas may push one agent: the claim and budget are per replica.
-    [[nodiscard]] GuardianPushOutcome send_guardian_push(const std::string& agent_id,
-                                                         const detail::ClassifiedCommand& cmd) {
+    [[nodiscard]] GuardianPushSend send_guardian_push(const std::string& agent_id,
+                                                      const detail::ClassifiedCommand& cmd) {
         constexpr auto kPush = yuzu::server::SystemReservedPush::guardian_push_rules;
         auto count = [&](const char* result) {
             metrics_
@@ -15155,30 +15188,41 @@ private:
                           {"result", result}})
                 .increment();
         };
+        // Only the send to the agent is timed, on either path. The route-directory read and the
+        // gateway forward are not part of it.
+        std::chrono::nanoseconds in_send{0};
         const auto route =
             yuzu::server::resolve_guardian_directory_route(registry_, gateway_route_store_.get(),
                                                            agent_id);
         switch (route.kind) {
-        case yuzu::server::GuardianDirectoryRoute::Kind::not_needed:
-            if (send_system_reserved(agent_id, cmd, kPush)) {
+        case yuzu::server::GuardianDirectoryRoute::Kind::not_needed: {
+            const auto send_started = std::chrono::steady_clock::now();
+            const bool sent = send_system_reserved(agent_id, cmd, kPush);
+            in_send = std::chrono::steady_clock::now() - send_started;
+            if (sent) {
                 forward_gateway_pending();
-                return GuardianPushOutcome::sent;
+                return {.outcome = GuardianPushOutcome::sent, .in_send = in_send};
             }
-            return GuardianPushOutcome::undelivered;
+            return {.outcome = GuardianPushOutcome::undelivered, .in_send = in_send};
+        }
         case yuzu::server::GuardianDirectoryRoute::Kind::unreadable:
-            return GuardianPushOutcome::route_unreadable;
-        case yuzu::server::GuardianDirectoryRoute::Kind::routed:
-            if (registry_.send_via_directory(agent_id, cmd, route.cluster_id)) {
+            return {.outcome = GuardianPushOutcome::route_unreadable, .in_send = in_send};
+        case yuzu::server::GuardianDirectoryRoute::Kind::routed: {
+            const auto send_started = std::chrono::steady_clock::now();
+            const bool sent = registry_.send_via_directory(agent_id, cmd, route.cluster_id);
+            in_send = std::chrono::steady_clock::now() - send_started;
+            if (sent) {
                 count("sent");
                 forward_gateway_pending();
-                return GuardianPushOutcome::sent_remote;
+                return {.outcome = GuardianPushOutcome::sent_remote, .in_send = in_send};
             }
             break;
+        }
         case yuzu::server::GuardianDirectoryRoute::Kind::no_route:
             break;
         }
         count("undelivered");
-        return GuardianPushOutcome::undelivered;
+        return {.outcome = GuardianPushOutcome::undelivered, .in_send = in_send};
     }
 
     [[nodiscard]] static std::string mint_sync_now_command_id() {
@@ -15433,8 +15477,8 @@ private:
                                                       software_sync::kMaxCooldownSecs);
             env.on_live_bound_refused = [] {
                 spdlog::warn("software sync: a run was refused because the maximum number of send loops "
-                             "are already alive; sync stays limited until one of their sends unwinds "
-                             "(a stalled agent stream) or the server restarts");
+                             "are already alive; sync stays limited until one of their send loops "
+                             "returns");
             };
             env.on_result = [this](std::string_view result) {
                 metrics_.counter("yuzu_server_software_sync_runs_total", {{"result", std::string(result)}})
@@ -15455,8 +15499,9 @@ private:
     /// `delay_max_s` > 0 spreads the agents' reports over that many seconds (the pacing rule's
     /// answer); `execution_id` ties the replies to the run's tracker row. The send loop is
     /// synchronous in the request thread, as the other uncapped fan-outs are. ponytail: a background
-    /// sender would free the request worker for a fleet-sized loop; the Runner's live-send bound
-    /// (kMaxLiveRuns) caps the workers a stalled stream can strand until then.
+    /// sender would free the request worker for a fleet-sized loop; each write is bounded by the
+    /// registry's write deadline, and the Runner's live-send bound (kMaxLiveRuns) caps the
+    /// workers such loops can hold until then.
     [[nodiscard]] yuzu::server::software_sync::DispatchResult
     push_sync_now_confined(const auth::Session& sess, const std::vector<std::string>& ids,
                            const std::string& source, std::int64_t delay_max_s = 0,
@@ -19407,6 +19452,7 @@ private:
                              .schedule_engine = schedule_engine_.get(),
                              .execution_tracker = execution_tracker_.get(),
                              .command_outbox_store = command_outbox_store_.get(), // WS-3 3.3
+                             .file_search_job_store = file_search_job_store_.get(),
                              .api_token_store = api_token_store_.get(),
                              .engine_principal_store = engine_principal_store_.get(),
                              .custom_properties_store = custom_properties_store_.get(),
@@ -20821,6 +20867,92 @@ private:
                     return execution_tracker_->current_dispatch_position();
                 },
             });
+        // FileSearchJobRunner: fleet file-search jobs. Ticks on the schedule thread below
+        // (30s pass), leader only; joined with it before the stores in stop().
+        metrics_.describe("yuzu_file_search_job_tick_errors_total",
+                          "File search job runner tick() exceptions caught (alertable on "
+                          "sustained rate)",
+                          "counter");
+        metrics_.counter("yuzu_file_search_job_tick_errors_total");
+        metrics_.describe("yuzu_file_search_job_creator_unavailable_total",
+                          "File search job ticks in which a creator's administrator role could "
+                          "not be read from the auth store; the job is held, not ended",
+                          "counter");
+        metrics_.counter("yuzu_file_search_job_creator_unavailable_total");
+        // The creator's CURRENT legacy admin role, read fresh and never cached (the read
+        // schedule_arming makes). One copy for the two bindings below.
+        const auto creator_is_admin =
+            [this](const std::string& username) -> yuzu::server::ArmingResult {
+            // An unwired authority is indeterminate (the job is held), the same answer
+            // the stored-visibility resolver gives; a definite `false` would end the job.
+            if (!auth_db_)
+                return std::unexpected(std::string("auth store not wired"));
+            if (username.empty())
+                return false;
+            auto creator = auth_db_->get_user(username);
+            if (creator)
+                return creator->role == auth::Role::admin;
+            return yuzu::server::legacy_admin_lookup_failure(creator.error());
+        };
+        file_search_job_runner_ =
+            std::make_unique<FileSearchJobRunner>(FileSearchJobRunner::Deps{
+                .store = file_search_job_store_.get(),
+                .caller_for =
+                    [this](const std::string& username) {
+                        return derive_dispatch_caller_for_username(username);
+                    },
+                // The caller-typed dispatch_confined entry. A slice names its one device, so
+                // the scope expression is empty.
+                .dispatch =
+                    [command_dispatch_caller_fn](
+                        const std::string& plugin, const std::string& action,
+                        const std::vector<std::string>& agent_ids,
+                        const std::unordered_map<std::string, std::string>& parameters,
+                        const std::string& execution_id,
+                        const yuzu::server::DispatchCaller& caller) {
+                        return command_dispatch_caller_fn(plugin, action, agent_ids, "",
+                                                          parameters, execution_id, caller);
+                    },
+                // No session exists at tick time: the stored-principal resolver, with the
+                // same fresh legacy-admin read that schedule_arming makes.
+                .forensics_for =
+                    [this, creator_is_admin](const std::string& username) {
+                        return yuzu::server::resolve_forensics_visible_stored(
+                            rbac_store_.get(), &metrics_, username,
+                            [&creator_is_admin, &username] { return creator_is_admin(username); });
+                    },
+                // Held, not ended, when the auth store cannot answer: counted and logged here.
+                .admin_for =
+                    [this, creator_is_admin](const std::string& username) {
+                        auto admin = creator_is_admin(username);
+                        if (!admin) {
+                            metrics_.counter("yuzu_file_search_job_creator_unavailable_total")
+                                .increment();
+                            spdlog::warn("file_search_job_runner: creator '{}' could not be "
+                                         "verified ({}); its job is held this tick",
+                                         username, admin.error());
+                        }
+                        return admin;
+                    },
+                .read_chunks = [this](const std::string& execution_id, const std::string& agent_id,
+                                      const yuzu::server::authz::VisibleSet& visible)
+                    -> std::optional<yuzu::server::ChunkRead> {
+                    if (!response_store_)
+                        return std::nullopt;
+                    return yuzu::server::read_slice_chunks(*response_store_, forensics_plugins(),
+                                                           execution_id, agent_id, visible);
+                },
+                .now_ms = {},
+                .should_stop = [this] { return stop_requested_.load(std::memory_order_acquire); },
+                // Read at claim time. Not leader: the default fence, which admits no claim.
+                .fence = [this]() -> yuzu::server::FileSearchJobStore::Fence {
+                    if (leader_elector_) {
+                        if (const auto epoch = leader_elector_->epoch())
+                            return {yuzu::server::kServerBackgroundLeaderLock, *epoch};
+                    }
+                    return {};
+                },
+            });
         schedule_tick_thread_ = std::thread([this]() {
             spdlog::info("Schedule runner thread started (schedule eval 30s, outbox delivery 5s)");
             while (!stop_requested_.load(std::memory_order_acquire)) {
@@ -20875,6 +21007,23 @@ private:
                     } catch (...) {
                         metrics_.counter("yuzu_schedule_tick_errors_total").increment();
                         spdlog::error("schedule_runner: tick threw unknown exception — continuing");
+                    }
+                }
+                if (file_search_job_runner_) {
+                    try {
+                        YUZU_ASSERT_BACKGROUND_JOB("file_search_job.tick"); // WS-10 FencedLeaderOnly
+                        if (leader_gate_permits<background_job_class("file_search_job.tick")>(
+                                leader_elector_.get()))
+                            file_search_job_runner_->tick();
+                    } catch (const std::exception& e) {
+                        metrics_.counter("yuzu_file_search_job_tick_errors_total").increment();
+                        spdlog::error(
+                            "file_search_job_runner: tick threw ({}) — thread continuing",
+                            e.what());
+                    } catch (...) {
+                        metrics_.counter("yuzu_file_search_job_tick_errors_total").increment();
+                        spdlog::error(
+                            "file_search_job_runner: tick threw unknown exception — continuing");
                     }
                 }
             }
@@ -21514,8 +21663,14 @@ private:
                             // The poll counts what it publishes itself.
                             if (auto polled = execution_tracker_->poll_event_outbox_once();
                                 !polled) {
-                                spdlog::warn("event_outbox cross-replica poll failed: {}",
-                                             polled.error());
+                                // The poll runs every ~2 s, so a database that is down
+                                // for a while would log this every pass: one line per minute
+                                // (the counter below still counts every failure).
+                                static RefusalLogThrottle poll_failed_log;
+                                if (poll_failed_log.should_warn("event_outbox_poll_failed"))
+                                    spdlog::warn("event_outbox cross-replica poll failed: {} "
+                                                 "(at most one log per 60 s)",
+                                                 polled.error());
                                 metrics_.counter("yuzu_exec_outbox_store_degrade_total")
                                     .increment();
                             }
@@ -27130,6 +27285,9 @@ private:
     /// Born-on-PG persistence for /auto pre-flight runs. Borrows pg_pool_ →
     /// declared after it so it destructs before the pool; reset in stop().
     std::unique_ptr<PreflightRunStore> preflight_run_store_;
+    /// Born-on-PG state of fleet file-search jobs. Borrows pg_pool_ → declared after it;
+    /// reset in stop(), after the runner that borrows it.
+    std::unique_ptr<FileSearchJobStore> file_search_job_store_;
     std::unique_ptr<DeploymentRunStore> deployment_run_store_;
     /// HA WS-4 slice 4.1: born-on-PG agent->cluster routing directory (see
     /// gateway_route_store.hpp). Borrows pg_pool_ → declared after it, so it
@@ -27260,6 +27418,7 @@ private:
     std::unique_ptr<PolicyEvaluator> policy_evaluator_;
     std::unique_ptr<PreflightRunner> preflight_runner_; // borrows run+response stores
     std::unique_ptr<ScheduleRunner> schedule_runner_;   // borrows engine + stores (#1191)
+    std::unique_ptr<FileSearchJobRunner> file_search_job_runner_; // borrows job + response stores
     std::unique_ptr<GuaranteedStateStore> guaranteed_state_store_;
     /// Cross-schema read owner for the per-version crash and hang join (borrows
     /// the pool; constructed with the same observation retention as the store).
@@ -27395,12 +27554,13 @@ private:
     // policy bump makes a large share of the fleet eligible at once. Three bounds, all
     // decided inside `guardian_reconcile_gate_.decide()` under one mutex (the order is the
     // safety invariant, see guardian_reconcile_gate.hpp): a per-agent claim (at most one
-    // re-push per agent per 25 s: the claim is kept while it is younger than 25 s even if
-    // the agent converges meanwhile, and erased on convergence once it is older; a
-    // genuinely-once-lagging agent still converges on its first heartbeat), an in-flight cap
-    // and a per-replica leaky-bucket budget debited by the measured wall
-    // time of each admitted push (`guardian_reconcile_budget_`, the three
-    // --guardian-reconcile-* flags). In memory and per replica: it protects per-replica
+    // re-push per agent per 25 s, and at most one in flight: the claim is kept while it is
+    // younger than 25 s or its push is in flight even if the agent converges meanwhile, and
+    // erased on convergence after that; a genuinely-once-lagging agent still converges on its
+    // first heartbeat), an in-flight cap and a per-replica leaky-bucket budget debited by the
+    // charged time of each admitted push (its wall time less the wait on another thread's
+    // rule-set load and the time inside the send to its agent) (`guardian_reconcile_budget_`,
+    // the three --guardian-reconcile-* flags). In memory and per replica: it protects per-replica
     // resources, so store load is the budget times the replica count.
     // DECLARATION ORDER IS LOAD-BEARING: the gate holds a reference to the budget, so the
     // budget is declared first (destroyed last). The four members below (budget, gate, generation

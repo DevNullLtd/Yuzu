@@ -44,6 +44,10 @@ fuzz_targets = {
     'sources': files('fuzz_binary_header_macho.cpp'),
     'deps': [],
   },
+  'fuzz_binary_version': {
+    'sources': files('fuzz_binary_version.cpp'),
+    'deps': [],
+  },
   'fuzz_component_native': {
     'sources': files('fuzz_component_native.cpp'),
     'deps': [],
@@ -80,12 +84,11 @@ fuzz_targets = {
   'fuzz_file_search_volume_cursor': {
     'sources': files('fuzz_file_search_volume_cursor.cpp'),
     'deps': [],
-    # file_search_volumes.hpp includes the shared file_search headers and the walker by bare name.
-    # Mirror these -I paths in .clusterfuzzlite/build.sh.
+    # file_search_volumes.hpp includes the shared file_search headers and the walker (agents/shared) by
+    # bare name. Mirror these -I paths in .clusterfuzzlite/build.sh.
     'inc': [include_directories(
       '../../agents/shared',
       '../../agents/plugins/file_search/src',
-      '../../agents/plugins/component_inventory/src',
     )],
   },
   'fuzz_ntfs_usn': {

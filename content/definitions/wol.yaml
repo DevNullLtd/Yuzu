@@ -116,7 +116,11 @@ metadata:
     parameter to prevent command injection. Returns a reachability
     status plus a mechanism row naming which probe produced the
     verdict. The count parameter controls how many samples are
-    attempted per mechanism.
+    attempted per mechanism. The host is resolved once and every answer
+    is judged: a loopback address is refused unless the agent runs with
+    --allow-loopback-destinations, and a link-local, cloud-metadata,
+    unspecified, multicast or reserved address is always refused, as the
+    single line "check|error|destination_refused" with no probe.
   tags: [wol, network, diagnostics, connectivity, action]
 
 spec:

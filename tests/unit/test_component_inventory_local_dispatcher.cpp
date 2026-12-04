@@ -17,7 +17,8 @@
  * host's real application roots for the same bound, which the unit suites must not do, and the plugin
  * takes its roots from nothing a request or the environment can supply. The populated answers are
  * pinned in test_component_scan.cpp, test_component_native_scan.cpp and test_component_sweep.cpp over
- * an in-memory tree and a materialised one, the Windows leg's own behaviour in test_component_fs_win.cpp, and the real
+ * an in-memory tree and a materialised one, the Windows leg's own behaviour in test_fs_walk_win.cpp (the shared
+ * leg) and test_component_fs_win.cpp (the plugin's roots and planning), and the real
  * end-to-end run is the sample capture taken against a host.
  *
  * MUTATION: adding a sixth action, changing a declared leg, or loading the wrong plugin fails the

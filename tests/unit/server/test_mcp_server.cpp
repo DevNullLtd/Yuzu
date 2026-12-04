@@ -21882,7 +21882,9 @@ TEST_CASE("MCP execute_instruction: the description says a late final result has
         if (t.at("name") == "execute_instruction")
             description = t.at("description").get<std::string>();
     CHECK(description.find("A final result carries neither count when the write that finished "
-                           "the run was reported failed") != std::string::npos);
+                           "the run was reported failed, or when the run was cancelled or reaped "
+                           "(a run the server finds stuck is cancelled), whoever the caller is") !=
+          std::string::npos);
 }
 
 TEST_CASE("MCP list_workflow_executions: advertised read-only with a bounded input schema",
@@ -63523,6 +63525,23 @@ TEST_CASE("MCP SAM-35 reads: the payload equals the REST route's data object for
         CHECK(rig.mcp_data("get_software_plugin_health") ==
               rig.rest_data("/api/v1/inventory/software/plugin-health"));
     }
+}
+
+TEST_CASE("MCP SAM-35 reads: list_software_hosts has no component coverage filter yet",
+          "[mcp][inventory][software]") {
+    // A deliberate, recorded gap: component_coverage and component_kind are REST-only, tracked by
+    // issue #8793 and the 2026-11-29 entry in the ADR-1005 exception ledger (revisit by
+    // 2027-01-31). When the MCP twin lands, replace this case with the equality check against
+    // the REST route.
+    Sam35ReadRig rig;
+    for (const char* args : {R"({"component_coverage":"incomplete"})",
+                             R"({"component_coverage":"incomplete","component_kind":"java"})"}) {
+        const auto body = mcp_tool_call(rig.ts, "list_software_hosts", args);
+        INFO(args << " -> " << body.dump());
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] == yuzu::server::mcp::kInvalidParams);
+    }
+    CHECK(rig.fakes.reads == 0);
 }
 
 TEST_CASE("MCP SAM-35 reads: a confined caller sees only its scope; out-of-scope equals unknown",

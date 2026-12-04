@@ -2,7 +2,7 @@
 
 `cflite-pr.yml` builds this directory's `Dockerfile` + `build.sh` on any PR
 touching the fuzzed compile closure — the parser families under `server/core/src/`
-and `agents/shared/`, the component_inventory ZIP reader, ordered walker and native-library (ELF and Mach-O) adapter under
+and `agents/shared/` (the ordered walker, `fs_walk*.hpp`, among them), the component_inventory ZIP reader and native-library (ELF and Mach-O) adapter under
 `agents/plugins/component_inventory/src/`, and the file_search sources under
 `agents/plugins/file_search/src/`, plus `tests/fuzz/` and `.clusterfuzzlite/` (see the
 workflow's `paths:`) — and fuzzes **what the PR changed** for a short budget
@@ -49,6 +49,7 @@ download-miss warnings in the job logs.
 | `fuzz_binary_header_pe` | a Windows executable's headers, section table, resource directory and version resource | any file under a searched root can be handed to the reader, so every offset and count is attacker-chosen |
 | `fuzz_binary_header_elf` | an ELF file's header, program headers, notes and dynamic section | same: a planted file decides what the agent reads |
 | `fuzz_binary_header_macho` | a Mach-O thin or universal file's headers and load commands | same: a planted file decides what the agent reads |
+| `fuzz_binary_version` | the version and product a PE, ELF or Mach-O file declares (the file search `version` and `product` filters), including a file that stops answering or changes mid-read | the agent reads the header of any name-matched file, so a planted file decides what the adapter reports |
 | `fuzz_component_native` | an ELF shared object's SONAME and a Mach-O (thin or fat) library's install name | a planted library's bytes decide what the agent reads and lists |
 
 Every target is deliberately **closure-light** (in-tree sources, the STL, and nlohmann where a target parses JSON) so this

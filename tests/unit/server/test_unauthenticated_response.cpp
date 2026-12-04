@@ -33,8 +33,12 @@ TEST_CASE("respond_unauthenticated: Json401 is a 401 with the JSON error body",
           "[unauthenticated_response]") {
     const auto res = render(UnauthenticatedAnswer::Json401, "/api/v1/devices");
     CHECK(res.status == 401);
-    CHECK(res.body ==
-          R"({"error":{"code":401,"message":"unauthorized"},"meta":{"api_version":"v1"}})");
+    // The A4 envelope: the body carries the same correlation id the header does.
+    const auto cid = res.get_header_value("X-Correlation-Id");
+    REQUIRE(cid.starts_with("req-"));
+    CHECK(res.body == R"({"error":{"code":401,"message":"unauthorized","correlation_id":")" + cid +
+                          R"(","retry_after_ms":null},"meta":{"api_version":"v1"}})");
+    CHECK(res.get_header_value("WWW-Authenticate") == "Bearer");
     CHECK(res.get_header_value("Content-Type") == "application/json");
     CHECK_FALSE(res.has_header("Location"));
     CHECK_FALSE(res.has_header("HX-Redirect"));
@@ -47,6 +51,8 @@ TEST_CASE("respond_unauthenticated: HtmxRedirect401 is a 401 with HX-Redirect an
     CHECK(res.get_header_value("HX-Redirect") == "/home");
     CHECK(res.body.empty());
     CHECK(res.get_header_value("Content-Type") == "text/plain");
+    CHECK_FALSE(res.has_header("WWW-Authenticate"));
+    CHECK_FALSE(res.has_header("X-Correlation-Id"));
     CHECK_FALSE(res.has_header("Location"));
 }
 
