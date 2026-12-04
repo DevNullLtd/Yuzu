@@ -458,25 +458,36 @@ TEST_CASE("discover file leg: a CERTIFICATE block over a key body gives no row a
 
 #endif // !_WIN32
 
-TEST_CASE("discover certificate files: a DER key file is not a certificate and a key block's body is wiped",
+TEST_CASE("discover certificate files: a DER key file is not a certificate and the buffer of every file is wiped",
           "[certificates_discover_legs]") {
+    const cd::FileParser parse = [](const std::string& name, std::string& bytes) { return cd::parse_cert_file(name, bytes); };
+    const auto all_zero = [](const std::string& s) { return std::ranges::all_of(s, [](char c) { return c == '\0'; }); };
     // a PKCS#8-shaped DER (SEQUENCE { INTEGER 0, SEQUENCE { OID }, OCTET STRING }): it frames as one object, but
     // it does not walk as a certificate
     std::string key_der = std::string("\x30\x14\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x70\x04\x08\x04\x06KEYKEY", 22);
     REQUIRE(sc::der_object_length({reinterpret_cast<const unsigned char*>(key_der.data()), key_der.size()}) ==
             std::optional<std::size_t>{key_der.size()});
-    CHECK(cd::parse_cert_file("key.der", key_der).objects.empty());
+    CHECK(cd::parse_and_wipe(parse, "key.der", key_der).objects.empty());
+    CHECK(all_zero(key_der)); // a DER key file: no PEM block to count, and still wiped
 
     // a PEM with a key block: the certificate is found, the buffer that held the key is wiped
     const std::string cert_der = raw_of(corpus::kEd25519Hex);
     const std::string secret = "TOPSECRETKEYMATERIAL-TOPSECRETKEYMATERIAL";
     std::string mixed = "-----BEGIN PRIVATE KEY-----\n" + yuzu::shared::base64_encode(secret) +
                         "\n-----END PRIVATE KEY-----\n" + pem("CERTIFICATE", cert_der);
-    const auto parsed = cd::parse_cert_file("mixed.pem", mixed);
+    const auto parsed = cd::parse_and_wipe(parse, "mixed.pem", mixed);
     REQUIRE(parsed.objects.size() == 1);
-    CHECK(std::string(parsed.objects[0].der.begin(), parsed.objects[0].der.end()) == cert_der);
+    CHECK(std::string(parsed.objects[0].der.begin(), parsed.objects[0].der.end()) == cert_der); // a copy, not an alias
     CHECK(mixed.find(yuzu::shared::base64_encode(secret).substr(0, 20)) == std::string::npos);
-    CHECK(std::ranges::all_of(mixed, [](char c) { return c == '\0'; })); // the whole buffer, cleansed
+    CHECK(all_zero(mixed)); // the whole buffer, cleansed
+
+    // a buffer that held only certificates, and a p11-kit file, are wiped too: no path leaves content behind
+    std::string certs_only = pem("CERTIFICATE", cert_der);
+    CHECK(cd::parse_and_wipe(parse, "c.pem", certs_only).objects.size() == 1);
+    CHECK(all_zero(certs_only));
+    std::string p11 = "[p11-kit-object-v1]\nclass: certificate\n";
+    (void)cd::parse_and_wipe(parse, "x.p11-kit", p11);
+    CHECK(all_zero(p11));
 
     // a file of keys only has no object and no gap
     std::string keys_only = "-----BEGIN RSA PRIVATE KEY-----\nAAAA\n-----END RSA PRIVATE KEY-----\n";

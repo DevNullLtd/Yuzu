@@ -464,8 +464,17 @@ struct ParsedFile {
     std::vector<SourceStatus> gaps;
 };
 
-/// May wipe `bytes` (a buffer that held a key block must not linger).
+/// Reads `bytes`; the caller wipes them (parse_and_wipe), so a parser has nothing to remember.
 using FileParser = std::function<ParsedFile(const std::string& name, std::string& bytes)>;
+
+/// Parses `bytes` and wipes them, whatever the file held: a buffer that held a key file, or a key block among
+/// certificates, never lingers, and neither does one that held only certificates. The wipe covers the one buffer
+/// the reader assembled; the chunk copies made while the file was read (fs_read.hpp) are freed, not wiped.
+[[nodiscard]] inline ParsedFile parse_and_wipe(const FileParser& parse, const std::string& name, std::string& bytes) {
+    ParsedFile parsed = parse(name, bytes);
+    OPENSSL_cleanse(bytes.data(), bytes.size());
+    return parsed;
+}
 
 struct FileLeg {
     fsw::FsOps fs;
@@ -635,11 +644,12 @@ inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
             if (read.stop == rd::ReadStop::failed) {
                 if (const auto gap = detail::read_gap(read.status))
                     f.parsed.gaps.push_back(*gap);
+                OPENSSL_cleanse(read.bytes.data(), read.bytes.size()); // what a failed read left is not parsed
             } else {
                 if (read.stop != rd::ReadStop::complete) // a file over the window, or out of time: what was read is parsed
                     f.parsed.gaps.push_back({"partial", read.stop == rd::ReadStop::budget_bytes ? "walk_budget" : "deadline_exceeded"});
                 f.parsed = [&] {
-                    ParsedFile parsed = root.parse(entry.name, read.bytes);
+                    ParsedFile parsed = parse_and_wipe(root.parse, entry.name, read.bytes);
                     for (auto& g : f.parsed.gaps)
                         parsed.gaps.push_back(std::move(g));
                     return parsed;
@@ -708,8 +718,8 @@ inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
 /// The certificate files of a trust directory: PEM `CERTIFICATE`, `TRUSTED CERTIFICATE` (its trust record as
 /// `openssl.aux.*` properties) and `X509 CERTIFICATE` blocks, every block of a file, and a file with no PEM
 /// marker that frames as one DER certificate. A `.p11-kit` file goes through the p11-kit parser. A block with
-/// any other label is counted by scan_pem and never decoded; a buffer that held one is wiped before it is
-/// released. A DER file is accepted only when its structure walks as a certificate, so a DER key is not one.
+/// any other label is counted by scan_pem and never decoded. A DER file is accepted only when its structure
+/// walks as a certificate, so a DER key is not one. The caller wipes `bytes` (parse_and_wipe).
 [[nodiscard]] inline ParsedFile parse_cert_file(const std::string& name, std::string& bytes, bool p11kit_only = false) {
     ParsedFile out;
     const auto as_span = [](const std::string& s) {
@@ -753,8 +763,6 @@ inline void push_unique(std::vector<SourceStatus>& v, SourceStatus s) {
             }
             out.objects.push_back(std::move(o));
         }
-        if (scan.other_blocks != 0)
-            OPENSSL_cleanse(bytes.data(), bytes.size());
         return out;
     }
     if (const auto len = sc::der_object_length(as_span(bytes)); len && *len == bytes.size()) {
