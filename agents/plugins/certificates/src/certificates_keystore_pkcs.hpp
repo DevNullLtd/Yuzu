@@ -496,24 +496,57 @@ struct PbeInfo {
     return v && *v >= 0 ? static_cast<std::uint64_t>(*v) : UINT64_MAX; // a count that is not a plain number is over any bound
 }
 
-/// What a safe's encryption algorithm is and how many iterations its derivation runs, read from the structure
-/// before anything is derived. PBES1 (PKCS#12 3DES) and PBES2 with PBKDF2 are supported; the legacy ciphers are
-/// named and never run; scrypt and any other key function cannot have their cost read, so they are never run.
-[[nodiscard]] inline PbeInfo pbe_info(const X509_ALGOR* alg) {
+/// The algorithm NID of an algorithm identifier and its parameters as DER (empty when the parameters are not a
+/// SEQUENCE).
+[[nodiscard]] inline std::span<const unsigned char> alg_params(const X509_ALGOR* alg, int& nid) {
     const ASN1_OBJECT* obj = nullptr;
     int ptype = 0;
     const void* pval = nullptr;
     X509_ALGOR_get0(&obj, &ptype, &pval, alg);
+    nid = obj ? OBJ_obj2nid(obj) : NID_undef;
+    if (ptype != V_ASN1_SEQUENCE || pval == nullptr)
+        return {};
+    const auto* s = static_cast<const ASN1_STRING*>(pval);
+    return {ASN1_STRING_get0_data(s), static_cast<std::size_t>(ASN1_STRING_length(s))};
+}
+
+/// The key function (first element) of a PBES2 or PBMAC1 parameter sequence: PBKDF2 gives its iteration count, read
+/// before anything is derived; any other key function (scrypt, an unknown one) cannot have its cost read, so it is
+/// `unsupported_kdf` and never run.
+[[nodiscard]] inline PbeInfo keyfunc_info(std::span<const unsigned char> b, const std::optional<der::Tlv>& keyfunc) {
     PbeInfo info;
-    const int nid = obj ? OBJ_obj2nid(obj) : NID_undef;
+    if (!keyfunc || !keyfunc->is_universal(der::kSequence))
+        return info;
+    der::Reader k = der::Reader::children(b, *keyfunc);
+    const auto kid = k.next();
+    const auto kparams = k.next();
+    if (!kid || !kid->is_universal(der::kOid))
+        return info;
+    if (oid_text(b, *kid) != kOidPbkdf2 || !kparams || !kparams->is_universal(der::kSequence)) {
+        info.kind = PbeKind::unsupported_kdf;
+        return info;
+    }
+    der::Reader kp = der::Reader::children(b, *kparams);
+    const auto salt = kp.next(); // an OCTET STRING, or an algorithm identifier choice
+    const auto iter = kp.next();
+    if (salt && iter && iter->is_universal(der::kInteger)) {
+        info.kind = PbeKind::supported;
+        info.iterations = iterations_of(b, *iter);
+    }
+    return info;
+}
+
+/// What a safe's encryption algorithm is and how many iterations its derivation runs, read from the structure
+/// before anything is derived. PBES1 (PKCS#12 3DES) and PBES2 with PBKDF2 are supported; the legacy ciphers are
+/// named and never run; scrypt and any other key function cannot have their cost read, so they are never run.
+[[nodiscard]] inline PbeInfo pbe_info(const X509_ALGOR* alg) {
+    int nid = NID_undef;
+    const std::span<const unsigned char> b = alg_params(alg, nid);
+    PbeInfo info;
     if (is_legacy_pbe(nid)) {
         info.kind = PbeKind::legacy_cipher;
         return info;
     }
-    if (ptype != V_ASN1_SEQUENCE || pval == nullptr)
-        return info;
-    const auto* s = static_cast<const ASN1_STRING*>(pval);
-    const std::span<const unsigned char> b(ASN1_STRING_get0_data(s), static_cast<std::size_t>(ASN1_STRING_length(s)));
     const auto params = der::read(b, 0, b.size());
     if (!params || !params->is_universal(der::kSequence))
         return info;
@@ -526,36 +559,37 @@ struct PbeInfo {
             info.iterations = iterations_of(b, *iter);
         }
     } else if (nid == NID_pbes2) {
-        const auto keyfunc = p.next();
-        if (!keyfunc || !keyfunc->is_universal(der::kSequence))
-            return info;
-        der::Reader k = der::Reader::children(b, *keyfunc);
-        const auto kid = k.next();
-        const auto kparams = k.next();
-        if (!kid || !kid->is_universal(der::kOid))
-            return info;
-        if (oid_text(b, *kid) != kOidPbkdf2 || !kparams || !kparams->is_universal(der::kSequence)) {
-            info.kind = PbeKind::unsupported_kdf;
-            return info;
-        }
-        der::Reader kp = der::Reader::children(b, *kparams);
-        const auto salt = kp.next(); // an OCTET STRING, or an algorithm identifier choice
-        const auto iter = kp.next();
-        if (salt && iter && iter->is_universal(der::kInteger)) {
-            info.kind = PbeKind::supported;
-            info.iterations = iterations_of(b, *iter);
-        }
+        return keyfunc_info(b, p.next());
     }
     return info;
 }
 
-[[nodiscard]] inline std::uint64_t mac_iterations(const PKCS12* p12) {
+/// How a PKCS#12 MAC is derived and how many iterations that runs, read before the check. A PBMAC1 MAC (OpenSSL 3.4
+/// and later) ignores MacData's own iteration field and derives with the PBKDF2 count inside its parameters, so that
+/// count is the one admitted; a PBMAC1 key function that is not PBKDF2, or parameters that do not parse, is
+/// never run. Every other MAC is the PKCS#12 key derivation, which runs MacData's count (1 when absent).
+[[nodiscard]] inline PbeInfo mac_info(const PKCS12* p12) {
+    const X509_ALGOR* alg = nullptr;
     const ASN1_INTEGER* iter = nullptr;
-    PKCS12_get0_mac(nullptr, nullptr, nullptr, &iter, p12);
-    if (iter == nullptr)
-        return 1; // the default when the field is absent
-    const long n = ASN1_INTEGER_get(iter);
-    return n < 0 ? UINT64_MAX : static_cast<std::uint64_t>(n);
+    PKCS12_get0_mac(nullptr, &alg, nullptr, &iter, p12);
+    PbeInfo info;
+    int nid = NID_undef;
+    const std::span<const unsigned char> b = alg ? alg_params(alg, nid) : std::span<const unsigned char>{};
+    if (nid == NID_pbmac1) {
+        const auto params = der::read(b, 0, b.size());
+        if (!params || !params->is_universal(der::kSequence))
+            return info;
+        der::Reader p = der::Reader::children(b, *params);
+        return keyfunc_info(b, p.next());
+    }
+    info.kind = PbeKind::supported;
+    if (iter == nullptr) {
+        info.iterations = 1; // the default when the field is absent
+    } else {
+        const long n = ASN1_INTEGER_get(iter);
+        info.iterations = n < 0 ? UINT64_MAX : static_cast<std::uint64_t>(n);
+    }
+    return info;
 }
 
 /// THE one PKCS#12 MAC derivation: budget first.
@@ -650,11 +684,17 @@ inline void cleanse_octets(ASN1_OCTET_STRING* o) noexcept {
     };
     const bool has_mac = PKCS12_mac_present(p12.get()) == 1;
     std::optional<OpenedWith> password; // the candidate that opens the safes, once known
+    bool mac_unreadable = false;        // a MAC whose cost cannot be read: never run, so no password is picked
     if (has_mac) {
-        const std::uint64_t iterations = detail::mac_iterations(p12.get());
+        const detail::PbeInfo mac = detail::mac_info(p12.get());
+        mac_unreadable = mac.kind != detail::PbeKind::supported;
+        if (mac_unreadable)
+            gap("partial", "format_unsupported");
         for (const OpenedWith candidate : kCandidates) {
+            if (mac_unreadable)
+                break;
             bool matched = false;
-            if (const auto v = detail::budgeted_verify_mac(budget, p12.get(), candidate, iterations, matched);
+            if (const auto v = detail::budgeted_verify_mac(budget, p12.get(), candidate, mac.iterations, matched);
                 v != KdfBudget::Verdict::ok) {
                 note_refusal(v);
                 break;
@@ -687,7 +727,7 @@ inline void cleanse_octets(ASN1_OCTET_STRING* o) noexcept {
                 continue;
             }
             if (!password && (has_mac || guessed)) { // no candidate opens this file's safes
-                gap("partial", "keystore_locked");
+                gap("partial", mac_unreadable ? "format_unsupported" : "keystore_locked");
                 all_read = false;
                 continue;
             }

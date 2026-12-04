@@ -17,8 +17,9 @@
  *  - passwords: the MAC not tried with none, then empty, then the default; a password text in a property; a
  *    keystore_locked that drops the plain safes; fails [passwords].
  *  - budget: a derivation that runs without admit, a total that is not kept per file, a stop predicate that is not
- *    asked, a refusal that is forgotten, a wrong password that costs more than three MAC checks, or a scrypt key
- *    function that is run, fails [kdf_budget].
+ *    asked, a refusal that is forgotten, a wrong password that costs more than three MAC checks, a scrypt key
+ *    function that is run, or a PBMAC1 MAC admitted by MacData's count instead of its own PBKDF2 count, fails
+ *    [kdf_budget].
  *  - legacy: a safe that needs the legacy provider decrypted or silently skipped fails [legacy].
  *  - wipe: a scratch buffer left holding a decrypted safe fails [wipe]; each negative has its positive control.
  */
@@ -104,8 +105,10 @@ struct SafeSpec {
     int copies = 1;        ///< the same encrypted safe repeated: one real encryption, many reads
 };
 
+/// `pbmac1_iterations` > 0 makes the MAC a PBMAC1 (PBKDF2) one with that nested count instead of the PKCS#12 MAC of
+/// `mac_iterations`, and MacData's own count 1: the count OpenSSL derives with is the nested one.
 std::string build_p12(const char* password, int mac_iterations, const std::vector<SafeSpec>& specs,
-                      const char* friendly_name = nullptr) {
+                      const char* friendly_name = nullptr, int pbmac1_iterations = 0) {
     STACK_OF(PKCS7)* safes = nullptr;
     for (const SafeSpec& spec : specs) {
         const unsigned char* p = reinterpret_cast<const unsigned char*>(spec.der.data());
@@ -126,7 +129,15 @@ std::string build_p12(const char* password, int mac_iterations, const std::vecto
     PKCS12* p12 = PKCS12_add_safes(safes, 0);
     REQUIRE(p12 != nullptr);
     sk_PKCS7_pop_free(safes, PKCS7_free);
-    if (mac_iterations >= 0)
+    if (pbmac1_iterations > 0) {
+        REQUIRE(PKCS12_set_pbmac1_pbkdf2(p12, password, -1, nullptr, 16, pbmac1_iterations, nullptr, nullptr) == 1);
+        // OpenSSL writes the nested count into MacData as well; a verifier derives with the nested one, so the planted
+        // shape is MacData saying 1 while the PBKDF2 parameters say `pbmac1_iterations`
+        const ASN1_INTEGER* outer = nullptr;
+        PKCS12_get0_mac(nullptr, nullptr, nullptr, &outer, p12);
+        REQUIRE(outer != nullptr);
+        REQUIRE(ASN1_INTEGER_set(const_cast<ASN1_INTEGER*>(outer), 1) == 1);
+    } else if (mac_iterations >= 0)
         REQUIRE(PKCS12_set_mac(p12, password, -1, nullptr, 0, mac_iterations, nullptr) == 1);
     unsigned char* out = nullptr;
     const int n = i2d_PKCS12(p12, &out);
@@ -255,6 +266,22 @@ TEST_CASE("pkcs12 budget: an iteration count above the per-call limit is kdf_ove
     CHECK(*over.refused == ks::KdfBudget::Verdict::over_bound);
 }
 
+TEST_CASE("pkcs12 budget: a PBMAC1 MAC is admitted by its own PBKDF2 count, never by MacData's",
+          "[certificates_keystore][kdf_budget]") {
+    // the control: a PBMAC1 file at 2048 iterations opens with the default password (three MAC checks, the third matches)
+    const Read ok = read_p12(build_p12("changeit", -1, {{kLeaf, -1}}, nullptr, 2048));
+    REQUIRE(ok.file.objects.size() == 1);
+    CHECK(opened_with(ok.file.objects[0]) == "default_password");
+    CHECK(ok.derivations == 3);
+    CHECK(ok.file.gaps.empty());
+    // the negative: MacData says 1 iteration, the nested PBKDF2 count is past the bound: nothing is derived
+    const Read over = read_p12(build_p12("changeit", -1, {{kLeaf, -1}}, nullptr, static_cast<int>(ks::kKdfMaxIterations) + 1));
+    CHECK(has_gap(over.file, "partial", "kdf_over_bound"));
+    CHECK(over.derivations == 0);
+    REQUIRE(over.refused.has_value());
+    CHECK(*over.refused == ks::KdfBudget::Verdict::over_bound);
+}
+
 TEST_CASE("pkcs12 budget: many encrypted safes below the per-call limit stop at the file's total", "[certificates_keystore][kdf_budget]") {
     // 40 safes of 200,000 iterations, opened with no password (the MAC is the first derivation): the MAC (2,048) and
     // 14 safes fit 3,000,000, the 15th does not
@@ -331,6 +358,23 @@ TEST_CASE("pkcs12 budget: a key function whose cost cannot be read (scrypt) is f
     const Read supported = read_p12(pfx_with(pbkdf2));
     CHECK_FALSE(has_gap(supported.file, "partial", "format_unsupported"));
     CHECK(supported.derivations >= 1);
+    // the same rule on a PBMAC1 MAC: its key function is judged before the check, so scrypt is never run
+    const std::string pbmac1 = oid(std::string("\x2A\x86\x48\x86\xF7\x0D\x01\x05\x0E", 9));
+    const std::string hmac_sha256 = oid(std::string("\x2A\x86\x48\x86\xF7\x0D\x02\x09", 8));
+    const auto pfx_pbmac1 = [&](const std::string& key_function) {
+        const std::string mac_alg = seq(pbmac1 + seq(seq(key_function + seq(tlv(0x04, "saltsalt") + tlv(0x02, "\x10") +
+                                                                           tlv(0x02, "\x20"))) +
+                                                    seq(hmac_sha256 + tlv(0x05, std::string()))));
+        const std::string mac_data = seq(seq(mac_alg + tlv(0x04, std::string(32, 'm'))) + tlv(0x04, "saltsalt") +
+                                         tlv(0x02, "\x01"));
+        return seq(tlv(0x02, "\x03") + seq(data_oid + tlv(0xA0, tlv(0x04, seq(std::string())))) + mac_data);
+    };
+    const Read mac_scrypt = read_p12(pfx_pbmac1(scrypt));
+    CHECK(has_gap(mac_scrypt.file, "partial", "format_unsupported"));
+    CHECK(mac_scrypt.derivations == 0);
+    const Read mac_pbkdf2 = read_p12(pfx_pbmac1(pbkdf2)); // the control: PBKDF2 named, the three candidates are tried
+    CHECK_FALSE(has_gap(mac_pbkdf2.file, "partial", "format_unsupported"));
+    CHECK(mac_pbkdf2.derivations == 3);
 }
 
 // ---- hardening ----
