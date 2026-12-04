@@ -23936,6 +23936,7 @@ TEST_CASE("Registry spark (real mechanism): a blind watch warns once per blind e
     auto ctl = [&](std::chrono::milliseconds verify) {
         auto c = rename_controls(verify);
         c.chain = false; // pre-chain oracle (A-6c audit)
+        c.warn_holdoff = 0ms; // this case counts one warn per episode, on ONE watch (#8848: W24)
         c.backend_retry_base = 1000ms; // the warn counts below are read before the retry commits
         c.name_hook = names.hook();
         return c;
@@ -23995,6 +23996,7 @@ TEST_CASE("Registry spark (real mechanism): a watch that recorded no name warns 
     auto ctl = [&](std::chrono::milliseconds verify) {
         auto c = rename_controls(verify);
         c.chain = false; // pre-chain oracle (A-6c audit; it flaked chain-on under shared-node noise)
+        c.warn_holdoff = 0ms; // a second episode on the same watch must warn again (#8848: W24)
         c.name_hook = [fail_fresh](std::string_view, bool held) -> NameResult {
             if (!held && fail_fresh->load(std::memory_order_acquire))
                 return NameResult{std::in_place, kNtUnsuccessful, std::wstring{}};
@@ -26575,6 +26577,7 @@ TEST_CASE("Registry spark (real mechanism): a shelter constrained at establishme
     auto ctl = [&](std::chrono::milliseconds verify) {
         auto c = strike_controls(verify);
         c.chain = false; // pre-chain oracle (A-6c audit)
+        c.warn_holdoff = 0ms; // a new refusal episode on the same watch must warn again (#8848: W24)
         c.caller_wait_budget = 5000ms; // the first commit is made inside watch()
         return c;
     };
@@ -32617,6 +32620,173 @@ TEST_CASE("Registry chain (real mechanism): a resend of a failed recovery edge d
     REQUIRE(eventually([&] { return counters().chain_verify_launched > launched0; }, 20s));
     REQUIRE(eventually([&] { return counters().chain_debt_owed_now == 0; }, 20s));
     mech->stop();
+}
+
+// ═══ #7877 R3 PR-A commit A-8: the warn hold-off (#8848) ═══════════════════════════════════════════
+//
+// A per-watch warning is logged once per EPISODE (its flag); the hold-off adds "and not again inside
+// an hour on the same watch", so a watch that flaps in and out of an episode cannot log every cycle.
+// The cases shrink the hour with the `warn_holdoff` control, observe through `warns_claimed_*` (a
+// line counted when its claim was taken and the log call returned) and `warns_suppressed_holdoff`
+// (a due line held off), and fail a log call with the `log_hook` seam. All of them pin the chain
+// off (their oracle is the sampled verification alone) and run in shard F with the other new cases.
+namespace {
+
+/// The held-name hook of W24: every held read of an even ordinal answers an NTSTATUS failure (the
+/// verification strikes, an undecided episode), every odd one answers for real (the verification
+/// decides, the episode ends). Counts both; shared by value into the hook.
+struct EvenFailHook {
+    std::atomic<int> reads{0};
+    std::atomic<int> failed{0};
+    [[nodiscard]] NameHookFn hook() {
+        return [this](std::string_view, bool held) -> NameResult {
+            if (!held)
+                return std::nullopt;
+            const int k = reads.fetch_add(1, std::memory_order_acq_rel);
+            if (k % 2 == 0) {
+                failed.fetch_add(1, std::memory_order_acq_rel);
+                return nt_status(kNtUnsuccessful);
+            }
+            return std::nullopt;
+        };
+    }
+};
+
+constexpr auto kNeverElapses = std::chrono::hours{24 * 365 * 10}; // far past any box's uptime
+
+} // namespace
+
+// W24: the hold-off. Section (a): 20 periodic samples at 200 ms, every even held read failing, hold-off
+// 2 s: the claims are bounded by the elapsed time (derived from the measured elapsed E, never a fixed
+// count) and every due line that was not claimed is counted as held off. Positive control: hold-off 0
+// gives one claim per episode. Section (b): the first warning on a fresh watch is NOT suppressed, even
+// with a hold-off no box's uptime could exceed (the never-emitted state is explicit, not a zero stamp),
+// and the second failing sample IS held off. Section (c): a log call that throws gives the claim back
+// (counter, flag AND stamp), so the next failing sample warns.
+// Mutations pinned: M28 (the hold-off removed: section a), M36 (the never-emitted bit ignored: section
+// b), M37 (unclaim_warn not restoring the stamp: section c). Production wiring.
+TEST_CASE("Registry chain (real mechanism): a per-watch warning is held off inside the hold-off, "
+          "never on a fresh watch, and a failed log gives its claim back (#7877 R3 A-8, W24)",
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
+    RegRenameRig rig("chain_a8_w24");
+    REQUIRE(rig.ok);
+    EvenFailHook names; // before the harness: the hook runs on detached workers
+    std::atomic<int> log_calls{0};
+    std::atomic<int> log_throws_left{0};
+    const auto ctl = [&](std::chrono::milliseconds verify, std::optional<std::chrono::milliseconds> holdoff) {
+        auto c = pre_chain(rename_controls(verify));
+        c.name_hook = names.hook();
+        c.warn_holdoff = holdoff;
+        c.log_hook = [&](StagedWarnKind k) {
+            if (k != StagedWarnKind::Undecided)
+                return;
+            log_calls.fetch_add(1, std::memory_order_acq_rel);
+            if (log_throws_left.load(std::memory_order_acquire) > 0 &&
+                log_throws_left.fetch_sub(1, std::memory_order_acq_rel) > 0)
+                throw std::runtime_error("injected log failure (scripted test hook)");
+        };
+        return c;
+    };
+    const auto run_samples = [&](RegVerifyHarness& h, std::optional<std::chrono::milliseconds> holdoff,
+                                 int samples) {
+        const auto t0 = std::chrono::steady_clock::now();
+        h.apply(ctl(200ms, holdoff));
+        REQUIRE(eventually([&] { return names.reads.load() >= samples; }, 15s));
+        h.apply(ctl(60s, holdoff)); // no further sample while the case reads its counters
+        REQUIRE(quiesced(h));
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    };
+
+    SECTION("(a) a flapping watch: claims bounded by the hold-off; control: hold-off 0") {
+        const bool control = GENERATE(false, true);
+        INFO((control ? "positive control: hold-off 0" : "hold-off 2 s"));
+        const auto holdoff = control ? 0ms : 2000ms;
+        RegVerifyHarness h({rig.child}, ctl(60s, holdoff));
+        const double elapsed = run_samples(h, holdoff, 20);
+        const auto c = h.counters();
+        const auto failing = static_cast<std::uint64_t>(names.failed.load());
+        INFO("elapsed " << elapsed << " s, failing samples " << failing << ", claimed "
+                        << c.warns_claimed_undecided << ", held off " << c.warns_suppressed_holdoff);
+        REQUIRE(failing >= 8);
+        CHECK(faulted_events(h) == 0);
+        if (control) {
+            CHECK(c.warns_claimed_undecided == failing); // one claim per episode
+            CHECK(c.warns_suppressed_holdoff == 0);
+        } else {
+            CHECK(c.warns_claimed_undecided >= 1);
+            CHECK(c.warns_claimed_undecided <= static_cast<std::uint64_t>(std::floor(elapsed / 2.0)) + 1);
+            CHECK(c.warns_suppressed_holdoff >= failing - c.warns_claimed_undecided);
+        }
+        h.engine.stop();
+    }
+    SECTION("(b) the first warning on a fresh watch is not held off; the second is") {
+        RegVerifyHarness h({rig.child}, ctl(60s, kNeverElapses));
+        run_samples(h, kNeverElapses, 4); // failing, decided, failing, decided
+        const auto c = h.counters();
+        CHECK(c.warns_claimed_undecided == 1);
+        CHECK(c.warns_suppressed_holdoff >= 1);
+        CHECK(faulted_events(h) == 0);
+        h.engine.stop();
+    }
+    SECTION("(c) a log call that throws gives the claim back, stamp included") {
+        log_throws_left.store(1);
+        RegVerifyHarness h({rig.child}, ctl(60s, kNeverElapses));
+        const auto t0 = std::chrono::steady_clock::now();
+        h.apply(ctl(200ms, kNeverElapses));
+        REQUIRE(eventually([&] { return log_calls.load() >= 1; }, 15s)); // the failing log
+        // Not counted as a claim, not counted as held off: the claim was given back whole.
+        REQUIRE(eventually([&] { return names.reads.load() >= 3; }, 15s));
+        {
+            const auto c = h.counters();
+            INFO("elapsed " << std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+            CHECK(log_calls.load() >= 1);
+        }
+        // The NEXT failing sample warns (a stamp not restored would hold it off for the whole
+        // hold-off, which no box outlives).
+        REQUIRE(eventually([&] { return h.counters().warns_claimed_undecided == 1; }, 15s));
+        h.apply(ctl(60s, kNeverElapses));
+        REQUIRE(quiesced(h));
+        const auto c = h.counters();
+        CHECK(c.warns_claimed_undecided == 1);
+        CHECK(log_calls.load() >= 2); // the throwing call, then the one that logged
+        h.engine.stop();
+    }
+}
+
+// ChainPartial and ShelterConstrained (and every other kind) hold DISTINCT stamps: the emission of
+// one kind never holds off another. A watch with a partial chain (the level-2 node refused) and a
+// failing held read every other sample emits both its ChainPartial and its Undecided line once,
+// with a hold-off no uptime could exceed.
+// Mutation pinned: the kind-to-index mapping collapsed to one slot -> the second kind is held off.
+TEST_CASE("Registry chain (real mechanism): two kinds of warning on one watch hold distinct stamps "
+          "(#7877 R3 A-8, distinct stamps)",
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
+    ChainRig rig("chain_a8_stamps");
+    REQUIRE(rig.ok);
+    EvenFailHook names;
+    auto st = std::make_shared<ChainHookState>();
+    st->inject_code(RegistryChainStage::open, 2, ERROR_ACCESS_DENIED);
+    const auto ctl = [&](std::chrono::milliseconds verify) {
+        auto c = chain_controls(verify, st);
+        c.name_hook = names.hook();
+        c.warn_holdoff = kNeverElapses;
+        return c;
+    };
+    RegVerifyHarness h({rig.path}, ctl(60s));
+    REQUIRE(quiesced(h));
+    h.apply(ctl(200ms));
+    REQUIRE(eventually([&] { return names.reads.load() >= 6; }, 15s));
+    REQUIRE(eventually([&] {
+        const auto c = h.counters();
+        return c.warns_claimed_chain_partial >= 1 && c.warns_claimed_undecided >= 1;
+    }, 15s));
+    h.apply(ctl(60s));
+    REQUIRE(quiesced(h));
+    const auto c = h.counters();
+    CHECK(c.warns_claimed_chain_partial == 1); // once, whatever the other kind did
+    CHECK(c.warns_claimed_undecided == 1);
+    CHECK(c.warns_suppressed_holdoff >= 1);    // and later samples were held off
+    h.engine.stop();
 }
 
 #endif // _WIN32

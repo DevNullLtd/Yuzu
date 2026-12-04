@@ -316,6 +316,16 @@ constexpr std::chrono::milliseconds kRegAdmissionBackoffCap{30'000};
 /// a 300 s cap, attempts reset on a successful establishment.
 constexpr std::chrono::milliseconds kRegBackendRetryBase{30'000};
 constexpr std::chrono::milliseconds kRegBackendRetryCap{300'000};
+/// The hold-off between two emissions of the SAME kind of per-watch warning on one watch (#8848):
+/// the episode flags say "once per episode", this says "and not again inside an hour even if a new
+/// episode starts", so a watch that flaps in and out of an episode cannot log every cycle. Stamps
+/// live on the RegWatch, so a new watch (a re-arm of the spark, an agent restart) starts fresh.
+constexpr std::chrono::milliseconds kRegWarnHoldOff{std::chrono::hours{1}};
+/// The number of per-watch warning kinds (SweepWork::StagedWarn::Kind): one hold-off stamp and one
+/// `warned_ever` bit each. A seventh kind must extend the mapping table (warn_index), which
+/// static_asserts it, and may not pass 8 (the bitmask is a uint8_t).
+constexpr std::size_t kWarnKinds = 6;
+static_assert(kWarnKinds <= 8, "warned_ever is a std::uint8_t bitmask");
 constexpr std::size_t kProbeLaneCap = 16; ///< concurrent detached probe workers
 /// Concurrent detached VERIFICATION workers (periodic path checks only): their own lane, so a
 /// registry open that hangs in a verification pins one of these slots and never a slot an
@@ -1256,6 +1266,14 @@ struct RegWatch {
     /// Set when the ChainPartial warn was claimed; cleared by the install of a complete (or root)
     /// chain, so a partial episode warns once.
     bool chain_partial_warned{false};
+    /// The warn hold-off state (#8848), one slot per StagedWarn::Kind (index warn_index), all under
+    /// mu_. `warned_ever` is the explicit never-emitted state (a bit per kind): a default
+    /// `time_point{}` stamp means nothing on a recently booted machine (it can sit close to
+    /// `now`) and would suppress a first warning. A kind is held off while its bit is set and
+    /// `now - last_warn_at[kind]` is under the hold-off. Written by claim_warn, restored by
+    /// unclaim_warn; a new RegWatch starts with nothing emitted.
+    std::array<Clock::time_point, kWarnKinds> last_warn_at{};
+    std::uint8_t warned_ever{0};
     WatchMode mode{WatchMode::Target};
     /// Canonical NT name of `open_key` (#7877 item 31, R1): the PROBE-TIME name of the
     /// handle commit_locked() installed (captured on the probe worker, moved here at
@@ -1564,13 +1582,57 @@ struct SweepWork {
         const char* what{""};    ///< static text naming the step the code belongs to
         const RegWatch* watch{nullptr};
         std::uint64_t serial{0}; ///< RegWatch::serial of the watch the line was staged for
+        /// What claim_warn replaced, so unclaim_warn can give it back (#8848): the kind's previous
+        /// hold-off stamp and whether the kind had been emitted before. Written by claim_warn only.
+        Clock::time_point prev_warn_at{};
+        bool prev_warned_ever{false};
     };
     std::vector<StagedWarn> warns;
     /// Captured under mu_ at the top of sweep_locked() (the live member can be
     /// rewritten off-lock by a test at any time - this is the pass's own
     /// snapshot, race-free to read in run_off_lock()). Null outside tests.
     std::shared_ptr<const std::function<void()>> emit_bookkeeping_hook;
+    /// Same capture rule, for the warn log-failure seam (RegistryMechanismTestControls::log_hook).
+    std::shared_ptr<const std::function<void(StagedWarnKind)>> log_hook;
 };
+
+/// The slot of a warn kind in the hold-off tables (RegWatch::last_warn_at, the `warned_ever`
+/// bit). A switch with no default, so a new kind is a -Wswitch error until it is given a slot,
+/// and the static_asserts below tie the table to the enum and to the public StagedWarnKind.
+[[nodiscard]] constexpr std::size_t warn_index(SweepWork::StagedWarn::Kind kind) noexcept {
+    switch (kind) {
+    case SweepWork::StagedWarn::Kind::NameMissing:
+        return 0;
+    case SweepWork::StagedWarn::Kind::Undecided:
+        return 1;
+    case SweepWork::StagedWarn::Kind::DupFailed:
+        return 2;
+    case SweepWork::StagedWarn::Kind::CommitUnconfirmed:
+        return 3;
+    case SweepWork::StagedWarn::Kind::ShelterConstrained:
+        return 4;
+    case SweepWork::StagedWarn::Kind::ChainPartial:
+        return 5;
+    }
+    return kWarnKinds; // unreachable: an out-of-range kind indexes nothing (the callers never pass one)
+}
+static_assert(static_cast<std::size_t>(SweepWork::StagedWarn::Kind::ChainPartial) + 1 == kWarnKinds,
+              "kWarnKinds must count every StagedWarn::Kind: extend warn_index with the new kind");
+static_assert(static_cast<std::size_t>(StagedWarnKind::ChainPartial) + 1 == kWarnKinds,
+              "the public StagedWarnKind mirrors StagedWarn::Kind one for one");
+static_assert(warn_index(SweepWork::StagedWarn::Kind::NameMissing) ==
+                      static_cast<std::size_t>(StagedWarnKind::NameMissing) &&
+                  warn_index(SweepWork::StagedWarn::Kind::Undecided) ==
+                      static_cast<std::size_t>(StagedWarnKind::Undecided) &&
+                  warn_index(SweepWork::StagedWarn::Kind::DupFailed) ==
+                      static_cast<std::size_t>(StagedWarnKind::DupFailed) &&
+                  warn_index(SweepWork::StagedWarn::Kind::CommitUnconfirmed) ==
+                      static_cast<std::size_t>(StagedWarnKind::CommitUnconfirmed) &&
+                  warn_index(SweepWork::StagedWarn::Kind::ShelterConstrained) ==
+                      static_cast<std::size_t>(StagedWarnKind::ShelterConstrained) &&
+                  warn_index(SweepWork::StagedWarn::Kind::ChainPartial) ==
+                      static_cast<std::size_t>(StagedWarnKind::ChainPartial),
+              "the two kind enums and the slot table agree");
 
 class WindowsRegistryMechanism final : public ISparkMechanism {
 public:
@@ -2035,6 +2097,13 @@ public:
                 std::make_shared<const std::function<void()>>(std::move(c.emit_bookkeeping_hook));
         else
             emit_bookkeeping_hook_.reset();
+        warn_holdoff_ms_.store(c.warn_holdoff ? c.warn_holdoff->count() : kRegWarnHoldOff.count(),
+                               std::memory_order_relaxed); // assigned every call, like `chain`
+        if (c.log_hook)
+            log_hook_ = std::make_shared<const std::function<void(StagedWarnKind)>>(
+                std::move(c.log_hook));
+        else
+            log_hook_.reset();
         if (c.failed_result_hook)
             failed_result_hook_ =
                 std::make_shared<const std::function<void()>>(std::move(c.failed_result_hook));
@@ -2147,6 +2216,7 @@ public:
         }
         d.warns_claimed_chain_partial =
             warns_claimed_chain_partial_.load(std::memory_order_relaxed);
+        d.warns_suppressed_holdoff = warns_suppressed_holdoff_.load(std::memory_order_relaxed);
         d.chain_installed_total = chain_installed_total_.load(std::memory_order_relaxed);
         d.chain_installed_partial = chain_installed_partial_.load(std::memory_order_relaxed);
         for (std::size_t i = 0; i < chain_partial_total_.size(); ++i)
@@ -3499,6 +3569,10 @@ private:
         return w.dup_failed_warned;
     }
 
+    [[nodiscard]] std::chrono::milliseconds warn_holdoff() const {
+        return std::chrono::milliseconds(warn_holdoff_ms_.load(std::memory_order_relaxed));
+    }
+
     /// Under mu_. Stages a per-watch diagnostic for off-lock logging, unless this watch's flag
     /// for the kind is already claimed. The claim is NOT taken here but in log_staged_warns (at
     /// log time), so a staged line that is never logged (a pass that threw before
@@ -3559,16 +3633,37 @@ private:
     /// apart). True when this call took the flag (the caller then logs). A short mu_
     /// acquisition off the sweeper's own lock, like fault_action_still_current; noexcept with a
     /// catch (a lock failure is a lost diagnostic).
-    [[nodiscard]] bool claim_warn(const SweepWork::StagedWarn& wn) noexcept {
+    ///
+    /// The hold-off (#8848) is tested AFTER the episode flag: a flag that is already claimed
+    /// returns false exactly as before and counts nothing. A kind with its `warned_ever` bit set
+    /// whose last emission is younger than the hold-off is REFUSED without setting the flag and
+    /// counted in `warns_suppressed_holdoff`: the next occurrence after the hold-off stages and
+    /// warns again, the flag having stayed clear. A successful claim records what it replaced
+    /// (`prev_warn_at`, `prev_warned_ever`, into the staged line, which is the pass's own copy)
+    /// and stamps `now`, so unclaim_warn can give the whole claim back.
+    [[nodiscard]] bool claim_warn(SweepWork::StagedWarn& wn) noexcept {
         try {
             std::lock_guard lk(mu_);
             const auto it = watches_.find(wn.key);
             if (it == watches_.end() || it->second.get() != wn.watch ||
                 it->second->serial != wn.serial)
                 return false;
-            bool& flag = warned_flag(*it->second, wn.kind);
+            RegWatch& w = *it->second;
+            bool& flag = warned_flag(w, wn.kind);
             if (flag)
                 return false;
+            const std::size_t idx = warn_index(wn.kind);
+            const auto bit = static_cast<std::uint8_t>(1u << idx);
+            const auto now = Clock::now();
+            const bool emitted_before = (w.warned_ever & bit) != 0;
+            if (emitted_before && now - w.last_warn_at[idx] < warn_holdoff()) {
+                warns_suppressed_holdoff_.fetch_add(1, std::memory_order_relaxed);
+                return false;
+            }
+            wn.prev_warn_at = w.last_warn_at[idx];
+            wn.prev_warned_ever = emitted_before;
+            w.last_warn_at[idx] = now;
+            w.warned_ever = static_cast<std::uint8_t>(w.warned_ever | bit);
             flag = true;
             return true;
         } catch (...) {
@@ -3576,14 +3671,24 @@ private:
         }
     }
 
-    /// Off-lock: give the flag back after a log call that threw, so the next occurrence warns.
+    /// Off-lock: give the claim back after a log call that threw, so the next occurrence warns:
+    /// the flag AND the hold-off stamp and bit are restored (a stamp left behind would hold the
+    /// kind off for the whole hold-off for a line that was never logged). Only for the very watch
+    /// the line was staged for (pointer and serial), like claim_warn.
     void unclaim_warn(const SweepWork::StagedWarn& wn) noexcept {
         try {
             std::lock_guard lk(mu_);
             const auto it = watches_.find(wn.key);
             if (it != watches_.end() && it->second.get() == wn.watch &&
-                it->second->serial == wn.serial)
-                warned_flag(*it->second, wn.kind) = false;
+                it->second->serial == wn.serial) {
+                RegWatch& w = *it->second;
+                warned_flag(w, wn.kind) = false;
+                const std::size_t idx = warn_index(wn.kind);
+                const auto bit = static_cast<std::uint8_t>(1u << idx);
+                w.last_warn_at[idx] = wn.prev_warn_at;
+                w.warned_ever = static_cast<std::uint8_t>(
+                    wn.prev_warned_ever ? (w.warned_ever | bit) : (w.warned_ever & ~bit));
+            }
         } catch (...) {
         }
     }
@@ -3611,12 +3716,16 @@ private:
     /// `warns_claimed_*` test counters count a line when its flag was claimed and the log call
     /// returned without throwing; they cannot see whether the sink wrote it (the one text
     /// assertion in the tests captures a sink).
-    void log_staged_warns(const SweepWork& work) noexcept {
-        for (const auto& wn : work.warns) {
+    void log_staged_warns(SweepWork& work) noexcept {
+        for (auto& wn : work.warns) { // mutable: claim_warn writes the previous stamp into it
             if (!claim_warn(wn))
                 continue;
             bool logged = false;
             try {
+                // The log-failure seam (null outside tests): before the log call of this kind, so a
+                // throw takes the catch below and the claim is given back whole.
+                if (work.log_hook && *work.log_hook)
+                    (*work.log_hook)(static_cast<StagedWarnKind>(warn_index(wn.kind)));
                 char buf[48];
                 const char* code = code_text(wn, buf);
                 switch (wn.kind) {
@@ -3918,6 +4027,7 @@ private:
     void sweep_locked(SweepWork& work) {
         const auto t_start = Clock::now();
         work.emit_bookkeeping_hook = emit_bookkeeping_hook_; // shared_ptr copy: nothrow
+        work.log_hook = log_hook_;                           // same rule, the warn log-failure seam
         // RESERVE BEFORE MUTATE (governance sg-7/cs-3): every container this pass
         // can push into is sized here, before any state changes (including the lost-list unlink below), so a
         // std::bad_alloc surfaces with nothing half-done - the pass-level catch in
@@ -3985,7 +4095,12 @@ private:
             // Budget check BEFORE the cursor moves past this entry, so a truncated
             // pass resumes AT the unprocessed watch, never one past it (ce-2).
             if (++visited > kSweepMaxItems || Clock::now() - t_start > kSweepTimeBudget) {
-                nudged_ = true; // resume from the cursor without sleeping
+                // Resume from the cursor without sleeping. NOTE (#8848, plan D12): nothing here or in the
+                // wait below rate-limits commits or re-arms; the only enforced bounds are the admission
+                // backoff (refused launches) and, for event verifications, one per watch per
+                // kRegChainFloor. A commit's own cost is a probe round trip. Adding a scheduling limit
+                // is a decision for the owner (it widens the gap between a fire and its re-arm).
+                nudged_ = true;
                 break;
             }
             RegWatch& w = *it->second;
@@ -4807,6 +4922,7 @@ private:
     std::uint64_t fault_serial_skew_{0}; ///< test seam, under mu_: added to a staged edge's serial
     std::shared_ptr<const std::function<void()>> sweep_hook_; ///< test seam (sre6-1 coverage)
     std::shared_ptr<const std::function<void()>> emit_bookkeeping_hook_; ///< test seam (PR #4225 review)
+    std::shared_ptr<const std::function<void(StagedWarnKind)>> log_hook_; ///< warn log-failure seam
     /// Test seam, under mu_ (E4-1): runs inside the contained failed-result diagnostic.
     std::shared_ptr<const std::function<void()>> failed_result_hook_;
     SparkDetachedLane probe_lane_;
@@ -4888,6 +5004,7 @@ private:
     // logger; the event-verification counts are written by the consumer (the launch, the refusal
     // and the harvest), and chain_debt_starved_ by chain_due_locked.
     std::atomic<std::uint64_t> warns_claimed_chain_partial_{0};
+    std::atomic<std::uint64_t> warns_suppressed_holdoff_{0}; ///< due warnings held off (#8848)
     std::atomic<std::uint64_t> chain_installed_total_{0};
     std::atomic<std::uint64_t> chain_installed_partial_{0};
     std::array<std::atomic<std::uint64_t>, registry_chain::kChainCauseCount> chain_partial_total_{};
@@ -4906,6 +5023,7 @@ private:
     std::atomic<std::int64_t> health_grace_ms_{kRegHealthGrace.count()};
     std::atomic<std::int64_t> sweep_cadence_ms_{kRegSweepCadence.count()};
     std::atomic<std::int64_t> chain_floor_ms_{registry_chain::kRegChainFloor.count()};
+    std::atomic<std::int64_t> warn_holdoff_ms_{kRegWarnHoldOff.count()}; ///< the hold-off (#8848)
     std::atomic<std::int64_t> chain_traversal_budget_ms_{
         registry_chain::kRegChainTraversalBudget.count()};
     std::atomic<std::int64_t> backend_retry_base_ms_{kRegBackendRetryBase.count()};

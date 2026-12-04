@@ -984,6 +984,18 @@ enum class RegistryChainStage : std::uint8_t {
     retire,
 };
 
+/// The per-watch diagnostics the Registry mechanism logs off-lock, one value per kind of warning
+/// (#7877 R3 PR-A, #8848). Mirrors the mechanism's own staged-warning kinds one for one, in the same
+/// order; a test sees it through `RegistryMechanismTestControls::log_hook`.
+enum class StagedWarnKind : std::uint8_t {
+    NameMissing,
+    Undecided,
+    DupFailed,
+    CommitUnconfirmed,
+    ShelterConstrained,
+    ChainPartial,
+};
+
 /// The chain test hook: called with the stage and, for `open` and `notify`, the level (the node's
 /// index in configured-path order; zero for every other stage). Returning a code injects that raw
 /// status for the stage (the node open's or the registration's); `nullopt` runs the real step.
@@ -1109,6 +1121,17 @@ struct RegistryMechanismTestControls {
     /// call. It runs under the lock, so it must not park. A call that leaves it null clears any
     /// installed hook, like `sweep_hook`.
     std::function<void()> failed_result_hook;
+    /// The warn hold-off (#8848): the minimum time between two emissions of the same kind of
+    /// per-watch warning on one watch (default one hour). `0ms` disables it (every episode warns,
+    /// as before the hold-off). ASSIGNED on every control call, like `chain`: a later call that
+    /// leaves it unset restores the default, so a case that needs another value passes it at every
+    /// call.
+    std::optional<std::chrono::milliseconds> warn_holdoff{};
+    /// Runs off the mechanism's lock, on the sweeper, inside the logging of one staged warning,
+    /// immediately before the log call of that kind. Throwing here models a log call that failed:
+    /// the claim is given back (flag and hold-off stamp), so the next occurrence warns. Null clears
+    /// any installed hook; it never runs outside tests.
+    std::function<void(StagedWarnKind)> log_hook;
 };
 
 /// Mechanism-internal counters the public SparkMechanismStats does not carry
@@ -1242,6 +1265,10 @@ struct RegistryMechanismDebugCounters {
     /// same meaning as the other `warns_claimed_*`: a line is counted when claimed and logged, and
     /// the counter cannot see whether the sink wrote it).
     std::uint64_t warns_claimed_chain_partial{0};
+    /// Per-watch warnings that were due (their episode flag was clear) but held off because the
+    /// same kind had been emitted on the same watch inside the hold-off (#8848). Each is a line
+    /// not logged; the flag stays clear, so the next occurrence after the hold-off warns.
+    std::uint64_t warns_suppressed_holdoff{0};
     /// Installs by outcome; every install is also counted under its cause in `chain_partial_total`.
     std::uint64_t chain_installed_total{0};
     std::uint64_t chain_installed_partial{0};
