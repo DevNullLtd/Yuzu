@@ -85,11 +85,13 @@ void emit_spark_absent_tags(TagMap& tags, bool disabled) {
 /// An inert mechanism, one that started but could not bind its OS facility (no systemd
 /// system bus in a container, OpenSCManager denied, IOCP creation failed), or one whose
 /// worker is in persistent pass failure (Registry and File; three consecutive failed passes,
-/// cleared on the next success), or a Service worker that is dead, has lost its system bus or
-/// is stalled inside one pass (#8985), is EXCLUDED, because it is not currently serviceable:
+/// cleared on the next success), or a File worker stalled inside one pass (#8985), or a Service
+/// worker that is dead, has lost its system bus or is stalled inside one pass (#8985), is
+/// EXCLUDED, because it is not currently serviceable:
 /// a boot-inert mechanism and a DEAD Service worker refuse every watch(); a failed-pass File or
-/// Registry episode, a bus-lost Service worker and a stalled Service worker still accept it
-/// but cannot serve it until the cause clears. Listing it would advertise a capability the
+/// Registry episode, a stalled File worker, a bus-lost Service worker and a stalled Service
+/// worker still accept it but cannot serve it until the cause clears (a stalled File worker
+/// clears when its pass ends). Listing it would advertise a capability the
 /// agent cannot honour:
 /// "looks healthy, can detect nothing" (governance Gate-3 cross-platform + Gate-6 sre,
 /// reached independently).
@@ -142,10 +144,11 @@ void emit_spark_heartbeat_tags(TagMap& tags, bool running, const SparkEngineStat
         // (all reasons this CSV should stop advertising the type as a capability) -
         // NOT the narrower boot-inert-only signal Guardian's capability filter reads
         // (guardian_engine.cpp's reconcile_rule_locked, #4685): a failed-pass File or
-        // Registry episode stays armable there (the watch is accepted and served once a pass
-        // succeeds), but has nothing to serve right now, so it correctly drops out of THIS
-        // CSV for that same window. A DEAD Service worker is inert yet its rule also stays in
-        // Guardian's supported set (#8985): boot_inert is never set by a runtime cause, and a
+        // Registry episode, and a File worker stalled inside a pass (#8985; boot_inert
+        // untouched), stay armable there (the watch is accepted and served once a pass
+        // succeeds or ends), but have nothing to serve right now, so they correctly drop out
+        // of THIS CSV for that same window. A DEAD Service worker is inert yet its rule also
+        // stays in Guardian's supported set (#8985): boot_inert is never set by a runtime cause, and a
         // new arm attempt is refused by watch() and logged (design doc R5.7 (g)(5)).
         if (ms.inert)
             continue; // registered but not currently serviceable: not a capability

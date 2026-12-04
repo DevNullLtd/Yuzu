@@ -3926,9 +3926,11 @@ GuardianEngine::reconcile_rule_locked(const gpb::GuaranteedStateRule& rule, bool
         // Unsupported. A new arm attempt is refused by watch() and logged; where a refused arm
         // lands under prefer_spark is a flip-time check (design doc R5.7 (g)(5), the #8985
         // owner ruling). A stalled or bus-lost Service worker is inert but still accepts
-        // watch(). `registered` tracks every type this engine has ANY mechanism for,
-        // regardless of boot_inert - it backs the Unsupported-branch log split below
-        // (never-registered vs registered-but-boot-inert).
+        // watch(); so is a File worker stalled inside a pass (an active interval past the
+        // 180 s stall deadline, #8985): boot_inert is untouched, so its rule stays in this
+        // set and the stall clears when the pass ends. `registered` tracks every type this
+        // engine has ANY mechanism for, regardless of boot_inert - it backs the
+        // Unsupported-branch log split below (never-registered vs registered-but-boot-inert).
         std::set<SparkType> supported;
         std::set<SparkType> registered;
         if (spark_engine_)
@@ -4070,7 +4072,8 @@ GuardianEngine::reconcile_rule_locked(const gpb::GuaranteedStateRule& rule, bool
         // placement == Unsupported (F7, #2298 rung 2 / design doc §R2 + §Platform-
         // rejection): a known spark type with NO mechanism registered on this host, OR
         // one that is registered but BOOT-INERT (#4685) - a TRANSIENT runtime-degraded
-        // mechanism (a failed-pass File/Registry episode, a stalled or bus-lost Service worker)
+        // mechanism (a failed-pass File/Registry episode, a stalled File worker, a stalled or
+        // bus-lost Service worker)
         // is EXCLUDED from this branch (it stays armable, see the capability set above), and
         // so is a DEAD Service worker (boot_inert is never set by a runtime cause, so its rule
         // stays in the supported set; a new arm attempt is refused by watch() and logged). A
@@ -4107,7 +4110,8 @@ GuardianEngine::reconcile_rule_locked(const gpb::GuaranteedStateRule& rule, bool
                     // mechanism's OS facility, so every watch() is refused - a real host
                     // capability was expected and did not come up, distinct from "no
                     // mechanism on this host at all" below. Loud (warn), never emitted
-                    // for a merely runtime-degraded episode, nor for a dead Service worker
+                    // for a merely runtime-degraded episode (including a File worker stalled
+                    // inside a pass), nor for a dead Service worker
                     // (those mechanisms stay in `supported` above and never reach this
                     // branch at all).
                     last_unsupported_log_for_test_.level = UnsupportedLogLevel::Warn;

@@ -7,8 +7,8 @@
  * `stalled(deadline)`: has the worker been inside the current stretch for longer than the
  * deadline? The header is header-only and names no OS type, so it compiles on every platform and
  * its pure half is tested on all three (tests/unit/test_spark_worker_pulse.cpp, [8985][pulse]).
- * Today the Service poll thread (Linux) and SCM thread (Windows) use it; the File and Registry
- * workers adopt it in later stages.
+ * Today the Service poll thread (Linux) and SCM thread (Windows) and the File worker use it; the
+ * Registry worker adopts it in a later stage.
  *
  * MEANING (read this before quoting "stalled" anywhere). The pulse measures an ACTIVE INTERVAL
  * between two chosen wait boundaries on the stamped worker thread, not all work the thread ever
@@ -57,8 +57,9 @@
 namespace yuzu::agent {
 
 /// The shipped stall deadline for every Spark mechanism worker (owner ruling 66): an active
-/// interval longer than this reads as stalled. Today the Service poll thread (Linux) and SCM
-/// thread (Windows) use the pulse; the File and Registry workers adopt it in later stages.
+/// interval longer than this reads as stalled. Today the Service poll thread (Linux), the SCM
+/// thread (Windows) and the File worker use the pulse; the Registry worker adopts it in a later
+/// stage.
 inline constexpr std::chrono::seconds kSparkWorkerStallDeadline{180};
 
 /// The pure half: the arithmetic on the packed word, with no clock and no state, so a test can
