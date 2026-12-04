@@ -4036,6 +4036,15 @@ pid_t spawn_hidden_case(const std::string& exe, const char* case_name,
 /// `org.freedesktop.DBus.NameHasOwner` call on a connection opened to that address explicitly
 /// (DBUS_SYSTEM_BUS_ADDRESS is process-global and is never touched in the parent). False on any
 /// failure, which for a readiness wait is the same as "not yet".
+/// Owns an `sd_bus_error`: the destructor frees it on every path. Not copyable or movable.
+struct ScopedBusError8985 {
+    sd_bus_error err = SD_BUS_ERROR_NULL;
+    ScopedBusError8985() = default;
+    ScopedBusError8985(const ScopedBusError8985&) = delete;
+    ScopedBusError8985& operator=(const ScopedBusError8985&) = delete;
+    ~ScopedBusError8985() { sd_bus_error_free(&err); }
+};
+
 bool private_bus_name_has_owner(const std::string& address, const char* name) {
     sd_bus* raw = nullptr;
     if (sd_bus_new(&raw) < 0 || raw == nullptr)
@@ -4046,14 +4055,13 @@ bool private_bus_name_has_owner(const std::string& address, const char* name) {
         sd_bus_set_method_call_timeout(bus.get(), 2'000'000) < 0 ||
         sd_bus_start(bus.get()) < 0)
         return false;
-    sd_bus_error err = SD_BUS_ERROR_NULL;
+    ScopedBusError8985 err;
     sd_bus_message* raw_reply = nullptr;
     const int r = sd_bus_call_method(bus.get(), "org.freedesktop.DBus", "/org/freedesktop/DBus",
-                                     "org.freedesktop.DBus", "NameHasOwner", &err, &raw_reply, "s",
-                                     name);
+                                     "org.freedesktop.DBus", "NameHasOwner", &err.err, &raw_reply,
+                                     "s", name);
     std::unique_ptr<sd_bus_message, decltype(&sd_bus_message_unref)> reply{raw_reply,
                                                                            sd_bus_message_unref};
-    sd_bus_error_free(&err);
     int has_owner = 0;
     return r >= 0 && sd_bus_message_read(reply.get(), "b", &has_owner) >= 0 && has_owner != 0;
 }
@@ -4235,8 +4243,8 @@ pid_t spawn_hidden_case(const std::string& exe, const char* case_name,
 
 namespace {
 /// The fake owner's filter: every method call on org.freedesktop.systemd1.Manager is answered
-/// with the error NoSuchUnit. LoadUnit therefore reads as unit absence (as an unowned name's
-/// ServiceUnknown did), and Subscribe fails the same way it fails on a bus with no systemd1.
+/// with the error NoSuchUnit. LoadUnit therefore reads as unit absence (the unit-level answer on
+/// a bus that has an owner), and Subscribe fails the same way it fails on a bus with no systemd1.
 int fake_systemd1_filter(sd_bus_message* m, void* /*userdata*/, sd_bus_error* /*ret_error*/) {
     if (sd_bus_message_is_method_call(m, "org.freedesktop.systemd1.Manager", nullptr) <= 0)
         return 0;
@@ -4247,12 +4255,17 @@ int fake_systemd1_filter(sd_bus_message* m, void* /*userdata*/, sd_bus_error* /*
 } // namespace
 
 // The fake org.freedesktop.systemd1 owner (hidden; started by PrivateBus). It does nothing unless
-// the parent set YUZU_FAKE_SYSTEMD1_PARENT_PID, so a stray run of this binary on its own is a
-// no-op. It runs until its bus connection is lost or its parent is gone (PR_SET_PDEATHSIG plus a
-// parent-pid check on every bounded wait), and the parent kills it on every exit path.
+// the parent set YUZU_FAKE_SYSTEMD1_PARENT_PID and a private DBUS_SYSTEM_BUS_ADDRESS, so a stray
+// run of this binary on its own is a no-op and never touches the real system bus. It runs until
+// its bus connection is lost or its parent is gone (PR_SET_PDEATHSIG plus a parent-pid check on
+// every bounded wait), and the parent kills it on every exit path.
 TEST_CASE(YUZU_SPARK_8985_FAKE_SYSTEMD1_CHILD_CASE_NAME, "[.][8985-fake-systemd1-child]") {
     const char* parent_env = std::getenv("YUZU_FAKE_SYSTEMD1_PARENT_PID");
-    if (parent_env == nullptr || parent_env[0] == '\0')
+    const char* bus_addr = std::getenv("DBUS_SYSTEM_BUS_ADDRESS");
+    // Never request the name on a real system bus: both the parent-pid and a private address
+    // must be set, or a stray manual run of this hidden case does nothing.
+    if (parent_env == nullptr || parent_env[0] == '\0' || bus_addr == nullptr ||
+        !std::string_view{bus_addr}.starts_with("unix:path="))
         return;
     const pid_t parent = static_cast<pid_t>(std::atol(parent_env));
     ::prctl(PR_SET_PDEATHSIG, SIGKILL);
