@@ -355,7 +355,7 @@ A CurrentUser fallback row is announced by a `not_available` line before that st
 
 - **`delete` / macOS** — SystemRootCertificates.keychain is sealed under SIP and rejected outright; only System/MY store deletes are supported
 - **`details` / macOS** — System.keychain and SystemRootCertificates.keychain are read natively via SecItemCopyMatching (rung 1); the login keychain still requires the launchctl/sudo session hop, run as a pre-split argv through the bounded subprocess runner
-- **`discover` / Windows** — the hive-backed stores of a profile whose hive is not loaded are reported not_attempted; only its My store is read from disk
+- **`discover` / Windows** — the stores of a profile whose hive is not loaded are not read and are reported not_attempted
 - **`discover` / macOS** — other users' login keychains and the user trust domain need a user session and are reported not_attempted
 - **`list` / macOS** — System.keychain and SystemRootCertificates.keychain are read natively via SecItemCopyMatching (rung 1); the login keychain still requires the launchctl/sudo session hop, run as a pre-split argv through the bounded subprocess runner
 <!-- END GENERATED -->

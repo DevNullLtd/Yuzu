@@ -71,7 +71,7 @@
           "support": "constrained"
         },
         "windows": {
-          "fallback": "the hive-backed stores of a profile whose hive is not loaded are reported not_attempted; only its My store is read from disk",
+          "fallback": "the stores of a profile whose hive is not loaded are not read and are reported not_attempted",
           "mechanism": "CryptoAPI (CertEnumSystemStore, CertEnumCertificatesInStore, bounded)",
           "rung": "1",
           "support": "constrained"
