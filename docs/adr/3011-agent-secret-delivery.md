@@ -1,10 +1,10 @@
 ---
 status: accepted
 date: 2026-12-04
-owner: "3xxx block owner (docs/adr/README.md)"
+owner: "@Doomgoose (Alex Young)"
 deciders: >-
-  The 3xxx block owner (author and product owner for this decision). Ratified by PR approval
-  from the engineering colleagues under the dev-branch protection rule.
+  @Doomgoose (author and product owner for this decision). Ratified by PR approval from the
+  engineering colleagues under the dev-branch protection rule.
 effective: >-
   Binding on merge for any code that moves an operator-configured secret from the server to an
   agent, and for any plugin that reads one through `yuzu_ctx_get_secret`.
