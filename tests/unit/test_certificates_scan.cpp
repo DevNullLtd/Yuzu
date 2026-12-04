@@ -11,12 +11,18 @@
  *  - admit: a skipped name that is opened, an unsupported name that is read, or a read that ignores the depth
  *    fails [admit].
  *  - integrity: no second read, a second read keyed on size instead of the chunk-call count, or a mismatch that
+ *    still emits fails [integrity]; a sniff that reaches the parser, or a hit that is not re-read from offset 0,
+ *    fails [sniff].
+ *  - candidates: a name that is opened without passing `candidate` fails [candidates]; a budget that admits past a
+ *    limit, or forgets a refusal, fails [kdf_budget].
+ *  - integrity: no second read, a second read keyed on size instead of the chunk-call count, or a mismatch that
  *    still emits fails [integrity].
  */
 
 #include <catch2/catch_test_macros.hpp>
 
 #include "certificates_discover.hpp"
+#include "certificates_scan.hpp"
 
 #include <base64.hpp>
 
@@ -334,13 +340,12 @@ TEST_CASE("scan integrity: discover, which does not set the control, reads a mul
 
 namespace {
 
-/// A root that sniffs every `.conf` file for a PEM marker and reads every other name in full: the rule the sniff
-/// tier needs, without the candidate tables (certificates_scan.hpp).
+namespace scan = yuzu::certificates_scan;
+
+/// A root over `root` that applies the scan rules: the candidate rule and the sniff.
 cd::FileRoot scan_root(const std::string& root, std::size_t* parsed_size = nullptr, int* parse_calls = nullptr) {
-    cd::FileRoot r = root_over(root, [](const std::string& name) {
-        return name.ends_with(".conf") ? cd::Admit::sniff : cd::Admit::read;
-    });
-    r.sniff_hit = [](std::string_view first_bytes) { return first_bytes.find("-----BEGIN ") != std::string_view::npos; };
+    cd::FileRoot r = root_over(root, scan::candidate);
+    r.sniff_hit = scan::sniff_hit;
     r.parse = [parsed_size, parse_calls](const std::string& name, std::string& bytes) {
         if (parsed_size)
             *parsed_size = bytes.size();
@@ -421,5 +426,119 @@ TEST_CASE("scan sniff: a tier 2 file is read in full, from offset 0, only when i
         REQUIRE(walked.gaps.size() == 1);
         CHECK(walked.gaps[0].state == "partial");
         CHECK(walked.gaps[0].reason == "permission_denied");
+    }
+}
+
+TEST_CASE("scan candidates: the name alone decides what is opened", "[certificates_scan][candidates]") {
+    using A = cd::Admit;
+    const std::pair<const char*, A> table[] = {
+        {"ca.pem", A::read},          {"CA.PEM", A::read},          {"bundle.crt", A::read},     {"x.cer", A::read},
+        {"x.der", A::read},           {"x.p7b", A::read},           {"x.p7c", A::read},          {"x.spc", A::read},
+        {"x.sst", A::read},           {"x.p12", A::read},           {"x.pfx", A::read},          {"x.jks", A::read},
+        {"x.jceks", A::read},         {"x.keystore", A::read},      {"x.truststore", A::read},   {"x.bks", A::read},
+        {"x.ks", A::read},            {"cacerts", A::read},         {"jssecacerts", A::read},    {"cert9.db", A::read},
+        {"cert8.db", A::unsupported}, {"x.kdb", A::unsupported},    {"x.bcfks", A::unsupported}, {"x.uber", A::unsupported},
+        {"nginx.conf", A::sniff},     {"a.cnf", A::sniff},          {"a.cfg", A::sniff},         {"a.config", A::sniff},
+        {"a.ini", A::sniff},          {"a.yaml", A::sniff},         {"a.yml", A::sniff},         {"a.json", A::sniff},
+        {"a.xml", A::sniff},          {"a.properties", A::sniff},   {"a.ovpn", A::sniff},        {"notes.txt", A::sniff},
+        {"README", A::sniff},         {".profile", A::sniff},       {"server.key", A::skip},     {"server.p8", A::skip},
+        {"a.exe", A::skip},           {"a.tar.gz", A::skip},        {"a.pem.bak", A::skip},      {"a.so", A::skip},
+    };
+    for (const auto& [name, want] : table)
+        CHECK(scan::candidate(name) == want);
+}
+
+TEST_CASE("scan candidates: a key file, an unlisted extension and a non-regular entry never reach the reader",
+          "[certificates_scan][candidates]") {
+    const std::string leaf = pem_of(raw_of(corpus::kRsaLeafHex));
+    FakeTree tree;
+    tree.files["/r/ok.pem"] = leaf; // the positive control: a candidate is read
+    tree.files["/r/server.key"] = leaf;
+    tree.files["/r/notes.bak"] = leaf;
+    tree.files["/r/fifo.pem"] = leaf;
+    tree.files["/r/device.pem"] = leaf;
+    tree.files["/r/socket.pem"] = leaf;
+    tree.files["/r/link.pem"] = leaf;
+    cd::FileLeg leg = tree.leg();
+    const auto base_list = leg.fs.list;
+    leg.fs.list = [base_list](const std::string& dir, std::size_t cap) {
+        auto r = base_list(dir, cap);
+        for (auto& e : r.entries) { // FIFO, device and socket entries all list as `other`; a link as `link`
+            if (e.name == "fifo.pem" || e.name == "device.pem" || e.name == "socket.pem")
+                e.type = cd::fsw::DirEntry::Type::other;
+            else if (e.name == "link.pem")
+                e.type = cd::fsw::DirEntry::Type::link;
+        }
+        return r;
+    };
+    const Walked walked = walk_all(cd::file_reader(scan_root("/r"), leg));
+    CHECK(walked.items.size() == 1);
+    CHECK(tree.reads.size() == 1);
+    CHECK(tree.reads.contains("/r/ok.pem"));
+}
+
+TEST_CASE("scan candidates: the sniff magics", "[certificates_scan][candidates]") {
+    CHECK(scan::sniff_hit("some prose\n-----BEGIN CERTIFICATE-----\nMIIB\n"));
+    CHECK(scan::sniff_hit(std::string_view("\xFE\xED\xFE\xED\x00\x00\x00\x02", 8)));
+    CHECK(scan::sniff_hit(std::string_view("\xCE\xCE\xCE\xCE\x00\x00\x00\x02", 8)));
+    CHECK(scan::sniff_hit(std::string_view("SQLite format 3\0rest", 20)));
+    CHECK(scan::sniff_hit(std::string_view("\x30\x82\x01\x0a", 4)));
+    CHECK_FALSE(scan::sniff_hit("listen 80;\nserver_name example.test;\n"));
+    CHECK_FALSE(scan::sniff_hit("0x30 is a digit zero followed by text"));
+    CHECK_FALSE(scan::sniff_hit(std::string_view("\x00\x01\x02\x03", 4)));
+    CHECK_FALSE(scan::sniff_hit(""));
+    CHECK_FALSE(scan::sniff_hit("-----BEGIN")); // not the marker with its space
+}
+
+TEST_CASE("scan kdf budget: the checks, in order, and the first refusal is final", "[certificates_scan][kdf_budget]") {
+    using V = scan::KdfBudget::Verdict;
+    using U = scan::KdfBudget::Use;
+    SECTION("one derivation: the limit itself is admitted, one more is not") {
+        scan::KdfBudget at_limit;
+        CHECK(at_limit.admit(scan::kKdfMaxIterations) == V::ok);
+        scan::KdfBudget over;
+        CHECK(over.admit(scan::kKdfMaxIterations + 1) == V::over_bound);
+        CHECK(over.refused() == V::over_bound);
+    }
+    SECTION("the file's running total: three at the limit fit exactly, the next does not") {
+        scan::KdfBudget b;
+        for (int i = 0; i < 3; ++i)
+            REQUIRE(b.admit(scan::kKdfMaxIterations) == V::ok);
+        CHECK_FALSE(b.refused().has_value());
+        CHECK(b.admit(1) == V::over_bound);
+    }
+    SECTION("a refused request charges nothing, but the refusal is final") {
+        scan::KdfBudget b;
+        CHECK(b.admit(scan::kKdfMaxIterations + 1) == V::over_bound);
+        CHECK(b.admit(1) == V::over_bound); // within every limit, still refused: a reader that goes on derives nothing
+    }
+    SECTION("encrypted safes: sixteen are admitted, the seventeenth is not; a MAC check is not a safe") {
+        scan::KdfBudget b;
+        for (std::size_t i = 0; i < scan::kKdfMaxEncryptedSafes; ++i)
+            REQUIRE(b.admit(1000, U::safe) == V::ok);
+        CHECK(b.admit(1000, U::check) == V::ok); // the safe limit does not bind a check
+        CHECK(b.admit(1000, U::safe) == V::over_bound);
+    }
+    SECTION("the stop predicate is asked before every derivation and ends the file") {
+        int asked = 0;
+        bool stop = false;
+        scan::KdfBudget b([&] {
+            ++asked;
+            return stop;
+        });
+        CHECK(b.admit(10) == V::ok);
+        CHECK(b.admit(10, U::safe) == V::ok);
+        CHECK(asked == 2); // once per derivation admitted
+        stop = true;
+        CHECK(b.admit(10) == V::stopped);
+        stop = false;
+        CHECK(b.admit(10) == V::stopped); // final
+        CHECK(b.refused() == V::stopped);
+    }
+    SECTION("the limits are checked before the stop predicate") {
+        scan::KdfBudget b([] { return true; });
+        CHECK(b.admit(scan::kKdfMaxIterations + 1) == V::over_bound);
+        scan::KdfBudget c([] { return true; });
+        CHECK(c.admit(1) == V::stopped);
     }
 }

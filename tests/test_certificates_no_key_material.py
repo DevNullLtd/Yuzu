@@ -25,7 +25,9 @@ the plugin uses (win_cert_store_read, keychain_read) and the shared extractor he
      kSecReturnPersistentRef, no kSecClassIdentity or password class, no SecItem export, import, add,
      update or delete; kSecClassKey appears once, in private_key_hashes, which asks for attributes only
      (no reference, no data); no `security` subcommand other than find-certificate is a literal;
-  4. every OS: no string literal naming a private key PEM label or a key or key-store file extension, no
+  4. the extension literals of the candidate table (.p12, .pfx, .jks, .keystore) are allowed in
+     certificates_scan.hpp ONLY (PER_FILE_LITERALS), and the private key labels and `.key` never are;
+  5. every OS: no string literal naming a private key PEM label or a key or key-store file extension, no
      PKCS#11 call (C_Login, C_GetAttributeValue, C_Sign*, ...), no dlopen or dlsym (a PKCS#11 module is
      never loaded).
 
@@ -59,6 +61,10 @@ OPENSSL_KEY_FAMILY = re.compile(
     r"PBE|BytesToKey|KDF|MAC|KEYEXCH|KEM|ASYM_CIPHER|SIGNATURE)\w*|RSA_\w+|DSA_\w+|DH_\w+|EC_\w+|ECDSA_\w+|ECDH_\w+|PKCS5_\w+|PKCS7_\w+|PKCS8_\w+|"
     r"PKCS12_\w+|OSSL_(?:STORE|DECODER|ENCODER|PROVIDER)\w*|ENGINE_\w+|CMS_\w+|"
     r"X509_(?:get\w*pubkey|PUBKEY\w*|check_private_key|REQ_\w+))\b")
+# The candidate table of `scan` names the extensions of keystores it reads or recognises, never a key file.
+PER_FILE_LITERALS = {
+    "certificates_scan.hpp": {".p12", ".pfx", ".jks", ".keystore"},
+}
 PRIVATE_KEY_IDENT = re.compile(r"\b\w*[Pp]rivate_?[Kk]ey\w*\b")
 PRIVATE_KEY_IDENT_ALLOWED = {"private_key_hashes"}
 
@@ -160,7 +166,7 @@ def findings(name: str, src: str) -> list[str]:
         text = m.group(1)
         if KEY_LITERAL_PART.search(text):
             out.append(f"{name}: string literal {text!r} names a private key label or a PKCS#12 container")
-        if text in KEY_FILE_LITERALS:
+        if text in KEY_FILE_LITERALS - PER_FILE_LITERALS.get(name, set()):
             out.append(f"{name}: string literal {text!r} names a key or key-store file extension")
         if text in SECURITY_SUBCOMMANDS_BANNED:
             out.append(f"{name}: string literal {text!r} is a `security` subcommand or flag that reads secrets")
@@ -239,7 +245,8 @@ def scan() -> list[str]:
     files = scanned_files()
     names = {p.name for p in files}
     # non-vacuity: the sources this gate is about exist, and the shells and reads are among what it read
-    for need in ("certificates_discover.hpp", "certificates_discover_win.cpp", "certificates_discover_linux.cpp",
+    for need in ("certificates_scan.hpp", "certificates_discover.hpp",
+                 "certificates_discover_win.cpp", "certificates_discover_linux.cpp",
                  "certificates_discover_macos.cpp", "certificates_plugin.cpp", WIN_READ, KEYCHAIN, *SHARED_NAMES):
         if need not in names:
             out.append(f"{need}: expected among the scanned files and missing (renamed? update this gate)")
@@ -326,6 +333,16 @@ def self_check() -> list[str]:
     for lit in banned_literals:
         if not findings("self", f"const char* a[] = {{{lit}}};"):
             errs.append(f"self-check: did not flag the literal {lit}")
+    # the candidate table's extension literals: allowed in its own file, flagged in every other (positive controls first)
+    for file, lits in PER_FILE_LITERALS.items():
+        for lit in sorted(lits):
+            if findings(file, f'const char* a[] = {{"{lit}"}};'):
+                errs.append(f"self-check: flagged the literal {lit!r} in {file}, where it is allowed")
+            if not findings("elsewhere.hpp", f'const char* a[] = {{"{lit}"}};'):
+                errs.append(f"self-check: did not flag the literal {lit!r} outside {file}")
+        for never in ('"-----BEGIN PRIVATE KEY-----"', '".key"', '".p8"', '".pkcs12"', '"PKCS#12"'):
+            if not findings(file, f"const char* a[] = {{{never}}};"):
+                errs.append(f"self-check: did not flag {never} inside {file}")
     # a refused property id outside a static_assert, and the read id anywhere
     for symbol in tuple(s for _, s in REFUSED_PROP_IDS.values()):
         if not findings("self", f"auto id = {symbol};"):
