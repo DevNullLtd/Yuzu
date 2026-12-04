@@ -44,7 +44,7 @@
  */
 #pragma once
 
-#include "file_search_legs.hpp" // ci: OrderedResult, DirEntry, WalkLimits
+#include "file_search_legs.hpp" // fsw: OrderedResult, DirEntry, WalkLimits
 #include "file_search_win_rules.hpp"
 
 #include <binary_header_pe.hpp> // utf16_to_utf8
@@ -94,7 +94,7 @@ struct NtfsOps {
 enum class SourceEnd { read_pending, read_failed, volume_changed };
 
 struct NtfsEnumResult {
-    ci::OrderedResult walk; // stop is complete only when the enumeration reached its end
+    fsw::OrderedResult walk; // stop is complete only when the enumeration reached its end
     std::optional<SourceEnd> end;
 };
 
@@ -110,7 +110,7 @@ using NtfsConsider = std::function<fsr::Match(std::string_view name, bool is_dir
 /// tally, nor a gap; `commit` counts every name made since the last `commit` or `discard` and returns the rows
 /// that added; `discard` drops them uncounted.
 struct NtfsEmit {
-    std::function<Emitted(const std::string& dir, const ci::DirEntry& entry, std::uint64_t dir_dev)> make;
+    std::function<Emitted(const std::string& dir, const fsw::DirEntry& entry, std::uint64_t dir_dev)> make;
     std::function<std::size_t()> commit;
     std::function<void()> discard;
 };
@@ -183,7 +183,7 @@ using yuzu::agent::BoundedStatus;
 
 class Slice {
 public:
-    Slice(const NtfsOps& ops, const std::string& mount_point, const ci::WalkLimits& limits,
+    Slice(const NtfsOps& ops, const std::string& mount_point, const fsw::WalkLimits& limits,
           fsr::Clock::time_point deadline, const NtfsConsider& consider, const NtfsEmit& emit,
           const std::function<bool()>& rows_full, const std::function<void()>& pace,
           const std::function<fsr::Clock::time_point()>& now,
@@ -192,8 +192,8 @@ public:
           emit_(emit), rows_full_(rows_full), pace_(pace), now_(now), sleep_(sleep) {}
 
     [[nodiscard]] NtfsEnumResult run(const fsr::Position& resume) {
-        ci::OrderedResult& walk = out_.walk;
-        walk.stop = ci::Stop::budget_time; // never complete until a page says there is no more
+        fsw::OrderedResult& walk = out_.walk;
+        walk.stop = fsw::Stop::budget_time; // never complete until a page says there is no more
         walk.position = resume;
         const auto at = parse_frn_position(resume.after);
         if (!at || !resume.dirs.empty() || !ops_.page || !ops_.names) {
@@ -207,7 +207,7 @@ public:
         pages();
         if (moved_)
             walk.position = fsr::Position{serial_, 0, {}, frn_position(page_start_, last_)};
-        walk.advanced = moved_ || walk.stop == ci::Stop::complete;
+        walk.advanced = moved_ || walk.stop == fsw::Stop::complete;
         return std::move(out_);
     }
 
@@ -228,9 +228,9 @@ private:
     /// True, with the stop set, once an entry, row or byte budget or the caller's hook ends the slice.
     [[nodiscard]] bool capped() {
         if (out_.walk.stats.entries >= limits_.max_entries)
-            out_.walk.stop = ci::Stop::budget_entries;
+            out_.walk.stop = fsw::Stop::budget_entries;
         else if (out_.walk.rows >= limits_.max_rows || (rows_full_ && rows_full_()))
-            out_.walk.stop = ci::Stop::section_rows;
+            out_.walk.stop = fsw::Stop::section_rows;
         else
             return false;
         return true;
@@ -239,7 +239,7 @@ private:
     /// True, with the stop set, once the deadline, a budget or the caller's hook ends the slice.
     [[nodiscard]] bool spent() {
         if (now_() >= deadline_) {
-            out_.walk.stop = ci::Stop::budget_time;
+            out_.walk.stop = fsw::Stop::budget_time;
             return true;
         }
         return capped();
@@ -247,13 +247,13 @@ private:
 
     /// A read that gave no answer ends the slice here; with nothing advanced the slice is pending.
     void no_answer() {
-        out_.walk.stop = ci::Stop::budget_time;
+        out_.walk.stop = fsw::Stop::budget_time;
         if (!moved_)
             out_.end = SourceEnd::read_pending;
     }
 
     void add_gap(std::string path, fsr::GapCause cause) {
-        if (out_.walk.gaps.size() < ci::kMaxOrderedGaps)
+        if (out_.walk.gaps.size() < fsw::kMaxOrderedGaps)
             out_.walk.gaps.push_back({std::move(path), cause});
         else
             ++out_.walk.gaps_dropped;
@@ -267,7 +267,7 @@ private:
                 if (waiting)
                     no_answer();
                 else
-                    out_.walk.stop = ci::Stop::budget_time;
+                    out_.walk.stop = fsw::Stop::budget_time;
                 return;
             }
             const win::UsnEnumPage page = ops_.page(page_start_, left - kNtfsPageMargin);
@@ -292,7 +292,7 @@ private:
                 return;
             }
             if (page.end) {
-                out_.walk.stop = ci::Stop::complete;
+                out_.walk.stop = fsw::Stop::complete;
                 return;
             }
             // The start id's record number: its sequence half is no part of an order, so the guard, the
@@ -444,10 +444,10 @@ private:
                 continue;
             }
             const auto slash = label->rfind('/');
-            ci::DirEntry entry;
+            fsw::DirEntry entry;
             entry.name = label->substr(slash + 1);
-            entry.type = (record.attributes & win_rules::cfs::kAttrDirectory) != 0 ? ci::DirEntry::Type::dir
-                                                                                    : ci::DirEntry::Type::file;
+            entry.type = (record.attributes & win_rules::cfs::kAttrDirectory) != 0 ? fsw::DirEntry::Type::dir
+                                                                                    : fsw::DirEntry::Type::file;
             entry.file_id = win_rules::stable_id(true, record.frn_lo, record.frn_hi);
             entry.leg_hint = std::uint64_t{record.attributes} << 32; // the Windows leg's: attributes, then tag 0
             if (!full) {
@@ -463,7 +463,7 @@ private:
                 if (!empty_slice) {
                     emit_.discard();
                     if (!over)
-                        out_.walk.stop = ci::Stop::section_rows;
+                        out_.walk.stop = fsw::Stop::section_rows;
                     return false;
                 }
                 full = true;
@@ -479,7 +479,7 @@ private:
 
     const NtfsOps& ops_;
     const std::string& mount_point_;
-    const ci::WalkLimits& limits_;
+    const fsw::WalkLimits& limits_;
     fsr::Clock::time_point deadline_;
     const NtfsConsider& consider_;
     const NtfsEmit& emit_;
@@ -501,7 +501,7 @@ private:
 /// One slice from `resume` over the volume `ops` reads, whose label is `mount_point`.
 [[nodiscard]] inline NtfsEnumResult
 enumerate_ntfs(const NtfsOps& ops, const std::string& mount_point, const fsr::Position& resume,
-               const ci::WalkLimits& limits, fsr::Clock::time_point deadline, const NtfsConsider& consider,
+               const fsw::WalkLimits& limits, fsr::Clock::time_point deadline, const NtfsConsider& consider,
                const NtfsEmit& emit, const std::function<bool()>& rows_full, const std::function<void()>& pace,
                const std::function<fsr::Clock::time_point()>& now,
                const std::function<void(std::chrono::milliseconds)>& sleep) {

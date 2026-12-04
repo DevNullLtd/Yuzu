@@ -21,13 +21,19 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
       (agents/core/include/yuzu/agent/pkgdb_read.hpp): neither reader has a wall-clock bound of its
       own, so a plugin reaches them only through a bounded agent-core function. The one spelling
       allowed is the HostReader default of read_host_packages_bounded in installed_apps, and a
-      WIRED row keeps it to that one.
+      WIRED row keeps it to that one;
+  (g) no spelling of `read_file_content_chunk` (agents/core/include/yuzu/agent/file_content_read.hpp)
+      in a plugin: the bounded file content read has no consumer yet, and its ALLOWED list is empty, so
+      the first plugin that reads a file's content has to add its file to ALLOWED in this gate, on
+      purpose, in the change that adds the consumer (the reader's confinement is the ADR-3008 row of
+      .claude/routed-concerns-software-estate.md).
 
 Stated limits: a wrapper whose name does not start with `bounded_call` is not seen, nor is a call
 with explicit template arguments (`bounded_call_ex<F>(`); (a) matches the listed spellings only
 (IOCTL_STORAGE_QUERY_PROPERTY stays allowed: disk_actions and echo use it); (b) sees a direct
 include, not a transitive one; (e) does not see `->detach(`; (f) sees the two public names only,
-not the `detail::` readers beneath them (read_dpkg, read_rpm_host). Lexical only; the
+not the `detail::` readers beneath them (read_dpkg, read_rpm_host); (g) sees the one public name only.
+Lexical only; the
 self-test plants each violation in memory and requires it flagged.
 """
 import functools
@@ -130,6 +136,7 @@ BANNED_CALL = re.compile(r"\b(" + "|".join(BANNED) + r")\s*\(")
 BANNED_CODE = re.compile(r"\b(" + "|".join(BANNED_CODES) + r")\b")
 DETACH = re.compile(r"\.\s*detach\s*\(")
 UNBOUNDED_PKGDB = re.compile(r"\b(read_package_files|read_host_packages)\b")
+CONTENT_READ = re.compile(r"\b(read_file_content_chunk)\b")
 INCLUDE = re.compile(r"^[ \t]*#[ \t]*include\b", re.M)
 DRIVER = re.compile(r'[ \t]*[<"][^<>"\n]*\bbounded_single_flight\.hpp[>"]')
 TOKEN = re.compile(
@@ -158,7 +165,8 @@ def seams():
     headers = core / "include" / "yuzu" / "agent"
     return {name
             for p in (*headers.glob("win_*.hpp"), headers / "proc_snapshot_read.hpp",
-                      headers / "binary_version_read.hpp", core / "src" / "device_load_read.hpp")
+                      headers / "binary_version_read.hpp", headers / "file_content_read.hpp",
+                      core / "src" / "device_load_read.hpp")
             for name in re.findall(r"\b(\w+_for_test)\s*\(", blank(p.read_text(encoding="utf-8")))}
 
 
@@ -182,6 +190,10 @@ def scan(name, raw, seam):
         if (name, m[1]) not in ALLOWED:
             found.append(f"{name}: names {m[1]}, which has no wall-clock bound: reach it "
                          "through a bounded agent-core function (ADR-3008)")
+    for m in CONTENT_READ.finditer(code):
+        if (name, m[1]) not in ALLOWED:
+            found.append(f"{name}: names {m[1]}, the bounded file content read: it has no consumer yet, "
+                         "so its first one adds its file to ALLOWED here, on purpose (ADR-3008)")
     return tuple(found), len(SITE.findall(code))
 
 
@@ -230,6 +242,8 @@ class BoundedOsCall(unittest.TestCase):
         self.assertIn("read_vss_snapshots_for_test", self.seams)  # else (b) is vacuous
         self.assertIn("read_binary_version_for_test", self.seams)  # the file_search header read's seam
         self.assertIn("set_device_load_for_test", self.seams)
+        self.assertIn("set_file_content_for_test", self.seams)
+        self.assertIn("set_dataless_guard_failure_for_test", self.seams)
         self.assertEqual(self.run_gate(), [])
 
     def test_selftest_planted_violations_are_caught(self):
@@ -252,12 +266,16 @@ class BoundedOsCall(unittest.TestCase):
             (new, "auto r = read_proc_snapshot_bounded_for_test(p, d, f);", "seam for test binaries"),
             (new, "auto r = read_binary_version_for_test(q, d, f);", "seam for test binaries"),
             (new, "yuzu::agent::detail::set_device_load_for_test(f, true);", "seam for test binaries"),
+            (new, "yuzu::agent::detail::set_file_content_for_test(f, true);", "seam for test binaries"),
+            (new, "yuzu::agent::detail::set_dataless_guard_failure_for_test(true);", "seam for test binaries"),
             (new, "void f(std::thread t) { t.detach(); }", "detaches a thread"),
             (new, "void f() { QueryAllTracesW(p, 4, &n); }", "calls QueryAllTracesW"),
             (new, "auto r = yuzu::agent::pkgdb::read_package_files(root, n, lim, {});",
              "names read_package_files"),
             (new, "auto r = yuzu::agent::pkgdb::read_host_packages(root, lim, {});",
              "names read_host_packages"),
+            (new, "auto r = yuzu::agent::read_file_content_chunk(p, {}, 0, 4096, d);",
+             "names read_file_content_chunk"),
             (wrapper, "auto p = read_host_packages(r, l, {});", "1 of 2"),
             (new, "void f() { WTSEnumerateSessions(0); }", "calls WTSEnumerateSessions"),
             (new, "void f() { ::WTSEnumerateSessionsExW(0); }", "calls WTSEnumerateSessionsExW"),
@@ -324,7 +342,9 @@ class BoundedOsCall(unittest.TestCase):
                 '// read_package_files(r, n, l, e)\nauto u = "read_package_files(";\n'
                 'void g() { read_package_files_bounded(); }\n'
                 '// read_host_packages(r, l, e)\nauto v = "read_host_packages(";\n'
-                'void h() { read_host_packages_bounded(); }\n')
+                'void h() { read_host_packages_bounded(); }\n'
+                '// read_file_content_chunk(p, {}, 0, 4, d)\nauto w = "read_file_content_chunk(";\n'
+                'void i() { read_file_content_chunks(); my_read_file_content_chunk(); }\n')
         self.assertEqual(self.run_gate(edits={"shares/src/planted.cpp": text}), [])
 
 

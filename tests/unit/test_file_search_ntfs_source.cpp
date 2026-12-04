@@ -81,7 +81,7 @@ struct Fake {
     std::function<bool()> full_hook;
     bool directories{false};
     std::size_t room_rows{std::numeric_limits<std::size_t>::max()}; // the byte budget of one slice, in rows
-    ci::WalkLimits limits{};
+    fsw::WalkLimits limits{};
 
     // what one slice did
     std::vector<std::pair<std::uint64_t, ms>> page_calls; // start, deadline
@@ -89,7 +89,7 @@ struct Fake {
     std::vector<ms> names_deadlines;
     std::vector<ms> sleeps;
     Strs emitted; // dir/leaf of every row
-    std::vector<ci::DirEntry> entries;
+    std::vector<fsw::DirEntry> entries;
     std::vector<std::uint64_t> devs;
     int paces{0};
     int makes{0};    // names whose facts were read
@@ -156,7 +156,7 @@ struct Fake {
         const NtfsOps real = ops();
         std::size_t rows = 0; // counted
         Strs made;            // made, not yet counted
-        std::vector<ci::DirEntry> made_entries;
+        std::vector<fsw::DirEntry> made_entries;
         std::vector<std::uint64_t> made_devs;
         const NtfsConsider consider = [this](std::string_view name, bool is_dir) {
             if (is_dir && !directories)
@@ -171,7 +171,7 @@ struct Fake {
             made_devs.clear();
         };
         const NtfsEmit emit{
-            [&](const std::string& dir, const ci::DirEntry& e, std::uint64_t dev) {
+            [&](const std::string& dir, const fsw::DirEntry& e, std::uint64_t dev) {
                 if (rows + made.size() >= room_rows)
                     return Emitted::no_room;
                 ++makes;
@@ -212,7 +212,7 @@ struct Fake {
         for (std::size_t n = 1; n <= 200; ++n) {
             NtfsEnumResult r = slice(at);
             all.insert(all.end(), emitted.begin(), emitted.end());
-            const bool over = r.walk.stop == ci::Stop::complete || r.end;
+            const bool over = r.walk.stop == fsw::Stop::complete || r.end;
             if (!over) {
                 REQUIRE(r.walk.advanced);
                 REQUIRE(std::is_lt(fsr::walk_order(at, r.walk.position))); // the cursor may only move on
@@ -250,7 +250,7 @@ TEST_CASE("file_search ntfs source: three pages to the end emit every match once
     three_pages(f);
     const NtfsEnumResult r = f.slice();
     CHECK(f.emitted == kAllHits);
-    CHECK(r.walk.stop == ci::Stop::complete);
+    CHECK(r.walk.stop == fsw::Stop::complete);
     CHECK_FALSE(r.end);
     CHECK(r.walk.advanced);
     CHECK(r.walk.rows == 5);
@@ -262,7 +262,7 @@ TEST_CASE("file_search ntfs source: three pages to the end emit every match once
     CHECK(f.devs == std::vector<std::uint64_t>(5, Fake::kSerial));
     CHECK(f.entries[0].file_id == ((std::uint64_t{7} << 48) | 20));
     CHECK(f.entries[0].leg_hint == (std::uint64_t{kArchive} << 32));
-    CHECK(f.entries[0].type == ci::DirEntry::Type::file);
+    CHECK(f.entries[0].type == fsw::DirEntry::Type::file);
 }
 
 TEST_CASE("file_search ntfs source: resume from a page start and from the middle of a page duplicates and misses nothing",
@@ -270,12 +270,12 @@ TEST_CASE("file_search ntfs source: resume from a page start and from the middle
     Fake f;
     three_pages(f);
     // from the start of the second page: only what is on it and after it
-    CHECK(f.slice(at_position(100, 0)).walk.stop == ci::Stop::complete);
+    CHECK(f.slice(at_position(100, 0)).walk.stop == fsw::Stop::complete);
     CHECK(f.emitted == Strs{"/C:/e.hit", "/C:/g.hit", "/C:/i.hit"});
     REQUIRE_FALSE(f.page_calls.empty());
     CHECK(f.page_calls.front().first == 100);
     // from the middle of the first page: the page is read again and what it finished is passed over
-    CHECK(f.slice(at_position(0, 21)).walk.stop == ci::Stop::complete);
+    CHECK(f.slice(at_position(0, 21)).walk.stop == fsw::Stop::complete);
     CHECK(f.emitted == Strs{"/C:/c.hit", "/C:/e.hit", "/C:/g.hit", "/C:/i.hit"});
     CHECK(f.page_calls.front().first == 0);
     // one row a slice, and one record a slice: every cut resumes to the same answer
@@ -302,7 +302,7 @@ TEST_CASE("file_search ntfs source: a start id with a sequence half orders by it
     const Strs hits{"/C:/a.hit", "/C:/e.hit", "/C:/g.hit", "/C:/i.hit"};
     NtfsEnumResult r = f.slice();
     CHECK(f.emitted == hits);
-    CHECK(r.walk.stop == ci::Stop::complete);
+    CHECK(r.walk.stop == fsw::Stop::complete);
     CHECK_FALSE(r.end);
     std::vector<std::uint64_t> asked; // every read is made with the sequence-free id
     for (const auto& call : f.page_calls)
@@ -319,7 +319,7 @@ TEST_CASE("file_search ntfs source: a start id with a sequence half orders by it
     f.limits = {};
     r = f.slice(r.walk.position);
     CHECK(f.emitted == Strs{"/C:/g.hit", "/C:/i.hit"});
-    CHECK(r.walk.stop == ci::Stop::complete);
+    CHECK(r.walk.stop == fsw::Stop::complete);
     // one row a slice: every cut resumes to the same answer, each position strictly later than the last
     f.limits.max_rows = 1;
     CHECK(f.run_to_end() == hits);
@@ -331,7 +331,7 @@ TEST_CASE("file_search ntfs source: a full row budget stops before the next file
     three_pages(f);
     f.limits.max_rows = 2;
     NtfsEnumResult r = f.slice();
-    CHECK(r.walk.stop == ci::Stop::section_rows);
+    CHECK(r.walk.stop == fsw::Stop::section_rows);
     CHECK(f.emitted == Strs{"/C:/a.hit", "/C:/c.hit"});
     CHECK(r.walk.position == at_position(0, 22));
     CHECK(r.walk.advanced);
@@ -340,19 +340,19 @@ TEST_CASE("file_search ntfs source: a full row budget stops before the next file
     f.limits = {};
     f.full_hook = [&f] { return f.emitted.size() >= 1; };
     r = f.slice();
-    CHECK(r.walk.stop == ci::Stop::section_rows);
+    CHECK(r.walk.stop == fsw::Stop::section_rows);
     CHECK(r.walk.position == at_position(0, 20));
     // already full: nothing is read and the resume position comes back as it was
     f.full_hook = [] { return true; };
     r = f.slice(at_position(100, 101));
-    CHECK(r.walk.stop == ci::Stop::section_rows);
+    CHECK(r.walk.stop == fsw::Stop::section_rows);
     CHECK(r.walk.position == at_position(100, 101));
     CHECK_FALSE(r.walk.advanced);
     CHECK(f.page_calls.empty());
     f.full_hook = nullptr;
     f.limits.max_entries = 0;
     r = f.slice();
-    CHECK(r.walk.stop == ci::Stop::budget_entries);
+    CHECK(r.walk.stop == fsw::Stop::budget_entries);
     CHECK(f.page_calls.empty());
 }
 
@@ -382,7 +382,7 @@ TEST_CASE("file_search ntfs source: a matched record that is offline or recall-m
     CHECK(f.names_calls == std::vector<std::vector<std::uint64_t>>{{24}});
     CHECK(r.walk.gaps_dropped == 4); // one each; a record that does not match is no gap
     CHECK(r.walk.gaps.empty());
-    CHECK(r.walk.stop == ci::Stop::complete);
+    CHECK(r.walk.stop == fsw::Stop::complete);
 }
 
 TEST_CASE("file_search ntfs source: a failed id and a cut name list each count one gap, and no match vanishes uncounted",
@@ -398,7 +398,7 @@ TEST_CASE("file_search ntfs source: a failed id and a cut name list each count o
     const NtfsEnumResult r = f.slice();
     CHECK(f.emitted == Strs{"/C:/cut.hit", "/C:/ok.hit"});
     CHECK(r.walk.gaps_dropped == 1 /*gone*/ + 1 /*cut*/ + 1 /*none*/ + 3 /*odd's three names*/);
-    CHECK(r.walk.stop == ci::Stop::complete);
+    CHECK(r.walk.stop == fsw::Stop::complete);
 }
 
 TEST_CASE("file_search ntfs source: a name whose leaf or folder a walk would gap is counted and never made, the good name stays",
@@ -425,7 +425,7 @@ TEST_CASE("file_search ntfs source: a name whose leaf or folder a walk would gap
     CHECK(r.walk.gaps_dropped == 10); // one for each bad name, none named: naming one would print the wrong path
     CHECK(r.walk.gaps.empty());
     CHECK(r.walk.stats.entries == 2); // the record finished
-    CHECK(r.walk.stop == ci::Stop::complete);
+    CHECK(r.walk.stop == fsw::Stop::complete);
 }
 
 TEST_CASE("file_search ntfs source: a names answer that stops short is asked again from the first unattempted id",
@@ -468,7 +468,7 @@ TEST_CASE("file_search ntfs source: more matches than one names read takes are a
     REQUIRE(f.names_calls.size() == 2);
     CHECK(f.names_calls[0].size() == win::kMaxFileNameIds);
     CHECK(f.names_calls[1].size() == 3);
-    CHECK(r.walk.stop == ci::Stop::complete);
+    CHECK(r.walk.stop == fsw::Stop::complete);
 }
 
 TEST_CASE("file_search ntfs source: an error or a refused buffer ends read_failed with no restart",
@@ -488,7 +488,7 @@ TEST_CASE("file_search ntfs source: an error or a refused buffer ends read_faile
         };
         const NtfsEnumResult r = f.slice();
         CHECK(r.end == SourceEnd::read_failed);
-        CHECK(r.walk.stop != ci::Stop::complete);
+        CHECK(r.walk.stop != fsw::Stop::complete);
         CHECK(f.emitted == Strs{"/C:/a.hit", "/C:/c.hit"}); // what was found stands
         CHECK(r.walk.position == at_position(100, 0));
         REQUIRE(f.page_calls.size() == 2); // never again, and never from 0
@@ -541,7 +541,7 @@ TEST_CASE("file_search ntfs source: another volume serial on a page or a names b
     };
     NtfsEnumResult r = f.slice();
     CHECK(r.end == SourceEnd::volume_changed);
-    CHECK(r.walk.stop != ci::Stop::complete);
+    CHECK(r.walk.stop != fsw::Stop::complete);
     CHECK(f.emitted == Strs{"/C:/a.hit", "/C:/c.hit"});
 
     // the position's serial binds a resumed slice from its first page on
@@ -575,7 +575,7 @@ TEST_CASE("file_search ntfs source: a volume serial of zero binds like any other
     };
     NtfsEnumResult r = f.slice();
     CHECK(r.end == SourceEnd::volume_changed);
-    CHECK(r.walk.stop != ci::Stop::complete);
+    CHECK(r.walk.stop != fsw::Stop::complete);
 
     // a resumed slice whose position carries serial 0 stays bound to it
     f.page_hook = [](win::UsnEnumPage& p) { p.volume_serial = 7; };
@@ -583,7 +583,7 @@ TEST_CASE("file_search ntfs source: a volume serial of zero binds like any other
     zero.root_dev = 0;
     r = f.slice(zero);
     CHECK(r.end == SourceEnd::volume_changed);
-    CHECK(r.walk.stop != ci::Stop::complete);
+    CHECK(r.walk.stop != fsw::Stop::complete);
 }
 
 TEST_CASE("file_search ntfs source: a read that times out ends the slice where it stands, pending when nothing advanced",
@@ -600,7 +600,7 @@ TEST_CASE("file_search ntfs source: a read that times out ends the slice where i
         };
         // a later page: progress is kept and the next slice asks for that page
         NtfsEnumResult r = f.slice();
-        CHECK(r.walk.stop == ci::Stop::budget_time);
+        CHECK(r.walk.stop == fsw::Stop::budget_time);
         CHECK_FALSE(r.end);
         CHECK(r.walk.advanced);
         CHECK(r.walk.position == at_position(100, 0));
@@ -628,7 +628,7 @@ TEST_CASE("file_search ntfs source: a read that times out ends the slice where i
         f.page(0, 100, {rec(20, u"first.txt"), rec(21, u"a.hit")});
         r = f.slice();
         CHECK_FALSE(r.end);
-        CHECK(r.walk.stop == ci::Stop::budget_time);
+        CHECK(r.walk.stop == fsw::Stop::budget_time);
         CHECK(r.walk.position == at_position(0, 20)); // up to the first unresolved match
     }
 }
@@ -643,7 +643,7 @@ TEST_CASE("file_search ntfs source: a busy or abandoned read is asked again afte
     };
     NtfsEnumResult r = f.slice();
     CHECK(r.end == SourceEnd::read_pending);
-    CHECK(r.walk.stop == ci::Stop::budget_time);
+    CHECK(r.walk.stop == fsw::Stop::budget_time);
     CHECK(r.walk.position == fsr::Position{});
     CHECK(f.sleeps == std::vector<ms>(9, kNtfsRetrySleep)); // asked at 10 s of room down to 2 s
     CHECK(f.page_calls.size() == 9);
@@ -658,7 +658,7 @@ TEST_CASE("file_search ntfs source: a busy or abandoned read is asked again afte
         }
     };
     r = f.slice();
-    CHECK(r.walk.stop == ci::Stop::complete);
+    CHECK(r.walk.stop == fsw::Stop::complete);
     CHECK(f.sleeps.size() == 2);
     CHECK(f.emitted == kAllHits);
 
@@ -690,7 +690,7 @@ TEST_CASE("file_search ntfs source: no page starts with under two seconds left a
     three_pages(f);
     f.page_takes = 3s;
     NtfsEnumResult r = f.slice();
-    CHECK(r.walk.stop == ci::Stop::budget_time);
+    CHECK(r.walk.stop == fsw::Stop::budget_time);
     CHECK_FALSE(r.end);
     CHECK(f.page_calls == std::vector<std::pair<std::uint64_t, ms>>{{0, 9500ms}, {100, 6500ms}, {200, 3500ms}});
     CHECK(f.emitted == kAllHits);
@@ -711,7 +711,7 @@ TEST_CASE("file_search ntfs source: no page starts with under two seconds left a
     r = f.slice();
     CHECK(f.names_calls.empty());
     CHECK_FALSE(r.walk.advanced);
-    CHECK(r.walk.stop == ci::Stop::budget_time);
+    CHECK(r.walk.stop == fsw::Stop::budget_time);
 
     // the deadline is asked before every record
     f.page_takes = 11s;
@@ -751,7 +751,7 @@ TEST_CASE("file_search ntfs source: a slice that holds rows emits a file whole o
     NtfsEnumResult r = f.slice();
     CHECK(f.emitted == Strs{"/C:/a.hit"}); // none of the cut file's names
     CHECK(f.discards == 1);
-    CHECK(r.walk.stop == ci::Stop::section_rows);
+    CHECK(r.walk.stop == fsw::Stop::section_rows);
     CHECK(r.walk.position == at_position(0, 20)); // before the cut file, which was not finished
     CHECK(r.walk.rows == 1);
     CHECK(r.walk.gaps.empty());
@@ -792,7 +792,7 @@ TEST_CASE("file_search ntfs source: a file with many names is asked of the deadl
     CHECK(f.emitted == Strs{"/C:/a.hit"});
     CHECK(f.makes == 3); // a.hit, then m1 and m2 (8 s); m3 finds 12 s gone
     CHECK(f.discards == 1);
-    CHECK(r.walk.stop == ci::Stop::budget_time);
+    CHECK(r.walk.stop == fsw::Stop::budget_time);
     CHECK(r.walk.position == at_position(0, 20)); // before the cut file: the next slice emits it from its first name
     CHECK(r.walk.gaps.empty());
     CHECK(r.walk.gaps_dropped == 0);
@@ -802,7 +802,7 @@ TEST_CASE("file_search ntfs source: a file with many names is asked of the deadl
     CHECK(f.emitted == Strs{"/C:/m1.hit", "/C:/m2.hit", "/C:/m3.hit"});
     CHECK(f.makes == 3);
     CHECK(f.discards == 0);
-    CHECK(r.walk.stop == ci::Stop::budget_time);
+    CHECK(r.walk.stop == fsw::Stop::budget_time);
     REQUIRE(r.walk.gaps.size() == 2);
     CHECK(r.walk.gaps[0].path == "/C:/m4.hit");
     CHECK(r.walk.gaps[1].path == "/C:/m5.hit");
@@ -816,14 +816,14 @@ TEST_CASE("file_search ntfs source: a file with many names is asked of the deadl
     CHECK(f.emitted == Strs{"/C:/a.hit"});
     CHECK(f.makes == 2); // a.hit and m1: m2 finds the hook set
     CHECK(f.discards == 1);
-    CHECK(r.walk.stop == ci::Stop::section_rows);
+    CHECK(r.walk.stop == fsw::Stop::section_rows);
     CHECK(r.walk.position == at_position(0, 20));
 
     // a file that fits is asked nothing more than before: every name of it is made
     f.full_hook = nullptr;
     r = f.slice();
     CHECK(f.makes == 7);
-    CHECK(r.walk.stop == ci::Stop::complete);
+    CHECK(r.walk.stop == fsw::Stop::complete);
 }
 
 TEST_CASE("file_search ntfs source: a file the row cap would cut is dropped whole, with its gaps and counts",
@@ -836,7 +836,7 @@ TEST_CASE("file_search ntfs source: a file the row cap would cut is dropped whol
     NtfsEnumResult r = f.slice();
     CHECK(f.emitted == Strs{"/C:/a.hit"});
     CHECK(f.discards == 1);
-    CHECK(r.walk.stop == ci::Stop::section_rows);
+    CHECK(r.walk.stop == fsw::Stop::section_rows);
     CHECK(r.walk.position == at_position(0, 20));
     CHECK(r.walk.gaps.empty());
     CHECK(r.walk.gaps_dropped == 0);
@@ -881,7 +881,7 @@ TEST_CASE("file_search ntfs source: pace runs after every page and names batch, 
     // a load check that turns busy inside a pace ends the slice before anything more is read
     f.full_hook = [&f] { return f.paces > 0; };
     const NtfsEnumResult r = f.slice();
-    CHECK(r.walk.stop == ci::Stop::section_rows);
+    CHECK(r.walk.stop == fsw::Stop::section_rows);
     CHECK(f.page_calls.size() == 1);
     CHECK(f.names_calls.empty());
     CHECK_FALSE(r.walk.advanced);

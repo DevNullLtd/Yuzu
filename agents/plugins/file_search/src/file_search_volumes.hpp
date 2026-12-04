@@ -27,7 +27,7 @@
  * them, else the first by mount-point bytes) and the other is not_searched/duplicate_mount. Mounts that
  * share a label but differ in root are separate units (btrfs subvolume mounts, a ReadWritePaths
  * self-bind, a directory bind), each walked from its own mount point. Containment is deliberately NOT
- * used: a walk cannot cross a btrfs subvolume boundary (other_device in component_walk.hpp), so a mount
+ * used: a walk cannot cross a btrfs subvolume boundary (other_device in fs_walk.hpp), so a mount
  * contained in another is not reachable through it.
  *
  * WHICH MOUNTS ARE SEARCHED. The allow-list (is_searchable_local_fstype). Every other in-scope mount is a
@@ -102,8 +102,8 @@
 #include <utility>
 #include <vector>
 
-// The breadth-first walk's Stop vocabulary: the one stop the reason mapping below reads.
-#include "component_walk.hpp"
+// The walker's Stop vocabulary: the one stop the reason mapping below reads.
+#include <fs_walk.hpp>
 
 namespace yuzu::file_search {
 
@@ -545,8 +545,8 @@ struct VolumeTokenFields {
 
 /// The coverage reason of a slice that did not finish its unit: a sticky unhealthy state wins, else the
 /// walk's own stop. The ordered walk only ever stops on a budget; any other stop reads `unsupported`.
-[[nodiscard]] inline fsr::Reason reason_for(yuzu::component_inventory::Stop stop, fsr::Health health) noexcept {
-    using yuzu::component_inventory::Stop;
+[[nodiscard]] inline fsr::Reason reason_for(yuzu::shared::fs_walk::Stop stop, fsr::Health health) noexcept {
+    using yuzu::shared::fs_walk::Stop;
     if (health == fsr::Health::stalled)
         return fsr::Reason::stalled;
     if (health == fsr::Health::unstable)

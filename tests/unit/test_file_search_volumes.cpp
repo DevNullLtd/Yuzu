@@ -832,7 +832,7 @@ TEST_CASE("file_search volumes: volume_advances accepts exactly the two transiti
 
 TEST_CASE("file_search volumes: a walk's stop and a sticky health become the reason a row states",
           "[file_search][file_search_volumes]") {
-    using yuzu::component_inventory::Stop;
+    using yuzu::shared::fs_walk::Stop;
     CHECK(reason_for(Stop::complete, fsr::Health::ok) == fsr::Reason::none);
     CHECK(reason_for(Stop::budget_entries, fsr::Health::ok) == fsr::Reason::budget_entries);
     CHECK(reason_for(Stop::budget_time, fsr::Health::ok) == fsr::Reason::budget_time);

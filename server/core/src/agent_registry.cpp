@@ -45,8 +45,17 @@ using yuzu::server::html_escape;
 
 // -- AgentRegistry ------------------------------------------------------------
 
-AgentRegistry::AgentRegistry(EventBus& bus, yuzu::MetricsRegistry& metrics)
-    : bus_(bus), metrics_(metrics) {}
+AgentRegistry::AgentRegistry(EventBus& bus, yuzu::MetricsRegistry& metrics,
+                             std::chrono::milliseconds write_sweep_interval)
+    : bus_(bus), metrics_(metrics), write_watchdog_(write_sweep_interval) {
+    // Described and seeded here so absent()-based alerting is meaningful
+    // (docs/observability-conventions.md).
+    metrics_.describe("yuzu_server_agent_stream_write_deadline_exceeded_total",
+                      "Direct agent Subscribe streams cancelled because a command write was still "
+                      "in flight at its write deadline",
+                      "counter");
+    (void)metrics_.counter("yuzu_server_agent_stream_write_deadline_exceeded_total");
+}
 
 void AgentRegistry::set_device_token_store(DeviceTokenStore* store) {
     // Take mu_ so a concurrent register_agent cannot observe a half-written
@@ -293,22 +302,79 @@ AgentRegistry::register_agent(const pb::AgentInfo& info) {
     return session;
 }
 
-void AgentRegistry::set_stream(
-    const std::string& agent_id,
-    grpc::ServerReaderWriter<pb::CommandRequest, pb::CommandResponse>* stream,
-    grpc::ServerContext* context, const std::string& peer_cert_pem) {
+namespace {
+
+/// Clears the connection fields of a stream that is gone. Caller holds `s.stream_mu`.
+void clear_connection_fields(AgentSession& s) {
+    s.stream = nullptr;
+    s.server_context = nullptr;
+    s.peer_cert_pem.clear(); // PR3 H-1: stream gone → nothing to sweep
+    // PLAN item 5: a stream that's gone has nothing live to route a
+    // dispatch-tagged command through, gateway or not — clear the
+    // advertised-capability set alongside the other connection-lifetime
+    // fields so a later reconnect starts from a clean slate rather than
+    // inheriting a prior connection's advertisement.
+    s.gateway_wire_capabilities.clear();
+}
+
+} // namespace
+
+std::shared_ptr<AgentSession>
+AgentRegistry::set_stream(const std::string& agent_id, AgentCommandStream* stream,
+                          grpc::ServerContext* context, const std::string& peer_cert_pem,
+                          const std::string& session_id) {
     std::lock_guard lock(mu_);
-    auto it = agents_.find(agent_id);
-    if (it != agents_.end()) {
-        std::lock_guard slock(it->second->stream_mu);
-        it->second->stream = stream;
-        it->second->server_context = context;
-        it->second->peer_cert_pem = peer_cert_pem; // PR3 H-1: for the revocation sweep
-        it->second->last_activity_epoch_ms.store(
+    // The stream and the session id are published together, under this one mu_ hold. What can
+    // throw runs before the stream pointer is stored, so a throw never leaves the session pointing
+    // at the caller's stream.
+    if (!session_id.empty())
+        map_session_locked(session_id, agent_id);
+    std::shared_ptr<AgentSession> session;
+    if (auto it = agents_.find(agent_id); it != agents_.end()) {
+        session = it->second;
+        std::lock_guard slock(session->stream_mu);
+        session->peer_cert_pem = peer_cert_pem; // PR3 H-1: for the revocation sweep
+        session->stream = stream;
+        session->server_context = context;
+        session->last_activity_epoch_ms.store(
             std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now().time_since_epoch())
                 .count(),
             std::memory_order_relaxed);
+    }
+    return session;
+}
+
+void AgentRegistry::detach_stream(const std::shared_ptr<AgentSession>& session,
+                                  const AgentCommandStream* stream) noexcept {
+    if (!session)
+        return;
+    // Unpublish the stream first, so no later send can take it. This call leaves its context and
+    // certificate published until no write is using the stream. A null `stream` matches nothing.
+    bool mine = false;
+    grpc::ServerContext* own_context = nullptr;
+    {
+        std::lock_guard slock(session->stream_mu);
+        if (stream != nullptr && session->stream == stream) {
+            mine = true;
+            own_context = session->server_context;
+            session->stream = nullptr;
+            session->gateway_wire_capabilities.clear();
+        }
+    }
+    // A sender holds write_mu from before it reads the fields above until its write has returned,
+    // so taking it here, whether or not they were still this stream's, waits out a write that is
+    // using the stream. A lock failure terminates (noexcept) rather than let the caller's frame
+    // end under such a write.
+    std::lock_guard wlock(session->write_mu);
+    if (!mine)
+        return;
+    std::lock_guard slock(session->stream_mu);
+    // By identity: a stream attached during the wait has published its own context and
+    // certificate, and those are left alone.
+    if (session->stream == nullptr && session->server_context == own_context) {
+        session->server_context = nullptr;
+        session->peer_cert_pem.clear();
     }
 }
 
@@ -363,6 +429,11 @@ void AgentRegistry::reap_stale_sessions(std::chrono::seconds timeout) {
     }
 
     for (auto& [id, session] : stale) {
+        // A command write in flight is bounded by its own deadline (deliver): leave the session
+        // to it. try_lock, so this thread never waits on a stream write.
+        std::unique_lock wlock(session->write_mu, std::try_to_lock);
+        if (!wlock.owns_lock())
+            continue;
         // Acquire stream_mu and re-check context is still valid before cancelling.
         std::lock_guard slock(session->stream_mu);
         if (session->server_context) {
@@ -417,7 +488,7 @@ AgentRegistry::sweep_revoked(const std::function<bool(const std::string&)>& is_r
             // Clear the stashed leaf so a subsequent tick does not re-detect and
             // re-cancel the SAME stream (and re-increment the counter / re-log)
             // during the window between TryCancel and the Subscribe handler
-            // returning to call clear_stream_if_session. One cancel + one metric
+            // detaching its stream (detach_stream). One cancel + one metric
             // per revocation event. The handler-exit cleanup (or the stale-session
             // reaper, if the cancel is somehow not observed) still tears the
             // session down fully.
@@ -510,18 +581,8 @@ void AgentRegistry::clear_stream_if_session(const std::string& agent_id,
             return;
         session = it->second;
     }
-    {
-        std::lock_guard slock(session->stream_mu);
-        session->stream = nullptr;
-        session->server_context = nullptr;
-        session->peer_cert_pem.clear(); // PR3 H-1: stream gone → nothing to sweep
-        // PLAN item 5: a stream that's gone has nothing live to route a
-        // dispatch-tagged command through, gateway or not — clear the
-        // advertised-capability set alongside the other connection-lifetime
-        // fields so a later reconnect starts from a clean slate rather than
-        // inheriting a prior connection's advertisement.
-        session->gateway_wire_capabilities.clear();
-    }
+    std::lock_guard slock(session->stream_mu);
+    clear_connection_fields(*session);
 }
 
 bool AgentRegistry::set_gateway_route(const std::string& agent_id, const std::string& session_id,
@@ -807,16 +868,16 @@ bool gateway_capability_missing(const AgentSession& session, yuzu::MetricsRegist
 namespace {
 /// True when `s` has no way to take a command on this replica: an empty gateway_node and no
 /// Subscribe stream. Read under `stream_mu`, the documented guard of both fields, but only
-/// TRY-locked: `send_to` holds `stream_mu` across a blocking stream Write, so a held lock means
-/// a send to this session is in flight, i.e. it HAS a path, and a stalled stream must not stall
-/// the dispatch gate that asks. `set_gateway_route` also holds it briefly while it publishes a
-/// placement; judging that session deliverable only routes it through `send_to` (the pre-hp-1
-/// behaviour). That is the safe direction for security (the capability check runs in `send_to`),
-/// not for delivery: a directory-only session probed in that instant can be reported not-sent
-/// where the directory path would have queued it, and the next dispatch succeeds.
-/// `send_to` and `send_to_all` keep their own inline `gateway_node`/`stream` tests (they take
-/// `stream_mu` blocking and act on the result): a change to what counts as a delivery path must
-/// update them too.
+/// TRY-locked: a held lock means the connection fields are being read or published, and the
+/// session is then reported as HAVING a path rather than making the dispatch gate that asks
+/// wait. `set_gateway_route` is one such holder while it publishes a placement; judging that
+/// session deliverable only routes it through `send_to` (the pre-hp-1 behaviour). That is the
+/// safe direction for security (the capability check runs on the `send_to` path), not for
+/// delivery: a directory-only session probed in that instant can be reported not-sent where the
+/// directory path would have queued it, and the next dispatch succeeds.
+/// `deliver` (behind `send_to` and `send_to_all`) keeps its own inline `gateway_node`/`stream`
+/// tests (it takes `stream_mu` blocking and acts on the result): a change to what counts as a
+/// delivery path must update it too.
 bool no_delivery_path(AgentSession& s) {
     std::unique_lock lk(s.stream_mu, std::try_to_lock);
     if (!lk.owns_lock())
@@ -843,37 +904,76 @@ bool AgentRegistry::send_to(const std::string& agent_id, const ClassifiedCommand
     }
     if (!tag_is_valid(cmd.wire(), metrics_, agent_id))
         return false;
-    std::lock_guard slock(session->stream_mu);
-    // #1004: prefer the gateway-pending path when `gateway_node` is set.
-    // The canonical fanout path for gateway-routed agents is
-    // forward_gateway_pending() → ManagementService.SendCommand, not the
-    // Subscribe stream — `--gateway-mode` relaxes peer validation so a
-    // gateway may also hold a Subscribe stream as proxy, but that stream
-    // is not the wire the gateway uses to deliver commands to its
-    // connected agents. Checking gateway_node first prevents the silent
-    // black-hole where the command is Write()-en into the gateway's
-    // Subscribe stream and never reaches the agent.
-    if (!session->gateway_node.empty()) {
-        // PLAN item 5: DENY, counted and logged, never silently downgraded —
-        // checked under stream_mu, which already guards
-        // gateway_wire_capabilities (set/cleared under the same lock).
-        if (gateway_capability_missing(*session, metrics_, agent_id))
-            return false;
-        // HA WS-4 4.3: stamp the session's own cluster_id (published by
-        // set_gateway_route under this same stream_mu) so
-        // forward_gateway_pending dials the owning cluster instead of always
-        // the single legacy stub. Empty -> nullopt, matching how
-        // GatewayRouteStore::RoutableRoute already treats an empty/absent
-        // cluster as non-routable.
-        std::optional<std::string> cluster_id =
-            session->cluster_id.empty() ? std::nullopt : std::make_optional(session->cluster_id);
-        std::lock_guard glock(gw_pending_mu_);
-        gw_pending_.push_back({agent_id, cmd.wire(), std::move(cluster_id)});
-        return true;
+    std::lock_guard wlock(session->write_mu);
+    return deliver(*session, agent_id, cmd, stream_write_deadline(cmd.wire().ByteSizeLong()));
+}
+
+bool AgentRegistry::deliver(AgentSession& s, const std::string& agent_id,
+                            const ClassifiedCommand& cmd, std::chrono::seconds deadline) {
+    AgentCommandStream* stream = nullptr;
+    grpc::ServerContext* context = nullptr;
+    {
+        std::lock_guard slock(s.stream_mu);
+        // #1004: prefer the gateway-pending path when `gateway_node` is set.
+        // The canonical fanout path for gateway-routed agents is
+        // forward_gateway_pending() → ManagementService.SendCommand, not the
+        // Subscribe stream — `--gateway-mode` relaxes peer validation so a
+        // gateway may also hold a Subscribe stream as proxy, but that stream
+        // is not the wire the gateway uses to deliver commands to its
+        // connected agents. Checking gateway_node first prevents the silent
+        // black-hole where the command is Write()-en into the gateway's
+        // Subscribe stream and never reaches the agent.
+        if (!s.gateway_node.empty()) {
+            // PLAN item 5: DENY, counted and logged, never silently downgraded —
+            // checked under stream_mu, which already guards
+            // gateway_wire_capabilities (set/cleared under the same lock).
+            if (gateway_capability_missing(s, metrics_, agent_id))
+                return false;
+            // HA WS-4 4.3: stamp the session's own cluster_id (published by
+            // set_gateway_route under this same stream_mu) so
+            // forward_gateway_pending dials the owning cluster instead of always
+            // the single legacy stub. Empty -> nullopt, matching how
+            // GatewayRouteStore::RoutableRoute already treats an empty/absent
+            // cluster as non-routable.
+            std::optional<std::string> cluster_id =
+                s.cluster_id.empty() ? std::nullopt : std::make_optional(s.cluster_id);
+            std::lock_guard glock(gw_pending_mu_);
+            gw_pending_.push_back({agent_id, cmd.wire(), std::move(cluster_id)});
+            return true;
+        }
+        stream = s.stream;
+        context = s.server_context;
     }
-    if (session->stream)
-        return session->stream->Write(cmd.wire(), grpc::WriteOptions());
-    return false;
+    if (!stream)
+        return false;
+    // The write is bounded by cancelling the stream at the deadline, which ends a pending Write.
+    // `context` is borrowed from the stream's handler, which cannot return while this thread holds
+    // write_mu (detach_stream), and `guard` is destroyed before the caller releases it. A null
+    // context cancels nothing: Subscribe refuses a call without one, so only a test attaches none.
+    std::atomic<bool> cancelled{false}; // declared before `guard`: the callback writes it
+    auto guard = write_watchdog_.register_transfer(
+        [context, &cancelled] {
+            cancelled = true;
+            if (context)
+                context->TryCancel();
+        },
+        std::chrono::steady_clock::now() + deadline);
+    const bool ok = stream->Write(cmd.wire(), grpc::WriteOptions());
+    // The watchdog runs a callback and erases a registration under one mutex, so after this the
+    // cancel has either happened and set `cancelled`, or never will.
+    guard.reset();
+    // PRECEDENCE: the return value is `ok`, the write's own result, whatever the watchdog did.
+    // `cancelled` says the watchdog cancelled the stream at the deadline; it drives the counter
+    // and the warning. A write that returned true is never reported as not sent, and a counted
+    // cancel is never read as proof that the command was not delivered.
+    if (cancelled) {
+        metrics_.counter("yuzu_server_agent_stream_write_deadline_exceeded_total").increment();
+        spdlog::warn("Cancelled the Subscribe stream of agent {}: the write of command {} was "
+                     "still in flight at its {} s deadline (command written: {})",
+                     ::yuzu::log_id_token(agent_id), ::yuzu::log_id_token(cmd.wire().command_id()),
+                     deadline.count(), ok);
+    }
+    return ok;
 }
 
 int AgentRegistry::send_to_all(const ClassifiedCommand& cmd) {
@@ -887,30 +987,18 @@ int AgentRegistry::send_to_all(const ClassifiedCommand& cmd) {
     }
     if (!tag_is_valid(cmd.wire(), metrics_, "<broadcast>"))
         return 0;
+    const auto deadline = stream_write_deadline(cmd.wire().ByteSizeLong());
     int count = 0;
     for (auto& s : snapshot) {
         // #5294: mirror send_to()'s send-time per-OS enforcement.
         if (cmd.kill_switched_os().contains(s->os))
             continue;
-        std::lock_guard slock(s->stream_mu);
-        // #1004: mirror send_to() — gateway-pending path wins over any
-        // Subscribe stream the gateway may also hold for the agent.
-        if (!s->gateway_node.empty()) {
-            // PLAN item 5: an individual recipient's missing advertisement
-            // excludes only that agent from the count — it is not an error
-            // for the rest of the broadcast, mirroring how a dead Subscribe
-            // stream already excludes a direct agent without aborting the loop.
-            if (gateway_capability_missing(*s, metrics_, s->agent_id))
-                continue;
-            // HA WS-4 4.3: see send_to()'s matching comment.
-            std::optional<std::string> cluster_id =
-                s->cluster_id.empty() ? std::nullopt : std::make_optional(s->cluster_id);
-            std::lock_guard glock(gw_pending_mu_);
-            gw_pending_.push_back({s->agent_id, cmd.wire(), std::move(cluster_id)});
+        // PLAN item 5: a recipient deliver() turns down (a gateway that never advertised the
+        // capability, no stream, a write that returned false) is excluded from the count alone;
+        // it is not an error for the rest of the broadcast.
+        std::lock_guard wlock(s->write_mu);
+        if (deliver(*s, s->agent_id, cmd, deadline))
             ++count;
-        } else if (s->stream && s->stream->Write(cmd.wire(), grpc::WriteOptions())) {
-            ++count;
-        }
     }
     return count;
 }
@@ -943,13 +1031,14 @@ bool AgentRegistry::send_via_directory(const std::string& agent_id, const Classi
     // capabilities, so the capability check and cluster stamping live in `send_to`, which
     // must be the one path for a session that can deliver. Skipping them here would send a
     // dispatch-tagged command through a gateway that never advertised the tag. The check and the
-    // queue push happen under ONE `stream_mu` hold (the lock order `send_to` uses: `stream_mu`
+    // queue push happen under ONE `stream_mu` hold (the lock order `deliver` uses: `stream_mu`
     // then `gw_pending_mu_`), so the placement cannot be published between them. A held lock
-    // means a send to this session is in flight, i.e. it has a path: hand it to `send_to`.
+    // means the connection fields are being read or published: hand it to `send_to`, which waits
+    // for the lock and judges what it then reads.
     std::unique_lock slock(session->stream_mu, std::try_to_lock);
     if (!slock.owns_lock() || !session->gateway_node.empty() || session->stream != nullptr) {
         if (slock.owns_lock())
-            slock.unlock(); // send_to takes stream_mu itself
+            slock.unlock(); // send_to takes write_mu, then stream_mu
         return send_to(agent_id, cmd);
     }
     std::lock_guard glock(gw_pending_mu_);
@@ -2098,6 +2187,10 @@ std::size_t AgentRegistry::retired_tar_only_count() const {
 
 void AgentRegistry::map_session(const std::string& session_id, const std::string& agent_id) {
     std::lock_guard lock(mu_);
+    map_session_locked(session_id, agent_id);
+}
+
+void AgentRegistry::map_session_locked(const std::string& session_id, const std::string& agent_id) {
     session_to_agent_[session_id] = agent_id;
     auto it = agents_.find(agent_id);
     if (it != agents_.end()) {
