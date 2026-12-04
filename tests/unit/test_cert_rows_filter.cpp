@@ -418,6 +418,8 @@ TEST_CASE("cert_rows: every key in the table is matched by at least one predicat
         default: return "value";
         }
     };
+    cert::ObjectRecord empty_ok;
+    empty_ok.decode = cert::DecodeStatus::ok;
     std::set<std::string_view> seen;
     for (const auto& k : cert::kKeyTable) {
         INFO("key " << k.key);
@@ -426,6 +428,7 @@ TEST_CASE("cert_rows: every key in the table is matched by at least one predicat
         CHECK_FALSE(k.what.empty());
         cert::ObjectRecord rec;
         rec.id = std::string(64, 'a');
+        rec.decode = cert::DecodeStatus::ok; // a failed decode is never judged on a decoded key (own case below)
         cert::Occurrence occ;
         const std::string v = sample(k.type);
         switch (k.where) {
@@ -447,7 +450,7 @@ TEST_CASE("cert_rows: every key in the table is matched by at least one predicat
         REQUIRE(parsed.error.empty());
         CHECK(cert::matches_all(parsed.predicates, rec, {}, occ));
         if (k.where != cert::KeyWhere::object) // an object with no such value does not match `exists`
-            CHECK_FALSE(cert::matches_all(parsed.predicates, cert::ObjectRecord{}, {}, cert::Occurrence{}));
+            CHECK_FALSE(cert::matches_all(parsed.predicates, empty_ok, {}, cert::Occurrence{}));
         const auto absent = cert::parse_where(std::string(k.key) + " absent");
         CHECK_FALSE(cert::matches_all(absent.predicates, rec, {}, occ));
         const std::string eq = std::string(k.key) + " eq " + (k.key == "kind" ? "x509" : v);
@@ -587,6 +590,7 @@ TEST_CASE("cert_filter: sig_alg=sha1 finds every spelling of the SHA-1 signature
     const auto sweep = [](const std::string& sig_alg_name) {
         cert::ObjectRecord rec;
         rec.id = std::string(64, 'a');
+        rec.decode = cert::DecodeStatus::ok;
         rec.fields = {{"x509.sig_alg.name", cert::FieldType::text, sig_alg_name, std::nullopt}};
         const std::vector<std::pair<std::string, std::string>> given = {{"sig_alg", "sha1"}};
         const auto q = cert::expand_convenience(given);
@@ -603,6 +607,42 @@ TEST_CASE("cert_filter: sig_alg=sha1 finds every spelling of the SHA-1 signature
     cert::ObjectRecord rec;
     rec.fields = {{"t.oid", cert::FieldType::oid, "1.3.6.1.5.5.7.3.1", std::nullopt}};
     CHECK(cert::matches_all(cert::parse_where("t.oid contains 5.5.7").predicates, rec, {}, {}));
+}
+
+TEST_CASE("cert_filter: an object whose decode failed is not judged on decoded keys, only on its occurrence",
+          "[cert_filter]") {
+    cert::ObjectRecord rec; // decode failed: no fields, no names, no extensions
+    rec.id = std::string(64, 'a');
+    cert::Occurrence occ;
+    occ.source_kind = "trust";
+    occ.alias = "mine";
+    occ.props.push_back({"key.association", cert::FieldType::text, "none", 4, false});
+    const auto hit = [&](const std::string& where) {
+        const auto p = cert::parse_where(where);
+        REQUIRE(p.error.empty());
+        return cert::matches_all(p.predicates, rec, {}, occ);
+    };
+    // decoded keys read as met, whatever the operator: an absent value there is a failed read, not a fact
+    CHECK(hit("x509.subject_name contains nothing"));
+    CHECK(hit("x509.key.bits lt 2048"));
+    CHECK(hit("x509.not_after absent"));
+    CHECK(hit("ext.2.5.29.19 exists"));
+    CHECK(hit("name.subject.2.5.4.3 eq nobody"));
+    CHECK(hit("x509.ext.aia.ocsp absent"));
+    // the occurrence still decides: its columns and properties, and `kind`
+    CHECK(hit("occ.source_kind eq trust"));
+    CHECK_FALSE(hit("occ.source_kind eq machine"));
+    CHECK_FALSE(hit("occ.alias eq other"));
+    CHECK(hit("key.association eq none"));
+    CHECK_FALSE(hit("key.association eq present"));
+    CHECK_FALSE(hit("kind eq other"));
+    // one predicate on the occurrence that fails still fails the whole conjunction
+    CHECK_FALSE(hit("x509.key.bits lt 2048;occ.alias eq other"));
+    CHECK(hit("x509.key.bits lt 2048;occ.alias eq mine"));
+    // the same object decoded ok is judged on its fields as before
+    rec.decode = cert::DecodeStatus::ok;
+    CHECK_FALSE(hit("x509.subject_name contains nothing"));
+    CHECK(hit("x509.not_after absent"));
 }
 
 TEST_CASE("cert_filter: lt and gt are refused on a text, oid, bytes or boolean key, and a bad value is refused",

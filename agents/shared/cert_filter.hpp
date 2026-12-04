@@ -561,10 +561,27 @@ template <class Fn>
 
 } // namespace detail
 
-/// True when every predicate holds for this object at this occurrence.
+namespace detail {
+
+/// A key read from the decoded object (a `field`, `ext.<oid>` or `name.<which>.<oid>` key), as opposed to the
+/// occurrence (an occ column, a property) or `kind`, which are known without a decode.
+[[nodiscard]] inline bool is_decoded_key(std::string_view key) noexcept {
+    if (const KeyInfo* k = find_key(key))
+        return k->where == KeyWhere::field;
+    return key.starts_with("ext.") || key.starts_with("name.") || key.starts_with("x509.");
+}
+
+} // namespace detail
+
+/// True when every predicate holds for this object at this occurrence. An object whose decode is not `ok`
+/// cannot be judged on what a decode gives (an absent field there is a failure, not a fact), so a predicate
+/// on a decoded key is treated as met for it and the object is delivered with its decode status: a sweep never
+/// reads as complete over an object it could not read. Predicates on the occurrence still apply.
 [[nodiscard]] inline bool matches_all(std::span<const Predicate> preds, const ObjectRecord& rec,
                                       std::span<const unsigned char> bytes, const Occurrence& occ) {
     for (const Predicate& p : preds) {
+        if (rec.decode != DecodeStatus::ok && detail::is_decoded_key(p.key))
+            continue;
         const bool any = detail::any_value(p.key, rec, bytes, occ, [&](FieldType t, std::string_view v) {
             return p.op == Op::exists || p.op == Op::absent || detail::value_matches(p, t, v);
         });
