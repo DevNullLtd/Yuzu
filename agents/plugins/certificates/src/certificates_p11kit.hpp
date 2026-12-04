@@ -82,9 +82,11 @@ namespace detail {
 
 /// A distrust-after value: a GeneralizedTime `YYYYMMDDHHMMSSZ` as RFC 3339, else the text as written.
 [[nodiscard]] inline sc::Prop distrust_after_prop(std::string key, std::string_view text) {
-    const std::vector<unsigned char> raw(text.begin(), text.end());
-    if (const auto t = sc::der::parse_time(sc::der::kGenTime, raw))
-        return {std::move(key), sc::FieldType::time, t->rfc3339, t->rfc3339.size(), false};
+    if (text.size() == 15) { // a GeneralizedTime is YYYYMMDDHHMMSSZ: no other length is built into a buffer
+        const std::vector<unsigned char> raw(text.begin(), text.end());
+        if (const auto t = sc::der::parse_time(sc::der::kGenTime, raw))
+            return {std::move(key), sc::FieldType::time, t->rfc3339, t->rfc3339.size(), false};
+    }
     return text_prop(std::move(key), text);
 }
 
