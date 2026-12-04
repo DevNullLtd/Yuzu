@@ -383,7 +383,7 @@ Each line is something the named wave must state, decide or test. None is decide
 - The runbooks: restarting gateways during a CA outage (D7); signing the offline root's CRL and rotating an intermediate (D4, D7); changing the trust domain (D3).
 
 **Wave 2**
-- A reconnect after a server restart under `--agent-reregistration-proof=enforce`, measured against the real server's Register path with D5's checks, not the instant-answer stand-in D14's storms used. If ADR-0073 slice 7b reaches `dev` before wave 2, the same reconnect is measured against the real Register path without D5's checks before `enforce` is recommended.
+- A reconnect after a server restart under `--agent-reregistration-proof=enforce`, measured against the real server's Register path with D5's checks, not the instant-answer stand-in D14's storms used. If #9385 or ADR-0073 slice 7b reaches `dev` before wave 2, the same reconnect is measured against the real Register path without D5's checks before `enforce` is recommended.
 - The enrollment sequence: the CSR; which trust anchors admit a machine certificate; the challenge, single-use and with an expiry; how an unenrolled agent trusts the gateway; and how an enrollment credential names its tenant (D3), naming its row in the `tenants` table (D3).
 - How agents find an open enrollment port.
 - The fleet-recovery runbook after a long outage: the 30-day own-key window, mass re-enrollment, and enrollment-port capacity (D6).
