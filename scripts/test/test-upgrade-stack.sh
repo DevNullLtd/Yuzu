@@ -236,12 +236,16 @@ exec > >(tee -a "$LOG_FILE") 2>&1
 
 # Cleanup hook. Runs on every exit: the compose teardown first (it still
 # needs the throwaway DOCKER_CONFIG's cli-plugins), then the throwaway dir.
-# It ignores INT/TERM/HUP/PIPE FIRST: a signal to the whole process group
-# also kills the `tee` above, and without this the first message here would
-# die on SIGPIPE, and a second Ctrl-C would `exit` from inside this trap,
-# either way before ghcr_auth_end removes a dir that may hold a credential.
+# It replaces the INT/TERM/HUP/PIPE handlers with no-ops FIRST: a signal to
+# the whole process group also kills the `tee` above, and without this the
+# first message here would die on SIGPIPE, and a second Ctrl-C would `exit`
+# from inside this trap, either way before ghcr_auth_end removes a dir that
+# may hold a credential. A no-op handler, not '' (ignore): an ignored signal
+# is inherited by `docker compose down`, so a hung teardown could not be
+# interrupted; a handled one resets to default in the child, so a second
+# Ctrl-C still stops compose and this function carries on to ghcr_auth_end.
 cleanup() {
-    trap '' INT TERM HUP PIPE
+    trap ':' INT TERM HUP PIPE
     ghcr_auth_scrub
     if [[ $KEEP_STACK -eq 1 ]]; then
         warn "leaving stack up: $PROJECT_NAME (--keep-stack)" || true

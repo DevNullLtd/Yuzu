@@ -208,7 +208,7 @@ _ghcr_auth_begin_inner() {
     fi
     if ! docker compose version >/dev/null 2>&1; then
         _ghcr_auth_restore "$had_config" "$prev_config" "$had_host" "$prev_host"
-        _ghcr_auth_fail $want "docker compose is not reachable through the throwaway config"; return
+        _ghcr_auth_fail $want "docker compose is not reachable through the throwaway config (only $real_cfg/cli-plugins and the system plugin dirs are visible; a cliPluginsExtraDirs entry in your config.json is not carried over)"; return
     fi
 
     if [[ $want -eq 1 ]]; then

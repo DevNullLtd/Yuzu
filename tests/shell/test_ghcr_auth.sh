@@ -230,11 +230,11 @@ check "extracted cleanup() and its five trap lines" '[[ -s "$TMP/cleanup.sh" && 
 # group, then signal it the way an ssh drop, a harness cancel or an
 # impatient operator would.
 sig_case() {
-    local name="$1" how="$2" d="$TMP/sig_$1"
+    local name="$1" how="$2" d="$TMP/sig_$1" down_sleep="${3:-1}"
     mkdir -p "$d"; : > "$d/argv.log"
     set -m
     env -i PATH="$STUBBIN:/usr/bin:/bin" HOME="$FAKEHOME" TMPDIR="$TMP" STUB_LOG="$d" \
-        GHCR_TOKEN="$TOKEN" STUB_DOWN_SLEEP=1 \
+        GHCR_TOKEN="$TOKEN" STUB_DOWN_SLEEP="$down_sleep" \
         bash -c '
             . "$1"
             exec > >(tee -a "$STUB_LOG/console.log") 2>&1
@@ -256,6 +256,11 @@ sig_case() {
             kill -INT "$pid" 2>/dev/null || true
             for _ in $(seq 50); do [[ -e "$d/down_started" ]] && break; sleep 0.1; done
             kill -INT "$pid" 2>/dev/null || true ;;
+        group-double-INT)
+            # A real Ctrl-C reaches the whole group, the compose child too.
+            kill -INT -- "-$pid" 2>/dev/null || true
+            for _ in $(seq 50); do [[ -e "$d/down_started" ]] && break; sleep 0.1; done
+            kill -INT -- "-$pid" 2>/dev/null || true ;;
     esac
     for _ in $(seq 80); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
     if kill -0 "$pid" 2>/dev/null; then
@@ -277,13 +282,17 @@ if [[ "$(trap -p INT)" == "trap -- '' SIGINT" ]]; then
 else
     sig_case dint double-INT
     check "double-INT: the second Ctrl-C did not cut teardown short" '[[ -e "$TMP/sig_dint/down_done" ]]'
+    # A hung `compose down` (stub sleeps 60 s): the second group Ctrl-C must
+    # stop it, and the dir must still be removed (checked inside sig_case).
+    sig_case gdint group-double-INT 60
+    check "group-double-INT: a hung teardown was interruptible" '[[ -e "$TMP/sig_gdint/down_started" && ! -e "$TMP/sig_gdint/down_done" ]]'
 fi
 
 echo "case: Phase 2 wiring (best-effort source-text checks)"
 first_begin=$(grep -n '^if ! ghcr_auth_begin' "$PHASE2" | head -1 | cut -d: -f1)
 first_pull=$(grep -n 'pull >> "\$LOG_FILE"' "$PHASE2" | head -1 | cut -d: -f1)
 check "ghcr_auth_begin runs before the first pull" '[[ -n "$first_begin" && -n "$first_pull" && $first_begin -lt $first_pull ]]'
-check "cleanup() first ignores INT/TERM/HUP/PIPE, then scrubs" '[[ "$(sed -n 2p "$TMP/cleanup.sh" | tr -d " ")" == "trap'"''"'INTTERMHUPPIPE" && "$(sed -n 3p "$TMP/cleanup.sh" | tr -d " ")" == ghcr_auth_scrub ]]'
+check "cleanup() first sets no-op INT/TERM/HUP/PIPE handlers, then scrubs" '[[ "$(sed -n 2p "$TMP/cleanup.sh" | tr -d " ")" == "trap'"':'"'INTTERMHUPPIPE" && "$(sed -n 3p "$TMP/cleanup.sh" | tr -d " ")" == ghcr_auth_scrub ]]'
 check "cleanup() ends with ghcr_auth_end" '[[ "$(tail -2 "$TMP/cleanup.sh" | head -1 | tr -d " ")" == ghcr_auth_end ]]'
 check "pull hint wired after both pulls, each with its own offset" '[[ $(grep -c "ghcr_auth_pull_hint \"\$LOG_FILE\" \"\$PULL_LOG_OFF\"" "$PHASE2") -eq 2 && $(grep -c "PULL_LOG_OFF=\$(ghcr_auth_log_offset" "$PHASE2") -eq 2 ]]'
 

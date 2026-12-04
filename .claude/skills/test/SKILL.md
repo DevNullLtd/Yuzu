@@ -388,7 +388,9 @@ owner-only `DOCKER_CONFIG` that names no credential store
 (`scripts/test/_ghcr_auth.sh`: `mktemp -d`, mode 700, `config.json` 600,
 removed by the script's EXIT trap, which also runs on INT, TERM and HUP).
 Your current context's engine endpoint is carried over as `DOCKER_HOST` and
-your `cli-plugins/` are linked in; the engine ID seen through the throwaway
+your `cli-plugins/` are linked in (a `cliPluginsExtraDirs` entry in your
+`config.json` is not carried over, so a compose plugin found only through it
+is not reachable); the engine ID seen through the throwaway
 config must match the one seen through yours. That needs no secret: the
 public pull just works. If the throwaway config cannot be built (a context
 with TLS material, compose not reachable through it, ...), Phase 2 prints a
