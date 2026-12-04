@@ -5194,7 +5194,9 @@ TEST_CASE("#5676 layer B: a lost rule recovered by an operator census resync pus
     // marked=0) and the verdict it emits is the rebuilt rule's own first evaluation, the same edge
     // the unflagged recovery in `[5676b]` produces. What the flag adds is that the push is never
     // Suppressed (the decide_retry bypass); this case does NOT pin that bypass (the ledger is
-    // drained here, so an unflagged identical push also recovers), it uses the SAME generation.
+    // drained here, so an unflagged identical push also recovers; `[5676censusbypass]` pins it with
+    // a pending receipt, and `[5676censusarmed]` pins the marked=1 Armed-skip path), it uses the
+    // SAME generation.
     //
     // What this does NOT prove: that a census push is ISSUED after a local Lost. The server gate
     // does not push after a Lost, so recovery by this trigger needs an operator to ask for it;
@@ -5231,4 +5233,93 @@ TEST_CASE("#5676 layer B: a lost rule recovered by an operator census resync pus
     CHECK(edge.generation != lost.pre_lost.generation);
     // errored < armed < verdict by seq and by sink arrival order, and a second watch on the key.
     check_rearm_ordering(r, path, lost, rec, edge);
+}
+
+TEST_CASE("#5676 layer B: a census resync push is never Suppressed, so it recovers a lost rule while "
+          "a receipt is pending",
+          "[spark][guardian][reconcile][5676][5676census][5676censusbypass]") {
+    // The Suppress bypass of a flagged push (`!push.emit_verdicts()` in apply_rules). `[5676census]`
+    // runs with a drained ledger, where an unflagged identical push also recovers, so it cannot
+    // tell the bypass from its absence. Here a Service sibling keeps one receipt Pending (as in
+    // `[5676bsuppress]`), so the same bytes UNFLAGGED are Suppressed (the control below), and the
+    // FLAGGED push must still rebuild the lost file rule. Removing the bypass leaves the flagged
+    // push Suppressed and this case red.
+    Rig r;
+    r.open();
+    const auto path = r.make_file("g3pr2_5676censusbypass");
+    HungSibling hs{r};
+    const std::string rid = "g3pr2-5676censusbypass";
+    start_hung_sibling(r, hs, path);
+    r.sm->hang_next_watch(); // the Service arm stays parked: its receipt stays Pending
+    const auto rules = std::vector<gpb::GuaranteedStateRule>{
+        file_rule(rid, path), service_rule("g3pr2-5676censusbypass-svc", "g3pr2-svc")};
+    const std::string bytes = push_bytes(rules, kGen);
+    r.dispatch(bytes);
+    REQUIRE(r.sm->wait_entered_hang(10s));
+    REQUIRE(r.wait_compliant({rid}));
+    REQUIRE(yuzu::test::spin_until([&] { return r.engine->spark_armed_rule_count() >= 1; }, 10s));
+    REQUIRE(r.settle());
+    const auto pre_count = r.compliant_events(rid);
+    REQUIRE(pre_count >= 1);
+    r.engine->journal_maintenance_tick();
+    REQUIRE(r.engine->ack_pending_count_for_test() >= 1); // the ledger is NOT drained
+
+    hs.release_and_join(); // the file key is lost
+    CHECK_FALSE(hs.slot.has_value());
+    REQUIRE(yuzu::test::spin_until([&] { return r.lifecycle(rid, "errored") >= 1; }, 10s));
+    REQUIRE(yuzu::test::spin_until([&] { return r.fm->unwatch_calls(file_key(path)) >= 1; }, 10s));
+    REQUIRE(r.settle());
+    const int watch_before = r.fm->watch_calls(file_key(path));
+
+    // Control: the identical UNFLAGGED push is Suppressed, nothing is rebuilt.
+    r.dispatch(bytes);
+    REQUIRE(r.settle());
+    CHECK_FALSE(yuzu::test::spin_until([&] { return r.fm->watch_calls(file_key(path)) > watch_before; }, 3s));
+    REQUIRE(r.fm->watch_calls(file_key(path)) == watch_before);
+    REQUIRE(r.engine->ack_pending_count_for_test() >= 1); // still pending: the bypass is what differs
+
+    // The same bytes, flagged: the content id is unchanged (the flag is not hashed), so only the
+    // bypass lets it past decide_retry's Suppress.
+    const auto lines_before = r.engine->census_resync_line_count_for_test();
+    r.dispatch(push_bytes(rules, kGen, /*full_sync=*/true, /*emit_verdicts=*/true));
+    REQUIRE(yuzu::test::spin_until([&] { return r.fm->watch_calls(file_key(path)) > watch_before; }, 20s));
+    REQUIRE(yuzu::test::spin_until([&] { return r.compliant_events(rid) == pre_count + 1; }, 20s));
+    CHECK(r.engine->census_resync_line_count_for_test() == lines_before + 1);
+
+    // Let the Service arm go so the fixture can tear down.
+    r.sm->release_hang();
+    REQUIRE(r.settle());
+}
+
+TEST_CASE("#5676 layer B: a second census resync push finds the recovered rule Armed and marks it for "
+          "a verdict",
+          "[spark][guardian][reconcile][5676][5676census][5676censusarmed]") {
+    // After `[5676census]`'s recovery the rule is healthy and unchanged, so a further flagged push
+    // is an ARMED SKIP: the attach asks the runtime to mark the rule (VerdictResync::Yes), the census
+    // line says marked=1 and the rule emits one new compliant verdict. That is the only place the
+    // flag passed to the runtime matters on the Layer B path; the first flagged push in
+    // `[5676census]` is a first attach and marks nothing. A mutant forcing VerdictResync::No at the
+    // engine's attach reads marked=0 here and emits no verdict.
+    Rig r;
+    r.open();
+    const auto path = r.make_file("g3pr2_5676censusarmed");
+    HungSibling hs{r};
+    const std::string rid = "g3pr2-5676censusarmed";
+    const auto lost = drive_rule_to_lost(r, hs, path, rid);
+
+    const auto flagged = push_bytes({file_rule(rid, path)}, kGen, /*full_sync=*/true, /*emit_verdicts=*/true);
+    r.dispatch(flagged); // the first census push: a rebuild, marked=0 (see [5676census])
+    REQUIRE(r.wait_armed(1));
+    REQUIRE(yuzu::test::spin_until([&] { return r.compliant_events(rid) == lost.pre_count + 1; }, 20s));
+    REQUIRE(r.settle());
+    const auto recovered_count = r.compliant_events(rid);
+    const auto lines_before = r.engine->census_resync_line_count_for_test();
+
+    r.dispatch(flagged); // the second: the rule is Armed and unchanged, so it is skipped and marked
+    REQUIRE(yuzu::test::spin_until(
+        [&] { return r.engine->census_resync_line_count_for_test() == lines_before + 1; }, 20s));
+    CHECK(r.engine->last_census_resync_line_for_test() == resync_line_5718(1, true, "spark"));
+    REQUIRE(yuzu::test::spin_until([&] { return r.compliant_events(rid) == recovered_count + 1; }, 20s));
+    REQUIRE(r.settle());
+    CHECK(r.fm->watch_calls(file_key(path)) == 2); // not rebuilt a second time
 }
