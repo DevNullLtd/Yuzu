@@ -6,7 +6,7 @@ Range: `5bdd40510b..ad8ca5b093`, the code under evidence: 18 commits on `g3pr2/i
 
 This file makes the test-efficacy claims in the commit messages retrievable by a reviewer. **Every result figure here is author-attested:** it comes from a result file the author's own runs produced and kept, named in the Provenance column, and no reviewer, CI job or second party re-ran it; the files themselves are not in the repository (see Retention). Where a statement is an inference rather than something a retained file shows, it is marked `[INFERRED]`. **Commit messages that cite scratchpad paths, scratch worktree names or the "11 of 11" style figures (the S1 commit, `fb842caddc`, `5446c4d38f` and others) are superseded by this file where they differ from it**; the commits are not amended.
 
-**Replaying a mutant by tag.** Use `[5766]~[tsan-heavy]`, not `[5766]`: `[5766]` also selects S1, which is `[tsan-heavy]` and whose watchdog ends the whole test process on a hang (`hard_exit(3)`), so a mutant that wedges the drain worker would end the run instead of reporting red. At `ad8ca5b093` `[5766]~[tsan-heavy]` was 14 cases (309 assertions in a plain build) and `[5676]` was 4 cases (169 assertions); at the current tip `[5766]~[tsan-heavy]` is still 14 cases (309) and `[5676]` is 5 cases (215 assertions: Layer A, and four Layer B cases, `[5676b]` with its `GENERATE`, `[5676bdrift]`, `[5676bsuppress]` and `[5676census]`).
+**Replaying a mutant by tag.** Use `[5766]~[tsan-heavy]`, not `[5766]`: `[5766]` also selects S1, which is `[tsan-heavy]` and whose watchdog ends the whole test process on a hang (`hard_exit(3)`), so a mutant that wedges the drain worker would end the run instead of reporting red. At `ad8ca5b093` `[5766]~[tsan-heavy]` was 14 cases (309 assertions in a plain build) and `[5676]` was 4 cases (169 assertions); at the current tip `[5766]~[tsan-heavy]` is still 14 cases (309) and `[5676]` is 5 cases (215 assertions: Layer A, and four Layer B cases, `[5676b]` with its `GENERATE`, `[5676bdrift]`, `[5676bsuppress]` and `[5676census]`). **STALE since `d85408d4f4`; see "Gate 8 and the A-series closures (2026-12-04)" below.** At `9540e68cfe` the tags select 18 cases for `[5766]~[tsan-heavy]` (adds `[5766seamcontract]` H4b, `[5766f2setter]`, `[5766f2exact]` and `[5766s1watchdog]`) and 7 for `[5676]` (adds `[5676censusbypass]` and `[5676censusarmed]`). Those case counts are derived by parsing the `TEST_CASE` tags in the tree, [INFERRED] because no test binary was run for this edit; the same parse gives 14 and 5 at `6a6d65691e`, matching the text above. The assertion counts (309 and 215) were NOT recomputed and are stale.
 
 ## How the evidence was produced, and its limits
 
@@ -274,6 +274,50 @@ All three are deferred with the other unmutated claims to planned follow-up issu
 | plain shard A, serial | OK, Fail 0 | 69.32 s |
 
 Shards B and D were not re-run for the fixes [INFERRED unaffected: the new case is in shard C, the changed drain-worker lines are comments, and neither shard held a changed case]. The shard runs (stamped 23:01 and 23:03) and the loops (22:52 to 22:56) predate the commits of `e194a630a1`, `052aa1f6ce` and `fba9d8b5e4`, so they ran on a tree with the case and the X5 changes but before the two comment-only commits [INFERRED from the log stamps]; no test was run for the comment-only commits themselves. The full `[5766]` tag under TSan and ASan+UBSan, and `[drain]~[.]~[tsan-heavy]`, were NOT repeated on the new tip: the only drain-worker file change since `ad8ca5b093` is S1's comments (`23f17f5d99`, `fba9d8b5e4`), so the loops of "Full-tag sanitizer loops on the code tip" stand for that file and their figures for `[5676]` (4 cases, 169 assertions) describe the tree before the census case. What these runs do not show: Windows, macOS, release or NDEBUG, the `windows-asan` dispatch, any full-shard mutant, the 600 s File-lane sweep, or the census case under starvation.
+
+## Gate 8 and the A-series closures (2026-12-04)
+
+Range `6a6d65691e..9540e68cfe`. Every code commit in it is test-only: `git diff 6a6d65691e..HEAD -- agents` is empty. Commits: `c8d4adaa4d` (C1: 25 raw `KvStore::open(unique_kv_path())` sites in the reconcile file now own a `TempDbFile`; `grep -rn "KvStore::open(unique_kv_path" tests/` returns 0 at `9540e68cfe`), `0c6053ecae` and `e44bf356bc` (C2 setter-contract pins and the H4b case), `39abf92c21` (A1, `[5766f2exact]`), `de61369481` (C3, `YUZU_TEST_S1_SEED`), `e76d38a60a` (C4, `[5766s1watchdog]`), `c6a9fcd83b` (A2), `e92e0e05e7` (A3), `d85408d4f4` (A4, `[5676censusbypass]` and `[5676censusarmed]`) and `9540e68cfe` (the Gate 8 fix: `ScopedFd` for the pipe fds, `fflush` before the fork, the `test_bounded_return.hpp` header).
+
+**Provenance and limits of this section.** The mutant results below are the implementing agent's report (plain debug GCC, run by tag, one run each unless a count is given). They were NOT re-run by the orchestrator. The quality-engineer judged four of them plausible BY READING the diff and the cases: the seconds-cast, RB-4w, the bypass drop and `VerdictResync::No`; it could NOT confirm SM-1 or the C2 clear-point by reading. Line numbers are as reported for `d85408d4f4`; in `test_guardian_outbox_drain_worker.cpp` every line after about `:4980` moved by about +22 to +30 with `9540e68cfe`. A spot check of the reported numbers against the tree at `9540e68cfe` (the reconcile and reapply-skip files are unchanged since `d85408d4f4`) found these matching: reconcile `:3855`, `:3857`, `:3877`, `:3942`, `:3958`, `:3792`; reapply-skip `:5052`, `:5085`, `:5184`, `:5319` to `:5320`; not spot-checked: runtime `:801`, `:812`, drain-worker `:3250` to `:3253`; and these NOT matching, so the reported number is approximate: reapply-skip `:5214` (the census case's waker check reads `:5216` at `9540e68cfe`), `:5220` (the census text check reads `:5222`), `:5283` (the bypass REQUIREs read `:5285` and `:5286`; `:5283` is the `lines_before` declaration), and drain-worker `:3271` for the C2 clear-point (the `HoldRig` declaration; the faults check of H4b reads `:3285`). Treat the reported numbers as pointers to the case, not as exact lines.
+
+| ID | What it changes | Where it goes red (as reported) | Notes |
+|---|---|---|---|
+| seconds-cast | the seconds-cast mutant of the installed stall threshold at `agents/core/src/guardian_engine.cpp:4287` | `test_guardian_engine_spark_reconcile.cpp:3942` and `:3958` (`[5766f2exact]`), on both lanes | killed by A1; plausible by reading (quality-engineer) |
+| SM-1 | the guard `> 0` becomes `!= 0` at the wiring site | `:3855` and `:3857` (`[5766f2setter]`), both lanes | the quality-engineer could not confirm by reading |
+| C2 clear-point | `start()` clears the hold-read fault point | `test_guardian_outbox_drain_worker.cpp:3271` as reported (H4b; faults 0 vs 1) | the quality-engineer could not confirm by reading; see the line note above |
+| C4 exit code | `3` becomes `4` in `test_bounded_return.hpp` | `:5021` in the PRE-fix numbering of the drain-worker file (`[5766s1watchdog]`) | killed; the line is the pre-`9540e68cfe` number |
+| RB-4w | the waker-only removal of Table 6 (the mutant that SURVIVED there) | KILLED in 4 of 5 cases: `test_guardian_spark_reapply_skip_engine.cpp:5052` (x2, the two `[5676b]` branches), `:5085`, `:5184`, `:5214` | the fifth case was not reported red; plausible by reading. Table 6's RB-4w row ("SURVIVES") is superseded by this row |
+| census text | the census line text `path=` becomes `pth=` | `:5220` | closes the first survivor named under "Mutants run for the fixes" |
+| bypass drop | drop `!push.emit_verdicts()` at `guardian_engine.cpp:2400` | `:5283` (a 20 s timeout) (`[5676censusbypass]`) | closes the second named survivor; plausible by reading |
+| VerdictResync::No | force `VerdictResync::No` at the attach | `:5319` and `:5320` (`[5676censusarmed]`) | closes the third named survivor; plausible by reading |
+| timing-setter independence | a mutant of the timing setter's independence from the threshold setter (as reported) | `:3877`, ONLY in the order where the timing setter runs AFTER the threshold setter | the other order was not reported red |
+| Layer A LA-2 / LA-3 | two Layer A mutants beyond RA-1 | `test_guardian_spark_runtime.cpp:812` (LA-2) and `:801` (LA-3) | closes "no mutant of Layer A beyond RA-1" |
+| E1 ENTRY strip | E1's `ENTRY` marker is stripped | `test_guardian_engine_spark_reconcile.cpp:13677` and `:13682` | closes the E1 ENTRY claim |
+| C3 no-prior-denial release | C3's no-prior-denial release branch | `test_guardian_outbox_drain_worker.cpp:3377` (false case) and `:3366`, `:3367`, `:3375`, `:3376` (true case) | closes the C3 no-prior-denial claim |
+| F1 in_flight | drop `in_flight = false` at `agents/core/src/guardian_outbox_send_executor.hpp:352` | `test_guardian_engine_spark_reconcile.cpp:3792` (`CHECK_FALSE( in_flight )`), on both lanes | closes the F1 claim |
+| H4 set(0) | `set(0)` is ignored | `test_guardian_outbox_drain_worker.cpp:3250` to `:3253` | closes the H4 claim |
+
+**Not mutable, stated plainly.** (1) The C2 "inert after wiring" case: production has no re-read or late-install path to mutate, so the case pins an absence and has no mutant. (2) The CE-4 survival scenario (the launching offer returns Retain and the throw arrives on a later offer): never observed in any run, still unmutated. (3) Table-4 M3 stays an EQUIVALENT mutant. These are the two claims of ledger row `qe-3` that no mutant reaches, plus M3.
+
+**Closed by this section** (and so stale in "Not covered" below): "No mutant of the timing setter's independence and no mutant of Layer A beyond RA-1", the RB-4w survivor of Table 6, the three survivors listed under "Mutants run for the fixes", the 24 older raw `KvStore::open` sites (0 now). The Windows leg of the default watchdog action is still not exercised.
+
+### Sanitizer and shard runs on tip `d85408d4f4` (the author's report)
+
+Source: `out.txt` of the run, `/tmp/claude-1000/-home-dgr-Yuzu/f71d8f13-168a-4043-a19f-82121a484d62/scratchpad/impl/run2/out.txt` (an unshared scratchpad). The run header names `TREE d85408d4f4`; `9540e68cfe` (the `ScopedFd` and `fflush` fix, and the header comment) landed after it and was NOT part of these runs.
+
+| Run | Result |
+|---|---|
+| TSan, `[5766s1watchdog]` | 5 of 5 green |
+| TSan, `[5766]~[tsan-heavy]` | 5 of 5 green |
+| TSan, `[5676]` | 5 of 5 green |
+| ASan+UBSan, `[5766]~[tsan-heavy]` | 3 of 3 green |
+| ASan+UBSan, `[5676]` | 3 of 3 green |
+| sanitizer reports in the logs | 0 |
+| plain debug shard A, serial | OK, 74.83 s |
+| plain debug shard C, serial | FAIL, 239.96 s, exit status 42: ONE assertion, `tests/unit/test_filesystem_find_by_hash.cpp:695` `CHECK( open_fd_count() == before )` reading `9 == 11` in "find_by_hash descriptors: no walk, refusal or mid-file stop leaves a descriptor open" (a process-wide descriptor count; shard C is 6387 cases, rng seed 31123590). The case passed 3 of 3 alone, and the file is not touched by this range. **Cause NOT determined**; a rerun of shard C was in progress when this was written and supersedes this line. Ledger row `g8-shardC-fdcount` is `open`. |
+
+Shards B and D were not run for these commits [INFERRED unaffected: the range changes four test-side files and no production file].
 
 ## Not covered
 
