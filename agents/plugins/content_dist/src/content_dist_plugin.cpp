@@ -384,6 +384,8 @@ int download_file(std::string_view url, const fs::path& dest, std::string& error
             res = cli.Get(parsed.path, content_receiver);
 #else
             ofs.close();
+            std::error_code rm_ec;
+            fs::remove(dest, rm_ec);
             error = "HTTPS not supported (OpenSSL not available)";
             return 1;
 #endif
@@ -403,6 +405,10 @@ int download_file(std::string_view url, const fs::path& dest, std::string& error
     ofs.close();
     // Redirects are never followed, so a 3xx answer is a failure, never a staged artifact.
     if (!res || res->status < 200 || res->status >= 300) {
+        // The destination was opened (and truncated) above, so what is on disk is a stub or a
+        // half-written body: never keep it. A refusal before the open leaves any earlier file alone.
+        std::error_code rm_ec;
+        fs::remove(dest, rm_ec);
         error = "download failed: HTTP " + (res ? std::to_string(res->status) : "connection error");
         return 1;
     }
@@ -575,8 +581,6 @@ private:
         auto dest = staging_dir() / std::string{filename};
         std::string error;
         if (download_file(url, dest, error) != 0) {
-            std::error_code rm_ec;
-            fs::remove(dest, rm_ec); // a refused, redirected or half-written download is never kept
             ctx.write_output(std::format("error|{}", error));
             return 1;
         }

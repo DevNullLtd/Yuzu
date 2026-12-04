@@ -522,4 +522,31 @@ TEST_CASE("content_dist plugin: stage never follows a redirect and a 3xx is a fa
     plugin->descriptor->shutdown(ctx.get());
 }
 
+TEST_CASE("content_dist plugin: a refused re-stage leaves an earlier staged file of that name alone",
+          "[agent][content_dist][posix_actions][destination][security][8277]") {
+    auto plugin = load_content_dist_plugin();
+    REQUIRE(plugin.has_value());
+    yuzu::test::TempDir tmp{"yuzu_test_cd_keep_"};
+    fs::create_directories(tmp.path);
+    yuzu::test::ScopedEnv scoped_tmpdir{"TMPDIR", tmp.path.string()};
+    yuzu::agent::LocalDispatcher dispatcher;
+    yuzu::agent::StandalonePluginContext ctx("content_dist",
+                                             {{"agent.allow_loopback_destinations", "false"}});
+    REQUIRE(plugin->descriptor->init(ctx.get()) == 0);
+    const auto staged = tmp.path / "yuzu-staged" / "keep.bin";
+    fs::create_directories(staged.parent_path());
+    {
+        std::ofstream out(staged, std::ios::binary);
+        out << "verified earlier";
+    }
+    const std::string zeros(64, '0');
+    std::vector<YuzuParam> params{{"url", "http://127.0.0.1:9/p.bin"}, {"filename", "keep.bin"},
+                                  {"sha256", zeros.c_str()}};
+    auto result = dispatcher.run(plugin->descriptor, "stage", params);
+    CHECK(result.rc != 0);
+    CHECK(result.captured.find("error|destination_refused") != std::string::npos);
+    CHECK(fs::exists(staged)); // refused before anything was opened: the earlier file is untouched
+    plugin->descriptor->shutdown(ctx.get());
+}
+
 #endif // !_WIN32
