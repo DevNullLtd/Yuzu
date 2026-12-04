@@ -113,9 +113,10 @@ namespace detail {
     return out;
 }
 
-/// A reference no read can follow: a variable, an inline literal or an engine key.
+/// A reference no read can follow: a variable, an inline literal, an engine key or a token or store URI.
 [[nodiscard]] inline bool is_unreadable_ref(std::string_view r) {
-    return r.empty() || r[0] == '$' || r.starts_with("data:") || r.starts_with("engine:");
+    return r.empty() || r[0] == '$' || r.starts_with("data:") || r.starts_with("engine:") || r.starts_with("pkcs11:") ||
+           r.starts_with("blob://") || r.starts_with("keystore://") || r.starts_with("hash://") || r == "[inline]";
 }
 
 [[nodiscard]] inline Binding path_binding(const FileCtx& f, Role role, std::size_t line, std::string scope,

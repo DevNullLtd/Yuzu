@@ -1,0 +1,367 @@
+/**
+ * test_protocols_parsers_ipsec.cpp -- the certificates plugin's IPsec, IKE, VPN and 802.1X parsers:
+ * swanctl.conf, ipsec.conf, OpenVPN, NetworkManager keyfiles, wpa_supplicant, WLAN profile XML and the
+ * macOS profile plist, each with a secret seeded in its fixture that must reach no row. Portable.
+ *
+ * Fixture provenance: CONSTRUCTED from each tool's documentation; none is a capture. The macOS plist
+ * parser is UNVERIFIED until captured on a lab Mac.
+ */
+#include <catch2/catch_test_macros.hpp>
+
+#include "protocols_parsers_ipsec.hpp"
+
+#include <map>
+#include <string>
+#include <vector>
+
+using namespace yuzu::certificates_protocols;
+
+namespace {
+
+struct Run {
+    std::vector<Row> rows;
+    ParseEnd end;
+};
+
+template <class F>
+Run run(F&& f) {
+    Run r;
+    const RowSink sink = [&r](const Row& row) {
+        r.rows.push_back(row);
+        return true;
+    };
+    Emitter out(sink, r.end);
+    f(out);
+    return r;
+}
+
+const Setting& S(const Row& r) { return std::get<Setting>(r); }
+const Binding& B(const Row& r) { return std::get<Binding>(r); }
+
+FileCtx ctx(std::string_view id, std::string_view impl, Family fam, std::string path) {
+    return FileCtx{id, impl, fam, std::move(path)};
+}
+
+/// Every field of every row, joined: a secret must be in none of them.
+std::string everything(const Run& r) {
+    std::string all;
+    for (const auto& row : r.rows) {
+        all += format_row(row);
+        all += '\n';
+        if (const auto* s = std::get_if<Setting>(&row))
+            all += s->scope + s->key + s->value + s->locator;
+        else {
+            const auto& b = std::get<Binding>(row);
+            all += b.scope + b.endpoint + b.ref + b.locator;
+        }
+    }
+    return all;
+}
+
+constexpr std::string_view kSecret = "S3CRET";
+
+constexpr const char* kSwanctl =
+    "connections {\n"
+    "  corp {\n"
+    "    version = 2\n"
+    "    proposals = aes256-sha256-modp2048\n"
+    "    local {\n"
+    "      auth = pubkey\n"
+    "      certs = host.pem\n"
+    "    }\n"
+    "    remote {\n"
+    "      auth = pubkey\n"
+    "      cacerts = ca.pem, /etc/other/ca2.pem\n"
+    "    }\n"
+    "    children {\n"
+    "      net {\n"
+    "        esp_proposals = aes256gcm16-modp2048\n"
+    "        psk = S3CRET-child\n"
+    "      }\n"
+    "    }\n"
+    "  }\n"
+    "}\n"
+    "secrets {\n"
+    "  ike-corp {\n"
+    "    id = vpn.example.com\n"
+    "    secret = S3CRET-psk\n"
+    "  }\n"
+    "  private-x {\n"
+    "    file = S3CRET-key.pem\n"
+    "  }\n"
+    "}\n";
+
+} // namespace
+
+TEST_CASE("protocols ipsec: swanctl proposals, esp_proposals and certificate files; the secrets block is skipped",
+          "[protocols][ipsec]") {
+    SwanctlState st;
+    st.root = "/etc/swanctl";
+    auto r = run([&](Emitter& out) {
+        REQUIRE(parse_swanctl_conf(kSwanctl, ctx("linux.strongswan", "strongswan", Family::ipsec, "/etc/swanctl/swanctl.conf"),
+                                   st, out, nullptr));
+    });
+    finish_swanctl_conf(st, r.end);
+    CHECK(r.end.state == CoverageState::complete);
+    REQUIRE(r.rows.size() == 6);
+    CHECK(S(r.rows[0]).key == "version");
+    CHECK(S(r.rows[0]).scope == "connection=corp");
+    CHECK(S(r.rows[1]).value == "aes256-sha256-modp2048");
+    CHECK(B(r.rows[2]).ref == "/etc/swanctl/x509/host.pem");
+    CHECK(B(r.rows[3]).ref == "/etc/swanctl/x509ca/ca.pem");
+    CHECK(B(r.rows[4]).ref == "/etc/other/ca2.pem");
+    CHECK(S(r.rows[5]).key == "esp_proposals");
+    CHECK(S(r.rows[5]).scope == "connection=corp/child=net");
+    CHECK(S(r.rows[0]).implementation == "strongswan");
+    CHECK(everything(r).find(kSecret) == std::string::npos);
+}
+
+TEST_CASE("protocols ipsec: swanctl follows include and an unclosed block is malformed", "[protocols][ipsec]") {
+    SwanctlState st;
+    st.root = "/etc/swanctl";
+    const IncludeFn inc = [](std::string_view p, const IncludeParse& one) {
+        return p == "conf.d/*.conf" ? one("connections {\n x {\n  proposals = aes128-sha1-modp1024\n }\n}\n", "/etc/swanctl/conf.d/x.conf") : true;
+    };
+    auto r = run([&](Emitter& out) {
+        REQUIRE(parse_swanctl_conf("include conf.d/*.conf\nconnections {\n y {\n", ctx("linux.strongswan", "strongswan", Family::ipsec, "/etc/swanctl/swanctl.conf"),
+                                   st, out, inc));
+    });
+    finish_swanctl_conf(st, r.end);
+    REQUIRE(r.rows.size() == 1);
+    CHECK(S(r.rows[0]).locator == "/etc/swanctl/conf.d/x.conf:3");
+    CHECK(r.end.reason == reason::malformed_config);
+}
+
+TEST_CASE("protocols ipsec: ipsec.conf conn sections with ike, esp and leftcert", "[protocols][ipsec]") {
+    const std::string text =
+        "config setup\n"
+        "    charondebug=\"ike 1\"\n"
+        "conn %default\n"
+        "    ike=aes256-sha256-modp2048!\n"
+        "    keyexchange=ikev2\n"
+        "conn corp\n"
+        "    leftcert=host.pem\n"
+        "    rightca=\"C=CH, O=Example\"\n"
+        "    esp=aes256gcm16\n"
+        "    psk=S3CRET\n"
+        "    leftsigkey=S3CRET-key\n"
+        "conn lsw\n"
+        "    leftcert=corp-nick\n"
+        "    phase2alg=aes_gcm256\n";
+    const auto r = run([&](Emitter& out) {
+        REQUIRE(parse_ipsec_conf(text, ctx("linux.ipsec_conf", "ipsec.conf", Family::ipsec, "/etc/ipsec.conf"), out, nullptr));
+    });
+    REQUIRE(r.rows.size() == 7);
+    CHECK(S(r.rows[0]).scope == "conn:%default");
+    CHECK(S(r.rows[0]).value == "aes256-sha256-modp2048!");
+    CHECK(B(r.rows[2]).ref == "/etc/ipsec.d/certs/host.pem");
+    CHECK(S(r.rows[3]).key == "rightca");
+    CHECK(S(r.rows[3]).value == "C=CH, O=Example");
+    CHECK(B(r.rows[5]).ref == "corp-nick"); // a Libreswan nickname is not a file
+    CHECK(B(r.rows[5]).ref_kind == RefKind::none);
+    CHECK(B(r.rows[5]).resolve == Resolve::unsupported_ref);
+    CHECK(S(r.rows[6]).key == "phase2alg");
+    CHECK(everything(r).find(kSecret) == std::string::npos);
+}
+
+TEST_CASE("protocols ipsec: OpenVPN tls-version-min and data-ciphers, inline key blocks skipped", "[protocols][ipsec]") {
+    const std::string text =
+        "client\n"
+        "remote vpn.example.com 1194\n"
+        "; a comment\n"
+        "tls-version-min 1.2 or-highest\n"
+        "data-ciphers AES-256-GCM:AES-128-GCM\n"
+        "ca ca.crt\n"
+        "cert client.crt\n"
+        "key client.key\n"
+        "auth-user-pass /etc/openvpn/S3CRET.txt\n"
+        "<key>\n"
+        "-----BEGIN PRIVATE KEY-----\n"
+        "S3CRET-inline\n"
+        "-----END PRIVATE KEY-----\n"
+        "</key>\n"
+        "<tls-auth>\n"
+        "S3CRET-tls\n"
+        "</tls-auth>\n"
+        "cipher AES-256-CBC\n";
+    const auto r = run([&](Emitter& out) {
+        REQUIRE(parse_openvpn_conf(text, ctx("linux.openvpn", "openvpn", Family::tls, "/etc/openvpn/client/corp.conf"), out));
+    });
+    REQUIRE(r.rows.size() == 5);
+    CHECK(S(r.rows[0]).key == "tls-version-min");
+    CHECK(S(r.rows[0]).value == "1.2 or-highest");
+    CHECK(S(r.rows[0]).role == Role::client);
+    CHECK(B(r.rows[2]).ref == "/etc/openvpn/client/ca.crt");
+    CHECK(B(r.rows[3]).ref == "/etc/openvpn/client/client.crt");
+    CHECK(S(r.rows[4]).key == "cipher");
+    CHECK(everything(r).find(kSecret) == std::string::npos);
+    CHECK(everything(r).find("client.key") == std::string::npos);
+
+    const auto none = run([&](Emitter& out) {
+        REQUIRE(parse_openvpn_conf("server 10.8.0.0 255.255.255.0\n", ctx("linux.openvpn", "openvpn", Family::tls, "/etc/openvpn/s.conf"), out));
+    });
+    REQUIRE(none.rows.size() == 1);
+    CHECK(S(none.rows[0]).origin == Origin::default_);
+    CHECK(S(none.rows[0]).role == Role::server);
+}
+
+TEST_CASE("protocols ipsec: NetworkManager 802-1x, wifi-security and vpn sections, secrets dropped", "[protocols][ipsec]") {
+    const std::string text =
+        "[connection]\n"
+        "id=CorpWifi\n"
+        "type=wifi\n"
+        "[wifi-security]\n"
+        "key-mgmt=wpa-eap\n"
+        "psk=S3CRET-psk\n"
+        "[802-1x]\n"
+        "eap=tls;\n"
+        "ca-cert=/etc/ssl/ca.pem\n"
+        "client-cert=file:///etc/ssl/client.pem\n"
+        "private-key=/etc/ssl/S3CRET.key\n"
+        "private-key-password=S3CRET-pass\n"
+        "password=S3CRET-pw\n"
+        "[vpn]\n"
+        "service-type=org.freedesktop.NetworkManager.openvpn\n";
+    const auto r = run([&](Emitter& out) {
+        REQUIRE(parse_nm_keyfile(text, ctx("linux.networkmanager", "networkmanager", Family::tls,
+                                           "/etc/NetworkManager/system-connections/a.nmconnection"), out));
+    });
+    REQUIRE(r.rows.size() == 5);
+    CHECK(S(r.rows[0]).key == "eap");
+    CHECK(S(r.rows[0]).value == "tls;");
+    CHECK(B(r.rows[1]).ref == "/etc/ssl/ca.pem");
+    CHECK(B(r.rows[2]).ref == "/etc/ssl/client.pem");
+    CHECK(S(r.rows[3]).scope == "wifi-security");
+    CHECK(S(r.rows[4]).value == "org.freedesktop.NetworkManager.openvpn");
+    CHECK(everything(r).find(kSecret) == std::string::npos);
+    CHECK(everything(r).find("CorpWifi") == std::string::npos); // the profile name is never emitted
+
+    const auto blob = run([&](Emitter& out) {
+        REQUIRE(parse_nm_keyfile("[802-1x]\nca-cert=pkcs11:token=x\n", ctx("linux.networkmanager", "networkmanager", Family::tls, "/e/b.nmconnection"), out));
+    });
+    CHECK(B(blob.rows[0]).resolve == Resolve::unsupported_ref);
+}
+
+TEST_CASE("protocols ipsec: wpa_supplicant network blocks keep their own scope", "[protocols][ipsec]") {
+    const std::string text =
+        "ctrl_interface=/run/wpa_supplicant\n"
+        "network={\n"
+        "    ssid=\"CorpNet\"\n"
+        "    key_mgmt=WPA-EAP\n"
+        "    eap=TLS\n"
+        "    identity=\"alice\"\n"
+        "    password=\"S3CRET-pw\"\n"
+        "    ca_cert=\"/etc/ssl/ca.pem\"\n"
+        "    client_cert=\"/etc/ssl/client.pem\"\n"
+        "    private_key=\"/etc/ssl/S3CRET.key\"\n"
+        "    private_key_passwd=\"S3CRET-pass\"\n"
+        "    phase1=\"tls_disable_tlsv1_0=1\"\n"
+        "}\n"
+        "network={\n"
+        "    ssid=\"Home\"\n"
+        "    psk=\"S3CRET-home\"\n"
+        "    key_mgmt=WPA-PSK\n"
+        "}\n";
+    const auto r = run([&](Emitter& out) {
+        REQUIRE(parse_wpa_supplicant(text, ctx("linux.wpa_supplicant", "wpa_supplicant", Family::tls, "/etc/wpa_supplicant/wpa_supplicant.conf"), out));
+    });
+    REQUIRE(r.rows.size() == 6);
+    CHECK(S(r.rows[0]).scope == "network:1");
+    CHECK(S(r.rows[0]).value == "WPA-EAP");
+    CHECK(B(r.rows[2]).ref == "/etc/ssl/ca.pem");
+    CHECK(S(r.rows[4]).value == "tls_disable_tlsv1_0=1");
+    CHECK(S(r.rows[5]).scope == "network:2");
+    CHECK(everything(r).find(kSecret) == std::string::npos);
+    CHECK(everything(r).find("CorpNet") == std::string::npos);
+    CHECK(everything(r).find("alice") == std::string::npos);
+}
+
+TEST_CASE("protocols ipsec: a WLAN profile gives its EAP type and TrustedRootCA thumbprints, never keyMaterial",
+          "[protocols][ipsec]") {
+    const std::string thumb = "01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e 0f 10 11 12 13 14";
+    const std::string xml =
+        "<?xml version=\"1.0\"?>\n"
+        "<WLANProfile xmlns=\"http://www.microsoft.com/networking/WLAN/profile/v1\">\n"
+        " <name>CorpWifi</name>\n"
+        " <SSIDConfig><SSID><name>CorpWifi</name></SSID></SSIDConfig>\n"
+        " <MSM><security>\n"
+        "  <authEncryption><authentication>WPA2</authentication></authEncryption>\n"
+        "  <sharedKey><keyType>passPhrase</keyType><protected>false</protected><keyMaterial>S3CRET-key</keyMaterial></sharedKey>\n"
+        "  <OneX xmlns=\"http://www.microsoft.com/networking/OneX/v1\"><EAPConfig>\n"
+        "   <EapHostConfig xmlns=\"http://www.microsoft.com/provisioning/EapHostConfig\">\n"
+        "    <EapMethod><Type xmlns=\"http://www.microsoft.com/provisioning/EapCommon\">13</Type></EapMethod>\n"
+        "    <Config><Eap><Type>13</Type><EapType><ServerValidation>\n"
+        "      <TrustedRootCA>" + thumb + " </TrustedRootCA>\n"
+        "    </ServerValidation></EapType></Eap></Config>\n"
+        "   </EapHostConfig></EAPConfig></OneX>\n"
+        " </security></MSM>\n"
+        "</WLANProfile>\n";
+    const auto r = run([&](Emitter& out) {
+        REQUIRE(parse_eap_profile_xml(xml, ctx("win.wlan", "wlansvc", Family::tls, "C:\\ProgramData\\Microsoft\\Wlansvc\\Profiles\\Interfaces\\x\\y.xml"), out));
+    });
+    REQUIRE(r.rows.size() == 2);
+    CHECK(S(r.rows[0]).key == "eap_type");
+    CHECK(S(r.rows[0]).value == "13");
+    CHECK(B(r.rows[1]).ref == "0102030405060708090a0b0c0d0e0f1011121314");
+    CHECK(B(r.rows[1]).scope == "store=Root;eap");
+    CHECK(everything(r).find(kSecret) == std::string::npos);
+    CHECK(everything(r).find("CorpWifi") == std::string::npos);
+
+    const auto bad = run([&](Emitter& out) {
+        REQUIRE(parse_eap_profile_xml("<WLANProfile><name>x", ctx("win.wlan", "wlansvc", Family::tls, "p"), out));
+    });
+    CHECK(bad.end.reason == reason::malformed_xml);
+    const auto wrong = run([&](Emitter& out) { REQUIRE(parse_eap_profile_xml("<Other/>", ctx("win.dot3", "dot3svc", Family::tls, "p"), out)); });
+    CHECK(wrong.end.reason == reason::malformed_xml);
+}
+
+TEST_CASE("protocols ipsec: a macOS profile plist yields its allow-listed keys under their payload type (unverified)",
+          "[protocols][ipsec]") {
+    const std::string xml =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<plist version=\"1.0\"><dict>\n"
+        "<key>_computerlevel</key><array><dict>\n"
+        "<key>ProfileDisplayName</key><string>CorpProfile</string>\n"
+        "<key>ProfileItems</key><array>\n"
+        "<dict><key>PayloadType</key><string>com.apple.vpn.managed</string><key>VPNType</key><string>IKEv2</string>\n"
+        "<key>IKEv2</key><dict><key>AuthenticationMethod</key><string>Certificate</string>\n"
+        "<key>SharedSecret</key><string>S3CRET-ike</string>\n"
+        "<key>IKESecurityAssociationParameters</key><dict><key>EncryptionAlgorithm</key><string>AES-256</string>\n"
+        "<key>IntegrityAlgorithm</key><string>SHA2-256</string><key>DiffieHellmanGroup</key><integer>14</integer></dict></dict></dict>\n"
+        "<dict><key>PayloadType</key><string>com.apple.wifi.managed</string><key>EAPClientConfiguration</key><dict>\n"
+        "<key>AcceptEAPTypes</key><array><integer>13</integer><integer>25</integer></array><key>TLSMinimumVersion</key><string>1.2</string>\n"
+        "<key>UserPassword</key><string>S3CRET-pw</string></dict></dict>\n"
+        "</array></dict></array></dict></plist>\n";
+    const auto r = run([&](Emitter& out) {
+        REQUIRE(parse_plist_tls_keys(xml, ctx("mac.profiles", "profiles", Family::tls, "profiles show"), "profile", out));
+    });
+    REQUIRE(r.rows.size() == 6);
+    CHECK(S(r.rows[0]).key == "authenticationmethod");
+    CHECK(S(r.rows[0]).scope == "com.apple.vpn.managed");
+    CHECK(S(r.rows[0]).family == Family::ipsec);
+    CHECK(S(r.rows[3]).value == "14");
+    CHECK(S(r.rows[4]).key == "accepteaptypes");
+    CHECK(S(r.rows[4]).value == "13,25");
+    CHECK(S(r.rows[4]).family == Family::tls);
+    CHECK(S(r.rows[4]).scope == "com.apple.wifi.managed");
+    CHECK(S(r.rows[5]).value == "1.2");
+    CHECK(everything(r).find(kSecret) == std::string::npos);
+    CHECK(everything(r).find("CorpProfile") == std::string::npos);
+
+    // A managed-preference plist with no payload type uses the caller's scope.
+    const auto mp = run([&](Emitter& out) {
+        REQUIRE(parse_plist_tls_keys("<plist><dict><key>TLSMinimumVersion</key><string>1.2</string></dict></plist>",
+                                     ctx("mac.managed_prefs", "managed_prefs", Family::tls, "/Library/Managed Preferences/x.plist"), "x", out));
+    });
+    REQUIRE(mp.rows.size() == 1);
+    CHECK(S(mp.rows[0]).scope == "x");
+}
+
+TEST_CASE("protocols ipsec: a sink that returns false stops these parsers", "[protocols][ipsec]") {
+    std::size_t seen = 0;
+    ParseEnd end;
+    const RowSink sink = [&](const Row&) { return ++seen < 1; };
+    Emitter out(sink, end);
+    CHECK_FALSE(parse_openvpn_conf("tls-version-min 1.2\ncipher AES\n", ctx("linux.openvpn", "openvpn", Family::tls, "/etc/openvpn/a.conf"), out));
+    CHECK(seen == 1);
+}
