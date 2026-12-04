@@ -302,7 +302,7 @@ sig_case term group-TERM
 # HUP while begin is still in its `docker compose version` probe (stub sleeps
 # 30 s): the credential is already on disk, so the scrub must still run.
 sig_case probe group-HUP 0 30
-check "HUP mid-probe: credential scrubbed before teardown" '[[ -s "$TMP/sig_probe/cfg_at_down" ]] && ! grep -qF "$TOKEN_B64" "$TMP/sig_probe/cfg_at_down"'
+check "HUP mid-probe: teardown saw the scrubbed throwaway config" '[[ "$(cat "$TMP/sig_probe/cfg_at_down" 2>/dev/null)" == "{\"auths\":{\"ghcr.io\":{}}}" ]]'
 if [[ "$(trap -p INT)" == "trap -- '' SIGINT" ]]; then
     # Launched in the background by a non-interactive shell: SIGINT was
     # ignored on entry and no child shell can trap it, so the case cannot run.
@@ -322,7 +322,9 @@ first_pull=$(grep -n 'pull >> "\$LOG_FILE"' "$PHASE2" | head -1 | cut -d: -f1)
 unexport=$(grep -n '^\[\[ -n "\${GHCR_TOKEN+set}" \]\] && export -n GHCR_TOKEN$' "$PHASE2" | head -1 | cut -d: -f1 || true)
 first_tee=$(grep -n 'exec > >(tee' "$PHASE2" | head -1 | cut -d: -f1 || true)
 first_probe=$(grep -n '^if ! docker_available' "$PHASE2" | head -1 | cut -d: -f1 || true)
-check "GHCR_TOKEN's export is dropped before docker_available and the tee" '[[ -n "$unexport" && $unexport -lt $first_probe && $unexport -lt $first_tee ]]'
+# The first line that is not blank, a comment or `set -uo pipefail`.
+first_cmd=$(grep -nvE '^[[:space:]]*(#|$)|^set -uo pipefail$' "$PHASE2" | head -1 | cut -d: -f1 || true)
+check "GHCR_TOKEN's export is dropped before any other command" '[[ -n "$unexport" && $unexport -eq $first_cmd && $unexport -lt $first_probe && $unexport -lt $first_tee ]]'
 check "ghcr_auth_begin runs before the first pull" '[[ -n "$first_begin" && -n "$first_pull" && $first_begin -lt $first_pull ]]'
 check "cleanup() first sets no-op INT/TERM/HUP/PIPE handlers, then scrubs" '[[ "$(sed -n 2p "$TMP/cleanup.sh" | tr -d " ")" == "trap'"':'"'INTTERMHUPPIPE" && "$(sed -n 3p "$TMP/cleanup.sh" | tr -d " ")" == ghcr_auth_scrub ]]'
 check "cleanup() ends with ghcr_auth_end" '[[ "$(tail -2 "$TMP/cleanup.sh" | head -1 | tr -d " ")" == ghcr_auth_end ]]'

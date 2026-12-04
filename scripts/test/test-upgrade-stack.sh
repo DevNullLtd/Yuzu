@@ -49,6 +49,10 @@
 # Exit code is the gate result: 0 PASS, 1 FAIL.
 
 set -uo pipefail
+# Keep GHCR_TOKEN as a shell variable for ghcr_auth_begin (which unsets it)
+# but drop its export before anything runs, so no child process this script
+# starts (dirname, docker_available, gh, the tee below) inherits it.
+[[ -n "${GHCR_TOKEN+set}" ]] && export -n GHCR_TOKEN
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 YUZU_ROOT="$(cd "$HERE/../.." && pwd)"
@@ -112,10 +116,6 @@ fi
 # (ghcr_auth_begin / _end / _log_offset / _pull_hint).
 # shellcheck source=scripts/test/_ghcr_auth.sh
 . "$HERE/_ghcr_auth.sh"
-# Keep GHCR_TOKEN as a shell variable for ghcr_auth_begin (which unsets it)
-# but drop its export now, so nothing Phase 2 starts first (docker_available,
-# gh, the tee below) inherits it.
-[[ -n "${GHCR_TOKEN+set}" ]] && export -n GHCR_TOKEN
 
 # The api_token_count helper decides whether a token list is EMPTY or UNREADABLE,
 # and fixtures-verify reads "empty" as a PASS on a cutover edge. If that helper is
