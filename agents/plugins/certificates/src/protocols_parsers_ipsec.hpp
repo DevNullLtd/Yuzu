@@ -221,7 +221,9 @@ inline Role openvpn_role(std::string_view text) {
 /// One OpenVPN configuration file: its TLS and cipher settings and the `ca` and `cert` files it
 /// names (relative to the config file's directory). Inline blocks (`<key>`, `<cert>`, `<tls-auth>`,
 /// `<secret>`) are skipped unread; `key`, `tls-auth`, `tls-crypt`, `pkcs12`, `auth-user-pass` and every
-/// other directive are dropped. A file with no tls-version-min gets one default row.
+/// other directive are dropped. A file with no tls-version-min gets one default row, unless a block was left
+/// open (the rest of the file was skipped, so what it set is unknown). A block never closed, and a line the
+/// splitter refuses (an unterminated quote), each end the source partial with malformed_config.
 inline bool parse_openvpn_conf(std::string_view text, const FileCtx& f, Emitter& out) {
     const Role role = detail::openvpn_role(text);
     const std::string dir = detail::dirname_of(f.path);
@@ -242,7 +244,11 @@ inline bool parse_openvpn_conf(std::string_view text, const FileCtx& f, Emitter&
             return true;
         }
         const auto words = yuzu::shared::sshd_lex::argv_split(line, true);
-        if (!words || words->empty())
+        if (!words) { // an unterminated quote: the line is dropped, and the source says so
+            out.end().partial(reason::malformed_config);
+            return true;
+        }
+        if (words->empty())
             return true;
         const auto key = lower_ascii((*words)[0]);
         if (words->size() < 2)
@@ -258,6 +264,10 @@ inline bool parse_openvpn_conf(std::string_view text, const FileCtx& f, Emitter&
     });
     if (!ok)
         return false;
+    if (!skip.empty()) { // a block that never closes swallowed the rest of the file
+        out.end().partial(reason::malformed_config);
+        return true;
+    }
     if (!saw_min)
         return out.emit(make_default(f, role, "config", "tls-version-min", kImplementationDefault));
     return true;

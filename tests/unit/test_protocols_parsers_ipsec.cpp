@@ -211,6 +211,38 @@ TEST_CASE("protocols ipsec: OpenVPN tls-version-min and data-ciphers, inline key
     CHECK(S(none.rows[0]).role == Role::server);
 }
 
+TEST_CASE("protocols ipsec: an OpenVPN block that never closes, or a line with an unterminated quote, is malformed",
+          "[protocols][ipsec]") {
+    const auto f = ctx("linux.openvpn", "openvpn", Family::tls, "/etc/openvpn/a.conf");
+    // The block swallows the rest of the file: partial, and no tls-version-min default row claims it was unset.
+    const auto open_block = run([&](Emitter& out) {
+        REQUIRE(parse_openvpn_conf("client\ntls-version-min 1.2\n<ca>\n-----BEGIN CERTIFICATE-----\ncipher AES-256-GCM\n", f, out));
+    });
+    CHECK(open_block.end.state == CoverageState::partial);
+    CHECK(open_block.end.reason == reason::malformed_config);
+    REQUIRE(open_block.rows.size() == 1);
+    CHECK(S(open_block.rows[0]).key == "tls-version-min");
+
+    const auto no_min = run([&](Emitter& out) { REQUIRE(parse_openvpn_conf("client\n<key>\nsecret\n", f, out)); });
+    CHECK(no_min.rows.empty()); // no default row: what the skipped part set is unknown
+    CHECK(no_min.end.reason == reason::malformed_config);
+
+    // A closed block is complete and keeps its default row.
+    const auto closed = run([&](Emitter& out) { REQUIRE(parse_openvpn_conf("client\n<ca>\nx\n</ca>\n", f, out)); });
+    CHECK(closed.end.state == CoverageState::complete);
+    REQUIRE(closed.rows.size() == 1);
+    CHECK(S(closed.rows[0]).origin == Origin::default_);
+
+    // A line the splitter refuses is dropped and reported; the lines around it are read.
+    const auto quote = run([&](Emitter& out) {
+        REQUIRE(parse_openvpn_conf("tls-version-min 1.2\ncipher \"AES-256\ndata-ciphers AES-256-GCM\n", f, out));
+    });
+    CHECK(quote.end.state == CoverageState::partial);
+    CHECK(quote.end.reason == reason::malformed_config);
+    REQUIRE(quote.rows.size() == 2);
+    CHECK(S(quote.rows[1]).key == "data-ciphers");
+}
+
 TEST_CASE("protocols ipsec: NetworkManager 802-1x, wifi-security and vpn sections, secrets dropped", "[protocols][ipsec]") {
     const std::string text =
         "[connection]\n"
