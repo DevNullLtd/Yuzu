@@ -227,7 +227,7 @@ coverage|mac:other-users-login-keychains|user|not_attempted|needs_user_session|o
 coverage|mac:trust:system|trust|complete|-|objects=1
 coverage|mac:trust:admin|trust|complete|-|objects=0
 coverage|mac:trust:user|trust|not_attempted|needs_user_session|objects=0
-discover|ok|-|seq=1|q=8c2c7002|as_of=-|coverage=partial
+discover|ok|-|seq=1|q=dddc1b02|as_of=-|coverage=partial
 [result_status] UNDECLARED / UNKNOWN / 
 
 == action=delete
