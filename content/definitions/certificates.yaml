@@ -377,7 +377,9 @@ metadata:
     properties, labels, trust settings, and whether a private key is associated, from the store's
     own metadata). No private key is opened and no key material is returned. Read-only: nothing is
     changed. Bounds: an object over 4 MiB is reported skipped with the note over_object_bound and
-    its bytes are not returned, and a Linux file is read in a window of at most 16 MiB; the
+    its bytes are not returned, a Linux file is read in a window of at most 16 MiB, and a file
+    that is neither PEM with a certificate block nor exactly one DER certificate is skipped as not
+    a certificate, without a gap; the
     coverage rows and the answer's coverage field say when a source was not read completely, so a
     complete answer is evidence only of what each coverage row states. Stores read: Windows, the system stores of every location (machine, group policy,
     enterprise, services, users, current user); no store of a user profile whose registry hive is
@@ -431,9 +433,9 @@ spec:
           contains, lt, gt and in; the value is the rest of the item after the operator and one
           space, %XX escapes a byte, and in takes a comma-separated list. Keys are the field and
           property keys the rows carry (README key table), ext.<oid>, ext.<oid>.critical,
-          name.subject.<oid> or name.issuer.<oid>, x509.ext.aia.<name>, x509.ext.sia.<name> and
+          name.subject.<oid> or name.issuer.<oid>, x509.ext.aia.<oid>, x509.ext.sia.<oid> and
           win.prop.<id>; any other key is refused, so a mistyped key never reads as an empty
-          answer. A key that repeats on a certificate matches when any value matches. At most 16
+          answer (the OID or id inside a family is checked for form, not for existence). A key that repeats on a certificate matches when any value matches. At most 16
           predicates in all, counting the convenience parameters. A refused filter answers invalid
           with its own token (too_many_predicates, unknown_operator, unknown_key, bad_predicate,
           bad_escape, bad_value, operator_not_for_type, where_too_long).

@@ -134,7 +134,8 @@ operating system.
   and its PEM body is stripped and decoded from that window; a macOS query returns its whole result from
   Security.framework before the 20,000-item cap truncates it, and each certificate is hashed in place in
   the buffer Security.framework made. An over-bound object is hashed, identified and dropped, never
-  decoded or delivered. Where a count or byte cap can be enforced before a copy it is (the Windows page
+  walked as X.509 or delivered. The macOS key-attribute query and the label read (`cfstring_utf8`) also build
+  their whole result before a bound is judged. Where a count or byte cap can be enforced before a copy it is (the Windows page
   copies no more contexts than its first pass counted, the trust-settings page has a byte budget, and a
   p11-kit value over 64 KiB is measured before it is copied); where it cannot, the peak is a small multiple
   of the read window.
