@@ -195,8 +195,9 @@ def scan(name, raw, seam):
                          "through a bounded agent-core function (ADR-3008)")
     for m in CONTENT_READ.finditer(code):
         if (name, m[1]) not in ALLOWED:
-            found.append(f"{name}: names {m[1]}, the bounded file content read: it has no consumer yet, "
-                         "so its first one adds its file to ALLOWED here, on purpose (ADR-3008)")
+            found.append(f"{name}: names {m[1]}, the bounded file content read: only the files in ALLOWED "
+                         "here may (today the Linux and Windows shells of certificates `discover`); a new "
+                         "consumer adds its file to ALLOWED here, on purpose (ADR-3008)")
     return tuple(found), len(SITE.findall(code))
 
 
