@@ -193,6 +193,7 @@ inline constexpr std::string_view include_files = "include_files";
 inline constexpr std::string_view include_entries = "include_entries";
 inline constexpr std::string_view include_unsupported = "include_unsupported";
 inline constexpr std::string_view include_path_refused = "include_path_refused";
+inline constexpr std::string_view unsupported_layout = "unsupported_layout";
 inline constexpr std::string_view registry_child_cap = "registry_child_cap";
 inline constexpr std::string_view malformed_config = "malformed_config";
 inline constexpr std::string_view malformed_xml = "malformed_xml";

@@ -501,6 +501,52 @@ TEST_CASE("protocols tls: an openssl.cnf that never sets MinProtocol says so wit
     CHECK(as_setting(r.rows[0]).value == "implementation_default");
 }
 
+TEST_CASE("protocols tls: an openssl.cnf whose section comes before the line that names it is partial, with no default row",
+          "[protocols][tls]") {
+    const auto f = ctx("linux.openssl", "openssl", "/etc/ssl/openssl.cnf");
+    const auto parse = [&](const std::string& text) {
+        OpensslState st;
+        return run([&](Emitter& out) {
+            REQUIRE(parse_openssl_cnf(text, f, st, out, nullptr));
+            REQUIRE(finish_openssl_cnf(f, st, out));
+        });
+    };
+    // The whole chain written in reverse: every header is passed before the line that names it.
+    const auto reversed = parse(
+        "openssl_conf = openssl_init\n"
+        "[system_default_sect]\nMinProtocol = TLSv1.2\n"
+        "[ssl_sect]\nsystem_default = system_default_sect\n"
+        "[openssl_init]\nssl_conf = ssl_sect\n");
+    CHECK(reversed.rows.empty()); // nothing was read, and no default row claims the library's own
+    CHECK(reversed.end.state == CoverageState::partial);
+    CHECK(reversed.end.reason == reason::unsupported_layout);
+
+    // Only the last link reversed: the settings section is defined before the ssl_conf section names it.
+    const auto late = parse(
+        "openssl_conf = openssl_init\n"
+        "[openssl_init]\nssl_conf = ssl_sect\n"
+        "[system_default_sect]\nMinProtocol = TLSv1.2\n"
+        "[ssl_sect]\nsystem_default = system_default_sect\n");
+    CHECK(late.rows.empty());
+    CHECK(late.end.reason == reason::unsupported_layout);
+
+    // The ordered layout every shipped file uses is unchanged: its rows, a complete source.
+    const auto ordered = parse(kOpensslMain);
+    REQUIRE(ordered.rows.size() == 2);
+    CHECK(ordered.end.state == CoverageState::complete);
+
+    // Headers of sections nothing names are only remembered, never a reason; past the cap the layout check
+    // is no longer complete and the source says so.
+    std::string many = "openssl_conf = a\n";
+    for (std::size_t i = 0; i < kMaxOpensslPassedSections; ++i)
+        many += "[extra" + std::to_string(i) + "]\nx = 1\n";
+    CHECK(parse(many).end.state == CoverageState::complete);
+    many += "[one_too_many]\n";
+    const auto over = parse(many);
+    CHECK(over.end.state == CoverageState::partial);
+    CHECK(over.end.reason == reason::config_over_parse_bound);
+}
+
 TEST_CASE("protocols tls: each crypto-policies back-end that carries TLS settings", "[protocols][tls]") {
     const auto name = run([&](Emitter& out) {
         REQUIRE(parse_crypto_policy_name("# comment\nFIPS:OSPP\nignored\n", ctx("linux.crypto_policies", "crypto-policies", "/etc/crypto-policies/config"),

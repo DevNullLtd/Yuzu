@@ -328,12 +328,20 @@ struct OpensslState {
     std::string ssl_section;     ///< the section `ssl_conf = ` names inside the root section
     std::map<std::string, std::string> scope_of; ///< section the ssl_conf section points at -> its name
     std::set<std::string> seen_keys;            ///< lowercase keys emitted, for the default row
-    int depth = 0;
+    /// Names of the section headers passed while nothing named them (at most kMaxOpensslPassedSections): the
+    /// chain is read in one pass, so a section whose header comes BEFORE the line that names it was skipped.
+    std::set<std::string> passed_sections;
+    bool layout_unsupported = false; ///< the chain named a passed section: no default row can be trusted
 };
 
+/// Section headers remembered as passed; beyond this the source is partial, config_over_parse_bound.
+inline constexpr std::size_t kMaxOpensslPassedSections = 256;
+
 /// Parses one openssl.cnf text (the main file or an `.include`d one) into rows. The settings are
-/// emitted from the sections the `ssl_conf` chain reaches (scope `ssl_conf.<name>`); the chain must be
-/// defined before it is used, which is how every shipped configuration is laid out (README).
+/// emitted from the sections the `ssl_conf` chain reaches (scope `ssl_conf.<name>`). The chain is read in ONE
+/// pass, so it must be defined before it is used, which is how every shipped configuration is laid out. A
+/// section whose header was passed before the chain named it is not read: the source is partial with reason
+/// `unsupported_layout` and gets no default row (reading such a file is a later change).
 inline bool parse_openssl_cnf(std::string_view text, const FileCtx& f, OpensslState& st, Emitter& out,
                               const IncludeFn& inc) {
     return for_each_logical_line(text, [&](std::size_t no, std::string_view raw) {
@@ -343,6 +351,14 @@ inline bool parse_openssl_cnf(std::string_view text, const FileCtx& f, OpensslSt
         if (line[0] == '[') {
             const auto close = line.find(']');
             st.current_section = close == std::string_view::npos ? std::string{} : std::string(trim(line.substr(1, close - 1)));
+            const auto& name = st.current_section;
+            const bool named = name == st.root_section || name == st.ssl_section || st.scope_of.contains(name);
+            if (!name.empty() && !named && !st.passed_sections.contains(name)) {
+                if (st.passed_sections.size() < kMaxOpensslPassedSections)
+                    st.passed_sections.insert(name);
+                else
+                    out.end().partial(reason::config_over_parse_bound); // the layout check can no longer be complete
+            }
             return true;
         }
         if (line.starts_with(".include")) {
@@ -361,12 +377,22 @@ inline bool parse_openssl_cnf(std::string_view text, const FileCtx& f, OpensslSt
         if (!kv)
             return true;
         const std::string cur = st.current_section;
+        // A line that names a section whose header was already passed: the single pass cannot read it.
+        const auto names_passed = [&] {
+            if (!st.passed_sections.contains(std::string(kv->value)))
+                return;
+            st.layout_unsupported = true;
+            out.end().partial(reason::unsupported_layout);
+        };
         if (kv->key == "openssl_conf" && cur.empty()) {
             st.root_section = std::string(kv->value);
+            names_passed();
         } else if (kv->key == "ssl_conf" && !st.root_section.empty() && cur == st.root_section) {
             st.ssl_section = std::string(kv->value);
+            names_passed();
         } else if (!st.ssl_section.empty() && cur == st.ssl_section) {
             st.scope_of.emplace(std::string(kv->value), kv->key);
+            names_passed();
         } else if (const auto at = st.scope_of.find(cur); at != st.scope_of.end() && allow_listed(kOpensslKeys, kv->key)) {
             st.seen_keys.insert(kv->key);
             return out.emit(make_setting(f, Role::both, Origin::explicit_, no, "ssl_conf." + at->second, kv->key,
@@ -377,9 +403,10 @@ inline bool parse_openssl_cnf(std::string_view text, const FileCtx& f, OpensslSt
 }
 
 /// After every file of an openssl.cnf source: a minimum protocol the configuration never sets is the
-/// library's own default, said as one default row.
+/// library's own default, said as one default row. Not for a layout the single pass could not read: the
+/// setting may be in a section it skipped, so no default is claimed.
 inline bool finish_openssl_cnf(const FileCtx& f, const OpensslState& st, Emitter& out) {
-    if (st.seen_keys.contains("minprotocol") || st.seen_keys.contains("tls.minprotocol"))
+    if (st.layout_unsupported || st.seen_keys.contains("minprotocol") || st.seen_keys.contains("tls.minprotocol"))
         return true;
     return out.emit(make_default(f, Role::both, "ssl_conf", "minprotocol", kImplementationDefault));
 }
