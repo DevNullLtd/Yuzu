@@ -31752,4 +31752,622 @@ TEST_CASE("Registry chain (real mechanism): debt that finds no room on the verif
     h.engine.stop();
 }
 
+// ═══ #7877 R3 PR-A commit A-7: the refusal causes and the hive unload, under the chain ═══════════
+//
+// Windows cases for what the chain does where a node cannot be armed (a refused node, two refused
+// nodes, an unreadable top node, a registry link) and where the hive under the watches is unloaded.
+// Same rules as the block above: salted keys, lower bounds for any count the shared HKCU\Software
+// node can feed, bounded waits. Nothing here ever denies, renames or writes HKCU\Software, HKLM\
+// SOFTWARE or any real hive: the denies are on salted keys under HKCU, and the hive cases use ONLY a
+// scratch hive file loaded under a salted HKU name (see ScratchHive).
+//
+// "Recorded inconclusive" means a case that finds the premise it rests on (a peer measurement such
+// as the own-key rename signal, or no shared-node noise in a quiet window) absent says so with a
+// WARN and returns; it is not a failure and not a pass of the claim.
+// W9a: one refused node. A non-inheritable deny of KEY_NOTIFY on `A` (node 3 of the four) leaves `B`
+// and `T` openable: the chain is partial (`denied`), three nodes live. The rename of `A` (seen by
+// node 2, its parent) and the rename of `B` (seen by `B`'s own handle) are each detected BY EVENT: a
+// verification launches (counted apart from the periodic ones), the watch faults with the moved
+// reason and recovers onto the re-created path. The rename of B rests on the own-key rename signal
+// (its parent `A` is unarmed), the W-side of the P2 premise: if it is not met the case records
+// itself inconclusive. Positive control: no deny, the same renames (a complete chain).
+// Mutation pinned: M31 (arm_chain failing the probe) via the establishment half.
+TEST_CASE("Registry chain (real mechanism): a refused node leaves a partial chain whose renames are "
+          "still detected by event (#7877 R3 A-7, W9a)",
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
+    const bool deny = GENERATE(true, false);
+    const bool victim_b = GENERATE(false, true);
+    INFO((deny ? "deny on A" : "positive control: no deny") << ", victim " << (victim_b ? "B" : "A"));
+    EvRig rig(deny ? (victim_b ? "chain_w9a_db" : "chain_w9a_da") : (victim_b ? "chain_w9a_nb" : "chain_w9a_na"));
+    REQUIRE(rig.ok);
+    // Declared after the rig and before the harness: the harness closes first, then the ACE is lifted.
+    std::optional<DenyNotifyScope> denyA;
+    if (deny) {
+        denyA.emplace(rig.full("A"));
+        if (!denyA->applied)
+            skip_or_fail_registry("could not set a deny ACE on an HKCU key with this token (no user "
+                                  "SID or no WRITE_DAC)");
+        require_notify_open_rc(rig.full("A"), ERROR_ACCESS_DENIED, "the deny on A");
+        require_notify_open_rc(rig.full("A\\B"), ERROR_SUCCESS, "B under the denied A");
+    }
+    VerGate gate;
+    auto st = std::make_shared<ChainHookState>();
+    const auto ctl = [&] {
+        auto c = ev_controls(86400s, st, 200ms);
+        c.probe_hook = gate.hook(rig.path);
+        return c;
+    };
+    RegVerifyHarness h({rig.path}, ctl());
+    REQUIRE(quiesced(h));
+    {
+        const auto c = h.counters();
+        check_establishment_stands(h);
+        CHECK(c.chain_nodes_live == (deny ? 3u : 4u));
+        CHECK(chain_partial_of(c, registry_chain::ChainCause::denied) == (deny ? 1u : 0u));
+        CHECK(chain_partial_of(c, registry_chain::ChainCause::complete) == (deny ? 0u : 1u));
+        CHECK(c.chain_partial_now == (deny ? 1u : 0u));
+    }
+    gate.close();
+    if (victim_b)
+        REQUIRE(rig.rename_rel("A\\B", L"B_away") == ERROR_SUCCESS);
+    else
+        REQUIRE(rig.rename_a_away() == ERROR_SUCCESS);
+    const bool reached = eventually([&] { return gate.parked() >= 1; }, kDeafBound);
+    if (!reached && deny && victim_b) {
+        gate.release();
+        WARN("W9a inconclusive: the own-key rename of B did not signal its chain node (the P2 "
+             "premise); nothing is asserted about the detection");
+        h.engine.stop();
+        return;
+    }
+    REQUIRE(reached); // an event verification launched: the rename signalled the chain
+    REQUIRE(rig.make(rig.rel)); // the original path resolves again, to a DIFFERENT key
+    gate.release();
+    REQUIRE(eventually([&] { return faulted_events(h) >= 1; }, kDeafBound));
+    CHECK(first_fault_reason(h) == kRegReasonMoved);
+    CHECK(h.counters().chain_verify_launched >= 1);
+    CHECK(h.counters().verify_launched == 0); // never a periodic sample
+    REQUIRE(eventually([&] { return recovered_events(h) >= 1 && h.all_notification() &&
+                                    h.engine.stats().armed_faulted == 0; },
+                       kDeafBound * 2));
+    h.engine.stop();
+}
+
+// W9b: two adjacent refused nodes (`A` and `B`): the chain is partial with two nodes live, there is
+// no fault at establishment, and a rename of `B` is seen by NO registration (its own handle and its
+// parent are both refused, `T`'s handle follows silently). Section 1 (interval 1 s through the
+// control): the sampled verification is the backstop and catches it within the interval plus slack.
+// Section 2 (quiet, interval 86400 s, floor 200 ms): nothing detects it in three floors, unless a
+// shared-node signal arrived (recorded inconclusive).
+// Positive control: section 1 (the backstop works) against section 2 (the chain alone does not).
+TEST_CASE("Registry chain (real mechanism): two refused adjacent nodes leave a rename to the sampled "
+          "verification (#7877 R3 A-7, W9b)",
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
+    const bool quiet = GENERATE(false, true);
+    INFO((quiet ? "section 2: quiet" : "section 1: the sampled backstop"));
+    EvRig rig(quiet ? "chain_w9b_q" : "chain_w9b_s");
+    REQUIRE(rig.ok);
+    std::optional<DenyNotifyScope> denyA, denyB;
+    denyA.emplace(rig.full("A"));
+    denyB.emplace(rig.full("A\\B"));
+    if (!denyA->applied || !denyB->applied)
+        skip_or_fail_registry("could not set a deny ACE on an HKCU key with this token (no user SID "
+                              "or no WRITE_DAC)");
+    require_notify_open_rc(rig.full("A"), ERROR_ACCESS_DENIED, "the deny on A");
+    require_notify_open_rc(rig.full("A\\B"), ERROR_ACCESS_DENIED, "the deny on B");
+    auto st = std::make_shared<ChainHookState>();
+    RegVerifyHarness h({rig.path}, ev_controls(quiet ? 86400s : 1000ms, st, 200ms));
+    REQUIRE(quiesced(h));
+    const auto c0 = h.counters();
+    check_establishment_stands(h);
+    CHECK(c0.chain_nodes_live == 2);
+    CHECK(c0.chain_partial_now == 1);
+    CHECK(chain_partial_of(c0, registry_chain::ChainCause::denied_pair) == 1);
+    REQUIRE(rig.rename_rel("A\\B", L"B_away") == ERROR_SUCCESS);
+    if (!quiet) {
+        REQUIRE(eventually(
+            [&] { const auto c = h.counters(); return c.verify_lost + c.verify_name_lost >= 1; },
+            kDeafBound));
+    } else {
+        std::this_thread::sleep_for(700ms); // three floors
+        const auto c = h.counters();
+        if (c.chain_signals > c0.chain_signals) {
+            WARN("W9b section 2 inconclusive: a shared-node signal arrived in the quiet window");
+        } else {
+            CHECK(h.engine.stats().armed_faulted == 0);
+            CHECK(faulted_events(h) == 0);
+            CHECK(h.all_notification()); // nothing saw it
+        }
+    }
+    h.engine.stop();
+}
+
+// W31: a TRULY unobserved mutation, with no ACL at all: the chain hook refuses the registrations of
+// `A` and `B` (notify failed), so no armed registration covers a rename of `B`. Section 1 (interval
+// 1 s): the sampled verification catches it. Section 2 (quiet): nothing does, unless a shared-node
+// signal arrived.
+TEST_CASE("Registry chain (real mechanism): a rename no registration covers is caught only by the "
+          "sampled verification (#7877 R3 A-7, W31)",
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
+    const bool quiet = GENERATE(false, true);
+    INFO((quiet ? "section 2: quiet" : "section 1: the sampled backstop"));
+    EvRig rig(quiet ? "chain_w31_q" : "chain_w31_s");
+    REQUIRE(rig.ok);
+    auto st = std::make_shared<ChainHookState>();
+    st->inject_code(RegistryChainStage::notify, 3, ERROR_INVALID_FUNCTION);
+    st->inject_code(RegistryChainStage::notify, 4, ERROR_INVALID_FUNCTION);
+    RegVerifyHarness h({rig.path}, ev_controls(quiet ? 86400s : 1000ms, st, 200ms));
+    REQUIRE(quiesced(h));
+    const auto c0 = h.counters();
+    check_establishment_stands(h);
+    CHECK(c0.chain_nodes_live == 2);
+    CHECK(c0.chain_partial_now == 1);
+    CHECK(chain_partial_sum(c0) == 1);
+    REQUIRE(rig.rename_rel("A\\B", L"B_away") == ERROR_SUCCESS);
+    if (!quiet) {
+        REQUIRE(eventually(
+            [&] { const auto c = h.counters(); return c.verify_lost + c.verify_name_lost >= 1; },
+            kDeafBound));
+    } else {
+        std::this_thread::sleep_for(700ms);
+        const auto c = h.counters();
+        if (c.chain_signals > c0.chain_signals) {
+            WARN("W31 section 2 inconclusive: a shared-node signal arrived in the quiet window");
+        } else {
+            CHECK(h.engine.stats().armed_faulted == 0);
+            CHECK(faulted_events(h) == 0);
+            CHECK(h.all_notification());
+        }
+    }
+    h.engine.stop();
+}
+
+// W11: a registry link re-pointed (the RegLinkRig family). The watch is on the link key, so the
+// chain's registrations (Software and the salted tree) cannot see a link's value change. Section 1
+// (interval 1 s): the sampled verification faults the watch as re-pointed within the interval plus
+// slack. Section 2 (quiet): nothing detects it in three floors, unless a shared-node signal arrived.
+TEST_CASE("Registry chain (real mechanism): a re-pointed registry link is caught only by the sampled "
+          "verification (#7877 R3 A-7, W11)",
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
+    const bool quiet = GENERATE(false, true);
+    INFO((quiet ? "section 2: quiet" : "section 1: the sampled backstop"));
+    RegLinkRig rig(quiet ? "chain_w11_q" : "chain_w11_s");
+    if (!rig.ok)
+        skip_or_fail_registry("could not create a registry link under HKCU with this token (Win32 "
+                              "error " + std::to_string(rig.err) + ")");
+    auto st = std::make_shared<ChainHookState>();
+    RegVerifyHarness h({rig.link}, ev_controls(quiet ? 86400s : 1000ms, st, 200ms));
+    REQUIRE(quiesced(h));
+    const auto c0 = h.counters();
+    check_establishment_stands(h);
+    CHECK(c0.chain_nodes_live == 2); // Software and the salted tree; the link itself is the key
+    REQUIRE(rig.repoint_to_t2());
+    if (!quiet) {
+        REQUIRE(eventually([&] { return faulted_events(h) >= 1; }, kDeafBound));
+        CHECK(first_fault_reason(h) == kRegReasonRepointed);
+        REQUIRE(eventually([&] { return recovered_events(h) >= 1 && h.all_notification(); },
+                           kDeafBound * 2));
+    } else {
+        std::this_thread::sleep_for(700ms);
+        const auto c = h.counters();
+        if (c.chain_signals > c0.chain_signals) {
+            WARN("W11 section 2 inconclusive: a shared-node signal arrived in the quiet window");
+        } else {
+            CHECK(h.engine.stats().armed_faulted == 0);
+            CHECK(faulted_events(h) == 0);
+            CHECK(h.all_notification());
+        }
+    }
+    h.engine.stop();
+}
+
+// ── The scratch hive (W9c, W20a, W20b) ───────────────────────────────────────────────────────────
+//
+// SAFETY. Every hive operation below names a hive THIS FILE created: a small hive file saved from a
+// salted HKCU source key into a `yuzu_test_`-prefixed temp directory, loaded under the HKU name
+// `Yuzu_r3_<pid>_<salt>_<n>`, and nothing else. The only unload paths are RegUnLoadKeyW and
+// NtUnloadKey2(REG_FORCE_UNLOAD) on that exact name, and both refuse a name without the prefix. No
+// real hive, profile or user hive is loaded, unloaded, renamed or written. The plan's "profile
+// unload" is realised by this scratch hive standing in for a profile hive (a hive loaded under HKU
+// with handles held in it, force-unloaded the way a logoff drops a profile). The privileges are
+// enabled in a scope that restores the token's previous state. A scratch hive left by a crashed run
+// of a process that no longer exists is swept at the start of each case.
+namespace {
+
+constexpr const char* kScratchHivePrefix = "Yuzu_r3_";
+
+/// Enables one privilege on the process token for its lifetime and restores the previous state.
+class PrivScope {
+public:
+    explicit PrivScope(const wchar_t* name) {
+        if (!::OpenProcessToken(::GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &token_))
+            return;
+        TOKEN_PRIVILEGES tp{};
+        tp.PrivilegeCount = 1;
+        tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+        if (!::LookupPrivilegeValueW(nullptr, name, &tp.Privileges[0].Luid))
+            return;
+        DWORD prev_len = 0;
+        if (!::AdjustTokenPrivileges(token_, FALSE, &tp, sizeof(prev_), &prev_, &prev_len))
+            return;
+        if (::GetLastError() == ERROR_NOT_ALL_ASSIGNED)
+            return; // not held
+        ok_ = true;
+        changed_ = prev_len != 0;
+    }
+    ~PrivScope() {
+        if (changed_)
+            ::AdjustTokenPrivileges(token_, FALSE, &prev_, 0, nullptr, nullptr);
+        if (token_ != nullptr)
+            ::CloseHandle(token_);
+    }
+    PrivScope(const PrivScope&) = delete;
+    PrivScope& operator=(const PrivScope&) = delete;
+    [[nodiscard]] bool ok() const { return ok_; }
+
+private:
+    HANDLE token_{nullptr};
+    TOKEN_PRIVILEGES prev_{};
+    bool ok_{false};
+    bool changed_{false};
+};
+
+struct NtUs {
+    USHORT Length;
+    USHORT MaximumLength;
+    PWSTR Buffer;
+};
+struct NtOa {
+    ULONG Length;
+    HANDLE RootDirectory;
+    NtUs* ObjectName;
+    ULONG Attributes;
+    PVOID SecurityDescriptor;
+    PVOID SecurityQualityOfService;
+};
+
+[[nodiscard]] bool is_scratch_mount(const std::string& name) {
+    return name.rfind(kScratchHivePrefix, 0) == 0 && name.find('\\') == std::string::npos;
+}
+
+[[nodiscard]] std::wstring widen_ascii(const std::string& s) { return std::wstring(s.begin(), s.end()); }
+
+/// Unloads one scratch mount: plain first (a few tries), then forced. Refuses any other name.
+[[nodiscard]] bool unload_scratch_mount(const std::string& mount, bool force_only = false) {
+    if (!is_scratch_mount(mount))
+        return false;
+    const std::wstring wm = widen_ascii(mount);
+    const PrivScope restore(L"SeRestorePrivilege");
+    const PrivScope backup(L"SeBackupPrivilege");
+    if (!restore.ok() || !backup.ok())
+        return false;
+    if (!force_only) {
+        for (int i = 0; i < 10; ++i) {
+            const LONG rc = ::RegUnLoadKeyW(HKEY_USERS, wm.c_str());
+            if (rc == ERROR_SUCCESS || rc == ERROR_FILE_NOT_FOUND)
+                return true;
+            std::this_thread::sleep_for(100ms);
+        }
+    }
+    using NtUnloadKey2Fn = LONG(NTAPI*)(NtOa*, ULONG);
+    static const auto nt_unload = ntdll_export<NtUnloadKey2Fn>("NtUnloadKey2");
+    if (nt_unload == nullptr)
+        return false;
+    std::wstring path = L"\\Registry\\User\\" + wm;
+    NtUs us{static_cast<USHORT>(path.size() * sizeof(wchar_t)),
+            static_cast<USHORT>(path.size() * sizeof(wchar_t)), path.data()};
+    NtOa oa{sizeof(NtOa), nullptr, &us, 0x40 /*OBJ_CASE_INSENSITIVE*/, nullptr, nullptr};
+    const LONG st = nt_unload(&oa, 1 /*REG_FORCE_UNLOAD*/);
+    return st == 0 || st == static_cast<LONG>(0xC0000034u) /*STATUS_OBJECT_NAME_NOT_FOUND*/;
+}
+
+/// Unloads the scratch hives a crashed earlier run of a process that no longer exists left behind.
+/// Never touches a name whose owner pid is alive (the runner agents share one box).
+void sweep_stale_scratch_hives() {
+    HKEY users = HKEY_USERS;
+    std::vector<std::string> stale;
+    for (DWORD i = 0;; ++i) {
+        char name[256];
+        DWORD len = sizeof(name);
+        const LONG rc = ::RegEnumKeyExA(users, i, name, &len, nullptr, nullptr, nullptr, nullptr);
+        if (rc != ERROR_SUCCESS)
+            break;
+        const std::string n(name, len);
+        if (!is_scratch_mount(n))
+            continue;
+        const auto pid_text = n.substr(std::strlen(kScratchHivePrefix));
+        const DWORD pid = static_cast<DWORD>(std::strtoul(pid_text.c_str(), nullptr, 10));
+        HANDLE p = pid == 0 ? nullptr : ::OpenProcess(SYNCHRONIZE, FALSE, pid);
+        if (p != nullptr) {
+            ::CloseHandle(p);
+            continue; // its owner is alive: not ours to touch
+        }
+        if (pid != 0 && ::GetLastError() != ERROR_INVALID_PARAMETER)
+            continue; // could not tell: leave it
+        stale.push_back(n);
+    }
+    for (const auto& n : stale)
+        (void)unload_scratch_mount(n);
+}
+
+/// A small hive file, saved from a salted HKCU source key, loaded under a salted HKU name. The
+/// destructor unloads it (plain, then forced) and the temp directory removes the file. `why` is
+/// non-empty when the arrangement could not be made (a privilege not held): the case skips.
+struct ScratchHive {
+    yuzu::test::TempDir tmp{"yuzu_test_r3hive_"};
+    std::filesystem::path file;
+    std::string mount;
+    std::wstring wmount;
+    std::string why;
+    bool loaded{false};
+
+    ScratchHive(const char* tag, const std::vector<std::string>& rel_keys) {
+        sweep_stale_scratch_hives();
+        static std::atomic<int> n{0};
+        mount = std::string(kScratchHivePrefix) + std::to_string(::GetCurrentProcessId()) + "_" +
+                std::to_string(yuzu::test::process_random_salt() % 1000000000) + "_" + tag + "_" +
+                std::to_string(n.fetch_add(1));
+        wmount = widen_ascii(mount);
+        std::filesystem::create_directories(tmp.path);
+        file = tmp.path / "scratch.hive";
+        const std::string src = "Software\\" + salted_key_name("r3hive_src");
+        {
+            HKEY root = nullptr;
+            if (::RegCreateKeyExA(HKEY_CURRENT_USER, src.c_str(), 0, nullptr, 0, KEY_ALL_ACCESS,
+                                  nullptr, &root, nullptr) != ERROR_SUCCESS) {
+                why = "could not create the source key for the scratch hive";
+                return;
+            }
+            RegKeyOwner r;
+            r.h = root;
+            for (const auto& rel : rel_keys) {
+                RegKeyOwner k;
+                if (::RegCreateKeyExA(root, rel.c_str(), 0, nullptr, 0, KEY_ALL_ACCESS, nullptr,
+                                      &k.h, nullptr) != ERROR_SUCCESS)
+                    why = "could not populate the source key for the scratch hive";
+            }
+            if (why.empty()) {
+                const PrivScope backup(L"SeBackupPrivilege");
+                if (!backup.ok()) {
+                    why = "saving a hive needs SeBackupPrivilege: not held with this token";
+                } else {
+                    const LONG rc = ::RegSaveKeyExW(root, file.c_str(), nullptr, REG_LATEST_FORMAT);
+                    if (rc != ERROR_SUCCESS)
+                        why = "RegSaveKeyExW failed (Win32 error " + std::to_string(rc) + ")";
+                }
+            }
+        }
+        ::RegDeleteTreeA(HKEY_CURRENT_USER, src.c_str());
+    }
+    ~ScratchHive() {
+        if (loaded && !unload_scratch_mount(mount))
+            FAIL_CHECK("a scratch hive could not be unloaded: it is left loaded on this box");
+    }
+    ScratchHive(const ScratchHive&) = delete;
+    ScratchHive& operator=(const ScratchHive&) = delete;
+
+    /// Loads (or reloads) the hive under the salted name. False with `why` set when not permitted.
+    [[nodiscard]] bool load() {
+        const PrivScope restore(L"SeRestorePrivilege");
+        const PrivScope backup(L"SeBackupPrivilege");
+        if (!restore.ok() || !backup.ok()) {
+            why = "loading a hive needs SeRestorePrivilege and SeBackupPrivilege: not held";
+            return false;
+        }
+        const LONG rc = ::RegLoadKeyW(HKEY_USERS, wmount.c_str(), file.c_str());
+        if (rc != ERROR_SUCCESS) {
+            why = "RegLoadKeyW failed (Win32 error " + std::to_string(rc) + ")";
+            return false;
+        }
+        loaded = true;
+        return true;
+    }
+    /// The way a profile hive is dropped at logoff with handles still open: signals every handle.
+    [[nodiscard]] bool force_unload() {
+        if (!unload_scratch_mount(mount, /*force_only=*/true))
+            return false;
+        loaded = false;
+        return true;
+    }
+    [[nodiscard]] std::string key(const std::string& rel) const { return mount + "\\" + rel; }
+    [[nodiscard]] bool make(const std::string& rel) const {
+        RegKeyOwner k;
+        return ::RegCreateKeyExA(HKEY_USERS, key(rel).c_str(), 0, nullptr, 0, KEY_ALL_ACCESS, nullptr,
+                                 &k.h, nullptr) == ERROR_SUCCESS;
+    }
+    [[nodiscard]] LONG rename(const std::string& from_rel, const std::wstring& to_leaf) const {
+        const RegRenameKeyFn rename_key = resolve_reg_rename_key();
+        if (rename_key == nullptr)
+            return ERROR_CALL_NOT_IMPLEMENTED;
+        const std::wstring w = widen_ascii(key(from_rel));
+        return rename_key(HKEY_USERS, w.c_str(), to_leaf.c_str());
+    }
+};
+
+/// A non-inheritable deny of KEY_NOTIFY for the test token on the scratch hive's mount key (node 1 of
+/// a chain under it). Lifted in the destructor before the hive is unloaded.
+struct HkuDenyNotify {
+    std::wstring wmount;
+    std::wstring sid{current_user_sid()};
+    bool applied{false};
+    explicit HkuDenyNotify(std::wstring mount_name) : wmount(std::move(mount_name)) {
+        if (sid.empty())
+            return;
+        ScopedKey key(open_for_dac());
+        if (!key)
+            return;
+        applied = apply_sddl(key.h, L"D:(D;;0x0010;;;" + sid + L")(A;;KA;;;" + sid + L")");
+    }
+    void restore() {
+        if (!applied)
+            return;
+        if (ScopedKey key{open_for_dac()})
+            apply_sddl(key.h, L"D:(A;;KA;;;" + sid + L")");
+        applied = false;
+    }
+    ~HkuDenyNotify() { restore(); }
+    HkuDenyNotify(const HkuDenyNotify&) = delete;
+    HkuDenyNotify& operator=(const HkuDenyNotify&) = delete;
+
+private:
+    [[nodiscard]] HKEY open_for_dac() const {
+        HKEY raw = nullptr;
+        ::RegOpenKeyExW(HKEY_USERS, wmount.c_str(), 0, WRITE_DAC | READ_CONTROL, &raw);
+        return raw;
+    }
+};
+
+} // namespace
+
+// W9c: `top_unreadable`, ONLY on a loaded scratch hive. The watch is `<mount>\A\T` under HKU, so
+// node 1 is the hive's mount key. A deny of KEY_NOTIFY on the mount key for the test token (the case
+// verifies the precondition by opening it and skips when a loaded hive root does not honour it) makes
+// node 1 unarmed: the chain is partial (`top_unreadable`) with node `A` still armed. A rename of `A` is
+// still seen by `A`'s own handle: the chain signals and an event verification launches. The rename
+// of node 1 itself is not attempted (a mount point). Positive control: no deny, a complete chain
+// and the same rename.
+TEST_CASE("Registry chain (real mechanism): an unreadable top node on a scratch hive leaves a partial "
+          "chain that still sees the next node's rename (#7877 R3 A-7, W9c)",
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
+    const bool deny = GENERATE(true, false);
+    INFO((deny ? "deny on the mount key" : "positive control: no deny"));
+    ScratchHive hive(deny ? "w9cd" : "w9cn", {"A\\T"});
+    if (!hive.why.empty())
+        skip_or_fail_registry(hive.why);
+    if (!hive.load())
+        skip_or_fail_registry(hive.why);
+    std::optional<HkuDenyNotify> denied;
+    if (deny) {
+        denied.emplace(hive.wmount);
+        if (!denied->applied)
+            skip_or_fail_registry("could not set a deny ACE on the scratch hive's mount key");
+        HKEY probe = nullptr;
+        const LONG rc = ::RegOpenKeyExW(HKEY_USERS, hive.wmount.c_str(), 0, KEY_NOTIFY, &probe);
+        if (rc == ERROR_SUCCESS)
+            ::RegCloseKey(probe);
+        if (rc != ERROR_ACCESS_DENIED)
+            skip_or_fail_registry("a loaded hive's mount key does not honour a KEY_NOTIFY deny for "
+                                  "the loading token (the open returned " + std::to_string(rc) + ")");
+    }
+    auto st = std::make_shared<ChainHookState>();
+    RegVerifyHarness h({hive.key("A\\T")}, ev_controls(86400s, st, 200ms), nullptr, "HKU");
+    REQUIRE(quiesced(h));
+    {
+        const auto c = h.counters();
+        check_establishment_stands(h);
+        CHECK(c.chain_nodes_live == (deny ? 1u : 2u));
+        CHECK(chain_partial_of(c, registry_chain::ChainCause::top_unreadable) == (deny ? 1u : 0u));
+        CHECK(chain_partial_of(c, registry_chain::ChainCause::complete) == (deny ? 0u : 1u));
+    }
+    const auto signals0 = h.counters().chain_signals;
+    REQUIRE(hive.rename("A", L"A_away") == ERROR_SUCCESS);
+    REQUIRE(eventually([&] { return h.counters().chain_signals > signals0; }, kDeafBound));
+    REQUIRE(eventually([&] { return h.counters().chain_verify_launched >= 1; }, kDeafBound));
+    h.engine.stop();
+}
+
+// W20a and W20b: the hive under the watches is unloaded, in both orders. A scratch hive stands in
+// for a profile hive: three dependents with their chains armed under `<mount>`, then the hive is
+// FORCE-unloaded (the way a logoff drops a profile with handles open), which signals every held
+// handle at once, the targets and every chain node.
+//   W20a (the natural order): the targets' signals take on_fire, the re-arms find the path absent and
+//   commit ROOT-sheltered: no permanent fault, each watch installs a zero-node chain with cause `root`
+//   (the dead chain is retired), the event verification the unload's chain signals owe is Attempted
+//   with zero nodes and settles the debt; after the hive is reloaded coverage returns and the chains
+//   are complete again. Mutations pinned: M32 (a want_chain job reports NotAttempted on the root
+//   outcome: the dead chain is KEPT, its nodes stay live), M54 (the reserve before the zero guard:
+//   the cause is `exhausted`, not `root`).
+//   W20b: the same unload with every event verification PARKED at its held-name read: the unload's
+//   signal reaches on_fire and clears `armed` before the parked worker returns, so the harvest takes
+//   the fire-converted path, not the row-3 hive-unloaded verdict (which cannot be forced without a
+//   test-only hold inside on_fire). The case asserts convergence and no permanent fault and RECORDS
+//   which path was taken. Both through skip_or_fail_registry.
+TEST_CASE("Registry chain (real mechanism): a hive unloaded under three armed dependents converges "
+          "with a root chain and no permanent fault (#7877 R3 A-7, W20a)",
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
+    const bool chain_on = GENERATE(true, false);
+    INFO((chain_on ? "chain = true" : "positive control: chain = false"));
+    ScratchHive hive(chain_on ? "w20a" : "w20a0", {"A\\T1", "A\\T2", "A\\T3"});
+    if (!hive.why.empty())
+        skip_or_fail_registry(hive.why);
+    if (!hive.load())
+        skip_or_fail_registry(hive.why);
+    const std::vector<std::string> keys{hive.key("A\\T1"), hive.key("A\\T2"), hive.key("A\\T3")};
+    auto st = std::make_shared<ChainHookState>();
+    // The interval is 1 s: a RELOAD does not return a root-sheltered watch by itself (measured, and the
+    // same with the chain off: the load's notification is consumed but the re-arm finds the path not
+    // yet openable), so the sampled verification is what brings the watches back, as it does today.
+    RegVerifyHarness h(keys, ev_controls(1000ms, st, 200ms, chain_on), nullptr, "HKU");
+    REQUIRE(quiesced(h));
+    if (chain_on) {
+        const auto c = h.counters();
+        check_establishment_stands(h);
+        CHECK(c.chain_nodes_live == 6); // the mount key and `A`, for each of the three
+        CHECK(chain_partial_of(c, registry_chain::ChainCause::complete) == 3);
+    }
+    REQUIRE(hive.force_unload());
+    if (chain_on) {
+        // Root-sheltered: zero-node chains, cause root, the dead chains retired (not kept).
+        REQUIRE(eventually(
+            [&] { return chain_partial_of(h.counters(), registry_chain::ChainCause::root) >= 3; },
+            kDeafBound * 2));
+        REQUIRE(eventually([&] { return h.counters().chain_nodes_live == 0; }, kDeafBound));
+        CHECK(chain_partial_of(h.counters(), registry_chain::ChainCause::exhausted) == 0);
+        // The debt the unload's chain signals owed is verified (Attempted, zero nodes) and settled.
+        REQUIRE(eventually([&] { return h.counters().chain_debt_owed_now == 0; }, 20s));
+    } else {
+        std::this_thread::sleep_for(1500ms);
+        CHECK(h.counters().chain_nodes_live == 0);
+        CHECK(h.counters().chain_installed_total == 0);
+    }
+    CHECK(h.engine.stats().armed_faulted == 0); // no permanent fault while the hive is gone
+    // Reload: the sampled verification returns coverage, and the chains are complete again.
+    REQUIRE(hive.load());
+    REQUIRE(eventually([&] { return h.all_notification() && h.engine.stats().armed_faulted == 0; },
+                       kDeafBound * 3));
+    if (chain_on)
+        REQUIRE(eventually([&] { return h.counters().chain_nodes_live == 6; }, kDeafBound * 2));
+    CHECK(h.engine.stats().armed_faulted == 0);
+    h.engine.stop();
+}
+
+TEST_CASE("Registry chain (real mechanism): a hive unloaded while event verifications are parked at "
+          "their held read converges with no permanent fault (#7877 R3 A-7, W20b)",
+          "[spark][mechanism][windows][5719][7877][r3chain]") {
+    ScratchHive hive("w20b", {"A\\T1", "A\\T2", "A\\T3"});
+    if (!hive.why.empty())
+        skip_or_fail_registry(hive.why);
+    if (!hive.load())
+        skip_or_fail_registry(hive.why);
+    const std::vector<std::string> keys{hive.key("A\\T1"), hive.key("A\\T2"), hive.key("A\\T3")};
+    NameHookGate gate; // before the harness: the hook outlives nothing the engine joins
+    auto st = std::make_shared<ChainHookState>();
+    auto ctl = ev_controls(86400s, st, 200ms);
+    ctl.name_hook = gate.hook();
+    ctl.health_grace = 30000ms;
+    RegVerifyHarness h(keys, ctl, nullptr, "HKU");
+    REQUIRE(quiesced(h));
+    CHECK(h.counters().chain_nodes_live == 6);
+    gate.park_next(true); // the next HELD-name reads park: the event verifications'
+    REQUIRE(hive.make("A\\Sib")); // fires node `A` of every dependent: three event verifications
+    REQUIRE(eventually([&] { return gate.parked() >= 1; }, kDeafBound));
+    REQUIRE(hive.force_unload()); // every handle signals while the verifications are parked
+    std::this_thread::sleep_for(300ms); // the signals reach on_fire before the workers return
+    gate.release();
+    // RECORD the path: a fire-converted harvest leaves no fault edge; the row-3 verdict would fault.
+    REQUIRE(eventually([&] { return h.counters().chain_partial_total[chain_slot(registry_chain::ChainCause::root)] >= 1 ||
+                                    faulted_events(h) >= 1; },
+                       kDeafBound * 2));
+    if (faulted_events(h) >= 1)
+        WARN("W20b path taken: a fault edge was reported ('" << first_fault_reason(h)
+                                                              << "'): the dead-handle sample won the race");
+    else
+        WARN("W20b path taken: the fire-converted path (no fault edge)");
+    REQUIRE(hive.load());
+    REQUIRE(eventually([&] { return h.all_notification() && h.engine.stats().armed_faulted == 0; },
+                       kDeafBound * 4));
+    CHECK(h.engine.stats().armed_faulted == 0); // no permanent fault
+    h.engine.stop();
+}
+
 #endif // _WIN32
