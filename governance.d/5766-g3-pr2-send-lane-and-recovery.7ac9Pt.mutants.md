@@ -319,7 +319,7 @@ Source: `out.txt` of the run, `/tmp/claude-1000/-home-dgr-Yuzu/f71d8f13-168a-404
 
 **The TSan 5 of 5 and ASan+UBSan 3 of 3 results above predate `9540e68cfe`, which rewrote the body of the `[5766s1watchdog]` case (the `ScopedFd` pipe ends and the flush before the fork), so none of them ran that body.**
 
-PENDING orchestrator run on tip: `[5766s1watchdog]` under TSan and under ASan+UBSan on the tip (result and run count to be filled in by the orchestrator; until then this file claims no sanitizer evidence for the rewritten case).
+Orchestrator run on tip 0ed2a53225 (test code identical to 9540e68cfe; later commits are docs and evidence): `[5766s1watchdog]` 5 of 5 green under TSan and 5 of 5 under ASan+UBSan (debug, `nice 19`, serial), 0 sanitizer reports in the 10 logs (grep for ThreadSanitizer, AddressSanitizer, runtime error, LeakSanitizer). Author-attested; the logs are in an unshared scratchpad.
 
 Shards B and D were not run for these commits [INFERRED unaffected: the range changes four test-side files and no production file].
 
