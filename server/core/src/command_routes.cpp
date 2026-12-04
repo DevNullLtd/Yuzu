@@ -1095,6 +1095,16 @@ void register_command_routes(HttpRouteSink& sink, Deps deps) {
                                                     caller.principal_role, command_id, plugin,
                                                     kill_switched_os_count);
         });
+        // ADR-3011 D4: a secret the send path refused (a gateway-routed or unbound target) is
+        // counted and logged where it is refused; this is the audit row the repo requires of a
+        // denied operation, ONE aggregate per dispatch, only when something was refused.
+        if (classified->secret_refusals() > 0) {
+            guarded(command_id, "audit_secret_route_refused", deps.metrics, [&] {
+                deps.audit_secret_route_refused_fn("command", caller.principal,
+                                                   caller.principal_role, command_id, plugin,
+                                                   classified->secret_refusals());
+            });
+        }
 
         // Forward commands queued for gateway agents
         guarded(command_id, "forward_gateway_pending", deps.metrics,

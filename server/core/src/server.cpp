@@ -16147,6 +16147,9 @@ private:
         audit_kill_switched_os_dispatch("dispatch_closure", caller.principal,
                                         caller.principal_role, command_id, plugin,
                                         outcome.kill_switched_os_count);
+        // ADR-3011 D4: targets the send path refused a delivered secret to, as ONE aggregate row.
+        audit_secret_route_refused("dispatch_closure", caller.principal, caller.principal_role,
+                                   command_id, plugin, classified->secret_refusals());
         if (outcome.os_gate_unreadable)
             audit_os_gate_unreadable(caller.principal, caller.principal_role, command_id, plugin);
 
@@ -17243,6 +17246,22 @@ private:
                                        std::size_t count) {
         audit_dispatch_withheld(route, principal, principal_role, command_id, plugin, count,
                                 yuzu::server::kReasonUnknownPlugin, "plugin_not_found");
+    }
+
+    // ADR-3011 D4: the secret-route sibling. The send path already counted and logged each refused
+    // target (`yuzu_server_secret_delivery_refused_total{reason}`, `refuse_secret_route`), so this
+    // adds no second metric: ONE aggregate `command.dispatch_withheld` row per dispatch, in the
+    // same `reason=<token> agents=N` grammar, so a refusal is audited as well as counted. The
+    // row carries the command id, which joins it to the dispatch's `plugin_secret.deliver` row
+    // (written `attempted`, before any send). `route` is unused: there is no per-route metric.
+    void audit_secret_route_refused(std::string_view /*route*/, const std::string& principal,
+                                    const std::string& principal_role,
+                                    const std::string& command_id, const std::string& plugin,
+                                    std::size_t count) {
+        if (count == 0)
+            return;
+        write_withheld_row(principal, principal_role, command_id, plugin,
+                           "secret_route_refused agents=" + std::to_string(count));
     }
 
     // #5294: the per-OS kill-switch sibling -- same aggregate row and metric,
@@ -20256,6 +20275,13 @@ private:
                                const std::string& plugin, std::size_t count) {
                         audit_kill_switched_os_dispatch(route, principal, principal_role,
                                                         command_id, plugin, count);
+                    },
+                    .audit_secret_route_refused_fn =
+                        [this](std::string_view route, const std::string& principal,
+                               const std::string& principal_role, const std::string& command_id,
+                               const std::string& plugin, std::size_t count) {
+                        audit_secret_route_refused(route, principal, principal_role, command_id,
+                                                   plugin, count);
                     },
                     .audit_os_gate_unreadable_fn =
                         [this](const std::string& principal, const std::string& principal_role,

@@ -1187,12 +1187,20 @@ TEST_CASE("secret delivery: a gateway-routed session is refused, counted gateway
     CHECK(registry.drain_gateway_pending().empty());
     CHECK(refused(metrics, "gateway_route") == 1);
     CHECK(refused(metrics, "unbound_stream") == 0);
+    // GOV-B4: the refusal is tallied on the command, for the dispatch site's ONE audit row.
+    CHECK(classified.secret_refusals() == 1);
 
     // A command without secrets still goes through the same session.
     auto plain = ClassifiedCommandTestAccess::make(make_well_formed_cmd("plain-gw"));
     CHECK(registry.send_to("dev-gw", plain));
     CHECK(registry.drain_gateway_pending().size() == 1);
     CHECK(refused(metrics, "gateway_route") == 1);
+    CHECK(plain.secret_refusals() == 0);
+    // A copy shares the tally (the sinks copy the command): the refusal counted through it shows.
+    const auto copy = classified;
+    CHECK_FALSE(registry.send_to("dev-gw", copy));
+    CHECK(classified.secret_refusals() == 2);
+    CHECK(copy.secret_refusals() == 2);
 }
 
 TEST_CASE("secret delivery: send_via_directory refuses with no local session and with a session that "
@@ -1207,12 +1215,14 @@ TEST_CASE("secret delivery: send_via_directory refuses with no local session and
     CHECK_FALSE(registry.send_via_directory("nobody", classified, "cluster-a"));
     CHECK(registry.drain_gateway_pending().empty());
     CHECK(refused(metrics, "gateway_route") == 1);
+    CHECK(classified.secret_refusals() == 1);
 
     // A local session with no stream and no gateway: the fall-through queue.
     (void)registry.register_agent(make_agent_info("dev-local"));
     CHECK_FALSE(registry.send_via_directory("dev-local", classified, "cluster-a"));
     CHECK(registry.drain_gateway_pending().empty());
     CHECK(refused(metrics, "gateway_route") == 2);
+    CHECK(classified.secret_refusals() == 2); // both directory-route queue sites tally
 
     // Unchanged for a command with no secrets: both still queue.
     auto plain = ClassifiedCommandTestAccess::make(make_well_formed_cmd("plain-dir"));
@@ -1240,17 +1250,20 @@ TEST_CASE("secret delivery: a direct stream attached without the identity flag i
     CHECK(stream.writes == 0);
     CHECK(refused(metrics, "unbound_stream") == 1);
     CHECK(refused(metrics, "gateway_route") == 0);
+    CHECK(secret.secret_refusals() == 1);
 
     // The broadcast path judges each recipient the same way.
     CHECK(registry.send_to_all(secret) == 0);
     CHECK(stream.writes == 0);
     CHECK(refused(metrics, "unbound_stream") == 2);
+    CHECK(secret.secret_refusals() == 2);
 
     auto plain = ClassifiedCommandTestAccess::make(make_well_formed_cmd("plain-unbound"));
     CHECK(registry.send_to("dev-direct", plain));
     CHECK(stream.writes == 1);
     CHECK(stream.last.secrets_size() == 0);
     CHECK(refused(metrics, "unbound_stream") == 2);
+    CHECK(plain.secret_refusals() == 0); // a command with no secret never tallies
     registry.detach_stream(session, &stream);
 }
 

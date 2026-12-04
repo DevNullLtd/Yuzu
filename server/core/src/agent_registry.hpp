@@ -318,6 +318,24 @@ public:
         return kill_switched_os_;
     }
 
+    /// ADR-3011 D4: how many targets of THIS dispatch the send path refused a secret to (a
+    /// gateway-routed session, the HA directory route, an unbound stream), counted by
+    /// `refuse_secret_route` through every copy of the command. The dispatch site reads it after
+    /// the fan-out and writes ONE aggregate `command.dispatch_withheld` audit row when it is
+    /// non-zero (reason `secret_route_refused`), so a refusal is audited as well as counted. Zero
+    /// for a command that carries no secret.
+    [[nodiscard]] std::size_t secret_refusals() const noexcept {
+        return secret_refusals_ ? secret_refusals_->load(std::memory_order_relaxed) : 0;
+    }
+
+    /// Counts one refused target. Called only by `refuse_secret_route` (agent_registry.cpp), the
+    /// one place a send path refuses a secret; it changes nothing on the wire message, so it
+    /// weakens none of this type's invariants.
+    void note_secret_refusal() const noexcept {
+        if (secret_refusals_)
+            secret_refusals_->fetch_add(1, std::memory_order_relaxed);
+    }
+
     /// ADR-3011: the delivered secret values (when the command carries any) are zeroed when the
     /// command is destroyed. Copy and move CONSTRUCTION stay (a copy wipes its own values on its
     /// own destruction); ASSIGNMENT is deleted, because it would replace a secret-bearing message
@@ -340,10 +358,16 @@ private:
 
     explicit ClassifiedCommand(pb::CommandRequest cmd,
                                std::unordered_set<std::string> kill_switched_os = {})
-        : cmd_(std::move(cmd)), kill_switched_os_(std::move(kill_switched_os)) {}
+        : cmd_(std::move(cmd)), kill_switched_os_(std::move(kill_switched_os)),
+          // Allocated only for a command that carries a secret (attach is the last step before
+          // construction); the defaulted copy and move constructors share it.
+          secret_refusals_(carries_secrets(cmd_)
+                               ? std::make_shared<std::atomic<std::size_t>>(0)
+                               : nullptr) {}
 
     pb::CommandRequest cmd_;
     std::unordered_set<std::string> kill_switched_os_;
+    std::shared_ptr<std::atomic<std::size_t>> secret_refusals_;
 };
 
 static_assert(!std::is_copy_assignable_v<ClassifiedCommand> &&

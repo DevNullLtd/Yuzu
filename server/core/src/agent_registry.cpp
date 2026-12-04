@@ -870,14 +870,17 @@ bool gateway_capability_missing(const AgentSession& session, yuzu::MetricsRegist
 /// ADR-3011 D4: a secret-bearing command is never queued for a gateway, never sent through the HA
 /// directory route and never written to a stream that did not prove the agent. Counted
 /// (`yuzu_server_secret_delivery_refused_total{reason}`) and logged naming the agent and the
-/// command id only, like `gateway_capability_missing` above. A command with no secrets is never
-/// refused here. `reason` is `gateway_route` or `unbound_stream`.
+/// command id only, like `gateway_capability_missing` above, and tallied on the command
+/// (`ClassifiedCommand::secret_refusals`) so the dispatch site writes one aggregate audit row
+/// (docs/observability-conventions.md: a denied operation emits an audit event). A command with no
+/// secrets is never refused here. `reason` is `gateway_route` or `unbound_stream`.
 bool refuse_secret_route(const ClassifiedCommand& cmd, yuzu::MetricsRegistry& metrics,
                          const std::string& agent_id, std::string_view reason) {
     if (!carries_secrets(cmd.wire()))
         return false;
     metrics.counter("yuzu_server_secret_delivery_refused_total", {{"reason", std::string(reason)}})
         .increment();
+    cmd.note_secret_refusal(); // the dispatch site audits ONE aggregate row from this tally
     spdlog::warn("send: refusing to deliver secret-bearing command {} to agent {} ({})",
                  ::yuzu::log_id_token(cmd.wire().command_id()), ::yuzu::log_id_token(agent_id),
                  reason);
