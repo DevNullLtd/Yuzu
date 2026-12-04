@@ -5113,12 +5113,29 @@ own database connection in the same transaction as the membership read. Differen
 a missing actual version for a recorded version, or an invalid index in `result_set_store`
 when the versions agree return `RESULT_SET_ORDERING_UNAVAILABLE`. SQLSTATE 42501 returns
 `RESULT_SET_CATALOG_PERMISSION_DENIED` with a null retry hint. Restore the Yuzu PostgreSQL
-role’s catalog privileges. Other catalog query failures return the ordinary store error. Both failures leave the child uncreated. The
-result-set check has no dedicated metric or alert. Repair the indexes before refreshing
-the recorded version. Equal versions release the refusal if the check finds no invalid
-result-set index. PostgreSQL's refresh command cannot establish that the rebuild completed.
-After an out-of-order refresh or a change in sorting with the same reported version, compare
-or recreate affected result sets before using them as scopes, including exclusions.
+role’s access to read `pg_catalog.pg_attribute`, `pg_database`, `pg_index`, `pg_class`
+and `pg_namespace`, and to execute `pg_catalog.pg_database_collation_actual_version(oid)`.
+Other catalog query failures return the ordinary store error. Each refusal leaves the child
+uncreated. The result-set check has no dedicated metric or alert.
+
+After a locale change, including a libc or ICU update that changes sort order, rebuild the
+affected indexes before refreshing the recorded version. An invalid index in
+`result_set_store` also holds the producer while versions agree. Follow the repair steps
+below for a failed concurrent rebuild and verify every affected index is valid.
+A version refresh records the version only. Sorting can change while the reported version
+stays the same, in which case this check can pass before the indexes have been repaired.
+
+If the maintenance sequence was missed, suspend scope use of potentially affected sets,
+including `NOT from_result_set` exclusions. From `result_set_store.result_sets`, inspect
+`created_at`, `source_kind` and `parent_id` to identify parented inventory-query sets
+created between the locale change and completion of the rebuild. Follow `parent_id`
+through subsequent children too, even those created after the repair. Use
+`result_set.create` audit records to identify the operators involved. After index repair,
+recreate the queries in parent-first order using verified parents. Compare the full device
+ID lists for the stored and recreated sets under the same authorized visibility. Live
+inventory can have changed since the original query. If the original membership cannot be
+verified, switch dependent scopes, exclusions and schedules to the verified replacement
+sets before resuming use.
 
 **What a mismatch pauses and refuses (the collation gate).** Each replica keeps one lock-free value, the collation gate, that every check sets from the last CONCLUSIVE verdict (a match, "not applicable" or a mismatch), never from the latest verdict alone, so a check that cannot run does not change it. It has three states:
 
