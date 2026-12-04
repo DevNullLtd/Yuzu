@@ -217,10 +217,11 @@ exec bash "$fixture_root/scripts/run-tests.sh" "$2"
 
 
 # What each case costs, in seconds: the median of three runs on an idle Windows host (BigSenga, Git
-# Bash, 2026-12-04, after the Common Test split; CI's MSYS2 runner is about three times slower). The cases that run the
-# Common Test summary step cost the most. Only the ratios matter: they decide the shards below.
-# A case missing from this table, or an entry with no case, fails every shard, so the table cannot
-# drift from the class.
+# Bash, 2026-12-04, after the Common Test split; CI's MSYS2 runner is about three times slower).
+# The costliest cases are the store-stub one and those that run the Common Test summary step. Only
+# the ratios matter: they decide the shards below. A case missing from this table, or an entry with
+# no case, fails every shard, so the table cannot drift from the class. Each shard prints its
+# estimated load beside its case durations, so a CI log shows when the table needs re-measuring.
 SHARD_COST = {
     "test_both_binaries_receive_selected_build_root_over_stale_environment": 0.29,
     "test_common_test_rejects_cancelled_tests": 0.88,
@@ -250,7 +251,11 @@ def _case_name(case):
 
 def assign_shards(cases, count):
     """Split `cases` into `count` shards of about equal SHARD_COST: the costliest case first, each into
-    the cheapest shard so far (ties to the lower shard), so the split is the same on every host."""
+    the cheapest shard so far (ties to the lower shard), so the split is the same on every host.
+
+    scripts/gateway_eunit_shards.py splits the gateway EUnit modules the same way, but gives an
+    unknown module a default weight; here an unknown case fails instead, because there are few
+    cases and an unmeasured one could land the costly cases in one shard again (#8371)."""
     names = {_case_name(case) for case in cases}
     if names != set(SHARD_COST):
         sys.exit(f"SHARD_COST is out of date: no cost for {sorted(names - set(SHARD_COST))}, "
@@ -282,7 +287,11 @@ if __name__ == "__main__":
     if not 0 <= index < count:
         sys.exit(f"shard {index}/{count} is out of range")
     cases = list(_each_test(unittest.defaultTestLoader.loadTestsFromTestCase(RunnerPlatform)))
-    shard = sorted(assign_shards(cases, count)[index], key=lambda case: case.id())
+    shards = assign_shards(cases, count)
+    shard = sorted(shards[index], key=lambda case: case.id())
+    estimate = sum(SHARD_COST[_case_name(case)] for case in shard)
+    print(f"shard {index}/{count}: {len(shard)} cases, estimated {estimate:.2f} of "
+          f"{sum(SHARD_COST.values()):.2f} s (SHARD_COST)", file=sys.stderr)
     # Each case's duration, so SHARD_COST can be checked against a CI log.
     timing = {"durations": 0} if sys.version_info >= (3, 12) else {}
     outcome = unittest.TextTestRunner(verbosity=1, **timing).run(unittest.TestSuite(shard))
