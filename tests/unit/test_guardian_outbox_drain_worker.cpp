@@ -38,6 +38,13 @@
 #include <thread>
 #include <vector>
 
+#ifndef _WIN32
+#include <signal.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
 using namespace yuzu::agent;
 using namespace std::chrono_literals;
 
@@ -4950,3 +4957,69 @@ TEST_CASE("#5766 S1: stop() raced against the orphan probe with traffic on both 
          << " with an offer() involved), " << not_reclaimed << " were not; traffic thread alive across stop() in "
          << alive << "; its cycles inside stop(): " << ops_during_stop);
 }
+
+#ifndef _WIN32
+// ---------------------------------------------------------------------------
+// #5766 S1 watchdog: a REAL expiry of the helper S1 runs every iteration under, in a forked child.
+//
+// S1's iteration is wrapped in yuzu::test::must_return_within with the default expiry action,
+// which ends the process (hard_exit(3)) after naming the call on stderr. test_bounded_return.hpp
+// says the default action's exit code and message are covered by no retained test, because a unit
+// test cannot end its own process. A forked child can: it calls the SAME helper with the SAME
+// default action (detail::must_return_within_ms with &detail::end_process_on_hang, the exact
+// function must_return_within forwards to) over a call that never returns, with a bound short
+// enough to expire in the test. The parent asserts the child was ended by the watchdog with exit
+// code 3 (not by a signal, and not by returning), and that stderr names the call and the limit.
+//
+// What this does NOT cover: S1's own bound (60 s, scaled) or call name, which are constants at the
+// call site, and a hang inside an S1 iteration itself. fork() without exec in a multi-threaded
+// test process has the residual the reconcile death tests state; the same wait for quiescence is
+// taken before the fork.
+// ---------------------------------------------------------------------------
+TEST_CASE("#5766 S1 watchdog: a forced hang ends the child with exit code 3 and names the call",
+          "[spark][guardian][drain][5766][5766s1watchdog]") {
+    REQUIRE(yuzu::test::wait_until_quiescent());
+    int fds[2] = {-1, -1};
+    REQUIRE(::pipe(fds) == 0);
+    const pid_t pid = ::fork();
+    REQUIRE(pid >= 0);
+    if (pid == 0) {
+        // ---- child ----: stderr goes to the pipe; the call below never returns on its own.
+        ::close(fds[0]);
+        if (::dup2(fds[1], STDERR_FILENO) < 0)
+            ::_exit(90);
+        yuzu::test::detail::must_return_within_ms(
+            std::chrono::milliseconds{300}, "#5766 S1 watchdog forced hang",
+            [] { std::this_thread::sleep_for(std::chrono::seconds{600}); },
+            &yuzu::test::detail::end_process_on_hang);
+        ::_exit(91); // unreachable if the watchdog works; distinct from the expected 3
+    }
+    // ---- parent ----
+    ::close(fds[1]);
+    int status = 0;
+    pid_t reaped = 0;
+    const bool exited = spin_until(
+        [&] {
+            reaped = ::waitpid(pid, &status, WNOHANG);
+            return reaped == pid;
+        },
+        30s);
+    if (!exited) {
+        ::kill(pid, SIGKILL);
+        (void)::waitpid(pid, &status, 0);
+    }
+    std::string err;
+    char buf[512];
+    ssize_t n = 0;
+    while ((n = ::read(fds[0], buf, sizeof(buf))) > 0)
+        err.append(buf, static_cast<std::size_t>(n));
+    ::close(fds[0]);
+
+    INFO("child stderr: " << err);
+    REQUIRE(exited);
+    REQUIRE(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == 3);
+    CHECK(err.find("must_return_within: #5766 S1 watchdog forced hang did not return within 0.3 s; "
+                   "ending the test process") != std::string::npos);
+}
+#endif // _WIN32
