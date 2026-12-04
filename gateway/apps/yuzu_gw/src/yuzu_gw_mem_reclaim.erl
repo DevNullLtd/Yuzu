@@ -25,7 +25,18 @@
 %%%             last pass, it garbage-collects every process holding more than
 %%%             gc_min_bytes, then calls malloc_trim(0), logs one notice line,
 %%%             and resets the peak to the current count. A follow-up pass
-%%%             runs followup_ms later.
+%%%             runs once the count has settled (below).
+%%%   settle    the follow-up pass waits for the storm to end, not a fixed
+%%%             time: it runs at the first tick at least followup_ms after the
+%%%             first pass at which the count has moved by at most
+%%%             settle_fraction over the last settle_ticks ticks, and at the
+%%%             latest followup_max_ms after the first pass. A drop that turns
+%%%             into a reconnect storm (the count falls, then climbs back) gets
+%%%             its follow-up after the climb, when the storm's garbage exists
+%%%             and can be collected; a drain that stays down gets it after
+%%%             followup_ms as before. Measured 2026-12-04 (reconnect storms
+%%%             at 5,000 and 20,000 agents): see the "Giving memory back after
+%%%             a drop" section of docs/user-manual/gateway.md.
 %%%   trim      every trim_interval_ms it calls malloc_trim(0) whatever the
 %%%             count did.
 %%%
@@ -59,7 +70,7 @@
 -export([start_link/0, start_link/1, reclaim_now/0, stats/0]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2]).
 -ifdef(TEST).
--export([decide/3, validate/1]).
+-export([decide/3, settled/3, validate/1]).
 -endif.
 
 -define(REGISTRY_TABLE, yuzu_gw_agents).
@@ -71,6 +82,9 @@
                   min_gap_ms => non_neg_integer(),
                   gc_min_bytes => non_neg_integer(),
                   followup_ms => non_neg_integer(),
+                  followup_max_ms => non_neg_integer(),
+                  settle_ticks => non_neg_integer(),
+                  settle_fraction => number(),
                   trim => boolean(),
                   trim_interval_ms => non_neg_integer(),
                   count_fun => fun(() -> non_neg_integer())}.
@@ -91,6 +105,14 @@ defaults() ->
       %% a second pass once the closing connections have gone: the count
       %% falls before their processes and buffers are freed (0: no second pass)
       followup_ms => 30000,
+      %% ... and not before the count has settled: moved by at most
+      %% settle_fraction (of the larger reading) over settle_ticks ticks.
+      %% settle_ticks 0: the follow-up runs at followup_ms, settled or not.
+      settle_ticks => 2,
+      settle_fraction => 0.02,
+      %% the follow-up runs by this long after the first pass whatever the
+      %% count does (a fleet that never settles still gets its second pass)
+      followup_max_ms => 90000,
       %% malloc_trim(0) after each pass (glibc only; a no-op elsewhere)
       trim => true,
       %% malloc_trim(0) on its own every 5 minutes (0: never)
@@ -117,7 +139,8 @@ stats() ->
 init(Opts0) ->
     Opts = validate(Opts0),
     St = #{opts => Opts, peak => 0, last => undefined, reclaims => 0, trims => 0,
-           count_errors => 0, trim_warned => false, last_result => none},
+           count_errors => 0, trim_warned => false, last_result => none,
+           followup => none, followups => 0},
     case maps:get(enabled, Opts) of
         true ->
             _ = erlang:send_after(maps:get(interval_ms, Opts), self(), tick),
@@ -144,29 +167,81 @@ handle_info(tick, #{opts := Opts} = St0) ->
     case count(St0) of
         {undefined, St1} ->
             {noreply, St1};
-        {N, #{peak := Peak0, last := Last} = St1} ->
-            Peak = max(Peak0, N),
+        {N, St1} ->
             Now = erlang:monotonic_time(millisecond),
-            GapOk = Last =:= undefined orelse Now - Last >= maps:get(min_gap_ms, Opts),
-            case GapOk andalso decide(N, Peak, Opts) =:= reclaim of
-                true ->
-                    {_Result, St2} = reclaim(N, St1),
-                    arm_followup(Opts),
-                    {noreply, St2};
-                false ->
-                    {noreply, St1#{peak := Peak}}
+            case followup_due(N, Now, St1) of
+                {true, St2} ->
+                    {noreply, run_followup(N, St2)};
+                {false, St2} ->
+                    {noreply, maybe_reclaim(N, Now, St2)}
             end
     end;
-handle_info(followup, St0) ->
+handle_info({followup_deadline, Ref}, #{followup := #{ref := Ref}} = St0) ->
     {Agents, St1} = count(St0),
-    {_Result, St2} = reclaim(Agents, St1),
-    {noreply, St2};
+    {noreply, run_followup(Agents, St1)};
+handle_info({followup_deadline, _StaleRef}, St) ->
+    {noreply, St};
 handle_info(trim, #{opts := Opts} = St) ->
     arm_trim(Opts),
     {_, St1} = trim(St),
     {noreply, St1};
 handle_info(_Info, St) ->
     {noreply, St}.
+
+%% The drop rule: a pass when the count has fallen far enough below the peak
+%% and min_gap_ms has passed since the last pass; it arms the follow-up.
+maybe_reclaim(N, Now, #{opts := Opts, peak := Peak0, last := Last} = St) ->
+    Peak = max(Peak0, N),
+    GapOk = Last =:= undefined orelse Now - Last >= maps:get(min_gap_ms, Opts),
+    case GapOk andalso decide(N, Peak, Opts) =:= reclaim of
+        true ->
+            {_Result, St1} = reclaim(N, St),
+            arm_followup(N, St1);
+        false ->
+            St#{peak := Peak}
+    end.
+
+%% Arms the follow-up after a count-triggered pass: a deadline timer at
+%% followup_max_ms (or followup_ms when settle_ticks is 0) and the settle
+%% watch the ticks feed. A pass the count triggers while a follow-up is
+%% pending replaces it (its deadline message is then stale and ignored).
+arm_followup(_N, #{opts := #{followup_ms := 0}} = St) ->
+    St#{followup := none};
+arm_followup(N, #{opts := Opts, last := T0} = St) ->
+    Deadline = case maps:get(settle_ticks, Opts) of
+                   0 -> maps:get(followup_ms, Opts);
+                   _ -> max(maps:get(followup_ms, Opts), maps:get(followup_max_ms, Opts))
+               end,
+    Ref = make_ref(),
+    _ = erlang:send_after(Deadline, self(), {followup_deadline, Ref}),
+    St#{followup := #{ref => Ref, armed => T0, counts => [N]}}.
+
+%% {Due, State}: feeds the tick's count to a pending follow-up's settle
+%% watch and says whether the follow-up runs now.
+followup_due(_N, _Now, #{followup := none} = St) ->
+    {false, St};
+followup_due(N, Now, #{followup := #{armed := T0, counts := Cs0} = F, opts := Opts} = St) ->
+    K = maps:get(settle_ticks, Opts),
+    Cs = lists:sublist([N | Cs0], K + 1),
+    St1 = St#{followup := F#{counts := Cs}},
+    Due = K > 0 andalso Now - T0 >= maps:get(followup_ms, Opts)
+          andalso settled(Cs, K, maps:get(settle_fraction, Opts)),
+    {Due, St1}.
+
+%% @doc Settled: K + 1 readings (the current one and the K before it) of
+%% which the highest and lowest differ by at most Fraction of the highest.
+-spec settled([non_neg_integer()], non_neg_integer(), number()) -> boolean().
+settled(Counts, K, Fraction) when length(Counts) >= K + 1, K > 0 ->
+    Hi = lists:max(Counts),
+    Hi - lists:min(Counts) =< Fraction * Hi;
+settled(_Counts, _K, _Fraction) ->
+    false.
+
+%% The follow-up pass. It is not held back by min_gap_ms; it does not move
+%% the peak a later drop is measured from except as any pass does.
+run_followup(Agents, #{followups := Fs} = St) ->
+    {_Result, St1} = reclaim(Agents, St#{followup := none}),
+    St1#{followups := Fs + 1}.
 
 %% @doc reclaim when the count N has fallen far enough below the peak.
 -spec decide(non_neg_integer(), non_neg_integer(), map()) -> reclaim | wait.
@@ -228,9 +303,6 @@ arm_trim(#{trim := false}) -> ok;
 arm_trim(#{trim_interval_ms := 0}) -> ok;
 arm_trim(#{trim_interval_ms := Ms}) -> _ = erlang:send_after(Ms, self(), trim), ok.
 
-arm_followup(#{followup_ms := 0}) -> ok;
-arm_followup(#{followup_ms := Ms}) -> _ = erlang:send_after(Ms, self(), followup), ok.
-
 %% {Count, State}; Count is undefined (and count_errors incremented) when the
 %% count function raised or did not return a non-negative integer.
 count(#{opts := #{count_fun := F}, count_errors := E} = St) ->
@@ -285,5 +357,6 @@ valid(enabled, V) -> is_boolean(V);
 valid(trim, V) -> is_boolean(V);
 valid(interval_ms, V) -> is_integer(V) andalso V > 0;
 valid(drop_fraction, V) -> is_number(V) andalso V > 0 andalso V =< 1;
+valid(settle_fraction, V) -> is_number(V) andalso V >= 0 andalso V =< 1;
 valid(count_fun, V) -> is_function(V, 0);
 valid(_NonNegInteger, V) -> is_integer(V) andalso V >= 0.
