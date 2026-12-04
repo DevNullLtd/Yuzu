@@ -10,8 +10,9 @@
 // coverage reason (config_over_parse_bound) when larger; includes nest at most kMaxIncludeDepth
 // deep, a listing returns at most kMaxListEntries names and a source reads at most kMaxSourceFiles
 // files, each a coverage reason when hit. A path a config names through an include spends the file
-// bound whether or not it exists, and so does the listing of an include glob; a plan candidate that is not
-// there does not. An include glob's pattern is capped at kMaxGlobLeafBytes. Memory held by a leg is
+// bound whether or not it exists, and so does the listing of an include glob and every candidate that came
+// from a listing (a wildcard leaf), whether or not it is still there; a plan candidate that was never listed
+// and is not there does not. An include glob's pattern is capped at kMaxGlobLeafBytes. Memory held by a leg is
 // the row in hand plus one file buffer per include level; that assembled buffer is wiped before it is
 // released, on a parser exception too. The reader's own chunk copies are the reader's, and are not wiped.
 //
@@ -90,7 +91,7 @@ inline constexpr std::size_t kMaxSourceRows = 20000;   ///< rows one source offe
 inline constexpr std::size_t kMaxOversizeReads = 4;    ///< files over kMaxConfigBytes one source reads before it reads no more
 
 /// Sources whose format or location still needs a spike on a lab host: their parser, reason or whole read is
-/// from documentation or is not bound yet. Stage A ran none of the spikes. Every fixture of every source is
+/// from documentation or is not bound yet. None of the spikes has run. Every fixture of every source is
 /// constructed from a documented format and none is a capture. The real-host proof of the other sources runs
 /// before the action that reads them ships; a source on this list stays unproven until a capture is committed
 /// as a fixture a test loads, or the source ends `unsupported` with its reason and an issue. What each spike
@@ -1204,7 +1205,7 @@ inline SourceSpec sqlserver() {
 
 namespace detail {
 
-/// No call is made in stage A: the argv runner is added, with its row in docs/agent-spawn-sink-manifest.md,
+/// No call is made yet: the argv runner is added, with its row in docs/agent-spawn-sink-manifest.md,
 /// together with the spike that proves `profiles show` (kUnverifiedSources), so until then the source says it
 /// could not read the profiles.
 inline SourceSpec mac_profiles() {

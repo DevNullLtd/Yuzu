@@ -357,7 +357,7 @@ inline constexpr std::size_t kMaxOpensslPassedSections = 256;
 /// emitted from the sections the `ssl_conf` chain reaches (scope `ssl_conf.<name>`). The chain is read in ONE
 /// pass, so it must be defined before it is used, which is how every shipped configuration is laid out. A
 /// section whose header was passed before the chain named it is not read: the source is partial with reason
-/// `unsupported_layout` and gets no default row (reading such a file is a later change).
+/// `unsupported_layout` and gets no default row (this report does not read such a file).
 inline bool parse_openssl_cnf(std::string_view text, const FileCtx& f, OpensslState& st, Emitter& out,
                               const IncludeFn& inc) {
     return for_each_logical_line(text, [&](std::size_t no, std::string_view raw) {

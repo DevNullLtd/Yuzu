@@ -701,11 +701,18 @@ TEST_CASE("protocols legs: a registry child or value the reader could not open e
     const auto g = collect(find(plan_windows(), "win.schannel.protocols"), c);
     CHECK(g.end.state == CoverageState::inaccessible);
     CHECK(g.end.reason == reason::permission_denied); // ERROR_ACCESS_DENIED names itself
-    std::size_t defaults = 0;
-    for (const auto& row : g.rows)
-        if (row.find("|TLS 1.0\\Client") != std::string::npos && row.find("|default|") != std::string::npos)
-            ++defaults;
-    CHECK(defaults == 0);
+    // a default row of the refused role: scope `protocol=TLS 1.0`, role client, origin default
+    const auto client_defaults = [](const Got& got) {
+        return std::count_if(got.rows.begin(), got.rows.end(), [](const std::string& row) {
+            return row.starts_with("proto|tls|schannel|client|default|") &&
+                   row.find("|protocol=TLS 1.0|") != std::string::npos;
+        });
+    };
+    CHECK(client_defaults(g) == 0);
+    // the control forces one (the Client key is not listed at all): the same count must see it, so it can fail
+    Fake forced;
+    forced.regs[tls10] = reg_children({child("Server", {dword("Enabled", 1), dword("DisabledByDefault", 0)})});
+    CHECK(client_defaults(collect(find(plan_windows(), "win.schannel.protocols"), forced)) == 1);
 
     // The same key deleted since it was listed (2) is simply not there: a default row, a complete source.
     win::RegKeyValues gone = child("Client");
@@ -1151,6 +1158,68 @@ TEST_CASE("protocols legs: a default row is claimed only for a source that was r
     check("linux.openvpn", plan_linux(), ovpn_quote, CoverageState::partial, reason::malformed_config, ovpn_whole);
 }
 
+TEST_CASE("protocols legs: a distribution's default link is named link_not_followed and gives no default row (#9495)",
+          "[protocols][legs]") {
+    // each case: the link ends the source with link_not_followed and says nothing by default; the control makes
+    // the same entry a regular file, which is read (and then does yield a default row, so the check can fail)
+    const auto linked = [](const SourceSpec& spec, Fake& broken, Fake& regular, std::string_view id) {
+        INFO(id);
+        const auto b = collect(spec, broken);
+        CHECK(b.end.reason == reason::link_not_followed);
+        CHECK(b.end.state != CoverageState::complete);
+        CHECK_FALSE(has_default(b));
+        const auto r = collect(spec, regular);
+        CHECK(r.end.state == CoverageState::complete);
+        CHECK(r.end.reason != reason::link_not_followed);
+        return r;
+    };
+
+    // Debian and Ubuntu: nginx's sites-enabled holds links
+    const std::string nginx_conf = "http {\n include /etc/nginx/sites-enabled/*;\n server { listen 443 ssl; }\n}\n";
+    Fake nginx_link;
+    nginx_link.files["/etc/nginx/nginx.conf"] = nginx_conf;
+    nginx_link.dirs["/etc/nginx/sites-enabled"] = {};
+    nginx_link.skipped["/etc/nginx/sites-enabled"] = {{"default", reason::link_not_followed}};
+    Fake nginx_file;
+    nginx_file.files["/etc/nginx/nginx.conf"] = nginx_conf;
+    nginx_file.dirs["/etc/nginx/sites-enabled"] = {"default"};
+    nginx_file.files["/etc/nginx/sites-enabled/default"] = "# nothing\n";
+    CHECK(has_default(linked(find(plan_linux(), "linux.nginx"), nginx_link, nginx_file, "nginx sites-enabled")));
+
+    // Debian and Ubuntu: Apache's sites-enabled holds links
+    const std::string apache_conf = "IncludeOptional sites-enabled/*.conf\n<VirtualHost *:443>\nSSLEngine on\n</VirtualHost>\n";
+    Fake apache_link;
+    apache_link.files["/etc/apache2/apache2.conf"] = apache_conf;
+    apache_link.dirs["/etc/apache2/sites-enabled"] = {};
+    apache_link.skipped["/etc/apache2/sites-enabled"] = {{"000-default.conf", reason::link_not_followed}};
+    Fake apache_file;
+    apache_file.files["/etc/apache2/apache2.conf"] = apache_conf;
+    apache_file.dirs["/etc/apache2/sites-enabled"] = {"000-default.conf"};
+    apache_file.files["/etc/apache2/sites-enabled/000-default.conf"] = "# nothing\n";
+    CHECK(has_default(linked(find(plan_linux(), "linux.apache"), apache_link, apache_file, "apache sites-enabled")));
+
+    // RHEL: a crypto-policies back-end is a link into /usr/share/crypto-policies
+    Fake rhel_link;
+    rhel_link.file_status["/etc/crypto-policies/back-ends/opensslcnf.config"] = ReadStatus::link;
+    Fake rhel_file;
+    rhel_file.files["/etc/crypto-policies/back-ends/opensslcnf.config"] = "MinProtocol = TLSv1.2\n";
+    (void)linked(find(plan_linux(), "linux.crypto_policies"), rhel_link, rhel_file, "crypto-policies back-end");
+
+    // a JDK's conf directory is a link on a packaged JDK
+    const auto jdk = [](const std::string& text, bool link) {
+        Fake f;
+        f.subdirs["/usr/lib/jvm"] = {"jdk-17"};
+        if (link)
+            f.file_status["/usr/lib/jvm/jdk-17/conf/security/java.security"] = ReadStatus::link;
+        else
+            f.files["/usr/lib/jvm/jdk-17/conf/security/java.security"] = text;
+        return f;
+    };
+    Fake jdk_link = jdk({}, true);
+    Fake jdk_file = jdk("# nothing\n", false);
+    CHECK(has_default(linked(find(plan_linux(), "linux.java"), jdk_link, jdk_file, "jdk conf")));
+}
+
 TEST_CASE("protocols legs: the crypto-policies java back-end is a fragment and gets no default row", "[protocols][legs]") {
     Fake f;
     f.files["/etc/crypto-policies/back-ends/java.config"] = "jdk.certpath.disabledAlgorithms=MD2\n";
@@ -1166,13 +1235,16 @@ TEST_CASE("protocols legs: a NetworkManager keyfile or an OpenVPN profile named 
     Fake n;
     n.dirs[nm_dir] = {"Zed-CorpWifi-Alice.nmconnection", "Alice Home VPN.nmconnection", "Bob.nmconnection"};
     for (const auto& name : n.dirs[nm_dir])
-        n.files[nm_dir + "/" + name] = "[802-1x]\neap=tls\nca-cert=/etc/ssl/ca.pem\n";
+        n.files[nm_dir + "/" + name] = "[802-1x]\neap=tls\nca-cert=/etc/ssl/ca.pem\nclient-cert=/etc/ssl/client.pem\n";
     const auto g = collect(find(plan_linux(), "linux.networkmanager"), n);
-    // byte order of the file names: "Alice Home VPN" #1, "Bob" #2, "Zed-CorpWifi-Alice" #3
-    REQUIRE(g.rows.size() == 6);
-    CHECK(g.rows[0].find("|" + nm_dir + "/#1|") != std::string::npos);
-    CHECK(g.rows[2].find("|" + nm_dir + "/#2|") != std::string::npos);
-    CHECK(g.rows[4].find("|" + nm_dir + "/#3|") != std::string::npos);
+    // byte order of the file names: "Alice Home VPN" #1, "Bob" #2, "Zed-CorpWifi-Alice" #3; each profile gives the
+    // eap setting, the CA reference and the certificate reference, all under the directory-plus-ordinal locator
+    REQUIRE(g.rows.size() == 9);
+    for (std::size_t profile = 0; profile < 3; ++profile)
+        for (std::size_t k = 0; k < 3; ++k)
+            CHECK(g.rows[profile * 3 + k].find("|" + nm_dir + "/#" + std::to_string(profile + 1) + "|") != std::string::npos);
+    CHECK(g.rows[1].starts_with("binding|")); // the CA
+    CHECK(g.rows[2].starts_with("binding|")); // the certificate
     for (const auto& row : g.rows)
         for (const auto* name : {"Alice", "Bob", "CorpWifi", "Zed", "Home VPN", ".nmconnection"})
             CHECK(row.find(name) == std::string::npos);
@@ -1182,18 +1254,22 @@ TEST_CASE("protocols legs: a NetworkManager keyfile or an OpenVPN profile named 
     Fake o;
     o.dirs["/etc/openvpn"] = {"alice-home.conf", "work.conf"};
     o.dirs["/etc/openvpn/client"] = {"bob.conf"};
-    o.files["/etc/openvpn/alice-home.conf"] = "client\nca ca.pem\ntls-version-min 1.2\n";
+    o.files["/etc/openvpn/alice-home.conf"] = "client\nca ca.pem\ncert alice-client.pem\ntls-version-min 1.2\n";
     o.files["/etc/openvpn/work.conf"] = "client\ntls-version-min 1.3\n";
     o.files["/etc/openvpn/client/bob.conf"] = "client\ntls-version-min 1.2\n";
     const auto h = collect(find(plan_linux(), "linux.openvpn"), o);
-    REQUIRE(h.rows.size() == 4);
+    REQUIRE(h.rows.size() == 5);
     CHECK(h.rows[0].find("|/etc/openvpn/#1:2|") != std::string::npos); // the ca binding, line 2
     CHECK(h.rows[0].find("|/etc/openvpn/ca.pem|") != std::string::npos);
-    CHECK(h.rows[1].find("|/etc/openvpn/#1:3|") != std::string::npos);
-    CHECK(h.rows[2].find("|/etc/openvpn/#2:2|") != std::string::npos);
-    CHECK(h.rows[3].find("|/etc/openvpn/client/#1:2|") != std::string::npos);
+    CHECK(h.rows[1].find("|/etc/openvpn/#1:3|") != std::string::npos); // the certificate binding, line 3
+    CHECK(h.rows[1].find("|/etc/openvpn/alice-client.pem|") != std::string::npos);
+    CHECK(h.rows[2].find("|/etc/openvpn/#1:4|") != std::string::npos);
+    CHECK(h.rows[3].find("|/etc/openvpn/#2:2|") != std::string::npos);
+    CHECK(h.rows[4].find("|/etc/openvpn/client/#1:2|") != std::string::npos);
+    // a CERTIFICATE'S own name is in its binding's `ref` (it is a path the config names); the PROFILE's name is in no
+    // locator and no other field
     for (const auto& row : h.rows)
-        for (const auto* name : {"alice", "work", "bob", ".conf"})
+        for (const auto* name : {"work", "bob", "alice-home", ".conf"})
             CHECK(row.find(name) == std::string::npos);
 
     // Windows keeps its separator and macOS its alias.
@@ -1570,7 +1646,7 @@ TEST_CASE("protocols legs: mac.profiles makes no call and ends inaccessible, and
     CHECK(g.end.reason == reason::profiles_not_readable);
     CHECK_FALSE(g.end.interrupted);
     CHECK(g.rows.empty());
-    CHECK(f.calls.empty()); // no runner exists in stage A: the source never touches a boundary
+    CHECK(f.calls.empty()); // no runner exists: the source never touches a boundary
 
     Fake m;
     m.dirs["/Library/Managed Preferences"] = {"com.example.plist", "bin.plist", "notes.txt"};
@@ -1584,7 +1660,7 @@ TEST_CASE("protocols legs: mac.profiles makes no call and ends inaccessible, and
     CHECK(h.rows[0].find("|com.example|") != std::string::npos);
 }
 
-TEST_CASE("protocols legs: a parser that throws propagates out of the file read, which wipes its buffer on the way",
+TEST_CASE("protocols legs: a parser that throws propagates out of the file read",
           "[protocols][legs]") {
     Fake f;
     f.files["/etc/gnutls/config"] = "[priorities]\nSYSTEM=NORMAL\n";

@@ -583,8 +583,8 @@ namespace detail {
 /// inferred from a whole file goes through here; a default that is the answer of one registry read does not.
 [[nodiscard]] inline bool emit_default_if_complete(Emitter& out, const FileCtx& f, Role role, std::string scope,
                                                    std::string key, std::string_view value) {
-    if (out.end().interrupted || out.end().state != CoverageState::complete)
-        return true;
+    if (out.end().state != CoverageState::complete)
+        return true; // (an interrupted emitter refuses the row itself)
     return out.emit(make_default(f, role, std::move(scope), std::move(key), value));
 }
 

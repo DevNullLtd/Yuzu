@@ -152,6 +152,22 @@ TEST_CASE("protocols model: the largest possible row fits kMaxProtoRowBytes", "[
     CHECK(format_row(r).size() <= kMaxProtoRowBytes);
 }
 
+TEST_CASE("protocols model: a value that names only pin-source is withheld, each PIN spelling on its own", "[protocols][model]") {
+    FileCtx f{"linux.nginx", "nginx", Family::tls, "/etc/nginx/nginx.conf"};
+    // `pin-source` alone (no `pin-value` beside it): deleting that half of the test fails here, not elsewhere
+    for (const char* value : {"PrivateKey pkcs11:token=x;pin-source=file:/etc/pin", "PIN-SOURCE=file:/etc/pin",
+                              "pkcs11:token=x?Pin-Source=file:/etc/pin"}) {
+        INFO(value);
+        const auto s = make_setting(f, Role::server, Origin::explicit_, 1, "http", "ssl_conf_command", value);
+        CHECK(s.value == "-");
+    }
+    CHECK(make_setting(f, Role::server, Origin::explicit_, 1, "http", "ssl_conf_command", "PrivateKey pkcs11:token=x;pin-value=1")
+              .value == "-");
+    // control: the same key with a plain value is shown as written
+    CHECK(make_setting(f, Role::server, Origin::explicit_, 1, "http", "ssl_conf_command", "PrivateKey /etc/ssl/k.pem").value ==
+          "PrivateKey /etc/ssl/k.pem");
+}
+
 TEST_CASE("protocols model: a sink that answers false stops the emitter at once", "[protocols][model]") {
     int seen = 0;
     ParseEnd end;
