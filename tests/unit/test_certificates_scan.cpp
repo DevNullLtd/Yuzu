@@ -1018,3 +1018,210 @@ TEST_CASE("scan rows: a scan cursor is refused by discover and a discover cursor
     CHECK(back.exit_code == 1);
     CHECK(back.trailer.starts_with("discover|invalid|bad_cursor|"));
 }
+
+// ---- the real plugin ----
+//
+// The built certificates plugin is loaded and its real init (the cursor key) runs, so the real per-OS plan executes
+// on the build host. UNGUARDED on every OS; only the per-OS assertions inside a body are #if'd. The live-host case
+// asserts shape and closed vocabularies, never which files a CI runner holds. The roots are fixed system locations:
+// there is no tree to point them at, which is why every rule that needs one is proved over an injected tree above.
+
+namespace {
+
+namespace fs = std::filesystem;
+
+constexpr std::size_t kCapture = 32u * 1024 * 1024;
+
+#if defined(_WIN32)
+constexpr const char* kPluginExt = ".dll";
+#elif defined(__APPLE__)
+constexpr const char* kPluginExt = ".dylib";
+#else
+constexpr const char* kPluginExt = ".so";
+#endif
+
+fs::path find_plugin() {
+    const std::string lib_name = std::string{"certificates"} + kPluginExt;
+    std::vector<fs::path> candidates;
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4996)
+#endif
+    if (auto* build_root = std::getenv("MESON_BUILD_ROOT"))
+        candidates.emplace_back(fs::path{build_root} / "agents" / "plugins" / "certificates" / lib_name);
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+    candidates.emplace_back(fs::path{"agents"} / "plugins" / "certificates" / lib_name);
+    candidates.emplace_back(fs::path{".."} / "agents" / "plugins" / "certificates" / lib_name);
+    for (const char* b : {"build-macos", "build-linux", "build-windows"})
+        candidates.emplace_back(fs::path{b} / "agents" / "plugins" / "certificates" / lib_name);
+    for (const auto& c : candidates)
+        if (std::error_code ec; fs::exists(c, ec))
+            return c;
+    return {};
+}
+
+struct LoadedPlugin {
+    yuzu::agent::PluginHandle handle;
+    const YuzuPluginDescriptor* descriptor{nullptr};
+};
+
+std::optional<LoadedPlugin> load_plugin() {
+    const auto path = find_plugin();
+    if (path.empty())
+        return std::nullopt;
+    auto loaded = yuzu::agent::PluginHandle::load(path);
+    if (!loaded)
+        return std::nullopt;
+    const auto* d = loaded->descriptor();
+    if (!d)
+        return std::nullopt;
+    return LoadedPlugin{std::move(*loaded), d};
+}
+
+yuzu::agent::LocalDispatcher::Result run_action(const LoadedPlugin& plugin, std::string_view action,
+                                                std::vector<std::pair<std::string, std::string>> params = {}) {
+    std::vector<YuzuParam> raw;
+    for (const auto& [k, v] : params)
+        raw.push_back({k.c_str(), v.c_str()});
+    yuzu::agent::LocalDispatcher dispatcher;
+    return dispatcher.run(plugin.descriptor, action, raw, kCapture);
+}
+
+std::vector<std::string> split_rows(const std::string& captured) {
+    std::vector<std::string> out;
+    std::istringstream ss(captured);
+    std::string line;
+    while (std::getline(ss, line)) {
+        if (!line.empty() && line.back() == '\r')
+            line.pop_back();
+        if (!line.empty())
+            out.push_back(line);
+    }
+    return out;
+}
+
+bool plugin_missing() {
+    if (std::getenv("MESON_BUILD_ROOT") != nullptr)
+        FAIL("certificates plugin library not found under meson test -- the plugin did not build, or link_depends "
+             "is not forcing it to build before this test runs");
+    WARN("certificates plugin library not found -- skipping the LocalDispatcher round-trip");
+    return true;
+}
+
+} // namespace
+
+TEST_CASE("scan plugin: the action is declared on all three legs, and its text states the bounds the code holds",
+          "[certificates_scan][plugin]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        (void)plugin_missing();
+        return;
+    }
+    const auto* d = plugin->descriptor;
+    std::vector<std::string> actions;
+    for (const char* const* a = d->actions; *a != nullptr; ++a)
+        actions.emplace_back(*a);
+    CHECK(actions == std::vector<std::string>{"list", "details", "delete", "discover", "scan"});
+    const YuzuActionDescriptor* found = nullptr;
+    for (std::size_t i = 0; i < d->action_descriptor_count; ++i)
+        if (std::string_view{d->action_descriptors[i].action} == "scan")
+            found = &d->action_descriptors[i];
+    REQUIRE(found != nullptr);
+    CHECK(found->linux_leg.support == YUZU_SUPPORT_SUPPORTED);
+    CHECK(found->macos_leg.support == YUZU_SUPPORT_CONSTRAINED);
+    CHECK(found->windows_leg.support == YUZU_SUPPORT_CONSTRAINED);
+    for (const auto* leg : {&found->linux_leg, &found->macos_leg, &found->windows_leg}) {
+        CHECK(leg->rung == 1);
+        REQUIRE(leg->mechanism != nullptr);
+        REQUIRE(leg->fallback != nullptr);
+    }
+    // each bound the text states is the constant the agent enforces
+    const std::string note = found->linux_leg.fallback;
+    CHECK(note.find(std::to_string(cd::kFileWindowBytes / (1024 * 1024)) + " MiB") != std::string::npos);
+    CHECK(note.find(std::to_string(cd::kSniffBytes / 1024) + " KiB") != std::string::npos);
+    for (const char* format : {"NSS cert8", "BCFKS", "IBM KDB", "BouncyCastle UBER", "Windows SST"})
+        CHECK(note.find(format) != std::string::npos);
+    for (const auto* leg : {&found->macos_leg, &found->windows_leg})
+        CHECK(std::string_view(leg->fallback).find("user_dir_unmeasured") != std::string_view::npos);
+    CHECK(note.find("changeit") == std::string::npos); // the default password's text is one constant, nowhere else
+}
+
+TEST_CASE("scan plugin: an invalid request or a forged cursor is refused with exit code 1 and no read",
+          "[certificates_scan][plugin]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        (void)plugin_missing();
+        return;
+    }
+    yuzu::agent::StandalonePluginContext ctx("certificates", {});
+    REQUIRE(plugin->descriptor->init(ctx.get()) == 0);
+    const auto refuse = [&](std::string_view action, std::vector<std::pair<std::string, std::string>> params,
+                            std::string_view reason) {
+        const auto r = run_action(*plugin, action, std::move(params));
+        CHECK(r.rc == 1);
+        const auto rows = split_rows(r.captured);
+        REQUIRE(rows.size() == 1); // the trailer alone: nothing was read
+        INFO(rows[0]);
+        CHECK(rows[0].starts_with("discover|invalid|" + std::string(reason) + "|seq=0|q="));
+    };
+    // each action refuses the other's source kinds, so neither silently reads nothing
+    refuse("scan", {{"source_kinds", "trust"}}, "bad_source_kinds");
+    refuse("scan", {{"source_kinds", "machine,file"}}, "bad_source_kinds");
+    refuse("discover", {{"source_kinds", "file"}}, "bad_source_kinds");
+    refuse("scan", {{"where", "container.formt eq jks"}}, "unknown_key"); // a typo is never an empty answer
+    refuse("scan", {{"where", "ks.opened_with near x"}}, "unknown_operator");
+    refuse("scan", {{"expires_within_days", "30"}}, "as_of_required");
+    refuse("scan", {{"cursor", "cd1.AAAA.00000000000000000000000000000000"}}, "bad_cursor");
+    // the keys the keystore readers set are filterable, so none answers unknown_key (the control)
+    for (const char* where : {"container.format eq jks", "ks.opened_with eq default_password", "java.entry_type eq trusted_certificate",
+                              "p12.friendly_name exists", "p12.local_key_id exists", "nss.trust contains C"}) {
+        const auto r = run_action(*plugin, "scan", {{"source_kinds", "zzz"}, {"where", where}});
+        const auto rows = split_rows(r.captured);
+        REQUIRE_FALSE(rows.empty());
+        CHECK(rows[0].find("unknown_key") == std::string::npos); // refused for the source kind, never for the key
+    }
+    plugin->descriptor->shutdown(ctx.get());
+}
+
+TEST_CASE("scan plugin: on the build host a slice answers with coverage rows of the scan's own sources and a trailer",
+          "[certificates_scan][plugin]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        (void)plugin_missing();
+        return;
+    }
+    yuzu::agent::StandalonePluginContext ctx("certificates", {});
+    REQUIRE(plugin->descriptor->init(ctx.get()) == 0);
+    const auto r = run_action(*plugin, "scan");
+    CHECK(r.rc == 0);
+    CHECK_FALSE(r.truncated);
+    const auto rows = split_rows(r.captured);
+    REQUIRE_FALSE(rows.empty());
+    const std::string& trailer = rows.back();
+    INFO(trailer);
+    REQUIRE(trailer.starts_with("discover|"));
+    if (trailer.starts_with("discover|busy|")) { // a loaded host: nothing was read, and that is a valid answer
+        plugin->descriptor->shutdown(ctx.get());
+        return;
+    }
+    CHECK(trailer.starts_with("discover|ok|"));
+    std::size_t coverage = 0;
+    bool user_profiles = false;
+    for (const std::string& row : rows) {
+        if (!row.starts_with("coverage|"))
+            continue;
+        ++coverage;
+        CHECK(row.find("|scan:") != std::string::npos); // the scan's own sources, never discover's
+        CHECK(row.find("|file|") != std::string::npos);
+        user_profiles = user_profiles || row.find("scan:user_profiles") != std::string::npos;
+    }
+    CHECK(coverage >= 1);
+#if defined(__APPLE__) || defined(_WIN32)
+    CHECK(user_profiles); // D6: the per-user profiles are named, not read
+#else
+    CHECK_FALSE(user_profiles);
+#endif
+    plugin->descriptor->shutdown(ctx.get());
+}
