@@ -806,6 +806,60 @@ TEST_CASE("protocols legs: every include glob spends the file bound, and a huge 
     CHECK(std::count_if(k.calls.begin(), k.calls.end(), [](const auto& c) { return c.starts_with("list "); }) == 1);
 }
 
+TEST_CASE("protocols legs: a UTF-8 mark is stripped, UTF-16 or binary text is refused, and XML decodes itself",
+          "[protocols][legs]") {
+    const auto utf16le = [](std::string_view ascii) {
+        std::string s = "\xFF\xFE";
+        for (const char c : ascii) {
+            s += c;
+            s += '\0';
+        }
+        return s;
+    };
+    // A BOM on an .ovpn: the first directive and the role (`client`, on the first line) survive it.
+    Fake a;
+    a.dirs["/etc/openvpn"] = {"a.conf", "b.conf"};
+    a.files["/etc/openvpn/a.conf"] = "\xEF\xBB\xBF" "client\ntls-version-min 1.2\n";
+    a.files["/etc/openvpn/b.conf"] = "\xEF\xBB\xBF" "tls-version-min 1.3\nserver\n";
+    const auto g = collect(find(plan_linux(), "linux.openvpn"), a);
+    REQUIRE(g.rows.size() == 2);
+    CHECK(g.rows[0].find("|client|explicit|") != std::string::npos);
+    CHECK(g.rows[0].find("|tls-version-min|1.2") != std::string::npos);
+    CHECK(g.rows[1].find("|server|explicit|") != std::string::npos); // the first directive was not mangled
+    CHECK(g.rows[1].find("|tls-version-min|1.3") != std::string::npos);
+    CHECK(g.end.state == CoverageState::complete);
+
+    // A UTF-16 sshd_config is not parsed: partial, no rows and no default rows.
+    Fake u;
+    u.files["/etc/ssh/sshd_config"] = utf16le("Ciphers aes256-ctr\n");
+    const auto ug = collect(find(plan_linux(), "linux.sshd"), u);
+    CHECK(ug.rows.empty());
+    CHECK(ug.end.state == CoverageState::partial);
+    CHECK(ug.end.reason == reason::unsupported_encoding);
+    Fake be;
+    be.files["/etc/ssh/sshd_config"] = std::string("\xFE\xFF\0C", 4);
+    CHECK(collect(find(plan_linux(), "linux.sshd"), be).end.reason == reason::unsupported_encoding);
+    // ...and so is a file with a NUL byte and no mark.
+    Fake n;
+    n.files["/etc/ssh/sshd_config"] = std::string("Ciphers a\0b\n", 12);
+    const auto ng = collect(find(plan_linux(), "linux.sshd"), n);
+    CHECK(ng.rows.empty());
+    CHECK(ng.end.reason == reason::unsupported_encoding);
+    // A plain file is unaffected.
+    Fake p;
+    p.files["/etc/ssh/sshd_config"] = "Ciphers aes256-ctr\n";
+    CHECK(collect(find(plan_linux(), "linux.sshd"), p).end.state == CoverageState::complete);
+
+    // XML sources are exempt: libxml2 reads a UTF-16 plist (with its mark) itself.
+    Fake m;
+    m.dirs["/Library/Managed Preferences"] = {"a.plist"};
+    m.files["/Library/Managed Preferences/a.plist"] = utf16le(
+        "<plist><dict><key>TLSMinimumVersion</key><string>1.2</string></dict></plist>");
+    const auto mg = collect(find(plan_macos(), "mac.managed_prefs"), m);
+    REQUIRE(mg.rows.size() == 1);
+    CHECK(mg.end.state == CoverageState::complete);
+}
+
 TEST_CASE("protocols legs: glob_match treats a `[` with no closing `]` as a literal character", "[protocols][legs]") {
     CHECK(glob_match("a[b", "a[b"));
     CHECK_FALSE(glob_match("a[b", "ab"));

@@ -177,6 +177,11 @@ struct SourceEnd {
 
 using CollectFn = std::function<SourceEnd(const Boundaries&, const RowSink&)>;
 
+/// How a file's bytes become text. `text`: a UTF-8 byte-order mark is stripped, and a file that starts with a
+/// UTF-16 mark or holds a NUL byte is not parsed (a line walker cannot read it: `unsupported_encoding`).
+/// `xml`: the bytes go to libxml2 as they are, which decodes its own encodings.
+enum class Decode { text, xml };
+
 struct SourceSpec {
     std::string_view id;
     Family family = Family::tls;
@@ -523,7 +528,9 @@ public:
     }
 
     /// One file, held for the duration of `use(path, text)`: the dot-dot, file-count and clock checks
-    /// run first and make no call when they refuse; the text is wiped when `use` returns or throws. Returns false
+    /// run first and make no call when they refuse; the text is wiped when `use` returns or throws; with
+    /// Decode::text its UTF-8 byte-order mark is stripped and UTF-16 or binary text is not given to `use`
+    /// (partial, unsupported_encoding, so no parser adds a default row for it). Returns false
     /// when the collection must stop. An absent file is not an error (callers name their candidates). A
     /// read the bounded call did not answer ends the source: inaccessible, the call's own cause, and no
     /// further file call. `named`: a path a config file names (an include), or one a listing returned, spends
@@ -531,7 +538,7 @@ public:
     /// (named_file_absent); a plan candidate that was never listed does neither (the candidate list is its own
     /// bound, and its absence is the host not having the product).
     template <class F>
-    bool with_file(std::string path, F&& use, bool named = false) {
+    bool with_file(std::string path, F&& use, bool named = false, Decode decode = Decode::text) {
         if (files_dead_ || !alive())
             return false;
         if (refuses(path))
@@ -585,6 +592,15 @@ public:
         }
         present_ = true;
         const detail::WipeOnExit wipe_text{fr.text}; // wiped when `use` returns or throws
+        if (decode == Decode::text) {
+            if (fr.text.starts_with("\xEF\xBB\xBF")) // a UTF-8 byte-order mark is not part of the first line
+                fr.text.erase(0, 3);
+            const bool utf16_mark = fr.text.starts_with("\xFF\xFE") || fr.text.starts_with("\xFE\xFF");
+            if (utf16_mark || fr.text.find('\0') != std::string::npos) { // UTF-16 or binary: no line walker reads it
+                end_.partial(reason::unsupported_encoding);
+                return true;
+            }
+        }
         live_ += fr.text.size();
         peak_ = std::max(peak_, live_);
         const bool more = use(std::as_const(path), std::string_view(fr.text));
@@ -789,9 +805,9 @@ using FileParse = std::function<bool(Src&, const std::string& path, std::string_
 /// spelling.
 [[nodiscard]] inline SourceSpec file_source(std::string_view id, Family f, std::string_view impl,
                                             std::vector<std::string> patterns, FileParse parse, bool macos = false,
-                                            bool windows = false) {
+                                            bool windows = false, Decode decode = Decode::text) {
     auto s = spec_of(id, f, impl, "file");
-    s.collect = [spec = s, patterns = std::move(patterns), parse = std::move(parse), macos, windows](
+    s.collect = [spec = s, patterns = std::move(patterns), parse = std::move(parse), macos, windows, decode](
                     const Boundaries& b, const RowSink& sink) mutable {
         Src src(b, sink, spec, macos, windows);
         for (auto pattern : patterns) {
@@ -803,7 +819,7 @@ using FileParse = std::function<bool(Src&, const std::string& path, std::string_
             const bool listed = has_wild(std::string_view(pattern).substr(pattern.find_last_of("/\\") + 1));
             for (auto& path : src.expand(std::move(pattern)))
                 if (!src.with_file(std::move(path), [&](const std::string& p, std::string_view t) { return parse(src, p, t); },
-                                   listed))
+                                   listed, decode))
                     return src.finish(true);
         }
         return src.finish(true);
@@ -1038,7 +1054,7 @@ inline SourceSpec iis() {
             if (!ip || !sni)
                 return !s.end().interrupted;
             return parse_iis_application_host(text, s.ctx(p), *ip, *sni, s.out());
-        });
+        }, false, Decode::xml);
         return s.finish(true);
     };
     return spec;
@@ -1118,7 +1134,7 @@ inline SourceSpec mac_managed_prefs() {
             const auto base = path.substr(path.find_last_of('/') + 1);
             return parse_plist_tls_keys(text, s.ctx(path), base.substr(0, base.rfind('.')), s.out());
         },
-        true);
+        true, false, Decode::xml);
 }
 
 } // namespace detail
@@ -1145,10 +1161,10 @@ inline SourceSpec mac_managed_prefs() {
         p.push_back(sqlserver());
         p.push_back(file_source("win.wlan", Family::tls, "wlansvc",
                                 {"%ProgramData%\\Microsoft\\Wlansvc\\Profiles\\Interfaces\\*\\*.xml"}, eap_xml_parse(),
-                                false, true));
+                                false, true, Decode::xml));
         p.push_back(file_source("win.dot3", Family::tls, "dot3svc",
                                 {"%ProgramData%\\Microsoft\\dot3svc\\Profiles\\Interfaces\\*\\*.xml"}, eap_xml_parse(),
-                                false, true));
+                                false, true, Decode::xml));
         // The ProgramData ssh directory is the include base; the shell resolves it into program_data.
         p.push_back(file_source("win.sshd", Family::ssh, "sshd", {"%ProgramData%\\ssh\\sshd_config"},
                                 [](Src& s, const std::string& path, std::string_view text) {
