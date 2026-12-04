@@ -3517,8 +3517,16 @@ std::size_t settled_linux_thread_count() {
 }
 } // namespace
 
+namespace {
+/// Defined below with the other [8985] helpers: true (after skip_or_fail_dbus) when the host system
+/// bus has no org.freedesktop.systemd1 owner, so the mechanism arms but stays runtime-inert.
+bool host_bus_lacks_systemd1_8985(const std::string& what);
+} // namespace
+
 TEST_CASE("Service spark (real mechanism): an absent unit gets an initial Stopped emit",
           "[spark][mechanism][linux]") {
+    if (host_bus_lacks_systemd1_8985("absent-unit"))
+        return;
     SparkEngine engine;
     REQUIRE(engine.register_mechanism(SparkType::Service, make_service_mechanism()).has_value());
     Collector got;
@@ -3562,6 +3570,8 @@ TEST_CASE("Service spark (real mechanism): an absent unit gets an initial Stoppe
 TEST_CASE("Service spark (real mechanism): two spark keys coalescing onto one unit each "
           "get their own emit",
           "[spark][mechanism][linux]") {
+    if (host_bus_lacks_systemd1_8985("coalescing"))
+        return;
     // "yuzu-coalesce-<pid>" and "yuzu-coalesce-<pid>.service" are DISTINCT
     // engine-level spark keys (different ServiceSparkParams::service_name,
     // no engine-level dedup) but normalize_unit_name folds them onto the
@@ -3615,6 +3625,8 @@ TEST_CASE("Service spark (real mechanism): two spark keys coalescing onto one un
 
 TEST_CASE("Service spark (real mechanism): a real active unit resolves to Running",
           "[spark][mechanism][linux]") {
+    if (host_bus_lacks_systemd1_8985("active-unit"))
+        return;
     // systemd-journald.service is present and active on virtually any systemd
     // host, needs no privilege to READ (only start/stop needs polkit auth), so
     // this exercises the Resolved+Active real-bus path without any live-env
@@ -3655,6 +3667,8 @@ TEST_CASE("Service spark (real mechanism): a real active unit resolves to Runnin
 TEST_CASE("Service spark (real mechanism): a disarm racing a re-arm (adoption) still lets "
           "the mechanism report establishment against the fresh incarnation (M1)",
           "[spark][mechanism][linux]") {
+    if (host_bus_lacks_systemd1_8985("adoption"))
+        return;
     SparkEngine engine;
     REQUIRE(engine.register_mechanism(SparkType::Service, make_service_mechanism()).has_value());
     Collector got;
@@ -3726,6 +3740,8 @@ TEST_CASE("Service mechanism (Linux, direct): set_established_sink seals at star
 
 TEST_CASE("Service spark (real mechanism): fd/thread collapse holds across N absent watches",
           "[spark][mechanism][linux][resource]") {
+    if (host_bus_lacks_systemd1_8985("fd-collapse"))
+        return;
     SparkEngine engine;
     REQUIRE(engine.register_mechanism(SparkType::Service, make_service_mechanism()).has_value());
     Collector got;
@@ -4462,21 +4478,28 @@ bool boot_inert_host_8985(ISparkMechanism& mech) {
     return mech.stats().boot_inert;
 }
 
-/// True (after skip_or_fail_dbus) when a direct host-bus case cannot run: the mechanism is
-/// boot-inert (no system bus), or the host system bus has no org.freedesktop.systemd1 owner (the
-/// mechanism is then runtime-inert and never becomes capable). Under YUZU_REQUIRE_SPARK_DBUS_TESTS
-/// either reason is a failure. `what` names the case in the message.
+/// True (after skip_or_fail_dbus) when the host system bus is missing or has no
+/// org.freedesktop.systemd1 owner: a host-bus case that waits for an emit cannot run there (the
+/// mechanism arms on a bus with no owner but stays runtime-inert). Under
+/// YUZU_REQUIRE_SPARK_DBUS_TESTS that is a failure. `what` names the case in the message.
+bool host_bus_lacks_systemd1_8985(const std::string& what) {
+    if (!host_system_bus_name_has_owner("org.freedesktop.systemd1")) {
+        skip_or_fail_dbus("the host system bus is missing or has no org.freedesktop.systemd1 "
+                          "owner: the Service " +
+                          what + " case cannot run");
+        return true;
+    }
+    return false;
+}
+
+/// True (after skip_or_fail_dbus) when a direct host-bus case that holds a mechanism cannot run:
+/// the mechanism is boot-inert (no system bus), or the host bus has no systemd1 owner (above).
 bool host_bus_case_cannot_run_8985(ISparkMechanism& mech, const std::string& what) {
     if (boot_inert_host_8985(mech)) {
         skip_or_fail_dbus("no system bus on this host: the Service " + what + " case cannot run");
         return true;
     }
-    if (!host_system_bus_name_has_owner("org.freedesktop.systemd1")) {
-        skip_or_fail_dbus("the host system bus has no org.freedesktop.systemd1 owner: the Service " +
-                          what + " case cannot run");
-        return true;
-    }
-    return false;
+    return host_bus_lacks_systemd1_8985(what);
 }
 
 void expect_all_stats_false_8985(const SparkMechanismStats& s) {
@@ -5799,8 +5822,11 @@ TEST_CASE("Service mechanism (Linux, private bus): a reopened bus with no system
     for (const char t : {'R', 'B', 'H', 'C', 'P', 'T'})
         CHECK(rig.reports.find(t) != std::string::npos);
     // The no-owner window held at least three retry periods, so at least three attempts were
-    // refused for that reason (each is a debug line naming the cause).
-    CHECK(count_lines_8985(before, "no org.freedesktop.systemd1 owner on the system bus") >= 3);
+    // refused for that reason. Each attempt is one DEBUG line naming the cause; the needle
+    // names that line only, because the once-per-outage info line can carry the same reason
+    // (when the first failed attempt of the outage was this one) and would then count twice.
+    CHECK(count_lines_8985(before, "system bus reopen attempt failed (no org.freedesktop.systemd1 "
+                                   "owner on the system bus)") >= 3);
     // One outage, one info line, one recovery.
     CHECK(count_lines_8985(log, "system bus reopen failed") == 1);
     CHECK(count_lines_8985(log, "system bus reconnected") == 1);
