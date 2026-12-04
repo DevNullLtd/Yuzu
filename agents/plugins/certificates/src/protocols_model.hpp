@@ -333,6 +333,117 @@ inline std::string field(std::string_view v) {
 }
 
 // ---------------------------------------------------------------------------
+// What every parser is handed
+// ---------------------------------------------------------------------------
+
+/// The file (or registry key) a parser is reading: the identity every row of it carries.
+struct FileCtx {
+    std::string_view source_id;
+    std::string_view implementation;
+    Family family = Family::tls;
+    std::string path; ///< config file path, or registry key path; the row's locator before `:line`
+};
+
+/// A parser's only window onto other files: asks the leg to read each file the pattern names (resolved
+/// by the leg against the including file's context, bounded, in deterministic order) and to call
+/// `parse_one(text, path)` while that file's buffer is held. Returns false when the parse must stop.
+using IncludeParse = std::function<bool(std::string_view text, std::string_view path)>;
+using IncludeFn = std::function<bool(std::string_view pattern, const IncludeParse& parse_one)>;
+
+[[nodiscard]] inline std::string locator_of(const FileCtx& f, std::size_t line) {
+    return line == 0 ? f.path : f.path + ":" + std::to_string(line);
+}
+
+[[nodiscard]] inline Setting make_setting(const FileCtx& f, Role role, Origin origin, std::size_t line,
+                                          std::string scope, std::string key, std::string value) {
+    Setting s;
+    s.family = f.family;
+    s.implementation = std::string(f.implementation);
+    s.role = role;
+    s.origin = origin;
+    s.source_id = std::string(f.source_id);
+    s.locator = locator_of(f, line);
+    s.scope = std::move(scope);
+    s.key = std::move(key);
+    s.value = std::move(value);
+    return s;
+}
+
+[[nodiscard]] inline Binding make_binding(const FileCtx& f, Role role, std::size_t line, std::string scope,
+                                          std::string endpoint, RefKind kind, std::string ref) {
+    Binding b;
+    b.family = f.family;
+    b.implementation = std::string(f.implementation);
+    b.role = role;
+    b.source_id = std::string(f.source_id);
+    b.locator = locator_of(f, line);
+    b.scope = std::move(scope);
+    b.endpoint = std::move(endpoint);
+    b.ref_kind = kind;
+    b.ref = std::move(ref);
+    return b;
+}
+
+/// A key the source does not set: one row, origin default, never a guessed protocol list.
+[[nodiscard]] inline Setting make_default(const FileCtx& f, Role role, std::string scope, std::string key,
+                                          std::string_view value) {
+    return make_setting(f, role, Origin::default_, 0, std::move(scope), std::move(key), std::string(value));
+}
+
+[[nodiscard]] inline std::string_view trim(std::string_view s) {
+    constexpr std::string_view ws = " \t\r\n\f\v";
+    const auto b = s.find_first_not_of(ws);
+    if (b == std::string_view::npos)
+        return {};
+    return s.substr(b, s.find_last_not_of(ws) - b + 1);
+}
+
+/// Calls f(line_number, line) for each line (LF or CRLF; a final line without a newline counts).
+/// Stops and returns false when f does.
+template <class F>
+bool for_each_line(std::string_view text, F&& f) {
+    std::size_t pos = 0, no = 0;
+    while (pos < text.size()) {
+        auto nl = text.find('\n', pos);
+        if (nl == std::string_view::npos)
+            nl = text.size();
+        auto line = text.substr(pos, nl - pos);
+        if (!line.empty() && line.back() == '\r')
+            line.remove_suffix(1);
+        pos = nl + 1;
+        if (!f(++no, line))
+            return false;
+    }
+    return true;
+}
+
+/// One logical line: physical lines joined across a trailing backslash (a continuation's leading
+/// blanks dropped), as java.security and many other formats do. f(first_line_number, logical_line).
+template <class F>
+bool for_each_logical_line(std::string_view text, F&& f) {
+    std::string acc;
+    std::size_t first = 0;
+    bool open = false;
+    const bool ok = for_each_line(text, [&](std::size_t no, std::string_view line) {
+        if (!open)
+            first = no;
+        const bool cont = !line.empty() && line.back() == '\\';
+        if (cont)
+            line.remove_suffix(1);
+        acc += open ? std::string(trim(line)) : std::string(line);
+        open = cont;
+        if (cont)
+            return true;
+        const bool r = f(first, std::string_view(acc));
+        acc.clear();
+        return r;
+    });
+    if (ok && open)
+        return f(first, std::string_view(acc));
+    return ok;
+}
+
+// ---------------------------------------------------------------------------
 // Allow-lists
 // ---------------------------------------------------------------------------
 

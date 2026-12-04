@@ -8,8 +8,10 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "protocols_model.hpp"
+#include "protocols_parsers_tls.hpp"
 
 #include <array>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -163,4 +165,339 @@ TEST_CASE("protocols model: an allow-list matches keys case-insensitively and no
     CHECK(allow_listed(kKeys, "ciphersuites"));
     CHECK_FALSE(allow_listed(kKeys, "private-key-password"));
     CHECK_FALSE(allow_listed(kKeys, ""));
+}
+
+// ---------------------------------------------------------------------------
+// TLS parsers
+// ---------------------------------------------------------------------------
+
+namespace {
+
+namespace win = yuzu::agent::win;
+
+struct Run {
+    std::vector<Row> rows;
+    ParseEnd end;
+};
+
+template <class F>
+Run run(F&& f) {
+    Run r;
+    const RowSink sink = [&r](const Row& row) {
+        r.rows.push_back(row);
+        return true;
+    };
+    Emitter out(sink, r.end);
+    f(out);
+    return r;
+}
+
+const Setting& as_setting(const Row& r) { return std::get<Setting>(r); }
+
+win::RegValue dword(std::string name, std::uint64_t n) {
+    win::RegValue v;
+    v.name = std::move(name);
+    v.present = true;
+    v.type = 4;
+    v.number = n;
+    return v;
+}
+win::RegValue absent(std::string name) {
+    win::RegValue v;
+    v.name = std::move(name);
+    v.win_error = 2;
+    return v;
+}
+win::RegValue text(std::string name, std::string t) {
+    win::RegValue v;
+    v.name = std::move(name);
+    v.present = true;
+    v.type = 1;
+    v.text = std::move(t);
+    return v;
+}
+win::RegKeyValues child(std::string name, std::vector<win::RegValue> values) {
+    win::RegKeyValues k;
+    k.child = std::move(name);
+    k.values = std::move(values);
+    return k;
+}
+
+FileCtx ctx(std::string_view id, std::string_view impl, std::string path) {
+    return FileCtx{id, impl, Family::tls, std::move(path)};
+}
+
+std::string values_of(const Run& r, std::string_view key) {
+    std::string out;
+    for (const auto& row : r.rows)
+        if (as_setting(row).key == key)
+            out += (out.empty() ? "" : ",") + as_setting(row).value;
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("protocols tls: SCHANNEL Enabled 0, 1 and 0xFFFFFFFF and DisabledByDefault", "[protocols][tls]") {
+    const auto f = ctx("win.schannel.protocols", "schannel", "SYSTEM\\CurrentControlSet\\Control\\SecurityProviders\\SCHANNEL\\Protocols\\TLS 1.0");
+    const std::vector<win::RegKeyValues> kids = {
+        child("Client", {dword("Enabled", 0), dword("DisabledByDefault", 1)}),
+        child("Server", {dword("Enabled", 0xFFFFFFFFu), dword("DisabledByDefault", 0)})};
+    const auto r = run([&](Emitter& out) { REQUIRE(parse_schannel_protocol(f, "TLS 1.0", kids, out)); });
+    REQUIRE(r.rows.size() == 4);
+    const auto& c_en = as_setting(r.rows[0]);
+    CHECK(c_en.role == Role::client);
+    CHECK(c_en.key == "enabled");
+    CHECK(c_en.value == "no");
+    CHECK(c_en.origin == Origin::explicit_);
+    CHECK(c_en.scope == "protocol=TLS 1.0");
+    CHECK(as_setting(r.rows[1]).value == "yes"); // DisabledByDefault 1
+    CHECK(as_setting(r.rows[2]).role == Role::server);
+    CHECK(as_setting(r.rows[2]).value == "yes"); // 0xFFFFFFFF is on
+    CHECK(as_setting(r.rows[3]).value == "no");
+    CHECK(as_setting(r.rows[0]).locator.ends_with("TLS 1.0\\Client\\Enabled"));
+    CHECK(as_setting(r.rows[0]).source_id == "win.schannel.protocols");
+    CHECK(as_setting(r.rows[0]).implementation == "schannel");
+
+    const std::vector<win::RegKeyValues> one = {child("Client", {dword("Enabled", 1), dword("DisabledByDefault", 7)})};
+    const auto r1 = run([&](Emitter& out) { REQUIRE(parse_schannel_protocol(f, "TLS 1.2", one, out)); });
+    CHECK(as_setting(r1.rows[0]).value == "yes");
+}
+
+TEST_CASE("protocols tls: an absent SCHANNEL key claims no protocol", "[protocols][tls]") {
+    const auto f = ctx("win.schannel.protocols", "schannel", "SYSTEM\\x\\TLS 1.1");
+    const auto none = run([&](Emitter& out) { REQUIRE(parse_schannel_protocol(f, "TLS 1.1", {}, out)); });
+    REQUIRE(none.rows.size() == 1);
+    CHECK(as_setting(none.rows[0]).origin == Origin::default_);
+    CHECK(as_setting(none.rows[0]).value == "os_default");
+    CHECK(as_setting(none.rows[0]).role == Role::both);
+
+    // A present child with a missing value: that value is a default row, the other is read.
+    const std::vector<win::RegKeyValues> kids = {child("Server", {dword("Enabled", 1), absent("DisabledByDefault")})};
+    const auto r = run([&](Emitter& out) { REQUIRE(parse_schannel_protocol(f, "TLS 1.1", kids, out)); });
+    REQUIRE(r.rows.size() == 2);
+    CHECK(as_setting(r.rows[1]).origin == Origin::default_);
+
+    // A value that is not a number is reported, never read as absent or as a number.
+    win::RegValue bad = text("Enabled", "1");
+    const std::vector<win::RegKeyValues> weird = {child("Client", {bad})};
+    const auto w = run([&](Emitter& out) { REQUIRE(parse_schannel_protocol(f, "TLS 1.1", weird, out)); });
+    CHECK(as_setting(w.rows[0]).value == "invalid_type");
+    CHECK(as_setting(w.rows[0]).origin == Origin::unknown);
+}
+
+TEST_CASE("protocols tls: SCHANNEL ciphers and the suite order from policy and local configuration",
+          "[protocols][tls]") {
+    const auto f = ctx("win.schannel.ciphers", "schannel", "SYSTEM\\x\\Ciphers");
+    const std::vector<win::RegKeyValues> kids = {child("RC4 128/128", {dword("Enabled", 0)}),
+                                                 child("AES 256/256", {dword("Enabled", 1)})};
+    const auto c = run([&](Emitter& out) { REQUIRE(parse_schannel_algorithms(f, "cipher", kids, out)); });
+    REQUIRE(c.rows.size() == 2);
+    CHECK(as_setting(c.rows[0]).scope == "cipher=RC4 128/128");
+    CHECK(as_setting(c.rows[0]).value == "no");
+
+    const auto g = ctx("win.schannel.suite_order", "schannel", "SOFTWARE\\Policies\\x\\00010002");
+    const auto policy = child("", {text("Functions", "TLS_AES_256_GCM_SHA384,TLS_AES_128_GCM_SHA256")});
+    const auto local = child("", {absent("Functions")});
+    const auto r = run([&](Emitter& out) {
+        REQUIRE(parse_schannel_suite_order(g, "policy", policy, out));
+        REQUIRE(parse_schannel_suite_order(g, "local", local, out));
+    });
+    REQUIRE(r.rows.size() == 2);
+    CHECK(as_setting(r.rows[0]).scope == "policy");
+    CHECK(as_setting(r.rows[0]).value == "TLS_AES_256_GCM_SHA384,TLS_AES_128_GCM_SHA256");
+    CHECK(as_setting(r.rows[0]).origin == Origin::explicit_);
+    CHECK(as_setting(r.rows[1]).scope == "local");
+    CHECK(as_setting(r.rows[1]).origin == Origin::default_);
+}
+
+namespace {
+constexpr const char* kOpensslMain =
+    "openssl_conf = openssl_init\n"
+    "# a comment\n"
+    "[openssl_init]\n"
+    "providers = provider_sect\n"
+    "ssl_conf = ssl_sect\n"
+    "[ssl_sect]\n"
+    "system_default = system_default_sect\n"
+    "[system_default_sect]\n"
+    "MinProtocol = TLSv1.2\n"
+    "CipherString = DEFAULT:@SECLEVEL=2\n"
+    "Options = UnsafeLegacyRenegotiation\n"
+    "[provider_sect]\n"
+    "MinProtocol = TLSv1\n"; // not reached through ssl_conf: must not be a row
+} // namespace
+
+TEST_CASE("protocols tls: openssl.cnf reads the system_default section the chain names", "[protocols][tls]") {
+    const auto f = ctx("linux.openssl", "openssl", "/etc/ssl/openssl.cnf");
+    OpensslState st;
+    const auto r = run([&](Emitter& out) {
+        REQUIRE(parse_openssl_cnf(kOpensslMain, f, st, out, nullptr));
+        REQUIRE(finish_openssl_cnf(f, st, out));
+    });
+    REQUIRE(r.rows.size() == 2);
+    CHECK(as_setting(r.rows[0]).key == "minprotocol");
+    CHECK(as_setting(r.rows[0]).value == "TLSv1.2");
+    CHECK(as_setting(r.rows[0]).scope == "ssl_conf.system_default");
+    CHECK(as_setting(r.rows[0]).locator == "/etc/ssl/openssl.cnf:9");
+    CHECK(as_setting(r.rows[1]).key == "cipherstring");
+}
+
+TEST_CASE("protocols tls: openssl.cnf follows .include through the leg and inherits the section",
+          "[protocols][tls]") {
+    const std::string main_text =
+        "openssl_conf = openssl_init\n[openssl_init]\nssl_conf = ssl_module\n[ssl_module]\n"
+        "system_default = crypto_policy\n[crypto_policy]\n.include = /etc/crypto-policies/back-ends/opensslcnf.config\n";
+    const std::map<std::string, std::string> files = {
+        {"/etc/crypto-policies/back-ends/opensslcnf.config", "CipherString = @SECLEVEL=2:kEECDH\nMinProtocol = TLSv1.2\n"}};
+    std::vector<std::string> asked;
+    const IncludeFn inc = [&](std::string_view pattern, const IncludeParse& one) {
+        asked.emplace_back(pattern);
+        const auto it = files.find(std::string(pattern));
+        return it == files.end() ? true : one(it->second, it->first);
+    };
+    const auto f = ctx("linux.openssl", "openssl", "/etc/pki/tls/openssl.cnf");
+    OpensslState st;
+    const auto r = run([&](Emitter& out) { REQUIRE(parse_openssl_cnf(main_text, f, st, out, inc)); });
+    REQUIRE(asked.size() == 1);
+    REQUIRE(r.rows.size() == 2);
+    CHECK(as_setting(r.rows[0]).locator == "/etc/crypto-policies/back-ends/opensslcnf.config:1");
+    CHECK(as_setting(r.rows[1]).key == "minprotocol");
+}
+
+TEST_CASE("protocols tls: an openssl.cnf that never sets MinProtocol says so with one default row",
+          "[protocols][tls]") {
+    const auto f = ctx("linux.openssl", "openssl", "/etc/ssl/openssl.cnf");
+    OpensslState st;
+    const auto r = run([&](Emitter& out) {
+        REQUIRE(parse_openssl_cnf("[default_conf]\nfoo = bar\n", f, st, out, nullptr));
+        REQUIRE(finish_openssl_cnf(f, st, out));
+    });
+    REQUIRE(r.rows.size() == 1);
+    CHECK(as_setting(r.rows[0]).origin == Origin::default_);
+    CHECK(as_setting(r.rows[0]).value == "implementation_default");
+}
+
+TEST_CASE("protocols tls: each crypto-policies back-end that carries TLS settings", "[protocols][tls]") {
+    const auto name = run([&](Emitter& out) {
+        REQUIRE(parse_crypto_policy_name("# comment\nFIPS:OSPP\nignored\n", ctx("linux.crypto_policies", "crypto-policies", "/etc/crypto-policies/config"),
+                                         "policy", out));
+    });
+    REQUIRE(name.rows.size() == 1);
+    CHECK(as_setting(name.rows[0]).value == "FIPS:OSPP");
+    CHECK(as_setting(name.rows[0]).locator == "/etc/crypto-policies/config:2");
+
+    const auto ossl = run([&](Emitter& out) {
+        REQUIRE(parse_crypto_policy_opensslcnf(
+            "CipherString = @SECLEVEL=2:kEECDH\nTLS.MinProtocol = TLSv1.2\nDTLS.MinProtocol = DTLSv1.2\nSecret = x\n",
+            ctx("linux.crypto_policies", "crypto-policies", "/etc/crypto-policies/back-ends/opensslcnf.config"), out));
+    });
+    REQUIRE(ossl.rows.size() == 3);
+    CHECK(values_of(ossl, "tls.minprotocol") == "TLSv1.2");
+
+    const auto nss = run([&](Emitter& out) {
+        REQUIRE(parse_crypto_policy_nss("library=\nname=Policy\nNSS=flags=policy-lock\nconfig=\"disallow=ALL allow=tls-version-min=tls1.2\"\n",
+                                        ctx("linux.crypto_policies", "crypto-policies", "/etc/crypto-policies/back-ends/nss.config"), out));
+    });
+    REQUIRE(nss.rows.size() == 1);
+    CHECK(as_setting(nss.rows[0]).value == "disallow=ALL allow=tls-version-min=tls1.2"); // quotes removed
+
+    const auto gnu = run([&](Emitter& out) {
+        REQUIRE(parse_gnutls_config(
+            "[priorities]\nSYSTEM=NONE:+VERS-TLS1.2:+VERS-TLS1.3\n[overrides]\ninsecure-sig = rsa-sha1\npassword = no\n",
+            ctx("linux.crypto_policies", "crypto-policies", "/etc/crypto-policies/back-ends/gnutls.config"),
+            "crypto_policies.gnutls", out));
+    });
+    REQUIRE(gnu.rows.size() == 2);
+    CHECK(as_setting(gnu.rows[0]).scope == "crypto_policies.gnutls.priorities");
+    CHECK(as_setting(gnu.rows[1]).key == "insecure-sig");
+
+    const auto jv = run([&](Emitter& out) {
+        REQUIRE(parse_java_security("jdk.tls.disabledAlgorithms=SSLv3\n",
+                                    ctx("linux.crypto_policies", "crypto-policies", "/etc/crypto-policies/back-ends/java.config"), out));
+    });
+    CHECK(jv.rows.size() == 1);
+}
+
+TEST_CASE("protocols tls: GnuTLS overrides keep only their allow-listed keys", "[protocols][tls]") {
+    const auto r = run([&](Emitter& out) {
+        REQUIRE(parse_gnutls_config("[overrides]\nenabled-version = tls1.0\ntls-disabled-mac = md5\nkey = secret\n",
+                                    ctx("linux.gnutls", "gnutls", "/etc/gnutls/config"), "gnutls", out));
+    });
+    REQUIRE(r.rows.size() == 2);
+    CHECK(as_setting(r.rows[0]).key == "enabled-version");
+    CHECK(as_setting(r.rows[0]).value == "tls1.0");
+}
+
+TEST_CASE("protocols tls: java.security joins continuation lines and keeps four keys", "[protocols][tls]") {
+    const std::string text =
+        "# comment\n"
+        "jdk.tls.disabledAlgorithms=SSLv3, TLSv1, TLSv1.1, RC4, DES, \\\n"
+        "    MD5withRSA, DH keySize < 1024\n"
+        "jdk.certpath.disabledAlgorithms=MD2, MD5\n"
+        "security.provider.1=SUN\n"
+        "keystore.password=hunter2\n";
+    const auto r = run([&](Emitter& out) {
+        REQUIRE(parse_java_security(text, ctx("linux.java", "java", "/usr/lib/jvm/x/conf/security/java.security"), out));
+    });
+    REQUIRE(r.rows.size() == 2);
+    CHECK(as_setting(r.rows[0]).key == "jdk.tls.disabledalgorithms");
+    CHECK(as_setting(r.rows[0]).value == "SSLv3, TLSv1, TLSv1.1, RC4, DES, MD5withRSA, DH keySize < 1024");
+    CHECK(as_setting(r.rows[0]).locator.ends_with("java.security:2"));
+    for (const auto& row : r.rows)
+        CHECK(format_row(row).find("hunter2") == std::string::npos);
+
+    const auto none = run([&](Emitter& out) {
+        REQUIRE(parse_java_security("security.provider.1=SUN\n", ctx("linux.java", "java", "/j/java.security"), out));
+    });
+    REQUIRE(none.rows.size() == 1);
+    CHECK(as_setting(none.rows[0]).origin == Origin::default_);
+}
+
+TEST_CASE("protocols tls: every row names its source and role", "[protocols][tls]") {
+    OpensslState st;
+    const auto f = ctx("linux.openssl", "openssl", "/etc/ssl/openssl.cnf");
+    const auto r = run([&](Emitter& out) { REQUIRE(parse_openssl_cnf(kOpensslMain, f, st, out, nullptr)); });
+    REQUIRE_FALSE(r.rows.empty());
+    for (const auto& row : r.rows) {
+        CHECK(as_setting(row).source_id == "linux.openssl");
+        CHECK(as_setting(row).implementation == "openssl");
+        CHECK(as_setting(row).role == Role::both);
+        CHECK(as_setting(row).family == Family::tls);
+    }
+}
+
+TEST_CASE("protocols tls: a sink that returns false after the first row stops the parser", "[protocols][tls]") {
+    std::size_t seen = 0;
+    ParseEnd end;
+    const RowSink sink = [&](const Row&) { return ++seen < 1; };
+    Emitter out(sink, end);
+    OpensslState st;
+    const auto f = ctx("linux.openssl", "openssl", "/etc/ssl/openssl.cnf");
+    CHECK_FALSE(parse_openssl_cnf(kOpensslMain, f, st, out, nullptr));
+    CHECK(end.interrupted);
+    CHECK(seen == 1); // no later row was offered
+
+    // The same through a file the parser reached by include.
+    seen = 0;
+    ParseEnd end2;
+    Emitter out2(sink, end2);
+    OpensslState st2;
+    const IncludeFn inc = [&](std::string_view, const IncludeParse& one) {
+        return one("MinProtocol = TLSv1.2\nCipherString = X\n", "/inc.conf");
+    };
+    const std::string main_text =
+        "openssl_conf = a\n[a]\nssl_conf = b\n[b]\nsystem_default = c\n[c]\n.include /inc.conf\n";
+    CHECK_FALSE(parse_openssl_cnf(main_text, f, st2, out2, inc));
+    CHECK(seen == 1);
+}
+
+TEST_CASE("protocols tls: a value over kMaxProtoValueBytes is dashed with its length and flags the source partial",
+          "[protocols][tls]") {
+    const std::string text = "jdk.tls.disabledAlgorithms=" + std::string(kMaxProtoValueBytes + 10, 'A') + "\n";
+    const auto r = run([&](Emitter& out) { REQUIRE(parse_java_security(text, ctx("linux.java", "java", "/j/java.security"), out)); });
+    REQUIRE(r.rows.size() == 1);
+    CHECK(as_setting(r.rows[0]).value == "-");
+    CHECK(as_setting(r.rows[0]).scope.find("value_bytes=16394") != std::string::npos);
+    CHECK(r.end.state == CoverageState::partial);
+    CHECK(r.end.reason == reason::value_over_bound);
 }
