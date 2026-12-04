@@ -880,12 +880,25 @@ consume_verdict(Response, Batch, State) when is_map(Response) ->
     end,
     case Ids of
         [] -> ok;
-        _  -> cast_replay(Ids, #{batch => Batch, truncated => Truncated})
+        _  -> cast_replay(Ids, #{batch => Batch, truncated => Truncated,
+                                 unknown => directory_unknown(Response)})
     end,
     State1;
 consume_verdict(_NotAMap, _Batch, State) ->
     logger:debug("Heartbeat verdict: response body is not a message; no verdict"),
     State.
+
+%% @doc How many of the listed ids the server did not find in its route
+%% directory (directory_unknown_session_count, #9214): the only evidence that it
+%% lost its state. The rest of the list is replay-only (a session the directory
+%% knows, listed so this gateway replays ProxyRegister for it), routine with
+%% several upstream servers. Absent or not a non-negative integer is 0.
+-spec directory_unknown(map()) -> non_neg_integer().
+directory_unknown(Response) ->
+    case maps:get(directory_unknown_session_count, Response, 0) of
+        N when is_integer(N), N >= 0 -> N;
+        _ -> 0
+    end.
 
 %% @doc Cast Ids to the upstream replay unless its mailbox is already long.
 %% No upstream process (or one that died since the lookup) has no queue to

@@ -1937,6 +1937,12 @@ grpc::Status GatewayUpstreamServiceImpl::BatchHeartbeat(grpc::ServerContext* con
     // deliberately not sorted); omitted ids are typically reported again when
     // those agents next heartbeat (not guaranteed when a batch carries a very
     // large number of distinct unknown ids). No presence marker by design.
+    // #9214: only the directory-unknown ids are evidence that this server lost its state. The
+    // replay-only ids (a session the directory knows, listed so the gateway replays ProxyRegister
+    // for it) are routine with several upstream servers: counting them would make the gateway
+    // replay every agent each heartbeat round. Counted before the listing cap.
+    response->set_directory_unknown_session_count(
+        static_cast<std::uint32_t>(std::min<std::size_t>(unknown_ids.size(), UINT32_MAX)));
     if (!unknown_ids.empty() || !replay_ids.empty()) {
         const auto total = unknown_ids.size() + replay_ids.size();
         const auto cap = static_cast<std::size_t>(kMaxUnknownSessionIdsPerResponse);

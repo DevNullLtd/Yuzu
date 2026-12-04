@@ -3763,10 +3763,14 @@ repeated `CONNECTED` notices for one reset connection at 5,500 agents). Now a
 recovery replays nothing, and the server's heartbeat verdict decides:
 
 - a verdict replays the sessions it names (`trigger="heartbeat"`);
-- a verdict that names at least half of the heartbeats of its batch, and at least
-  one session per 64 agents this node holds (at least 1, at most 16), or that the
-  server marked truncated (more than 4096 unknown), is evidence that the server
-  lost its state: the gateway then replays every agent it holds
+- a verdict in which the server reports (`directory_unknown_session_count`) that its
+  route directory does not know at least half of the heartbeats of the batch, and at
+  least one session per 64 agents this node holds (at least 1, at most 16), or that
+  the server marked truncated while reporting at least one such session, is evidence
+  that the server lost its state. A session the directory knows but that the answering
+  replica has no local entry or delivery path for is listed only so the gateway replays
+  it: with several upstream servers that is routine, so it is not counted and never
+  starts a full replay: the gateway then replays every agent it holds
   (`trigger="server_lost_state"`, INFO line `Registration replay: the server does
   not know N of the M session(s) of a heartbeat batch; replaying every agent`);
 - no second full replay starts within 60 s of the end of the previous one (the
