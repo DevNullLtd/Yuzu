@@ -48,6 +48,9 @@ public:
     /// Copies `value` into the bag, then zeroes the source: a move would not (a short string is
     /// copied by a move, leaving the plaintext behind).
     void add(std::string_view key, std::string& value) {
+        // Reserve the whole cap before the first add: vector growth MOVES the earlier pairs, and a
+        // moved short string leaves its plaintext in the freed block, past any wipe.
+        items_.reserve(kMaxCommandSecrets);
         items_.emplace_back(std::string(key), value);
         yuzu::secure_zero(value);
     }

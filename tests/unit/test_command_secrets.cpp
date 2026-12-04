@@ -110,6 +110,25 @@ TEST_CASE("command secrets: zero wipes the stored bytes and the source string", 
     CHECK(bag.find("k") == nullptr);
 }
 
+TEST_CASE("command secrets: adding up to the cap never relocates an earlier secret",
+          "[command_secrets]") {
+    // A short value lives inside its string object. If the vector grew, the earlier pairs would be
+    // MOVED and their short plaintext left behind in the freed block, past any wipe; the reserve
+    // before the first add keeps every pair where it was put. No read of freed memory: the pointer
+    // handed out for the FIRST key must still answer the same address after sixteen adds.
+    CommandSecrets bag;
+    std::string first = "s1";
+    bag.add("k0", first);
+    const char* before = bag.find("k0");
+    REQUIRE(before != nullptr);
+    for (std::size_t i = 1; i < yuzu::agent::kMaxCommandSecrets; ++i) {
+        std::string v = "s" + std::to_string(i);
+        bag.add("k" + std::to_string(i), v);
+    }
+    CHECK(bag.find("k0") == before);
+    CHECK(std::string(bag.find("k0")) == "s1");
+}
+
 TEST_CASE("command secrets: a moved-from bag is empty and the move wipes the target's old values",
           "[command_secrets]") {
     CommandSecrets a = bag_with("k", "v1");
