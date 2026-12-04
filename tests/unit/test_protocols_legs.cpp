@@ -1151,6 +1151,57 @@ TEST_CASE("protocols legs: a sink that returns false, or a clock that has run ou
     CHECK(u.calls.size() == 2);
 }
 
+TEST_CASE("protocols legs: a clock that has run out makes no listing call and no registry call, and a wildcard past the file bound is cut",
+          "[protocols][legs]") {
+    // Before a listing: an include glob after the main read, and a plan whose first call is a listing.
+    Fake g;
+    g.files["/etc/nginx/nginx.conf"] = nginx_with_include("conf.d/*.conf");
+    g.dirs["/etc/nginx/conf.d"] = {"a.conf"};
+    g.out_of_time_after = 1; // the main read only
+    const auto a = collect(find(plan_linux(), "linux.nginx"), g);
+    CHECK(a.end.interrupted);
+    CHECK(g.calls == std::vector<std::string>{"read /etc/nginx/nginx.conf"});
+    Fake l;
+    l.dirs["/etc/openvpn"] = {"a.conf"};
+    l.out_of_time_after = 0;
+    CHECK(collect(find(plan_linux(), "linux.openvpn"), l).end.interrupted);
+    CHECK(l.calls.empty());
+
+    // Before a registry call: none made at the start, and none after the first.
+    Fake r0;
+    r0.out_of_time_after = 0;
+    CHECK(collect(find(plan_windows(), "win.rdp"), r0).end.interrupted);
+    CHECK(r0.calls.empty());
+    Fake r1;
+    r1.out_of_time_after = 1;
+    const auto p = collect(find(plan_windows(), "win.schannel.protocols"), r1);
+    CHECK(p.end.interrupted);
+    CHECK(r1.calls.size() == 1);
+
+    // IIS between its file read and its registry calls: the file was read, no registry call follows.
+    Fake iis;
+    iis.files["C:\\Windows\\System32\\inetsrv\\config\\applicationHost.config"] =
+        "<configuration><system.applicationHost><sites/></system.applicationHost></configuration>";
+    iis.out_of_time_after = 1;
+    const auto i = collect(find(plan_windows(), "win.iis"), iis);
+    CHECK(i.end.interrupted);
+    CHECK(iis.calls == std::vector<std::string>{"read C:\\Windows\\System32\\inetsrv\\config\\applicationHost.config"});
+
+    // A wildcard that expands to 65 candidates is cut at the file bound, with its reason, before any read.
+    Fake w;
+    for (int n = 0; n < 65; ++n) {
+        char name[16];
+        std::snprintf(name, sizeof name, "c%02d.conf", n);
+        w.dirs["/etc/openvpn"].push_back(name);
+        w.files[std::string("/etc/openvpn/") + name] = "tls-version-min 1.2\n";
+    }
+    const auto c = collect(find(plan_linux(), "linux.openvpn"), w);
+    CHECK(c.end.state == CoverageState::partial);
+    CHECK(c.end.reason == reason::include_files);
+    CHECK(std::count_if(w.calls.begin(), w.calls.end(), [](const auto& call) { return call.starts_with("read "); }) ==
+          static_cast<long>(kMaxSourceFiles));
+}
+
 TEST_CASE("protocols legs: 64 files of maximal allow-listed lines hold one buffer at a time and no row list",
           "[protocols][legs]") {
     Fake f;
