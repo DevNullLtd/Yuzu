@@ -1325,5 +1325,17 @@ TEST_CASE("secret delivery: the flag follows the current stream, and a gone stre
     CHECK(flag(session));
     registry.clear_stream("dev-direct");
     CHECK_FALSE(flag(session));
+
+    // clear_stream_if_session runs clear_connection_fields, the plan's third clearing path: a
+    // bound attach, then the session-keyed clear, leaves the flag false and a secret refused.
+    RecordingStream third;
+    REQUIRE(registry.set_stream("dev-direct", &third, nullptr, {}, {}, true));
+    CHECK(flag(session));
+    registry.clear_stream_if_session("dev-direct", "not-this-session"); // a stale id changes nothing
+    CHECK(flag(session));
+    registry.clear_stream_if_session("dev-direct", session->session_id);
+    CHECK_FALSE(flag(session));
+    CHECK_FALSE(registry.send_to("dev-direct", secret));
+    CHECK(third.writes == 0);
     registry.detach_stream(session, &second);
 }
