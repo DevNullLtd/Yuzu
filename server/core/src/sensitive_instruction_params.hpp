@@ -65,6 +65,10 @@
 /// widening the matcher itself (case folding, separators, substrings) is a security decision.
 
 ///
+/// SCOPE: the approval-subject erase is keyed on the bare name, so it also applies to an approval-gated tool
+/// argument named `cursor` that is not an instruction parameter (a paging argument): two calls that differ only
+/// in it bind one subject. Add a name here only knowing that.
+///
 /// A SECOND list, `kUnretainedInstructionParamKeys`, holds parameters that are NOT secrets but are
 /// never kept: an agent-issued resume token (`cursor`, the continuation parameter the capability
 /// catalogue declares) is meaningful only to the dispatch it continues, so a stored copy of a
