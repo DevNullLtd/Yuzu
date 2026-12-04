@@ -10,6 +10,11 @@
 ##        LaunchDaemon has no login keychain of its own); delete uses
 ##        `security delete-certificate` through the bounded subprocess runner.
 ##
+## `security.certificates.protocols` (plugin action `protocols`) reports what a device is configured to speak
+## (TLS, SSH, IPsec and VPN settings, each scoped to the source it was read from) and the certificate each
+## service is configured to present, resolved to the id discover reports (ADR-3010). Read-only, key-free,
+## one source at a time under an agent-sealed cursor.
+##
 ## `security.certificates.discover` (plugin action `discover`) is the on-demand, filterable discovery
 ## of every certificate in the stores of one device, with every data point the certificate holds, the
 ## places it was found and the exact bytes (ADR-3010): Windows system stores of every location, Linux
@@ -643,6 +648,180 @@ spec:
         - count
 
   readablePayload: "Discover certificates (sources=${source_kinds}, where=${where})"
+
+  gather:
+    # Stored and served with the definition. Nothing in dispatch reads it today, so it does not time a slice out; the plugin bounds each slice itself.
+    ttlSeconds: 300
+
+  approval:
+    mode: auto
+
+  permissions:
+    executeRoles: [endpoint-admin, endpoint-operator, security-admin]
+    authorRoles: [content-author]
+
+  compatibility:
+    minAgentVersion: 0.17.0
+    requiredPlugins: [certificates]
+
+status:
+  phase: active
+
+---
+apiVersion: yuzu.io/v1alpha1
+kind: InstructionDefinition
+metadata:
+  id: security.certificates.protocols
+  displayName: Report Certificate Protocols
+  version: 1.0.0
+  description: >
+    Reports what one device is configured to speak and which certificate each of its services is
+    configured to present, read from the fixed configuration of its TLS, SSH, IPsec and VPN
+    software, within the bounds stated below. A proto row is one setting (a protocol version,
+    a cipher list, a verification mode) of ONE source, and a binding row is one certificate a
+    service names, by thumbprint or by file path; a proto row is evidence of the source that
+    produced it and never a claim about the whole device: a key the source does not set is one row
+    with origin default and the value os_default or implementation_default, never a guessed list.
+    A binding row carries the cert_id of the certificate it names, the same 64 hex SHA-256 that the
+    discover action reports as the id of that certificate's cert row, so the two actions join on
+    cert_id; its resolve token says how the reference was read, and a certificate behind a link is
+    never followed, so it reads link_not_followed. Only an allow-listed set of keys of each source is
+    copied: a private key, a password, a pre-shared key or a PIN is never read into a row, and a
+    certificate file that also holds a private key block is read only for the certificate. Read-only:
+    nothing is changed. Bounds: a slice works for at most 30 seconds and holds at most 8 MiB, a source offers at most 20000
+    rows, a value over 16 KiB is reported as a dash with its length, and a certificate file over
+    4 MiB is reported over_object_bound; every source the request selects has one coverage row
+    stating whether all of it was read, so an empty result is never confusable with an unread one
+    and coverage=complete is evidence only of what each coverage row states. A source that cannot
+    be read on this OS is a coverage row with the state unsupported and a closed reason; it does
+    not make the answer partial. One call is one slice of the report: repeat the call with the token
+    of the cursor row of the previous slice until a slice answers without one; the report is read
+    one source at a time, a cursor is valid only in the agent process that issued it, and a slice is
+    not a snapshot. On by default on every OS, dispatched under Security:Read with no approval;
+    what it stores is readable only with a global Forensics:Read, as is every certificates action's
+    stored result. Connection, site, instance and listener names and certificate paths appear in
+    the rows as written (a profile file name of NetworkManager or OpenVPN is replaced by its
+    directory and position) and can name people and machines; the answer is personal data to the
+    extent they do.
+  tags: [security, certificates, protocols, compliance, forensics]
+
+spec:
+  type: question
+  platforms: [windows, linux, darwin]
+
+  execution:
+    plugin: certificates
+    action: protocols
+    concurrency: per-device
+
+  parameters:
+    type: object
+    properties:
+      family:
+        type: string
+        displayName: Protocol Family
+        description: >
+          Optional: report one family of sources, tls, ssh or ipsec, or all (the same as empty). A
+          family outside the list is refused with bad_family before anything is read.
+        validation:
+          enum: ["all", "tls", "ssh", "ipsec"]
+      implementation:
+        type: string
+        displayName: Implementation
+        description: >
+          Optional: report the sources of one implementation (openssl, nginx, sshd, schannel and the
+          like; the README lists them). An implementation no OS has is refused with
+          unknown_implementation; one only another OS has answers ok with the reason no_source_here
+          and no coverage row.
+        validation:
+          maxLength: 64
+      cursor:
+        type: string
+        displayName: Resume Cursor
+        description: >
+          The token of the cursor row of the previous slice of this same report; leave empty for the
+          first slice. A cursor is valid only in the agent process that issued it, for this request
+          (family and implementation): a token the agent did not issue, one from before an agent
+          restart and one carried to a changed request are refused with bad_cursor before anything is
+          read.
+        validation:
+          maxLength: 1024
+
+  result:
+    columns:
+      - name: row_kind
+        type: string
+        values: [proto, binding, coverage, cursor, protocols]
+        description: 'Row shape discriminator (field 0). Values: proto (one setting of one source), binding (one certificate a service names), coverage (one per source selected), cursor (the token to continue) and protocols (the last row of every slice).'
+        example: proto
+        platforms: [windows, linux, darwin]
+      - name: field_1
+        type: string
+        description: 'proto and binding: the family (tls, ssh or ipsec). coverage: the source id. cursor: the token to pass back as the cursor parameter. protocols: the status, ok, invalid, busy or internal_error.'
+        example: tls
+        platforms: [windows, linux, darwin]
+      - name: field_2
+        type: string
+        description: 'proto and binding: the implementation (the software the source is the configuration of). coverage: the source kind (file, registry, command or unsupported). protocols: the reason, or "-".'
+        example: nginx
+        platforms: [windows, linux, darwin]
+      - name: field_3
+        type: string
+        description: 'proto and binding: the role of the setting or service (client, server, both or unknown). coverage: the state (complete, partial, inaccessible, unsupported or not_attempted). protocols: seq=<n>, the slice number.'
+        example: server
+        platforms: [windows, linux, darwin]
+      - name: field_4
+        type: string
+        description: 'proto: the origin (explicit when the source sets it, default when it does not, or unknown). binding: the source id. coverage: the closed reason, or "-": absent, unreadable, refused_mount, mount_table_unreadable, link_not_followed, not_regular, config_over_parse_bound, value_over_bound, include_depth, include_files, include_entries, include_unsupported, include_path_refused, unsupported_layout, named_file_absent, unsupported_encoding, registry_child_cap, malformed_config, malformed_xml, block_ref_cap, path_unresolved, binary_plist_unsupported, no_fixed_location, implicit_certificate_selection, no_system_policy_file, ipsec_policy_format, profiles_not_readable, permission_denied, changed, source_row_cap, binding_unresolved, source_changed, source_work_budget, slice_continues, source_failed, no_source_here, deadline_exceeded, call_in_progress or abandoned_call_pending. protocols: q=<8 hex>, a short name for this request that reveals neither its filters nor its cursor.'
+        example: explicit
+        platforms: [windows, linux, darwin]
+      - name: field_5
+        type: string
+        description: 'proto: the source id. binding: the locator, the file and line or the registry key of the reference (a per-profile source gives its directory and the profile position instead of a file name). coverage: rows=<n>, the rows written from the source in this slice. protocols: coverage=complete or partial; complete only when the whole report has been read and no source ended with a gap (a source that is unsupported, or has no system policy file to read, is not a gap).'
+        example: linux.nginx
+        platforms: [windows, linux, darwin]
+      - name: field_6
+        type: string
+        description: 'proto: the locator, the file and line or the registry key and value the setting was read from. binding: the scope, the block or listener the binding sits in.'
+        example: /etc/nginx/nginx.conf:12
+        platforms: [windows, linux, darwin]
+      - name: field_7
+        type: string
+        description: 'proto: the scope, the block the setting sits in (global, a server block, a Match or Host section). binding: the endpoint the certificate is for.'
+        example: http
+        platforms: [windows, linux, darwin]
+      - name: field_8
+        type: string
+        description: 'proto: the key, as the source spells it, lower case. binding: the reference kind (sha1, path or none).'
+        example: ssl_protocols
+        platforms: [windows, linux, darwin]
+      - name: field_9
+        type: string
+        description: 'proto: the value, or "-" when it is over 16 KiB or names a PIN. binding: the reference as the source wrote it (a path or a 40 hex thumbprint), cut to its scheme when it is a URI form such as pkcs11.'
+        example: TLSv1.2 TLSv1.3
+        platforms: [windows, linux, darwin]
+      - name: field_10
+        type: string
+        description: 'binding: the cert_id, the SHA-256 of the exact encoded bytes of the certificate the reference names (lowercase hex; the id of discover''s cert row), or "-" when it was not resolved.'
+        example: "-"
+        platforms: [windows, linux, darwin]
+      - name: field_11
+        type: string
+        description: 'binding: the resolve token: unsupported_ref, not_attempted, resolved, not_found, unreadable, not_a_certificate, multiple_certificates, link_not_followed, refused_path or over_object_bound. unreadable (the agent tried and could not find out) makes the source partial with the reason binding_unresolved; every other token is a fact about the host or a fixed rule of the report and does not.'
+        example: resolved
+        platforms: [windows, linux, darwin]
+      - name: field_12
+        type: string
+        description: 'binding: the use, presented (the service shows the certificate to its peers) or trust_anchor (the service trusts it to verify the certificates others show). A trust anchor is never the certificate a server presents.'
+        example: presented
+        platforms: [windows, linux, darwin]
+    aggregation:
+      groupBy:
+        - row_kind
+      operations:
+        - count
+
+  readablePayload: "Report certificate protocols (family=${family}, implementation=${implementation})"
 
   gather:
     # Stored and served with the definition. Nothing in dispatch reads it today, so it does not time a slice out; the plugin bounds each slice itself.
