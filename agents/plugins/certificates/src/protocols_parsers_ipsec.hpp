@@ -534,7 +534,7 @@ inline bool plist_walk(xmlNodePtr n, const FileCtx& f, std::string scope, Emitte
 
 /// An XML plist (`profiles show -output stdout-xml`, or a managed-preference file): the allow-listed
 /// keys wherever they sit, scoped to the enclosing payload's PayloadType (else `default_scope`). A
-/// binary plist is not read here (README: the leg decides). Profile names, identifiers, passwords and
+/// binary plist is not read here: the leg refuses it first (partial, binary_plist_unsupported). Profile names, identifiers, passwords and
 /// every other key are dropped.
 inline bool parse_plist_tls_keys(std::string_view xml, const FileCtx& f, std::string_view default_scope, Emitter& out) {
     const auto doc = detail::parse_xml(xml, out.end());

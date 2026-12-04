@@ -9,7 +9,9 @@
 // What a parser cannot evaluate (variables, macros, conditional includes) is emitted as written
 // with origin explicit; a certificate reference the model cannot read (a variable, an inline
 // `data:` literal) is a binding whose resolve is `unsupported_ref`. A private-key directive
-// (`ssl_certificate_key`, `SSLCertificateKeyFile`) is never followed and never emitted.
+// (`ssl_certificate_key`, `SSLCertificateKeyFile`) is never followed and never emitted, and a private-key file
+// is never opened. A key path inside an `ssl_conf_command` or `SSLOpenSSLConfCmd` value is emitted as written,
+// like every allow-listed value.
 
 #include "protocols_model.hpp"
 #include "protocols_parsers_tls.hpp" // the shared registry readers: reg_probe, reg_number, reg_sha1
@@ -609,7 +611,7 @@ inline Binding hash_binding(const FileCtx& f, Role role, std::string scope, std:
 } // namespace detail
 
 /// HTTP.sys certificate bindings: one binding row per record; scope `store=<name>;appid=<hex>`
-/// (the follow-up resolver reads the store from the scope). A record that could not be read has no row and
+/// (the action's resolver reads the store from the scope). A record that could not be read has no row and
 /// makes the source inaccessible; one whose hash is not a SHA-1 is a binding with ref_kind none and resolve
 /// unsupported_ref.
 inline bool parse_httpsys(const FileCtx& f, std::span<const HttpSysRecord> records, Emitter& out) {

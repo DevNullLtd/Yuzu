@@ -30,13 +30,17 @@
 // that precedes its listing, and the mount list it is given is a test of spelling.
 //
 // PATHS. A path a config file names (an include, a certificate) is host data: it is read only through
-// the boundary. A path with a `..` component, one that names a secret store (ipsec.secrets, any *.key,
-// a `private` directory under swanctl or ssl) or, on Windows, a `:` past the drive prefix (a data
-// stream: a config may not name one) is refused before any call (partial|include_path_refused). On
-// macOS a path goes through the one alias table macos_private_alias() because the reader follows no
-// link. A listing names every matching entry it does not enter (a link, a mount point, a special file)
-// as a coverage reason (link_not_followed, refused_mount, not_regular). A private-key directive is never
-// followed (the parsers drop it).
+// the boundary. A path with a `..` component, one that names a secret store (the spellings names_secret
+// lists: ipsec.secrets, *.key, the private and key directories, ssh host keys) or, on Windows, a `:` past
+// the drive prefix (a data stream: a config may not name one) is refused before any call
+// (partial|include_path_refused). On macOS a path goes through the one alias table macos_private_alias()
+// because the reader follows no link. A listing names every matching entry it does not enter (a link, a
+// mount point, a special file) as a coverage reason (link_not_followed, refused_mount, not_regular).
+// A private-key file is never opened and a private-key directive (ssl_certificate_key,
+// SSLCertificateKeyFile) is never followed: the parsers drop it. Two things still put a key's PATH in a
+// row, as written: ssh `HostKey` appears as a path reference (a binding whose resolve is unsupported_ref,
+// never read), and a key path inside an `ssl_conf_command` or `SSLOpenSSLConfCmd` value is emitted as the
+// value says.
 //
 // ORDER. Rows reach the sink in file order; include matches in byte order of the entry name FOR A LISTING
 // THAT WAS NOT CUT: a listing cut at kMaxListEntries holds whichever entries the OS returned first, so its
@@ -85,9 +89,9 @@ inline constexpr std::size_t kMaxGlobLeafBytes = 1024; ///< the pattern of one i
 
 /// Sources whose format or location still needs a spike on a lab host: their parser, reason or whole read is
 /// from documentation or is not bound yet. Stage A ran none of the spikes. Every fixture of every source is
-/// constructed from a documented format and none is a capture; a source off this list is proved by the
-/// follow-up's real-host runs (F5), and one on it stays `unverified` (README) until a capture is committed as
-/// a fixture a test loads, or the source ends `unsupported` with its reason and an issue. What each spike
+/// constructed from a documented format and none is a capture. The real-host proof of the other sources runs
+/// before the action that reads them ships; a source on this list stays unproven until a capture is committed
+/// as a fixture a test loads, or the source ends `unsupported` with its reason and an issue. What each spike
 /// must still prove:
 ///   win.winrm         (lab Windows, a seeded HTTPS listener) that the listeners are the children of
 ///                     HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\WSMAN\Listener named
@@ -172,7 +176,9 @@ struct SourceEnd {
     std::string_view reason;
     bool interrupted = false;
     std::size_t rows = 0;
-    std::size_t peak_buffer_bytes = 0; ///< the most file text held at once (one buffer per include level)
+    /// The most file text bytes held at once by the sizes the leg saw: a floor, since the reader's chunk copies
+    /// and a libxml2 document are not counted.
+    std::size_t peak_buffer_bytes = 0;
 };
 
 using CollectFn = std::function<SourceEnd(const Boundaries&, const RowSink&)>;

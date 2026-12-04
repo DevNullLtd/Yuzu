@@ -8,7 +8,8 @@
 // Algorithm lists keep their `+`, `-` and `^` prefixes as written. `trustedusercakeys`,
 // `hostcertificate` and `hostkey` are references only: they name OpenSSH-format files (never an
 // X.509 certificate), so each is a binding whose resolve is `unsupported_ref` and no file is opened;
-// `hostkey` is a private key path and is never read. Every other line is dropped unparsed.
+// `hostkey` names a private key: its path appears as a reference and the file is never opened. Every other
+// line is dropped unparsed.
 
 #include "protocols_model.hpp"
 

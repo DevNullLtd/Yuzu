@@ -6,9 +6,9 @@
 // through the Emitter; no I/O, no retained row list. Every parser copies only the keys of its
 // constexpr allow-list and drops every other line unparsed.
 //
-// The formats come from the vendors' documentation (README source table: each source is marked
-// verified or unverified once proved on a lab host); an approximation of a grammar emits what it
-// cannot evaluate as written with origin explicit.
+// The formats come from the vendors' documentation and none is proved on a lab host yet
+// (kUnverifiedSources in protocols_legs.hpp names the sources whose own format or read still needs a
+// spike); an approximation of a grammar emits what it cannot evaluate as written with origin explicit.
 
 #include "protocols_model.hpp"
 

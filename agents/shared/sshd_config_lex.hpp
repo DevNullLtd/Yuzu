@@ -2,8 +2,8 @@
 
 // sshd_config_lex.hpp -- the OpenSSH configuration lexer and Include pattern expansion, shared by
 // every plugin that reads sshd_config or ssh_config (remote_access_audit, certificates). Header-only,
-// portable, no I/O. Moved verbatim from remote_access_audit_config_parsers.hpp; that header keeps its
-// names by using-declarations.
+// portable, no I/O. Hoisted from remote_access_audit_config_parsers.hpp, which keeps its names by
+// using-declarations; the lexer is as it was there, and Include expansion takes an explicit IncludeContext.
 //
 // Semantics verified against OpenSSH master: servconf.c process_server_config_line_depth,
 // misc.c strdelim_internal/argv_split.

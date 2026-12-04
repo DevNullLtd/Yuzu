@@ -22,8 +22,9 @@
  * call of list_config_dir. The listing runs on the action thread with no deadline on one call, so a dead
  * mount nothing names can hold it (the same residual); the slice clock is asked only between calls.
  *
- * INTEGRITY OF A READ (#9364: the first consumer states its control). A file is read in up to
- * kMaxConfigBytes / 256 KiB chunk calls, the file opened again for each. The control is
+ * INTEGRITY OF A READ (#9364: the first consumer states its control). A file is read in up to 33 chunk
+ * calls (kMaxConfigBytes / 256 KiB, plus the one that carries the byte proving it over-size), the file
+ * opened again for each. The control is
  * fs_read::read_bounded's stamp check: every chunk must carry the stamp of the first one (device, file id,
  * size, modification time and the OS's change time), a moved stamp ends the read `changed` with no bytes,
  * and the file is then reported unreadable with none of it parsed. No second control is added: the rows are

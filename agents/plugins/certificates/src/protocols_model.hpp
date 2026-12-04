@@ -11,6 +11,10 @@
 // its peers) or trust_anchor (the service trusts it to verify the certificates others show); a trust
 // anchor is never the certificate a server presents.
 //
+// ORDER AND PRECEDENCE. Rows are emitted in file order. A later row of the same source, scope and key
+// supersedes an earlier one (last value wins), except OpenSSH, where the first value of a keyword in a scope
+// wins and only it is emitted.
+//
 // Parsers hand rows to a RowSink one at a time and keep no row list; a sink that answers false stops
 // the parser at once (`Emitter::emit` returns false and records `interrupted`). EVERY ROW FITS A
 // SLICE: a value or reference over kMaxProtoValueBytes, or any other free-text field over
@@ -138,8 +142,8 @@ struct Setting {
 };
 
 /// `binding|family|implementation|role|source_id|locator|scope|endpoint|ref_kind|ref|cert_id|resolve|use`
-/// cert_id and resolve are filled by the action's resolver (a later stage); a parser leaves `-` and
-/// not_attempted.
+/// cert_id and resolve are filled by the action's resolver, which reads the referenced certificate; a
+/// parser leaves `-` and not_attempted.
 struct Binding {
     Family family = Family::tls;
     std::string implementation;
