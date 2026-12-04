@@ -19,6 +19,7 @@
 
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 
 #include <spdlog/sinks/ostream_sink.h>
@@ -51,6 +52,7 @@
 using namespace std::chrono_literals;
 using yuzu::server::AuditEvent;
 using yuzu::server::GuardianGenerationCache;
+using yuzu::server::GuardianPushSend;
 using yuzu::server::GuardianReconcileBudget;
 using yuzu::server::GuardianReconcileFlow;
 using yuzu::server::GuardianReconcileFlowDeps;
@@ -66,7 +68,8 @@ namespace {
 constexpr const char* kDash = "\xE2\x80\x94";
 
 constexpr const char* kResultFamily = "yuzu_server_guardian_reconciles_total";
-constexpr const char* kLabels[] = {"sent", "rate_limited", "shed", "degraded", "no_session"};
+constexpr const char* kLabels[] = {"sent",    "rate_limited", "shed",        "degraded",
+                                   "no_session", "sent_remote", "undelivered"};
 
 // Manual steady clock, shared by the gate, the budget and both caches. Atomic because the
 // single-flight tests drive it from a helper thread.
@@ -101,7 +104,8 @@ enum class ScopeOutcome {
     // them today; the flow must still treat each as an untrusted read and abort.
     PrincipalUnresolved,
     OwnerCheckFailed,
-    PresenceDegraded
+    PresenceDegraded,
+    ResultSetUnusable
 };
 
 struct SentPush {
@@ -261,17 +265,24 @@ public:
                 case ScopeOutcome::PresenceDegraded:
                     return std::unexpected(
                         ScopeEvalError{ScopeEvalError::Kind::PresenceDegraded, "presence down"});
+                case ScopeOutcome::ResultSetUnusable:
+                    return std::unexpected(
+                        ScopeEvalError{ScopeEvalError::Kind::ResultSetUnusable, "rs-1"});
                 }
                 return false;
             },
             .send_push = [this](const std::string& agent_id, const std::string& command_id,
-                                const std::string& bytes) {
+                                const std::string& bytes) -> GuardianPushSend {
                 if (send_hook)
                     send_hook();
                 std::lock_guard lk(fx_mu);
                 note("send_push");
                 sent.push_back({agent_id, command_id, bytes});
-                return send_result;
+                if (send_override)
+                    return {*send_override, send_in_send};
+                return {send_result ? yuzu::server::GuardianPushOutcome::sent
+                                    : yuzu::server::GuardianPushOutcome::undelivered,
+                        send_in_send};
             },
             .audit = [this](const AuditEvent& ev) {
                 if (audit_hook)
@@ -362,6 +373,9 @@ public:
     std::vector<std::string> session_id_agents;
     std::unordered_map<std::string, ScopeOutcome> scope_outcomes;
     bool send_result{true};
+    std::chrono::nanoseconds send_in_send{0};  // what the stub reports as spent inside the send
+    // Wins over `send_result` when set: the directory-routed outcomes (HA WS-5, #5685).
+    std::optional<yuzu::server::GuardianPushOutcome> send_override;
     std::function<void()> list_hook;
     std::function<void()> eval_hook;
     // Run at the top of the matching stub, before it records anything; a test makes one throw.
@@ -1016,6 +1030,7 @@ TEST_CASE("GuardianReconcileFlow: any scope error kind except Unresolvable abort
         {"presence_degraded", ScopeOutcome::PresenceDegraded, "presence_degraded"},
         {"principal_unresolved", ScopeOutcome::PrincipalUnresolved, "principal_unresolved"},
         {"owner_check_failed", ScopeOutcome::OwnerCheckFailed, "owner_check_failed"},
+        {"result_set_unusable", ScopeOutcome::ResultSetUnusable, "result_set_unusable"},
     };
     for (const auto& k : kinds) {
         DYNAMIC_SECTION(k.name) {
@@ -1107,12 +1122,29 @@ TEST_CASE("GuardianReconcileFlow: a successful reconcile pushes exactly the appl
     CHECK(rig.duration_count() == 1);
 }
 
-TEST_CASE("GuardianReconcileFlow: a failed send counts, gauges and audits nothing", "[guardian][reconcile_flow]") {
+TEST_CASE("GuardianReconcileFlow: the re-push is a full sync and never carries emit_verdicts",
+          "[guardian][reconcile_flow][5718]") {
+    Rig rig;
+    rig.set_rules({rule("all-os"), rule("win", "windows")});
+    rig.run("agent-1", 3);
+
+    // Assert the send happened FIRST: a case that never reaches send_push would pass the
+    // field checks below on an empty default message.
+    REQUIRE(rig.sent.size() == 1);
+    const auto push = parse_push(rig.sent[0].bytes);
+    CHECK(rule_ids(push) == std::vector<std::string>{"all-os"});
+    CHECK(push.full_sync());
+    CHECK_FALSE(push.emit_verdicts());
+}
+
+TEST_CASE("GuardianReconcileFlow: an undelivered send counts only result=undelivered, and gauges and audits nothing", "[guardian][reconcile_flow]") {
     Rig rig;
     rig.send_result = false;
     rig.run();
     REQUIRE(rig.sent.size() == 1);  // it was attempted
-    CHECK(rig.total() == 0.0);       // documented: a send that fails has no label of any kind
+    CHECK(rig.count("undelivered") == 1.0);  // it had no series of any kind before HA WS-5
+    CHECK(rig.count("sent") == 0.0);
+    CHECK(rig.total() == 1.0);
     CHECK(rig.dispatched() == 0.0);
     CHECK(rig.generation_gauge() == 0.0);
     CHECK(rig.audits.empty());
@@ -1120,6 +1152,42 @@ TEST_CASE("GuardianReconcileFlow: a failed send counts, gauges and audits nothin
     CHECK(rig.duration_count() == 1);
     CHECK(rig.gate.claims_size() == 1);  // the claim is kept: at most one attempt per interval
     CHECK(rig.suffix_calls == 1);
+}
+
+TEST_CASE("GuardianReconcileFlow: a directory-routed push counts sent_remote, not sent, and the audit row says so",
+          "[guardian][reconcile_flow]") {
+    Rig rig;
+    rig.send_override = yuzu::server::GuardianPushOutcome::sent_remote;
+    rig.run();
+    REQUIRE(rig.sent.size() == 1);
+    CHECK(rig.count("sent_remote") == 1.0);
+    CHECK(rig.count("sent") == 0.0);
+    CHECK(rig.total() == 1.0);
+    CHECK(rig.dispatched() == 1.0);
+    REQUIRE(rig.audits.size() == 1);
+    CHECK(rig.audits[0].result == "success");
+    CHECK(rig.audits[0].detail.find("via the route directory") != std::string::npos);
+    CHECK(rig.gate.in_flight() == 0);
+}
+
+TEST_CASE("GuardianReconcileFlow: a degraded route-directory read sends as nothing, counts degraded and audits ABORTED",
+          "[guardian][reconcile_flow]") {
+    Rig rig;
+    rig.send_override = yuzu::server::GuardianPushOutcome::route_unreadable;
+    rig.run();
+    REQUIRE(rig.sent.size() == 1);  // the attempt reached the send seam
+    CHECK(rig.count("degraded") == 1.0);
+    CHECK(rig.count("sent") == 0.0);
+    CHECK(rig.count("sent_remote") == 0.0);
+    CHECK(rig.total() == 1.0);
+    CHECK(rig.dispatched() == 0.0);  // nothing was dispatched
+    CHECK(rig.generation_gauge() == 0.0);
+    REQUIRE(rig.audits.size() == 1);
+    CHECK(rig.audits[0].result == "degraded");
+    CHECK(rig.audits[0].detail.find("ABORTED") != std::string::npos);
+    CHECK(rig.audits[0].detail.find("route directory unreadable") != std::string::npos);
+    CHECK(rig.gate.in_flight() == 0);
+    CHECK(rig.gate.claims_size() == 1);  // claim kept: one attempt per interval
 }
 
 TEST_CASE("GuardianReconcileFlow: the rule bundle is keyed by the FRESH generation, never the cached one",
@@ -1612,6 +1680,71 @@ TEST_CASE("GuardianReconcileFlow: the wait is excluded from the debit when the a
     CHECK(rig.budget.balance_ms() == Catch::Approx(10'000.0 - 40.0).margin(0.01));
 }
 
+TEST_CASE("the time a push spends in the send to its agent is not charged to the budget",
+          "[guardian][reconcile_flow]") {
+    // Every outcome: the exclusion does not depend on what the send did with the push.
+    const auto outcome = GENERATE(yuzu::server::GuardianPushOutcome::sent,
+                                  yuzu::server::GuardianPushOutcome::sent_remote,
+                                  yuzu::server::GuardianPushOutcome::undelivered,
+                                  yuzu::server::GuardianPushOutcome::route_unreadable);
+    CAPTURE(static_cast<int>(outcome));
+    RigOptions o;
+    o.budget = {.budget_ms_per_s = 1.0, .burst_ms = 10'000.0, .max_per_s = 1000};
+    Rig rig(o);
+    rig.on_fetch = [&](int n) -> GuardianGenerationCache::Result {
+        if (n == 2)
+            rig.clock.advance(40ms);  // charged: the fresh generation read
+        return 7;
+    };
+    rig.send_hook = [&] { rig.clock.advance(60s); };
+    rig.send_in_send = 60s;
+    rig.send_override = outcome;
+    rig.run();
+
+    CHECK(rig.budget.balance_ms() == Catch::Approx(10'000.0 - 40.0).margin(0.01));
+    const auto send = std::find(rig.trace.begin(), rig.trace.end(), "send_push");
+    REQUIRE(send != rig.trace.end());
+    // The push is still in flight while it is inside the send.
+    CHECK(rig.inflight_at[static_cast<std::size_t>(send - rig.trace.begin())] == 1);
+}
+
+TEST_CASE("only the time the send reports is excluded", "[guardian][reconcile_flow]") {
+    RigOptions o;
+    o.budget = {.budget_ms_per_s = 1.0, .burst_ms = 10'000.0, .max_per_s = 1000};
+    Rig rig(o);
+    rig.on_fetch = [&](int n) -> GuardianGenerationCache::Result {
+        if (n == 2)
+            rig.clock.advance(40ms);  // the fresh generation read
+        return 7;
+    };
+    rig.send_hook = [&] { rig.clock.advance(500ms); };
+    rig.send_in_send = 300ms;
+    rig.run();
+    REQUIRE(rig.sent.size() == 1);
+    // 40 ms + 500 ms elapsed, 300 ms of it reported as inside the send.
+    CHECK(rig.budget.balance_ms() == Catch::Approx(10'000.0 - 240.0).margin(0.01));
+}
+
+TEST_CASE("the agent after a long send is admitted", "[guardian][reconcile_flow]") {
+    RigOptions o;
+    // The server defaults.
+    o.budget = {.budget_ms_per_s = 500.0, .burst_ms = 1000.0, .max_per_s = 1000};
+    Rig rig(o);
+    rig.send_hook = [&] { rig.clock.advance(60s); };
+    rig.send_in_send = 60s;
+    rig.send_result = false;
+    rig.run("agent-a");
+
+    rig.send_hook = {};
+    rig.send_in_send = 0ns;
+    rig.send_result = true;
+    rig.run("agent-b");
+
+    CHECK(rig.count("shed") == 0.0);
+    CHECK(rig.sent.size() == 2);
+    CHECK(rig.count("sent") == 1.0);
+}
+
 // ---------------------------------------------------------------------------------------
 // Properties over every exit path.
 // ---------------------------------------------------------------------------------------
@@ -1687,7 +1820,7 @@ std::vector<Scenario> all_exits() {
          true,
          1},
         {"success", {}, [](Rig&) {}, true, 1},
-        {"send fails", {}, [](Rig& r) { r.send_result = false; }, true, 0},
+        {"send fails", {}, [](Rig& r) { r.send_result = false; }, true, 1},
     };
 }
 
@@ -1840,6 +1973,28 @@ TEST_CASE("GuardianReconcileFlow: a dependency that throws after admission still
             CHECK(rig.gate.in_flight() == 0);
         }
     }
+}
+
+TEST_CASE("GuardianReconcileFlow: a heartbeat for an agent whose push is still in flight sends "
+          "nothing, and the next one after it is admitted",
+          "[guardian][reconcile_flow]") {
+    Rig rig;
+    bool first = true;
+    rig.send_hook = [&] {
+        if (!std::exchange(first, false))
+            return;
+        rig.clock.advance(30s);  // the claim is now older than the interval
+        rig.run();               // a heartbeat from the same agent
+    };
+    rig.run();
+    CHECK(rig.sent.size() == 1);
+    CHECK(rig.count("rate_limited") == 1.0);
+    CHECK(rig.count("sent") == 1.0);
+    CHECK(rig.gate.in_flight() == 0);
+
+    rig.send_hook = {};
+    rig.run();
+    CHECK(rig.sent.size() == 2);
 }
 
 // ---------------------------------------------------------------------------------------

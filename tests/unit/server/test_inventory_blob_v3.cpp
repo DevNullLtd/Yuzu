@@ -44,14 +44,19 @@ std::string header() {
     return std::string(kV3Header);
 }
 
-// `S` record. duration/bytes are strings so a test can feed junk.
+// `S` record. duration/bytes are strings so a test can feed junk. `expect` defaults to a valid
+// 64-hex value for a delta section (the field a delta must carry) and to empty otherwise; pass
+// any literal to override.
 std::string sec(std::string_view facet, std::string_view status, std::string_view base = "",
                 std::string_view token = "", std::string_view dur = "0",
-                std::string_view bytes = "0") {
-    return rec({"S", facet, status, base, token, dur, bytes});
+                std::string_view bytes = "0", std::string_view expect = "auto") {
+    const std::string valid(64, 'e');
+    if (expect == "auto")
+        expect = status == "delta" ? std::string_view(valid) : std::string_view{};
+    return rec({"S", facet, status, base, token, dur, bytes, expect});
 }
 
-// `+` record with the 16 row slots (slot 14 is the reserved uninstall_string).
+// `+` record with the 16 row slots (slot 14 is the attribute field: empty or canonical).
 std::string plus(std::string_view name, std::string_view source,
                  std::string_view install_location = "", std::string_view slot14 = "",
                  std::string_view version = "1.0") {
@@ -60,6 +65,7 @@ std::string plus(std::string_view name, std::string_view source,
 }
 
 constexpr std::string_view kApps = "installed_apps.list_inventory";
+constexpr std::string_view kUpgradeCode = "upgrade_code={12345678-90AB-CDEF-1234-567890ABCDEF}";
 
 const V3Section* find(const V3Report& r, std::string_view facet) {
     for (const auto& s : r.sections) {
@@ -101,7 +107,7 @@ TEST_CASE("v3 parses every record kind", "[server][inventory_blob_v3]") {
     const std::string h1(64, 'a');
     std::string blob = header();
     blob += sec(kApps, "full", "", "tok", "1234", "5678");
-    blob += plus("Alpha", kApps, "C:\\Program Files\\Alpha\\", "uninstall.exe /x");
+    blob += plus("Alpha", kApps, "C:\\Program Files\\Alpha\\", kUpgradeCode);
     blob += plus("Beta", kApps);
     blob += sec("pkg_inventory.packages", "delta", "basehash");
     blob += rec({"-", h1});
@@ -123,12 +129,14 @@ TEST_CASE("v3 parses every record kind", "[server][inventory_blob_v3]") {
     CHECK(apps->duration_ms == 1234);
     CHECK(apps->bytes_read == 5678);
     REQUIRE(apps->rows.size() == 2);
-    // Slot 13 is stored; slot 14 (the uninstall string) is consumed and dropped.
+    // Slot 13 and slot 14 (the canonical attribute field) are stored.
     CHECK(apps->rows[0].name == "Alpha");
     CHECK(apps->rows[0].install_location == "C:\\Program Files\\Alpha\\");
+    CHECK(apps->rows[0].attributes == kUpgradeCode);
     CHECK(apps->rows[0].package_id == "pkg-id");
     CHECK(apps->rows[0].source == kApps);
     CHECK(apps->rows[1].install_location.empty());
+    CHECK(apps->rows[1].attributes.empty());
 
     const auto* pk = find(r, "pkg_inventory.packages");
     REQUIRE(pk != nullptr);
@@ -158,6 +166,39 @@ TEST_CASE("v3 parses every record kind", "[server][inventory_blob_v3]") {
     REQUIRE(mq != nullptr);
     CHECK(mq->status == V3Status::kDisabled);
     CHECK(mq->refusal == V3Refusal::kNone);
+}
+
+TEST_CASE("v3 S record field 7 is the expect hash: parsed, mandatory on delta, ignored on full",
+          "[server][inventory_blob_v3]") {
+    const std::string want(64, 'c');
+    SECTION("a delta section parses expect as field 7") {
+        const V3Report r = parse_ok(header() + sec(kApps, "delta", "b", "", "0", "0", want));
+        REQUIRE(r.sections.size() == 1);
+        CHECK(r.sections[0].refusal == V3Refusal::kNone);
+        CHECK(r.sections[0].expect == want);
+    }
+    SECTION("a delta section without a 64-hex expect is refused bad_record") {
+        for (const std::string& bad :
+             {std::string{}, std::string(63, 'c'), std::string(65, 'c'), std::string(64, 'C'),
+              std::string(64, 'g')}) {
+            const V3Report r = parse_ok(header() + sec(kApps, "delta", "b", "", "0", "0", bad) +
+                                        rec({"-", std::string(64, 'a')}));
+            REQUIRE(r.sections.size() == 1);
+            CHECK(r.sections[0].refusal == V3Refusal::kBadRecord);
+        }
+        // The field absent altogether (a six-field header) is the same refusal.
+        const V3Report none =
+            parse_ok(header() + rec({"S", kApps, "delta", "b", "", "0", "0"}));
+        CHECK(none.sections[0].refusal == V3Refusal::kBadRecord);
+    }
+    SECTION("a full section accepts any expect value and keeps it") {
+        const V3Report r = parse_ok(header() + sec(kApps, "full", "", "", "0", "0", "whatever") +
+                                    plus("A", kApps));
+        REQUIRE(r.sections.size() == 1);
+        CHECK(r.sections[0].refusal == V3Refusal::kNone);
+        CHECK(r.sections[0].expect == "whatever");
+        CHECK(r.sections[0].rows.size() == 1);
+    }
 }
 
 TEST_CASE("v3 status vocabulary round-trips and only full/delta carry rows",
@@ -206,6 +247,22 @@ TEST_CASE("v3 grammar refusals isolate to the section", "[server][inventory_blob
         {"a comp record outside component_inventory",
          sec(kApps, "full") + rec({"comp", "jar", "x", "1", "pom", "/p", "1", "1", ""}),
          V3Refusal::kWrongRecordForFacet},
+        {"a slot 14 that is not canonical (a former uninstall string)",
+         sec(kApps, "full") + plus("A", kApps, "", "uninstall.exe /x"), V3Refusal::kBadAttributes},
+        {"a slot 14 with a lower-case upgrade code",
+         sec(kApps, "full") +
+             plus("A", kApps, "", "upgrade_code={12345678-90ab-cdef-1234-567890abcdef}"),
+         V3Refusal::kBadAttributes},
+        {"a slot 14 with an unknown key",
+         sec(kApps, "full") + plus("A", kApps, "", "unknown=1"), V3Refusal::kBadAttributes},
+        {"a slot 14 with a trailing separator",
+         sec(kApps, "full") + plus("A", kApps, "", std::string(kUpgradeCode) + ";"),
+         V3Refusal::kBadAttributes},
+        {"a slot 14 over the field cap",
+         sec(kApps, "full") + plus("A", kApps, "", std::string(1100, 'a')),
+         V3Refusal::kBadAttributes},
+        {"a bad slot 14 in a delta section",
+         sec(kApps, "delta", "b") + plus("A", kApps, "", "junk"), V3Refusal::kBadAttributes},
         {"an unknown comp version_source",
          sec(kComponentInventoryFacet, "full") +
              rec({"comp", "jar", "x", "1", "guess", "/p", "1", "1", ""}),
@@ -218,6 +275,11 @@ TEST_CASE("v3 grammar refusals isolate to the section", "[server][inventory_blob
         {"a NUL in a row's install location",
          sec(kApps, "full") + plus("A", kApps, std::string("C:\\x\0y", 6)), V3Refusal::kNulByte},
         {"a NUL in the section header token", sec(kApps, "full", "", std::string("t\0k", 3)),
+         V3Refusal::kNulByte},
+        {"a NUL in a delta section's expect field",
+         sec(kApps, "delta", "b", "", "0", "0", std::string(32, 'e') + std::string("\0", 1) +
+                                                    std::string(31, 'e')) +
+             rec({"-", h}),
          V3Refusal::kNulByte},
         {"a NUL in a comp record",
          sec(kComponentInventoryFacet, "full") +
@@ -372,6 +434,33 @@ TEST_CASE("v3 caps: sections, rows and blob bytes", "[server][inventory_blob_v3]
         CHECK(r.sections[1].refusal == V3Refusal::kNone);
         CHECK(r.sections[1].rows.size() == 1);
     }
+    SECTION("a refused delta section gives its `-` budget and storage back") {
+        std::string d;
+        for (std::size_t i = 0; i < kV3MaxDeletions; ++i) {
+            std::string h = std::to_string(i);
+            h.insert(0, 64 - h.size(), 'a');
+            d += rec({"-", h});
+        }
+        const V3Report r =
+            parse_ok(header() + sec(kApps, "delta", "b") + d + rec({"zzz", "x"}) +
+                     sec("pkg_inventory.packages", "delta", "b") + rec({"-", std::string(64, 'b')}));
+        REQUIRE(r.sections.size() == 2);
+        CHECK(r.sections[0].refusal == V3Refusal::kUnknownRecord);
+        CHECK(r.sections[0].deletions.capacity() == 0);
+        CHECK(r.sections[1].refusal == V3Refusal::kNone);
+        CHECK(r.sections[1].deletions.size() == 1);
+    }
+    SECTION("a refused component section gives its `comp` budget and storage back") {
+        std::string c;
+        for (std::size_t i = 0; i < kV3MaxComponents; ++i)
+            c += rec({"comp", "jar", "n" + std::to_string(i), "1", "pom", "/p", "1", "1", ""});
+        const V3Report r =
+            parse_ok(header() + sec(kComponentInventoryFacet, "full") + c + rec({"zzz", "x"}));
+        REQUIRE(r.sections.size() == 1);
+        CHECK(r.sections[0].refusal == V3Refusal::kUnknownRecord);
+        CHECK(r.sections[0].components.empty());
+        CHECK(r.sections[0].components.capacity() == 0);
+    }
     SECTION("a blob over kV3MaxBlobBytes is oversize") {
         std::string blob = header() + sec(kApps, "full");
         blob.append(kV3MaxBlobBytes - blob.size() + 1, 'x');
@@ -493,6 +582,96 @@ TEST_CASE("v3 drops a 17th token and a nameless row", "[server][inventory_blob_v
     CHECK(s2.sections[0].refusal == V3Refusal::kSourceMismatch);
 }
 
+TEST_CASE("v3 slot 14 is the attribute field: kept when canonical, empty as before, a refusal only for its section",
+          "[server][inventory_blob_v3][attributes]") {
+    CHECK(v3_refusal_name(V3Refusal::kBadAttributes) == "bad_attributes");
+    // A canonical value is kept on the row, whole; an empty slot parses exactly as it always did.
+    {
+        const V3Report r = parse_ok(header() + sec(kApps, "full") +
+                                    plus("With", kApps, "", kUpgradeCode) + plus("Without", kApps));
+        REQUIRE(r.sections.size() == 1);
+        CHECK(r.sections[0].refusal == V3Refusal::kNone);
+        REQUIRE(r.sections[0].rows.size() == 2);
+        CHECK(r.sections[0].rows[0].attributes == kUpgradeCode);
+        CHECK(r.sections[0].rows[0].package_id == "pkg-id"); // slot 15 still lands in package_id
+        CHECK(r.sections[0].rows[0].source == kApps);
+        CHECK(r.sections[0].rows[1].attributes.empty());
+        CHECK(r.sections[0].rows[1].package_id == "pkg-id");
+    }
+    // A non-canonical value refuses THAT section only, with every row of it cleared: the section
+    // before and the one after still apply.
+    {
+        const V3Report r = parse_ok(
+            header() + sec("pkg_inventory.packages", "full") +
+            plus("Before", "pkg_inventory.packages") + sec(kApps, "full") + plus("Ok", kApps) +
+            plus("Bad", kApps, "", "upgrade_code=nope") + plus("AfterBad", kApps) +
+            sec("runtimes.python", "full") + plus("After", "runtimes.python", "", kUpgradeCode));
+        REQUIRE(r.sections.size() == 3);
+        const auto* before = find(r, "pkg_inventory.packages");
+        REQUIRE(before != nullptr);
+        CHECK(before->refusal == V3Refusal::kNone);
+        CHECK(before->rows.size() == 1);
+        const auto* bad = find(r, kApps);
+        REQUIRE(bad != nullptr);
+        CHECK(bad->refusal == V3Refusal::kBadAttributes);
+        CHECK(bad->rows.empty());
+        const auto* after = find(r, "runtimes.python");
+        REQUIRE(after != nullptr);
+        CHECK(after->refusal == V3Refusal::kNone);
+        REQUIRE(after->rows.size() == 1);
+        CHECK(after->rows[0].attributes == kUpgradeCode);
+    }
+}
+
+TEST_CASE("v3 a 0x1E or 0x1F byte inside a field frames the record and never reaches a parsed "
+          "field",
+          "[server][inventory_blob_v3]") {
+    // The stored canonical records (row and component hashes, identity_key segments) rely on no
+    // stored field holding a separator. The parser splits on both bytes, so a producer that
+    // leaves one inside a name or path shifts or cuts its record; it can never store one.
+    const auto clean = [](std::string_view f) { return f.find_first_of("\x1e\x1f") == f.npos; };
+    const auto comp_rec = [](std::string_view name, std::string_view path) {
+        return rec({"comp", "jar", name, "1.0", "pom", path, "10", "20", "App"});
+    };
+    const auto comp_sec = [&](const std::string& record) {
+        const V3Report r = parse_ok(header() + sec("component_inventory", "full") + record);
+        REQUIRE(r.sections.size() == 1);
+        return r.sections[0];
+    };
+
+    // 0x1F in a path: the fields shift (size reads the tail of the path as 0); nothing kept
+    // carries the byte.
+    const auto shifted = comp_sec(comp_rec("core", std::string("/opt/a") + kFs + "b.jar"));
+    CHECK(shifted.refusal == V3Refusal::kNone);
+    REQUIRE(shifted.components.size() == 1);
+    const auto& c = shifted.components[0];
+    CHECK(c.path == "/opt/a");
+    CHECK(c.size == 0);
+    CHECK(c.mtime == 10);
+    CHECK(c.anchor_app == "20");
+    for (const auto f : {std::string_view(c.kind), std::string_view(c.name),
+                         std::string_view(c.version), std::string_view(c.version_source),
+                         std::string_view(c.path), std::string_view(c.anchor_app)})
+        CHECK(clean(f));
+
+    // 0x1F in a name: the shift lands a version in version_source, refused.
+    const auto by_name = comp_sec(comp_rec(std::string("log4j") + kFs + "core", "/opt/a.jar"));
+    CHECK(by_name.refusal == V3Refusal::kBadVersionSource);
+    CHECK(by_name.components.empty());
+
+    // 0x1E in a path: the record ends there and its tail is an unknown record, refused.
+    const auto cut = comp_sec(comp_rec("core", std::string("/opt/a") + kRs + "b.jar"));
+    CHECK(cut.refusal == V3Refusal::kUnknownRecord);
+    CHECK(cut.components.empty());
+
+    // 0x1F in a `+` row name shifts the source slot: refused as a source mismatch.
+    const V3Report row = parse_ok(header() + sec(kApps, "full") +
+                                  plus(std::string("Al") + kFs + "pha", kApps));
+    REQUIRE(row.sections.size() == 1);
+    CHECK(row.sections[0].refusal == V3Refusal::kSourceMismatch);
+    CHECK(row.sections[0].rows.empty());
+}
+
 TEST_CASE("v3 empty records are skipped", "[server][inventory_blob_v3]") {
     std::string blob = header() + sec(kApps, "full");
     blob += kRs; // an empty record
@@ -551,6 +730,12 @@ TEST_CASE("v3 an unterminated final record is refused, never applied",
         REQUIRE_FALSE(r.has_value());
         CHECK(r.error() == V3ParseErrorKind::kRecordBeforeSection);
     }
+    SECTION("a delta header cut off inside its expect field fails the whole blob") {
+        auto r = parse_v3_blob(header() + sec(kApps, "full") + plus("A", kApps) +
+                               unterminated(sec("pkg_inventory.packages", "delta", "b")));
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error() == V3ParseErrorKind::kBadSectionHeader);
+    }
     SECTION("a header alone is not a section") {
         CHECK_FALSE(parse_v3_blob(header() + unterminated(sec(kApps, "full"))).has_value());
     }
@@ -575,7 +760,10 @@ TEST_CASE("install_type_for: the source table is total over kSoftwareSources",
     CHECK(install_type_for("windows_optional_features.list", "") == "optional_feature");
     CHECK(install_type_for("msi_packages.list_inventory", "") == "msi");
     CHECK(install_type_for("runtimes.python", "") == "runtime");
+    CHECK(install_type_for("runtimes.dotnet", "") == "runtime");
+    CHECK(install_type_for("runtimes.jvm", "") == "runtime");
     CHECK(install_type_for("middleware.ibm_mq", "") == "middleware");
+    CHECK(install_type_for("hardware.drivers_inventory", "") == "driver");
 }
 
 TEST_CASE("install_type_for: installed_apps rows read their Linux package ecosystem",
@@ -618,12 +806,12 @@ TEST_CASE("install_type_for: an empty or unknown source falls back by ecosystem"
 
 TEST_CASE("the section outcome labels are the literals the alerts and the manual name",
           "[server][inventory_v3][metrics]") {
-    // YuzuInventorySectionIngestRefused reads "rejected", YuzuInventorySectionDeltaUnsupported
-    // reads "delta_unsupported", and metrics.md lists all six: a rename must be deliberate.
+    // YuzuInventorySectionIngestRefused reads "rejected", YuzuInventorySectionDeltaMismatch
+    // reads "mismatch", and metrics.md lists all six: a rename must be deliberate.
     CHECK(v3_section_outcome_name(V3SectionOutcome::kStored) == "stored");
     CHECK(v3_section_outcome_name(V3SectionOutcome::kStatusOnly) == "status_only");
     CHECK(v3_section_outcome_name(V3SectionOutcome::kNeedFull) == "need_full");
-    CHECK(v3_section_outcome_name(V3SectionOutcome::kDeltaUnsupported) == "delta_unsupported");
+    CHECK(v3_section_outcome_name(V3SectionOutcome::kMismatch) == "mismatch");
     CHECK(v3_section_outcome_name(V3SectionOutcome::kRejected) == "rejected");
     CHECK(v3_section_outcome_name(V3SectionOutcome::kError) == "error");
     CHECK(kV3SectionOutcomes.size() == 6);
@@ -657,6 +845,15 @@ TEST_CASE("seed_section_ingest_series creates every closed facet x outcome serie
          at = text.find("\nyuzu_inventory_section_ingest_total{", at + 1))
         ++lines;
     CHECK(lines == series);
+
+    // The ledger counter's closed `kind` set is seeded too, so its first increment is a rate.
+    CHECK(kSoftwareChangeKinds.size() == 3);
+    for (const auto kind : kSoftwareChangeKinds) {
+        CAPTURE(software_change_kind_name(kind));
+        CHECK(text.find("yuzu_software_changes_total{kind=\"" +
+                        std::string(software_change_kind_name(kind)) + "\"} 0") !=
+              std::string::npos);
+    }
 
     // Idempotent.
     seed_section_ingest_series(m);

@@ -101,6 +101,13 @@ struct DispatchCaller {
     ///      handlers and the echo-query arm of the result-set producers'
     ///      shared `rs_run_async` (`mcp_server.cpp`): `Ticket`, stamped only
     ///      after `approval_ticket_just_consumed` is true (supervised tier).
+    ///      The `execute_instruction` handler ALONE also stamps it when
+    ///      `approval_covers_continuation` is true: an already-spent ticket accepted for one
+    ///      continuation slice of a READ whose catalogue row declares a continuation parameter
+    ///      (`approval_continuation.hpp`). Nothing is consumed on that call; the cover holds only
+    ///      for the same principal, the same canonical arguments minus the continuation
+    ///      parameter, and a bounded window after the ticket's first use, so the pair dispatched
+    ///      is still the one the human approved. No other stamping site reads that flag.
     ///      Each is safe because the (plugin, action) pair(s) it dispatches are
     ///      bound by the ticket: `execute_instruction` takes them from its own
     ///      arguments, `execute_bundle` from its `steps` argument (the C8 canon
@@ -145,10 +152,38 @@ struct DispatchCaller {
     /// (see that field's comment above), never this one — do not confuse the
     /// two; a caller can be admin-stamped there and still reach the gate
     /// with `approval_provenance == None`.
+    /// MCP `execute_workflow` / `POST /api/v1/workflows/{id}/execute` (`workflow_execute.hpp`)
+    /// are NOT stamping sites: they thread the caller's own `DispatchCaller` to every step
+    /// unchanged and leave this field `None` even after a consumed MCP ticket. That ticket binds
+    /// the workflow id, the agent list and the ordered step effects (a repoint is refused), but
+    /// the steps' pairs are resolved from stored instructions, so for the policy reason given
+    /// for the other store-resolved tools above an approval of them is not taken to lift a
+    /// step's own approval mode or ExecuteGate.
     /// A fifth stamping site (or a new pass-through conduit) is a diff
     /// against this stated list, not a silent addition — if you are adding
     /// one, update this comment too.
     ApprovalProvenance approval_provenance = ApprovalProvenance::None;
+
+    /// #9162: true when the caller's session is a SERVICE-SCOPED API token. The dispatch chokepoint
+    /// decides a pair on the MINTER's grant (`principal`) and cannot see the token's scope, so this
+    /// field tells the injected permission binders to hold the pair to the ITServiceOwner ceiling too
+    /// (`visibility::dispatch_permission_for_caller`). Stamped by `ServerImpl::derive_dispatch_caller` for
+    /// every caller derived from a session (and again by the MCP `execute_bundle` handler), so ANY
+    /// dispatch a service-scoped session reaches through the shared chokepoint is held to the
+    /// ceiling; the bundle surfaces (`POST /api/v1/bundles`, MCP `execute_bundle`) are where that
+    /// was missing (the live device reads also decide the ceiling explicitly, before and after their
+    /// dispatch). A dispatch from a caller that is NOT derived from the session (see below) is not held
+    /// to it: the REST quarantine routes, the REST echo retention-paused purge, REST result-set create and
+    /// the deployment routes decide a service-scoped token by the scoped-permission gate's service
+    /// confinement on the minter's grant alone. It is threaded
+    /// unchanged through `BundleOrchestrator::dispatch`, which rebuilds the caller per step and
+    /// must pass it on (the #1398 defect class: a rebuild that drops a field silently defeats its
+    /// gate). NOT carried by every caller built by hand rather than derived from a session (the REST
+    /// `caller_from_session` helpers, `DeploymentRoutes::caller_from_session`, headless and
+    /// `system` callers do not stamp it; MCP `quarantine_caller` DOES, from the session's
+    /// `token_scope_service`): a new surface that dispatches caller-chosen pairs on a
+    /// service-scoped token's behalf must stamp it. Not an approval field: it only narrows.
+    bool service_scoped = false;
 };
 
 /// Build the `DispatchCaller` for a STORED username with no live session —

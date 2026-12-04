@@ -12,15 +12,26 @@
 ///     (it ignores a record with an empty name), so no v2 record can be mistaken for it;
 ///   - then sections. Every record is 0x1E-terminated, fields 0x1F-separated, first field = the
 ///     record kind:
-///       S    | facet | status | base | token | duration_ms | bytes_read      opens a section
+///       S    | facet | status | base | token | duration_ms | bytes_read | expect
+///                                                                              opens a section
 ///       +    | name | version | publisher | install_date | kind | ecosystem | epoch | release |
 ///              arch | signature_status | distro_id | distro_version | install_location |
-///              <slot 14, reserved, always empty> | package_id | source      an install row
+///              attributes | package_id | source                             an install row
+///              (publisher is never empty from a v3 writer: the declared vendor, else the
+///              origin label `via:<ecosystem>`; the parser takes it verbatim, see
+///              product_normalize.hpp kOriginLabelPrefix; `attributes`, slot 14, is empty or the
+///              canonical `key=value` field of common/include/yuzu/install_row_attributes.hpp, and
+///              a value that is not already canonical refuses the section `bad_attributes`)
 ///       -    | row_hash                                                      a row-hash deletion
 ///       comp | kind | name | version | version_source | path | size | mtime | anchor_app
 ///  - `facet` is a `software_catalog::kSoftwareSources` value or `component_inventory`; `status`
 ///    is full | delta | constrained | timeout | oversize | not_collected | disabled; only full
 ///    and delta sections carry records.
+///  - `expect` is the section hash the agent holds AFTER applying this section (64 lowercase
+///    hex). A delta section MUST carry it (refused `bad_record` otherwise): it is the only
+///    per-section check the server has that its own apply produced the agent's row set. A full
+///    section ignores the field (the server recomputes a full section's hash from its rows) and
+///    keeps whatever it carried.
 ///
 /// Two framing rules every record obeys. (1) A record is 0x1E-terminated, the last one too: an
 /// unterminated final record is a truncated blob, so it refuses the section it sits in (or the
@@ -40,6 +51,8 @@
 #include "software_catalog_rules.hpp"
 #include "software_inventory_types.hpp"
 #include "utf8_sanitize.hpp"
+
+#include <yuzu/install_row_attributes.hpp>
 
 #include <array>
 #include <charconv>
@@ -65,6 +78,10 @@ inline constexpr std::size_t kV3MaxDeletions = 20000;  ///< `-` records per call
 inline constexpr std::size_t kV3MaxComponents = 20000; ///< `comp` records per call
 inline constexpr std::size_t kV3MaxFieldLen = 1024;
 inline constexpr std::size_t kV3MaxFacetLen = 64;
+// Both sides clamp slot 14 to kV3MaxFieldLen before the validator runs, so a one-sided change
+// would let a clamp cut a value the validator then accepts on one side only.
+static_assert(yuzu::install_attrs::kMaxAttributesLen == kV3MaxFieldLen,
+              "attribute field cap must equal the v3 per-field cap");
 
 inline constexpr std::string_view kV3Header = "\037v3\036";
 inline constexpr std::string_view kComponentInventoryFacet = "component_inventory";
@@ -78,6 +95,11 @@ enum class V3Status {
     kNotCollected,
     kDisabled,
 };
+
+/// Every status, in enum order: the list `v3_status_parse` walks.
+inline constexpr std::array<V3Status, 7> kV3AllStatuses{
+    V3Status::kFull,     V3Status::kDelta,        V3Status::kConstrained, V3Status::kTimeout,
+    V3Status::kOversize, V3Status::kNotCollected, V3Status::kDisabled};
 
 [[nodiscard]] constexpr std::string_view v3_status_name(V3Status s) noexcept {
     switch (s) {
@@ -100,9 +122,7 @@ enum class V3Status {
 }
 
 [[nodiscard]] constexpr std::optional<V3Status> v3_status_parse(std::string_view s) noexcept {
-    for (const auto st :
-         {V3Status::kFull, V3Status::kDelta, V3Status::kConstrained, V3Status::kTimeout,
-          V3Status::kOversize, V3Status::kNotCollected, V3Status::kDisabled}) {
+    for (const auto st : kV3AllStatuses) {
         if (v3_status_name(st) == s)
             return st;
     }
@@ -129,6 +149,7 @@ enum class V3Refusal {
     kBadRecord,        ///< a record missing a required field
     kBadRowHash,       ///< a - record that is not 64 lowercase hex
     kBadVersionSource, ///< a comp record with a version_source outside the closed set
+    kBadAttributes,    ///< a + record whose slot 14 is not canonical (install_row_attributes.hpp)
     kRowCap,           ///< kV3MaxRows / kV3MaxDeletions / kV3MaxComponents exceeded
     kNulByte,          ///< a record holding a NUL byte (it could not be stored as it was hashed)
     kUnterminated,     ///< the last record of the blob lacks its 0x1E terminator (truncated)
@@ -160,6 +181,8 @@ enum class V3Refusal {
         return "bad_row_hash";
     case V3Refusal::kBadVersionSource:
         return "bad_version_source";
+    case V3Refusal::kBadAttributes:
+        return "bad_attributes";
     case V3Refusal::kRowCap:
         return "row_cap";
     case V3Refusal::kNulByte:
@@ -183,7 +206,7 @@ inline constexpr std::array<std::string_view, 9> kV3VersionSources{{
     "unreadable",
 }};
 
-/// One `comp` record: parsed and validated here, stored by a later change.
+/// One `comp` record: parsed and validated here, stored in `software_components`.
 struct V3Component {
     std::string kind;
     std::string name;
@@ -199,6 +222,7 @@ struct V3Section {
     std::string facet;
     V3Status status{V3Status::kNotCollected}; ///< meaningless when refusal == kUnknownStatus
     std::string base;  ///< delta: the section hash the delta applies on top of
+    std::string expect; ///< delta: the section hash after the delta (64 lowercase hex, checked)
     std::string token; ///< agent-reported reason token for a non-full status
     std::int64_t duration_ms{0};
     std::int64_t bytes_read{0};
@@ -393,12 +417,15 @@ parse_v3_blob(std::string_view blob) {
             sec.token = std::move(f[4]);
             sec.duration_ms = v3_detail::parse_nonneg(f[5]);
             sec.bytes_read = v3_detail::parse_nonneg(f[6]);
+            sec.expect = std::move(f[7]);
             if (!is_known_v3_facet(sec.facet)) {
                 refuse_sec(sec, V3Refusal::kUnknownFacet);
             } else if (has_nul) {
                 refuse_sec(sec, V3Refusal::kNulByte);
             } else if (!st) {
                 refuse_sec(sec, V3Refusal::kUnknownStatus);
+            } else if (*st == V3Status::kDelta && !v3_detail::is_hex64_lower(sec.expect)) {
+                refuse_sec(sec, V3Refusal::kBadRecord);
             } else {
                 for (const auto& prev : rep.sections) {
                     if (prev.facet == sec.facet) {
@@ -431,6 +458,8 @@ parse_v3_blob(std::string_view blob) {
                 refuse_sec(sec, V3Refusal::kRowCap);
             } else if (f[16] != sec.facet) {
                 refuse_sec(sec, V3Refusal::kSourceMismatch);
+            } else if (!yuzu::install_attrs::canonical_attributes(f[14])) {
+                refuse_sec(sec, V3Refusal::kBadAttributes);
             } else {
                 SoftwareEntry e;
                 e.name = std::move(f[1]);
@@ -446,7 +475,7 @@ parse_v3_blob(std::string_view blob) {
                 e.distro_id = std::move(f[11]);
                 e.distro_version = std::move(f[12]);
                 e.install_location = std::move(f[13]);
-                // f[14] is the reserved uninstall_string slot: consumed, never kept.
+                e.attributes = std::move(f[14]); // validated canonical above
                 e.package_id = std::move(f[15]);
                 e.source = std::move(f[16]);
                 if (!e.name.empty()) { // as the v2 parser: a nameless record is not a row

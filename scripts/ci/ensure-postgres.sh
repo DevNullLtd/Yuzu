@@ -3,7 +3,11 @@
 # tests" step for every CI tier (ADR-0006 decision 8, #1318). The shipped
 # substrate is PostgreSQL 18 (deploy/docker/Dockerfile.postgres); the server
 # SQL is version-agnostic (13+), so a runner-native cluster on an older major
-# still exercises the suites correctly.
+# still exercises the suites correctly. Exception: ci.yml's Linux test step
+# runs its pg half with YUZU_TEST_PG_CLONE_STRATEGY=file_copy, whose
+# CREATE DATABASE ... STRATEGY clause needs PostgreSQL 15+. It is only faster
+# with durability off (the docker cluster below); on an fsync-on cluster
+# FILE_COPY clones measured about 9x slower than the default.
 #
 # Exports YUZU_TEST_POSTGRES_DSN via $GITHUB_ENV (or prints it when run
 # outside Actions, e.g. by the /test skill or a dev shell). Resolution
@@ -25,7 +29,10 @@
 #      `--restart unless-stopped` + `docker start` makes this a one-time
 #      cost per runner. Multi-agent boxes (yuzu-bigtam-linux pool) get a
 #      container PER AGENT — `yuzu-ci-postgres-<n>` on 127.0.0.1:15440+<n>,
-#      self-created on the agent's first job (#2094).
+#      self-created on the agent's first job (#2094). A per-agent container
+#      that is already running is restarted at every job's Ensure Postgres
+#      step, to reset DROP DATABASE aging (YUZU_CI_PG_RESTART_PER_JOB=0 turns
+#      it off).
 #   3. macOS (GHA-hosted, no docker): brew postgresql@18, throwaway
 #      trust-auth cluster under $RUNNER_TEMP on port 15432.
 #   4. Native cluster on 127.0.0.1:5432 (self-hosted Windows precondition —
@@ -42,7 +49,9 @@ set -euo pipefail
 
 SOFT_EXIT=1   # flipped 0->1 when #1320 PR 1 shipped the [pg] test suites
 
-# Same pinned multi-arch image as deploy/docker/Dockerfile.postgres's base.
+# PostgreSQL 18.4 on bookworm, pinned multi-arch. Deliberately NOT moved with
+# deploy/docker/Dockerfile.postgres's base (18.6 since WP15/S9): this is the
+# persistent CI test server, and moving it is a separate change.
 PG_IMAGE="postgres:18.4-bookworm@sha256:efef99e1558f86089bc84bece29208c0777a185ff717ec7fa288a652ce2d0adf"
 CONTAINER="yuzu-ci-postgres"
 DOCKER_PORT=15432
@@ -97,10 +106,11 @@ fi
 # below; the native Windows service via deploy/windows/Provision-Windows-Runner
 # .ps1 or a one-off `ALTER SYSTEM SET fsync/synchronous_commit/full_page_writes
 # = off` + reload). Do NOT inject it into the emitted DSN via the libpq
-# `options` keyword: PgPool only injects its statement_timeout/lock_timeout
-# GUCs "unless the conninfo sets its own `options`" (pg_pool.hpp), so a DSN-level
-# `options=` silently disables those safety bounds — the [pg][hardening] test
-# "PgPool injects statement_timeout and lock_timeout GUCs" catches it.
+# `options` keyword: it could name statement_timeout or lock_timeout and so
+# replace PgPool's safety bounds (the pool puts its own settings first and the
+# operator's text after them, so the operator's value wins; pg_pool.cpp), and a
+# CI database should run under the pool's bounds. The [pg][hardening] test
+# "PgPool injects statement_timeout and lock_timeout GUCs" covers the injection.
 emit_dsn() {
   local dsn="$1" how="$2"
   if [[ -n "${GITHUB_ENV:-}" ]]; then
@@ -116,26 +126,27 @@ tcp_probe() { # host port — pure-bash, works in MSYS2 too
   (exec 3<>"/dev/tcp/${host}/${port}") >/dev/null 2>&1
 }
 
-# PGOPTIONS is process-environment-level, not DSN content: pg_pool.cpp's
-# conninfo_has_options_ gate checks getenv("PGOPTIONS") unconditionally,
-# regardless of which of the 4 paths below built the connection string.
-# A set PGOPTIONS would silently disable PgPool's statement_timeout/
+# PGOPTIONS is process-environment-level, not DSN content: pg_pool.cpp
+# reads getenv("PGOPTIONS") unconditionally, regardless of which of the 4
+# paths below built the connection string.
+# A set PGOPTIONS could replace PgPool's statement_timeout/
 # lock_timeout safety bounds even on the docker/brew/native paths, which
 # never see a caller-supplied DSN - so this runs unconditionally, before
 # path selection, not only inside the pre-set-DSN branch (path 1 below).
 if [[ -n "${PGOPTIONS:-}" ]]; then
-  echo "::error::ensure-postgres: PGOPTIONS must not be set in the job or runner machine environment (disables PgPool statement_timeout/lock_timeout safety bounds) - put durability settings in postgresql.conf via ALTER SYSTEM instead. See docs/ci-architecture.md 'Postgres for server tests'." >&2
+  echo "::error::ensure-postgres: PGOPTIONS must not be set in the job or runner machine environment (could replace PgPool's statement_timeout/lock_timeout safety bounds) - put durability settings in postgresql.conf via ALTER SYSTEM instead. See docs/ci-architecture.md 'Postgres for server tests'." >&2
   exit "$SOFT_EXIT"
 fi
 
 # ── 1. Pre-set DSN wins ──────────────────────────────────────────────────
 if [[ -n "${YUZU_TEST_POSTGRES_DSN:-}" ]]; then
-  # PgPool (pg_pool.cpp) only injects its statement_timeout/lock_timeout
-  # safety-bound GUCs when PQconninfoParse finds no `options` keyword (the
-  # PGOPTIONS half of that same gate is checked unconditionally above). An
-  # `options=` in a pre-set DSN (URI query form OR keyword form) silently
-  # disables those bounds (the [pg][hardening] test "PgPool injects
-  # statement_timeout and lock_timeout GUCs"). This is the one path that
+  # PgPool (pg_pool.cpp) injects its statement_timeout/lock_timeout safety
+  # bounds ahead of any `options` text, so an `options=` in a pre-set DSN (URI
+  # query form OR keyword form) can only replace them by naming them itself
+  # (the PGOPTIONS half is checked unconditionally above); CI keeps the rule as
+  # a plain guard so the database runs under the pool's bounds (the
+  # [pg][hardening] test "PgPool injects statement_timeout and lock_timeout
+  # GUCs" covers the injection). This is the one path that
   # takes a caller-supplied DSN (paths 2-4 build DSNs from constants), so
   # gate it before the per-agent derivation below, which would otherwise
   # carry an unsafe `options=` straight into PA_DSN. DSN-literal match
@@ -149,7 +160,7 @@ if [[ -n "${YUZU_TEST_POSTGRES_DSN:-}" ]]; then
   # in front, not a bare `=` - adversarial review v2 F1', reproduced
   # empirically against `options = '-c statement_timeout=0'`.
   if [[ "${YUZU_TEST_POSTGRES_DSN}" =~ (^|[?&[:space:]])options[[:space:]]*= ]]; then
-    echo "::error::ensure-postgres: pre-set YUZU_TEST_POSTGRES_DSN must not set options= (disables PgPool statement_timeout/lock_timeout safety bounds) - put durability settings in postgresql.conf via ALTER SYSTEM instead. See docs/ci-architecture.md 'Postgres for server tests'." >&2
+    echo "::error::ensure-postgres: pre-set YUZU_TEST_POSTGRES_DSN must not set options= (could replace PgPool statement_timeout/lock_timeout safety bounds) - put durability settings in postgresql.conf via ALTER SYSTEM instead. See docs/ci-architecture.md 'Postgres for server tests'." >&2
     exit "$SOFT_EXIT"
   fi
   # Per-agent derivation (#2094): on a multi-agent box the pre-set DSN
@@ -186,16 +197,31 @@ fi
 
 # ── 2. Docker (self-hosted Linux) ────────────────────────────────────────
 if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+  # The container's own log usually names the cause of a failure (a full
+  # disk, a failed recovery); every docker-path ::error shows its tail, so the
+  # job log does not need a box login. Each line is indented, so a replayed
+  # log line that starts with "::" is never read as a workflow command (the
+  # verify-healthcheck-invariants.sh idiom). Plain `timeout` (not
+  # --foreground) so the whole process group is killed at 10 s and sed sees
+  # EOF even if a docker wrapper forked a child; neither side keeps fd 9.
+  show_container_log() {
+    timeout -k 5 10 docker logs --tail 20 "$CONTAINER" 2>&1 9>&- | sed 's/^/    /' 9>&- >&2 || true
+  }
+  LOCK_HELD=0
   if command -v flock >/dev/null 2>&1; then
     # Lock name embeds the (possibly per-agent) container name, so agents
     # managing their own containers never serialize on each other (#2094).
+    # Big Tam's host maintenance timer (outside this repo) reads this same
+    # path to skip a container a job is managing: renaming it ends that skip.
     exec 9>"/tmp/${CONTAINER}.lock"
     if ! flock -w 120 9; then
       echo "::error::ensure-postgres: timed out waiting for /tmp/${CONTAINER}.lock — another runner may be stuck managing ${CONTAINER}" >&2
+      show_container_log
       exit "$SOFT_EXIT"
     fi
+    LOCK_HELD=1
   else
-    echo "::warning::ensure-postgres: flock not available; shared docker container lifecycle is not serialized" >&2
+    echo "::warning::ensure-postgres: flock not available; shared docker container lifecycle is not serialized, and the per-job restart is skipped" >&2
   fi
   # Digest-drift guard: the container is persistent (--restart
   # unless-stopped), so a PG_IMAGE pin bump would otherwise never reach
@@ -208,7 +234,66 @@ if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
     docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
     if docker inspect "$CONTAINER" >/dev/null 2>&1; then
       echo "::error::ensure-postgres: failed to remove stale ${CONTAINER} - old tuning still active. See docs/ci-architecture.md 'Postgres for server tests'." >&2
+      show_container_log
       exit "$SOFT_EXIT"
+    fi
+  fi
+  # Restart per job (per-agent containers only), at the job's Ensure Postgres
+  # step. DROP DATABASE waits on IPC:ProcSignalBarrier, and that wait grows
+  # with the postmaster's age and churn. Big Tam's restart log (185 restarts,
+  # November 2026) put the median DROP at 30 ms after 6-14 h of uptime and
+  # 85 ms after 30-60 h, against 3.4 ms right after a restart. A restart takes
+  # about a second. The 01:00/13:00 UTC maintenance timer skips any container
+  # that is busy for its whole window, so it never resets a busy agent.
+  # A per-agent container serves one runner agent, which runs one job at a
+  # time, so no other job's tests use it; any connection still open here was
+  # left by an earlier job. Two things outside the job do exec into every
+  # container: the weekly sweep (sweep-test-databases.sh, cache-prune.yml) and
+  # ci.yml's footprint probe. A restart racing either one fails that one read;
+  # the sweep then exits 1 at the end and its next run sweeps again. The
+  # restart runs only while we hold the per-container lock, which also makes
+  # the timer skip this container. The docker CLI waits without a limit even
+  # with -t 30 (that only bounds SIGTERM -> SIGKILL inside the daemon), so the
+  # call runs under `timeout --foreground` (in the step's process group, so a
+  # job cancel kills it too) and with fd 9 closed, so a docker child that
+  # outlives this script cannot keep holding the lock. A restart that FAILS
+  # only warns: the start/run block below brings the container up either way.
+  # A restart that TIMES OUT fails the job: the daemon may still finish it
+  # later, which would drop the database under the tests after the DSN had
+  # been emitted.
+  # Knob, two sources: the repository variable YUZU_CI_PG_RESTART_PER_JOB,
+  # which the workflows pass in as YUZU_CI_PG_RESTART_PER_JOB_VAR (a separate
+  # name, so it cannot overwrite the runner value), and
+  # YUZU_CI_PG_RESTART_PER_JOB in the runner environment. "0" in EITHER turns
+  # the restart off, so neither source can turn it back on over the other;
+  # unset, empty or "1" leaves it on; any other value warns and is ignored.
+  RESTART_OFF=0
+  for knob in "${YUZU_CI_PG_RESTART_PER_JOB_VAR:-}" "${YUZU_CI_PG_RESTART_PER_JOB:-}"; do
+    if [[ "$knob" == "0" ]]; then
+      RESTART_OFF=1
+    elif [[ -n "$knob" && "$knob" != "1" ]]; then
+      echo "::warning::ensure-postgres: YUZU_CI_PG_RESTART_PER_JOB='${knob//[^A-Za-z0-9_]/?}' is not '0' or '1'; only the exact value 0 turns the per-job restart off, so this value is ignored" >&2
+    fi
+  done
+  if [[ -n "$AGENT_IDX" && "$LOCK_HELD" == "1" && "$RESTART_OFF" == "0" \
+        && "$(docker inspect -f '{{.State.Running}}' "$CONTAINER" 2>/dev/null || true)" == "true" ]]; then
+    UP_SINCE="$(docker inspect -f '{{.State.StartedAt}}' "$CONTAINER" 2>/dev/null || true)"
+    # Connections still open here were left by an earlier job (a cancelled
+    # job's orphan, for instance); the restart ends them, so log the count.
+    CLIENTS="$(timeout -k 5 10 docker exec "$CONTAINER" psql -U yuzu -d yuzu_test -Atc \
+      "SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'client backend' AND pid <> pg_backend_pid()" \
+      9>&- 2>/dev/null || true)"
+    if RESTART_ERR="$(timeout --foreground -k 5 90 docker restart -t 30 "$CONTAINER" 9>&- 2>&1 >/dev/null)"; then
+      echo "ensure-postgres: restarted ${CONTAINER} (up since ${UP_SINCE:-unknown}, ${CLIENTS:-unknown} leftover client connection(s)) to reset DROP DATABASE aging" >&2
+    else
+      RESTART_RC=$?
+      RESTART_ERR="$(printf '%s\n' "$RESTART_ERR" | tail -n 1)"
+      if [[ "$RESTART_RC" == "124" || "$RESTART_RC" == "137" ]]; then
+        echo "::error::ensure-postgres: restart of ${CONTAINER} timed out after 90 s; the daemon may still complete it and drop the database mid-test, so failing the job. Check the docker daemon on this runner. To turn the restart off, set the repository variable YUZU_CI_PG_RESTART_PER_JOB=0, but first confirm no restart of ${CONTAINER} is still pending (docker ps), or the next job can lose its database mid-test the same way." >&2
+        show_container_log
+        exit "$SOFT_EXIT"
+      fi
+      echo "::warning::ensure-postgres: restart of ${CONTAINER} (up since ${UP_SINCE:-unknown}) failed (${RESTART_ERR:-exit ${RESTART_RC}}); continuing without it, so DROP DATABASE may be slow. The start step below brings the container up if it is down." >&2
     fi
   fi
   if [[ "$(docker inspect -f '{{.State.Running}}' "$CONTAINER" 2>/dev/null || true)" != "true" ]]; then
@@ -220,7 +305,8 @@ if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
       --restart unless-stopped \
       -e POSTGRES_USER=yuzu -e POSTGRES_PASSWORD=yuzu -e POSTGRES_DB=yuzu_test \
       -p "127.0.0.1:${DOCKER_PORT}:5432" \
-      "$PG_IMAGE" ${DOCKER_PG_ARGS[@]+"${DOCKER_PG_ARGS[@]}"} >/dev/null
+      "$PG_IMAGE" ${DOCKER_PG_ARGS[@]+"${DOCKER_PG_ARGS[@]}"} >/dev/null \
+      || { echo "::error::ensure-postgres: could not start or create ${CONTAINER} (docker start and docker run both failed) — failing the job" >&2; show_container_log; exit "$SOFT_EXIT"; }
   fi
   # 120 s budget (60 × 2 s): a cold PG18 first boot runs the init scripts +
   # pgvector extension install, which on a loaded self-hosted runner can take
@@ -235,6 +321,7 @@ if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
     sleep 2
   done
   echo "::error::ensure-postgres: ${CONTAINER} container did not become ready in 120s — failing the job (SOFT_EXIT=1 since #1320 PR 1)" >&2
+  show_container_log
   exit "$SOFT_EXIT"
 fi
 

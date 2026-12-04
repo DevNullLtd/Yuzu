@@ -9,7 +9,7 @@ Each plugin that has adopted the README standard (`docs/plugin-readme-standard.m
 The `echo` plugin was named `tar` before 2026-10 (`tar.dll`, `tar.so`, `tar.dylib`); there is no alias, and the agent rejects a leftover `tar` plugin file. See the Echo section of [Upgrading](upgrading.md).
 
 <!-- BEGIN GENERATED: plugin-doc-gen index -->
-72 of 72 plugins document themselves this way; the rest are described in the prose below until their README lands.
+75 of 75 plugins document themselves this way; the rest are described in the prose below until their README lands.
 
 | Plugin | Platforms | What it does | Docs |
 |---|---|---|---|
@@ -25,6 +25,7 @@ The `echo` plugin was named `tar` before 2026-10 (`tar.dll`, `tar.so`, `tar.dyli
 | `browser_policy` | 🟡 🟡 ✅ | Enterprise-managed Chrome, Chromium and Edge browser policy inventory | [README](../../agents/plugins/browser_policy/README.md) |
 | `certificates` | ✅ ✅ ✅ | Certificate inventory and management for system stores | [README](../../agents/plugins/certificates/README.md) |
 | `chargen` | ✅ ✅ ✅ | RFC 864 character generator — streams rotating ASCII lines | [README](../../agents/plugins/chargen/README.md) |
+| `component_inventory` | ✅ ✅ ✅ | Installed software components found in application trees (Java archives, native libraries, Python distributions, Node packages) | [README](../../agents/plugins/component_inventory/README.md) |
 | `content_dist` | ✅ ✅ ✅ | Content staging — download, verify, execute, and manage staged files (no shell-out) | [README](../../agents/plugins/content_dist/README.md) |
 | `device_identity` | ✅ ✅ ✅ | Reports device hostname, domain membership, and AD organizational unit | [README](../../agents/plugins/device_identity/README.md) |
 | `diagnostics` | ✅ ✅ ✅ | Agent diagnostics — log level, certificates, connection info | [README](../../agents/plugins/diagnostics/README.md) |
@@ -35,9 +36,10 @@ The `echo` plugin was named `tar` before 2026-10 (`tar.dll`, `tar.so`, `tar.dyli
 | `event_logs` | ✅ ✅ ✅ | Queries system event logs for errors and filtered events | [README](../../agents/plugins/event_logs/README.md) |
 | `example` | ✅ ✅ ✅ | Reference example plugin — responds to 'ping' | [README](../../agents/plugins/example/README.md) |
 | `execution_artifacts` | ✅ ⛔ ⛔ | Windows execution-evidence sources: ShimCache, Amcache InventoryApplicationFile, and Prefetch. Forensics-gated, single-target, default-off | [README](../../agents/plugins/execution_artifacts/README.md) |
+| `file_search` | 🟡 🟡 🟡 | On-demand, resumable search of the local disks by file or directory name, with the extents of every matched file; names, types, sizes, times and extents, and with a filter the version and product a file's header declares | [README](../../agents/plugins/file_search/README.md) |
 | `filesystem` | ✅ ✅ ✅ | Filesystem operations — exists, list_dir, file_hash, search_dir, text ops (admin-only) | [README](../../agents/plugins/filesystem/README.md) |
 | `filesystem_posture` | 🟡 ✅ 🟡 | Reports mounted filesystems, per-mount quota-subsystem state, and snapshot-capable volumes | [README](../../agents/plugins/filesystem_posture/README.md) |
-| `firewall` | ✅ ✅ ✅ | Firewall status and rule listing | [README](../../agents/plugins/firewall/README.md) |
+| `firewall` | ✅ ✅ ✅ | Firewall status, rule listing and device containment | [README](../../agents/plugins/firewall/README.md) |
 | `firmware_posture` | ✅ 🟡 🟡 | Reports firmware/BIOS vendor, version, release date and update-pending posture | [README](../../agents/plugins/firmware_posture/README.md) |
 | `hardware` | ✅ ✅ ✅ | Reports hardware inventory: manufacturer, model, BIOS, CPU, memory, disks, drivers, chassis, baseboard, swap, machine id | [README](../../agents/plugins/hardware/README.md) |
 | `http_client` | ✅ ✅ ✅ | HTTP client — download files, GET/HEAD requests with hash verification (no shell-out) | [README](../../agents/plugins/http_client/README.md) |
@@ -47,7 +49,7 @@ The `echo` plugin was named `tar` before 2026-10 (`tar.dll`, `tar.so`, `tar.dyli
 | `license_scan` | ✅ ✅ 🟡 | Detects software licences across OS, vendor and per-user surfaces | [README](../../agents/plugins/license_scan/README.md) |
 | `local_security_policy` | 🟡 🟡 🟡 | Reports local password, lockout and audit policy posture and sudoers content | [README](../../agents/plugins/local_security_policy/README.md) |
 | `mgmt_posture` | 🟡 ✅ 🟡 | Management-plane posture: which plane controls the device (facts only) | [README](../../agents/plugins/mgmt_posture/README.md) |
-| `middleware` | 🟡 🟡 ✅ | Installed middleware inventory from installer metadata (table-driven; IBM MQ) | [README](../../agents/plugins/middleware/README.md) |
+| `middleware` | ✅ 🟡 ✅ | Installed middleware inventory from installer metadata (table-driven; IBM MQ) | [README](../../agents/plugins/middleware/README.md) |
 | `msi_packages` | ✅ ✅ ⛔ | Enumerates installed packages and product codes (Windows MSI / macOS pkgutil) | [README](../../agents/plugins/msi_packages/README.md) |
 | `netprobe` | ✅ ✅ ✅ | Active network measurement: ICMP/TCP round-trip time, jitter, loss, and DNS resolution timing to operator-chosen targets | [README](../../agents/plugins/netprobe/README.md) |
 | `netstat` | ✅ ✅ ✅ | Enumerates active network connections and listening sockets | [README](../../agents/plugins/netstat/README.md) |
@@ -56,14 +58,14 @@ The `echo` plugin was named `tar` before 2026-10 (`tar.dll`, `tar.so`, `tar.dyli
 | `network_diag` | ✅ ✅ ✅ | Network diagnostics — listening ports and established connections | [README](../../agents/plugins/network_diag/README.md) |
 | `os_info` | ✅ ✅ ✅ | Reports OS name, version, build, architecture, and system uptime | [README](../../agents/plugins/os_info/README.md) |
 | `peripherals` | ✅ ✅ ✅ | USB, PCI and Thunderbolt/USB4 device inventory | [README](../../agents/plugins/peripherals/README.md) |
-| `pkg_inventory` | 🟡 ✅ ✅ | Machine-scope package-manager inventory (managers, packages and store_packages); per-user package stores are out of scope, deferred to the user-session helper | [README](../../agents/plugins/pkg_inventory/README.md) |
+| `pkg_inventory` | ✅ ✅ ✅ | Package-manager inventory (managers, packages and store_packages); macOS packages include Homebrew install receipts and user-owned Homebrew prefixes; other per-user package stores are out of scope, deferred to the user-session helper | [README](../../agents/plugins/pkg_inventory/README.md) |
 | `platform_security` | ✅ ✅ ✅ | Secure Boot and code-integrity enforcement posture (read-only) | [README](../../agents/plugins/platform_security/README.md) |
 | `power_health` | ✅ ✅ 🟡 | Battery, thermal, and power-plan inventory, plus a gated power-plan switch | [README](../../agents/plugins/power_health/README.md) |
 | `printing` | ✅ ✅ ✅ | Printer/job inventory plus a single narrowly-scoped clear_queue cancellation | [README](../../agents/plugins/printing/README.md) |
 | `privacy_permissions` | 🟡 🟡 🟡 | Per-app sensitive-permission grants -- camera, microphone, location, full-disk-access equivalents (read-only) | [README](../../agents/plugins/privacy_permissions/README.md) |
+| `process_introspect` | 🟡 🟡 🟡 | Per-process introspection of one pid, one facet per request: resource limits, signal masks, capabilities, seccomp, OOM and scheduling; numbers and masks only | [README](../../agents/plugins/process_introspect/README.md) |
 | `processes` | ✅ ✅ ✅ | Process listing — enumerate and query running processes | [README](../../agents/plugins/processes/README.md) |
 | `procfetch` | ✅ ✅ ✅ | Enumerates running processes with SHA-1 hashes of executables | [README](../../agents/plugins/procfetch/README.md) |
-| `quarantine` | ✅ ✅ ✅ | Device network isolation (quarantine) with per-IP whitelisting | [README](../../agents/plugins/quarantine/README.md) |
 | `rdp_control` | ✅ ⛔ ⛔ | Remote Desktop control — enable/disable RDP (registry + firewall + TermService) | [README](../../agents/plugins/rdp_control/README.md) |
 | `registry` | ✅ 🟡 🟡 | Windows Registry -- get, set (six types, verified), delete value, delete key (optionally recursive), enumerate, per-user reads and writes, bulk apply with an undo manifest | [README](../../agents/plugins/registry/README.md) |
 | `remote_access_audit` | 🟡 ✅ 🟡 | SSH inbound-access audit: sshd_config as written, per-account authorized_keys fingerprints, sshd service state; never key comments, option values or paths | [README](../../agents/plugins/remote_access_audit/README.md) |
@@ -75,11 +77,12 @@ The `echo` plugin was named `tar` before 2026-10 (`tar.dll`, `tar.so`, `tar.dyli
 | `software_actions` | ✅ ✅ ✅ | Lists upgradable packages and counts installed software | [README](../../agents/plugins/software_actions/README.md) |
 | `status` | ✅ ✅ ✅ | Reports agent version, system info, health, modules, connection, switch, and config | [README](../../agents/plugins/status/README.md) |
 | `storage` | ✅ ✅ ✅ | Persistent key-value storage — set, get, delete, list, clear | [README](../../agents/plugins/storage/README.md) |
-| `system_hardening` | ✅ ✅ ✅ | Exploit-mitigation and kernel-hardening posture (read-only) | [README](../../agents/plugins/system_hardening/README.md) |
+| `system_hardening` | ✅ ✅ ✅ | Exploit-mitigation and kernel-hardening posture, and Windows ETW trace sessions (read-only) | [README](../../agents/plugins/system_hardening/README.md) |
 | `tags` | ✅ ✅ ✅ | Device tagging — set, get, delete, list tags for scope evaluation | [README](../../agents/plugins/tags/README.md) |
 | `update_source_trust` | 🟡 🟡 ✅ | Package and update-source trust posture (facts only) | [README](../../agents/plugins/update_source_trust/README.md) |
 | `users` | ✅ ✅ ✅ | Reports logged-on users, sessions, local accounts, admin group members, group membership, primary user, and session history | [README](../../agents/plugins/users/README.md) |
-| `vuln_scan` | ✅ ✅ ✅ | Host vulnerability scanning — CVE matching and configuration compliance checks | [README](../../agents/plugins/vuln_scan/README.md) |
+| `virtualization` | 🟡 ✅ ✅ | Virtualization facts: VM or not, which hypervisor, container membership, WSL distributions, container-runtime posture | [README](../../agents/plugins/virtualization/README.md) |
+| `vuln_scan` | ✅ 🟡 ✅ | Host vulnerability scanning — CVE matching and configuration compliance checks | [README](../../agents/plugins/vuln_scan/README.md) |
 | `wifi` | ✅ 🟡 🟡 | Scans visible WiFi networks and reports current connection status | [README](../../agents/plugins/wifi/README.md) |
 | `windows_optional_features` | ✅ ⛔ ⛔ | Windows optional OS feature state (enabled/disabled/pending) via the DISM API | [README](../../agents/plugins/windows_optional_features/README.md) |
 | `windows_updates` | ✅ ✅ ✅ | Updates/packages: installed, available, pending-reboot, patch connectivity | [README](../../agents/plugins/windows_updates/README.md) |
@@ -155,6 +158,7 @@ sha256sum /opt/yuzu/plugins/*.so > /etc/yuzu/plugin-allowlist.txt
 **Behavior:**
 
 - If `--plugin-allowlist` is not set, all plugins in the plugin directory are loaded (default).
+- If `--plugin-allowlist` IS set but the file is missing, unreadable, empty or has no valid entry, the agent refuses to start (critical log, non-zero exit, nothing loaded) rather than loading every plugin unverified. Individually malformed lines are skipped with a warning as long as at least one valid entry remains.
 - If set, only plugins listed in the allowlist file are loaded, and only if their hash matches.
 - Plugins not in the allowlist or with a hash mismatch are logged as errors and skipped.
 - The allowlist is checked **before** `dlopen`/`LoadLibrary`, so tampered binaries never execute code.
@@ -283,7 +287,7 @@ Use the `example` plugin as a starting template. The minimum steps are:
 
 1. Create a new directory under `agents/plugins/<your_plugin>/`.
 2. Implement the C ABI entry points (or use the C++ CRTP wrapper).
-3. Add the plugin to `meson.build`.
+3. Add the plugin to `meson.build`: assign its `shared_library(...)` to a variable and append it with `yuzu_plugin_libs += <variable>` in the plugin's own `meson.build`, outside any `if` block (a plugin built only on some operating systems puts that condition on its `subdir()` call in the root `meson.build` instead), then add `subdir('agents/plugins/<your_plugin>')` to the root `meson.build`. The Windows build copies the plugin DLLs only after every library in that list has linked (#8926), and `tests/test_deploy_dlls_plugin_depends_lint.py` fails a plugin that does not append.
 4. Write an `InstructionDefinition` YAML file in `content/definitions/` following the `yuzu.io/v1alpha1` DSL spec.
 5. Register plugin actions in the Substrate Primitive Reference table (`docs/yaml-dsl-spec.md`, section 14).
 6. Document the plugin (`docs/plugin-readme-standard.md`): write `agents/plugins/<your_plugin>/README.md` from `docs/templates/plugin-README.md`; add the optional `description`, `values`, `example` and `platforms` keys to the definition's `result.columns`; on every OS where an action is supported or constrained, capture a sample with the built `tools/plugin-capture` on that OS (`plugin-capture <plugin library> --os <os> --host-class <bare-metal|vm|container> --action <name> … --out agents/plugins/<your_plugin>/docs/samples/<os>.txt`; the standard's "Capturing on each OS" section has the per-host recipes, including the Linux container — a three-OS plugin needs all three before the PR is raised; a leg no capture host can honestly run is recorded `[not captured] <class>: <reason>`), then `python3 tools/plugin-doc-gen/plugin_doc_gen.py --stamp <your_plugin> <os>` to write the leg-hash; finally `python3 tools/plugin-doc-gen/plugin_doc_gen.py --all` (or `meson compile -C <builddir> docs-regen`) so the generated fences, this index, the site navigation and the plugin's `content/plugin-docs` manifest are current, and `--check` to confirm — it runs every generator-side check; the `docs` suite adds the ratchet and the manifest-key binding. Lower `RATCHET_BASELINE_MISSING` in `tests/test_plugin_readmes.py` by one in the same PR (the gate fails until you do, and tells you the number). The `docs` test suite and the docs-lint touch rule enforce this.

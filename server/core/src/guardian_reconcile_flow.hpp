@@ -7,6 +7,11 @@
 /// tested (tests/unit/server/test_guardian_reconcile_flow.cpp) instead of being guarded only by
 /// the lexical gate (tests/test_guardian_reconcile_wiring_lexical.py).
 ///
+/// ADMISSION BUDGET. An admitted reconcile is charged its wall time less two spans, which are
+/// excluded from the debit (`Scoped::exclude`): the wait on another thread's rule-set load, and
+/// the time inside the send to its agent (`GuardianPushSend::in_send`). Everything else is
+/// charged.
+///
 /// `run()` is the control flow of that lambda, extracted so it can be unit tested. Only the
 /// dependencies that are NOT header-only value collaborators are injected, as ten callables
 /// (`store_wired`, `list_rules`, `deployed_ids`, `session_os`, `session_id`, `eval_scope`,
@@ -69,6 +74,21 @@
 
 namespace yuzu::server {
 
+/// What `GuardianReconcileFlowDeps::send_push` did with one push (HA WS-5, #5685).
+enum class GuardianPushOutcome {
+    sent,              ///< accepted by this replica's registry (local session, or its gateway queue)
+    sent_remote,       ///< queued through the route directory (local session cannot deliver)
+    undelivered,       ///< not classified, or no delivery path: nothing was queued
+    route_unreadable,  ///< the route directory read degraded: nothing was sent
+};
+
+/// What `send_push` reports: what it did with the push, and how long the call spent inside the
+/// send to the agent. That time is not charged to the admission budget.
+struct GuardianPushSend {
+    GuardianPushOutcome outcome{GuardianPushOutcome::undelivered};
+    std::chrono::nanoseconds in_send{0};
+};
+
 /// Everything the flow reads that is not constructed by it. The references are the
 /// header-only collaborators (concrete, so a test drives the real gate, caches and budget with
 /// manual clocks); the callables are the pieces that stay in `ServerImpl`. Every callable except
@@ -102,9 +122,13 @@ struct GuardianReconcileFlowDeps {
                                                       const ::yuzu::scope::Expression& expr)>
         eval_scope;
     /// Classify, send and (on success only) forward the gateway queue for a
-    /// `__guard__.push_rules` command. false = not classified or not delivered.
-    std::function<bool(const std::string& agent_id, const std::string& command_id,
-                       const std::string& push_bytes)>
+    /// `__guard__.push_rules` command. `undelivered` = not classified, or no delivery path.
+    /// `sent_remote` = queued through the route directory for the cluster that owns the agent's
+    /// session (the local session has no delivery path of its own: HA WS-5, #5685).
+    /// `route_unreadable` = the directory read degraded, nothing was sent.
+    /// `in_send` is the time inside the send to the agent only.
+    std::function<GuardianPushSend(const std::string& agent_id, const std::string& command_id,
+                                   const std::string& push_bytes)>
         send_push;
     /// Write one audit row. Empty = discard. The "store is open" check lives in the callable.
     std::function<void(const AuditEvent&)> audit;
@@ -164,10 +188,10 @@ public:
     // rate-limits an agent to one re-push per 25 s. The claim is written on Admit and
     // kept while an agent that has meanwhile converged is still younger than the
     // interval (so an agent alternating generation 0 / current cannot buy a push on
-    // every second heartbeat); a claim older than the interval is erased on
-    // convergence, and the maintenance sweep bounds the rest. Nothing releases a claim
-    // early: an agent whose push ends without sending (no session, or a failed send)
-    // is admitted at most once per interval, however often it heartbeats. The cached
+    // every second heartbeat); a claim older than the interval, with no push in flight,
+    // is erased on convergence, and the maintenance sweep bounds the rest. Nothing
+    // releases a claim early: an agent whose push ends without sending (no session, or a
+    // failed send) is admitted at most once per interval, however often it heartbeats. The cached
     // generation (about 2 s old while the entry is fresh; a caller that arrives while another
     // thread is refreshing an expired entry is served the old value, which is older still,
     // because the cache refreshes on demand and never on a timer) only drives that decision;
@@ -205,6 +229,9 @@ public:
         // heartbeat into a registry scan. Steady-clock based so it self-heals a
         // re-registered/wiped agent after the interval. A SHED never writes the
         // claim, so the agent earns no holdoff for a push that never happened.
+        // An agent whose earlier push has not finished is RateLimited as well (one push in
+        // flight per agent). For a gateway-routed agent the push ends when send_push_ has
+        // queued it and handed it to the forwarder; the forward is not in flight here.
         GuardianReconcileGate::ShedCause shed_cause =
             GuardianReconcileGate::ShedCause::None;
         switch (guardian_reconcile_gate_.decide(agent_id, agent_gen, current,
@@ -242,8 +269,9 @@ public:
                 // Worded by cause: the two have different remedies (a budget or
                 // per-second-ceiling shed means raise the budget or the ceiling, or
                 // look at slow pushes; a cap shed means pushes are stuck inside a
-                // store call). try_admit() classifies BOTH the leaky-bucket budget
-                // and the per-second COUNT ceiling as ShedCause::Budget.
+                // store call or a slow send). try_admit() classifies BOTH the
+                // leaky-bucket budget and the per-second COUNT ceiling as
+                // ShedCause::Budget.
                 const auto shed_so_far =
                     guardian_reconcile_budget_.shed_total() +
                     guardian_reconcile_gate_.in_flight_shed_total();
@@ -269,9 +297,10 @@ public:
         case GuardianReconcileGate::Decision::Admit:
             break;
         }
-        // Admitted: from here EVERY exit debits the measured wall time into the
-        // budget (RAII) and records it in the duration histogram.
-        auto admitted = guardian_reconcile_gate_.begin_admitted();
+        // Admitted: from here EVERY exit debits the wall time, less the excluded
+        // spans, into the budget (RAII) and records the whole wall time in the
+        // duration histogram.
+        auto admitted = guardian_reconcile_gate_.begin_admitted(agent_id);
         struct DurationObserver {
             yuzu::Histogram* hist;
             std::chrono::steady_clock::time_point start;
@@ -406,12 +435,13 @@ public:
         // evaluation order (the filter must see the deployed set before it is
         // moved into the bundle).
         //
-        // Only the time THIS push spent BLOCKED waiting on another thread's
-        // in-flight load is excluded from the budget debit (Scoped::exclude): that
-        // wait is not this push's cost. The fresh generation read above and this
-        // push's own load, when it is the thread that runs the loader, are charged
-        // in full. A failed load is remembered for a short negative TTL by the
-        // cache, so a failing store is not re-probed by every admitted push.
+        // Two spans are excluded from the budget debit (Scoped::exclude): the time
+        // THIS push spent BLOCKED waiting on another thread's in-flight load (that
+        // wait is not this push's cost), and the time inside the send to its agent
+        // (below). The fresh generation read above and this push's own load, when it
+        // is the thread that runs the loader, are charged in full. A failed load is
+        // remembered for a short negative TTL by the cache, so a failing store is
+        // not re-probed by every admitted push.
         std::chrono::nanoseconds bundle_waited{0};
         const auto bundle_result = guardian_rule_bundle_cache_.get(
             fresh_generation,
@@ -569,11 +599,35 @@ public:
         const auto command_id = "__guard__-reconcile-" + std::to_string(fresh_generation) + "-" +
                                 random_suffix_();
         // send_push_ classifies (system caller, PR1.9c), sends and, on success only,
-        // forwards the gateway queue (server.cpp).
-        if (send_push_(agent_id, command_id, push.SerializeAsString())) {
+        // forwards the gateway queue (server.cpp). The time it reports inside the send to the
+        // agent is not charged to the budget, whatever the outcome; everything else it does is.
+        // A degraded route-directory read sends nothing and is an ABORTED reconcile like any
+        // other post-admission store failure; an undelivered push is counted on its own series
+        // (it was invisible here before).
+        const GuardianPushSend push_send =
+            send_push_(agent_id, command_id, push.SerializeAsString());
+        admitted.exclude(push_send.in_send);
+        const GuardianPushOutcome push_outcome = push_send.outcome;
+        if (push_outcome == GuardianPushOutcome::route_unreadable) {
+            spdlog::warn("Guardian heartbeat reconcile: route directory unreadable - "
+                         "withholding the re-push for agent_id={} (retried on a later "
+                         "heartbeat)",
+                         ::yuzu::log_id_token(agent_id));
+            abort_degraded("route directory unreadable", "gateway route store degraded");
+            return;
+        }
+        if (push_outcome == GuardianPushOutcome::undelivered) {
             metrics_
                 .counter("yuzu_server_guardian_reconciles_total",
-                         {{"result", "sent"}})
+                         {{"result", "undelivered"}})
+                .increment();
+            return;
+        }
+        {
+            const bool remote = push_outcome == GuardianPushOutcome::sent_remote;
+            metrics_
+                .counter("yuzu_server_guardian_reconciles_total",
+                         {{"result", remote ? "sent_remote" : "sent"}})
                 .increment();
             metrics_
                 .counter("yuzu_server_guardian_pushes_dispatched_total",
@@ -595,7 +649,8 @@ public:
             ev.target_id = agent_id;
             ev.detail = "heartbeat reconcile re-push (generation " +
                         std::to_string(agent_gen) + " -> " +
-                        std::to_string(fresh_generation) + ")";
+                        std::to_string(fresh_generation) + ")" +
+                        (remote ? " via the route directory" : "");
             ev.result = "success";
             audit_(ev);
             spdlog::info("Guardian: reconciled agent {} (generation {} -> {})",
@@ -669,7 +724,8 @@ private:
     const std::function<std::expected<bool, ScopeEvalError>(const std::string&,
                                                             const ::yuzu::scope::Expression&)>
         eval_scope_;
-    const std::function<bool(const std::string&, const std::string&, const std::string&)>
+    const std::function<GuardianPushSend(const std::string&, const std::string&,
+                                         const std::string&)>
         send_push_;
     const std::function<void(const AuditEvent&)> audit_;
     const std::function<std::string()> random_suffix_;

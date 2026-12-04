@@ -1,4 +1,5 @@
 #include "health_routes.hpp"
+#include "model_param_helpers.hpp"
 
 #include "home_panels_render.hpp"
 #include "http_route_sink.hpp"
@@ -14,6 +15,7 @@
 #include "baseline_store.hpp"
 #include "ca_store.hpp"
 #include "crypto_dashboard_layout_store.hpp"
+#include "revocation_source_store.hpp"
 #include "custom_properties_store.hpp"
 #include "default_certs.hpp"
 #include "deployment_store.hpp"
@@ -22,6 +24,7 @@
 #include "discovery_store.hpp"
 #include "engine_principal_store.hpp"
 #include "command_outbox_store.hpp" // WS-3 3.3
+#include "file_search_job_store.hpp"
 #include "execution_tracker.hpp"
 #include "fleet_topology_store.hpp"
 #include "guaranteed_state_store.hpp"
@@ -44,6 +47,8 @@
 #include "process_health.hpp"
 #include "product_pack_store.hpp"
 #include "product_registry_store.hpp"
+#include "software_collection_settings_store.hpp"
+#include "software_lifecycle_store.hpp"
 #include "quarantine_store.hpp"
 #include "rbac_store.hpp"
 #include "response_store.hpp"
@@ -147,6 +152,32 @@ void register_health_routes(HttpRouteSink& sink, Deps deps) {
                 deps.leader_loop_errors ? deps.leader_loop_errors->load(std::memory_order_relaxed)
                                         : 0,
                 yuzu::server::LeaderMetricsPublisher::steady_now_ns());
+        }
+        // #6527: CRL freshness. Absolute timestamps, not "seconds remaining", so a scrape whose
+        // read fails or is skipped leaves the last value in place and Prometheus's `- time()`
+        // keeps counting down from it: for ONE replica that value stays true (only a publish moves
+        // nextUpdate). With several replicas a replica whose reads keep failing holds an OLDER
+        // nextUpdate than the shared row, which is why the alerts aggregate `max by (job)`: the
+        // freshest replica wins and a stale one cannot page. Nothing is published while no CRL
+        // exists, and a successful read that finds no row also leaves the last value (the re-root
+        // runbook restarts every instance, docs/pki-architecture.md). Every replica reads the shared
+        // row, so a wedged or absent leader is visible from any scrape. The read omits the DER; the
+        // pool lease wait is bounded by the store's read timeout (the query itself by the pool's
+        // statement timeout). It is skipped while the reachability probe (no I/O) says Postgres is
+        // down, so this series adds no stall to a scrape during that outage; a null probe means
+        // "unknown", so the read proceeds.
+        const bool pg_known_down =
+            deps.pg_reachability_probe &&
+            yuzu::server::pg_reachability::classify(deps.pg_reachability_probe->snapshot(),
+                                                    yuzu::server::PgReachabilityProbe::now_ns()) !=
+                yuzu::server::pg_reachability::Verdict::Ready;
+        if (!pg_known_down && deps.ca_store && deps.ca_store->is_open()) {
+            if (auto fresh = deps.ca_store->latest_crl_freshness(); fresh.has_value() && *fresh) {
+                deps.metrics->gauge("yuzu_server_ca_crl_next_update_timestamp_seconds")
+                    .set(static_cast<double>((*fresh)->next_update));
+                deps.metrics->gauge("yuzu_server_ca_crl_published_timestamp_seconds")
+                    .set(static_cast<double>((*fresh)->published_at));
+            }
         }
         // Refresh management group gauges before serializing
         if (deps.mgmt_group_store && deps.mgmt_group_store->is_open()) {
@@ -371,6 +402,7 @@ void register_health_routes(HttpRouteSink& sink, Deps deps) {
         // WS-3 3.3 (arch-F1/sre-F1): born-on-PG command outbox on the live
         // scheduled-dispatch path — mirrors its /readyz row.
         bool command_outbox_ok = deps.command_outbox_store && deps.command_outbox_store->is_open();
+        bool file_search_job_ok = deps.file_search_job_store && deps.file_search_job_store->is_open();
         // ADR-3006: the enablement tables live in the plugin-config schema, and
         // both stores are latched at boot like the rows above. The plugin-config store
         // was /readyz-only until now (the same readyz-vs-healthz drift class), so its
@@ -388,7 +420,8 @@ void register_health_routes(HttpRouteSink& sink, Deps deps) {
             discovery_ok && deployment_ok && quarantine_ok && notification_ok && upload_grant_ok &&
             tag_ok && runtime_config_ok && patch_manager_ok && session_store_ok &&
             directory_sync_ok && workflow_engine_ok && schedule_engine_ok && execution_tracker_ok &&
-            command_outbox_ok && plugin_config_store_ok && enablement_store_ok;
+            command_outbox_ok && file_search_job_ok && plugin_config_store_ok &&
+            enablement_store_ok;
         std::string status = all_stores_ok ? "healthy" : "degraded";
 
         nlohmann::json health = {
@@ -441,6 +474,7 @@ void register_health_routes(HttpRouteSink& sink, Deps deps) {
               {"schedule_engine", schedule_engine_ok ? "ok" : "error"},
               {"execution_tracker", execution_tracker_ok ? "ok" : "error"},
               {"command_outbox_store", command_outbox_ok ? "ok" : "error"},
+              {"file_search_job_store", file_search_job_ok ? "ok" : "error"},
               {"plugin_config_store", plugin_config_store_ok ? "ok" : "error"},
               {"enablement_store", enablement_store_ok ? "ok" : "error"}}},
             // #401: was hardcoded "0.1.0" — now derived from the
@@ -512,7 +546,8 @@ void register_health_routes(HttpRouteSink& sink, Deps deps) {
                 auto recent = deps.execution_tracker->query_executions({.limit = 1000});
                 for (const auto& e : recent) {
                     if (e.completed_at >= hour_ago) {
-                        if (e.status == "completed")
+                        // A run finishes `succeeded` or `completed` (#2673): both count here.
+                        if (e.status == "completed" || e.status == "succeeded")
                             ++completed_last_hour;
                         else if (e.status == "failed")
                             ++failed_last_hour;
@@ -697,6 +732,11 @@ void register_health_routes(HttpRouteSink& sink, Deps deps) {
             // pg_reachable row below catches — this row does not.
             {"command_outbox_store",
              deps.command_outbox_store && deps.command_outbox_store->is_open()},
+            // Fleet file search jobs: the runner ticks on a store that is not open as a no-op,
+            // so a node whose store failed would look healthy while no job advanced. Boot
+            // state only (is_open() is latched, #3061); read faults are the degrade counters.
+            {"file_search_job_store",
+             deps.file_search_job_store && deps.file_search_job_store->is_open()},
             // gov R3 HC-1: FleetTopologyStore became load-bearing for
             // /api/v1/viz/fleet/topology + /fragments/viz/fleet/topology.
             // Pure in-memory store with no is_open(); pointer-not-null is
@@ -777,6 +817,11 @@ void register_health_routes(HttpRouteSink& sink, Deps deps) {
              deps.certificate_inventory_store && deps.certificate_inventory_store->is_open()},
             {"product_registry_store",
              deps.product_registry_store && deps.product_registry_store->is_open()},
+            {"software_collection_settings_store",
+             deps.software_collection_settings_store &&
+                 deps.software_collection_settings_store->is_open()},
+            {"software_lifecycle_store",
+             deps.software_lifecycle_store && deps.software_lifecycle_store->is_open()},
             // gov W7.4 R1 sre-B1: ProductPackStore became more load-bearing
             // post-#802. UP-2 from the W7.4 Gate 4 risk register: a store
             // that fails to open AND `--allow-unsigned-packs` set produces
@@ -879,6 +924,13 @@ void register_health_routes(HttpRouteSink& sink, Deps deps) {
             // ADR-3006 — the enablement tables ride the plugin-config schema; boot
             // state only (latched), like the row above.
             {"enablement_store", deps.enablement_store && deps.enablement_store->is_open()},
+            // ADR-0070 R1 - registered CRL sources. AUTHORITATIVE per ADR-0012 section 1: the
+            // registered egress targets and the CA keys every later revocation statement is
+            // judged against. Construction fail-closed already makes a not-open state
+            // unreachable in production (startup_failed_ stops the server before it serves);
+            // boot state only (is_open() is latched, #3061).
+            {"revocation_source_store",
+             deps.revocation_source_store && deps.revocation_source_store->is_open()},
         };
 
         // Non-gating (governance Gate 2, 2026-08-16): ADR-0049's own construction
@@ -1192,19 +1244,27 @@ void install_plaintext_redirect_pre_routing(httplib::Server& srv, std::string we
             if (!req.params.empty()) {
                 location += "?";
                 bool first = true;
-                for (const auto& [k, v] : req.params) {
+                for (const auto& [k, v] : model_detail::to_params(req.params)) {
                     if (!first)
                         location += "&";
                     location += k + "=" + v;
                     first = false;
                 }
             }
-            // set_redirect (void in httplib 0.37.1) silently ignores a location carrying a
+            // set_redirect (void in httplib 0.37.1 and 0.59.0) silently ignores a location carrying a
             // CR/LF/control byte (a decoded %00 in the path) and leaves the status unset, which
             // would answer an empty 200.
             res.set_redirect(location, 301);
             if (res.status != 301)
                 res.status = 400;
+            // This listener answers before any body is read and never consumes one. From
+            // httplib 0.59 a response below 400 that leaves a declared request body unread must
+            // carry `Connection: close` (httplib.h v0.59.0:14797-14806); the response therefore
+            // closes the connection. The redirect answer closes unconditionally, with
+            // or without a declared body; the probe requests this handler leaves to the normal
+            // routes (Unhandled above) are not affected.
+            // Pinned by test_health_routes.cpp (the 301 head and EOF over a raw socket).
+            res.set_header("Connection", "close");
             return httplib::Server::HandlerResponse::Handled;
         });
 }

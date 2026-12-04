@@ -5,7 +5,8 @@
 **Component:** Agent core (sync scheduler) · Server (inventory ingest + Postgres store) · Gateway (proxy)
 **Authors:** Dave Rae
 
-> **Amendment pending: ADR-3006 (plugin management, proposed 2026-10-06).** ADR-3006 sets
+> **Amendment pending delivery: ADR-3006 (plugin management, 2026-10-06; accepted, status
+> reconciled 2026-11-14).** ADR-3006 sets
 > the direction that `--inventory-disable` stops being the collection toggle: it becomes a
 > one-time starting-state input that the server adopts as a visible off-rule, and each daily-sync
 > source becomes a unit that can be switched off on its own. Nothing has changed in the product
@@ -80,7 +81,10 @@ A small, source-agnostic seam:
 - **Startup policy:** first-run or overdue (gone past one interval while
   offline) → one catch-up sync after a *short random startup delay* (so a
   mass-deploy or a site's Monday-morning power-on does not herd); otherwise wait
-  for the next phase fire.
+  for the next phase fire. *(Amended by the Update of 2026-11-04 below: "overdue"
+  means a `next_fire` more than 15 minutes late, not a full interval, and the
+  catch-up is spread over 30 minutes; the 10 minute startup delay stays for a first
+  run.)*
 
 > **Update (2026-10-04, #5327):** a source whose collect yields nothing records
 > `skip_streak` / `last_skip` in the same `__sync__` KV. A source that opts in
@@ -152,7 +156,7 @@ envelope, so it is the natural **baseline store for the whole sync framework**
 (many data types will sync — not just software).
 
 Therefore we **coexist, not replace**:
-- Keep the generic `InventoryStore` (SQLite today) **untouched** — the
+- Keep the generic `InventoryStore` (SQLite at the time; Postgres-native since ADR-0037) **untouched** — the
   sync-framework baseline + the scope/eval surface. (Porting it to Postgres
   under the sync framework is a follow-on, aligned with ADR-0006.)
 - Add a **new born-on-Postgres `SoftwareInventoryStore`** (schema
@@ -160,8 +164,11 @@ Therefore we **coexist, not replace**:
   sources that need fleet-wide queries. `installed_software` is the first;
   future high-query sources get their own typed table in this store. Built per
   the `OfflineEndpointStore` template + ADR-0012 + the postgres-store-playbook:
-  - **Current-state only** (replace on change). No history in central PG —
-    change-history stays an edge/Echo concern (ADR-0004 boundary).
+  - **Current-state only** (replace on change) for the inventory rows. One
+    exception, recorded in the 2026-11-04 Update (schema v11): a per-device
+    install history (`software_changes`, 400 days, clock-guarded prune) is kept
+    in central PG; any wider change-history is an edge/Echo concern (ADR-0004
+    boundary).
   - **Normalized relational rows**, **no JSONB/GIN** — honors the
     "migrate off Postgres easily" constraint. Generic parent
     `inventory_state(agent_id, source, content_hash, first_seen, last_seen)` +
@@ -411,14 +418,16 @@ Motivation: the server-authoritative vulnerability-matching direction (ADR-0018)
 needs full EVR (`epoch:version-release`) + `arch` + the host's distro release for
 Lane-1 OVAL matching, and an honest `kind=app` discriminator for the Lane-3
 OS-native tail. The population contract is **honest-empty**: a field the
-ecosystem does not store is `''`, never synthesised (rpm = full NEVRA + PACKAGER
-+ stored-tag signature status; deb = NEVRA + Maintainer + arch, installed AND
+ecosystem does not store is `''`, never synthesised, except `publisher`, which carries a
+vendor or a `via:` label (the section "2026-11-04 — `installed_software`: a publisher on every
+row, and the `via:` origin label" below states the rule). Per source: rpm = full NEVRA + VENDOR, else
+PACKAGER, + stored-tag signature status; deb = NEVRA + Maintainer + arch, installed AND
 held; apk = name/version/pkgrel; pacman = name/EVR; Windows/macOS = `kind=app`
 with name/version/publisher only; `distro_id`/`distro_version` from
 `/etc/os-release` stamped on every Linux row; `homebrew` is a reserved
-ecosystem value, not collected). `version` is now the upstream version with the
-release/revision split into its own field, and rpm `publisher` switches
-VENDOR→PACKAGER — both operator-visible data shifts on Linux fleets.
+ecosystem value, not collected. `version` is the upstream version with the
+release/revision split into its own field, and rpm `publisher` is the `VENDOR` tag,
+else the `PACKAGER` tag.
 
 > **Update (2026-10-04, #5328):** `homebrew` was never emitted as an ecosystem
 > value and is retired. Homebrew (ecosystem `brew`; kind `pkg` for formulae, `app`
@@ -438,10 +447,16 @@ VENDOR→PACKAGER — both operator-visible data shifts on Linux fleets.
 > `InstalledProductName`/`VersionString`/`Publisher`. The product code travels in
 > the blob's extended-tail `package_id` field (the tail appended after the twelve
 > v2 fields); the tail's first two slots, `install_location` and
-> `uninstall_string`, stay reserved and empty (#5186). A `constrained`
+> `uninstall_string`, stay reserved and empty (#5186). (**Superseded 2026-11-21:**
+> slot 14 is the stored attribute field on the v3 path, see the 2026-11-21 Update; no
+> uninstall string is collected.) A `constrained`
 > enumeration, or a product-property read that fails for any reason other than
 > the product not having the property, fails the action and skips the whole
-> cycle, like `pkg_inventory.packages`. The same product also appears as an
+> cycle, like `pkg_inventory.packages`. (**Superseded 2026-11-09:** a constrained or
+> failed `msi_packages.list_inventory` read is now a status-only section for that
+> source and no longer skips the cycle: the server keeps the stored `msi` rows, shown
+> as unconfirmed, and every other source is still sent; see the Update of 2026-11-09
+> below.) The same product also appears as an
 > `installed_apps` `app`/`windows` row; the two are not de-duplicated.
 
 > **Update (2026-10-29):** `middleware.ibm_mq` is collected as ecosystem `ibm_mq`,
@@ -456,13 +471,76 @@ VENDOR→PACKAGER — both operator-visible data shifts on Linux fleets.
 > it answers again, and the server sees no signal (`skip_reason` stays empty; the
 > agent logs one warn line). The policy exists for a steady-state constraint that
 > is a permission fact, where skipping the cycle would freeze every other source
-> for ever.
+> for ever. (**Superseded 2026-11-09:** `ConstrainedPolicy` and `drop_source` are
+> retired. A constrained `middleware.ibm_mq` answer is a status-only section: the
+> server keeps the source's stored rows, shown as unconfirmed, instead of removing
+> them, and no other source is affected; see the Update of 2026-11-09 below.)
+
+> **Update (2026-11-04):** the `pkg_inventory` Windows legs are collected as three
+> ecosystems, all machine scope: `appx` (kind `app`; the packages registered for
+> all users in the `AppxAllUserStore` `Applications` and `InboxApplications`
+> registry keys; name is the package name, version and arch come from the package
+> full name, release empty; a package in the `Deprovisioned` key is read but never
+> collected), `chocolatey` (kind `pkg`; one row per `lib\<id>` directory holding a
+> loose nuspec, version from its `<version>`, empty if unreadable) and `winget`
+> (kind `app`; a presence row from the `managers` action, present when the App
+> Installer package is registered, version from that package). Chocolatey's own
+> presence row has an empty version. No process is spawned and nothing is hashed;
+> the `ConstrainedPolicy` of the three actions is unchanged, so a constrained
+> `packages` or `store_packages` answer still skips the cycle, which is why a
+> per-item shortfall (an unreadable nuspec, an unparsable package name) degrades its
+> own row to an empty version instead of constraining the action. The three values
+> are appended at the tail of the published ecosystem enumeration. The tail
+> `install_location` slot stays reserved and empty. (**Superseded 2026-11-09:**
+> `ConstrainedPolicy` is retired, so a constrained `packages` or `store_packages`
+> answer no longer skips the cycle: it is a status-only section for that source, the
+> server keeps the source's stored rows, shown as unconfirmed, and no other source is
+> affected; the per-item shortfall rule above is unchanged. See the Update of
+> 2026-11-09 below.)
+
+> **Update (2026-11-20):** a `pkg_inventory.packages` Homebrew row is five or eleven
+> tokens, for either manager, on purpose. A five-token Homebrew row maps as before, with
+> empty `install_date` and `install_location`. Any other width is dropped under a
+> `supported` status, and a supported answer with fewer rows is an authoritative section,
+> so narrowing the accepted widths would delete a device's stored rows. Five is the width
+> the adapter already accepted, kept as it was. An eleven-token `machine` row fills
+> `install_date` (the install receipt's install time, formula rows only) and
+> `install_location` (the machine prefix, kept by the slot 13 allowlist), so a formula or
+> cask installed under both machine prefixes is two rows, one per `install_location`. A
+> `user`-scope row is never collected, and the receipt's tap, its requested flag and the
+> owner have no slot. The v3 contract, its slots and the hash functions are unchanged.
+>
+> *One-time ledger effect on a carried database.* `install_location` is part of a row's
+> identity (a changed location is "a removal and an install", below), and a Homebrew
+> row's location goes from empty to the machine prefix. A fresh database is not affected:
+> the first full section for a facet is a baseline and writes no ledger rows (the
+> Baseline rule, below), and a supported deployment starts from a fresh database. Only a
+> development or UAT database that already holds a Mac's Homebrew rows from an earlier
+> build is affected (an in-place upgrade is not a supported path). On that Mac's first
+> sync from this build each Homebrew formula and cask row is recorded as one `remove` and
+> one `install` at an unchanged version. They show in
+> `GET /api/v1/inventory/software/changes`, the MCP `list_software_changes`, the
+> summary's install and removal counts and `yuzu_software_changes_total{kind}`. A pair is
+> recognisable: the same device, facet `pkg_inventory.packages`, name and version, one
+> `observed_at`; a reinstall at an unchanged version writes nothing, so that shape only
+> means the record's location, arch or vendor changed. There is no cause label. The pairs
+> are pruned with the ledger after 400 days and need no action.
+>
+> *Deviation from the per-user rule in the Decision.* The Decision says per-user
+> enumeration is "a later, gated, pseudonymized addition". `pkg_inventory.packages` now
+> lists a per-user Homebrew on the command surface, ungated (`Inventory`, execute gate
+> `None`) and with the home directory's name in clear as the row's owner. That is
+> deliberate, under the owner's rulings of 2026-11-18 (the owner name, inside `packages`)
+> and 2026-11-20 (no receipt field is read or carried on a user row: its install time, tap
+> and requested flag are `-`). The sync still never collects a user row. ADR-0024 D11's
+> pseudonymous `user_ref` is not reused: that ADR confines it to its own source and
+> requires any other use to be its own decision.
 
 Mechanics:
 
 - The fields ride **inside** the `plugin_data["installed_software"]` blob — no
   proto change, no gateway pb regen (§6 applies only to outer-envelope fields).
-- Collection is a new `installed_apps` action **`list_inventory`** (13-token
+- Collection is a new `installed_apps` action **`list_inventory`** (14-token
   `inv|` rows); the operator-facing `list`/`query`/`list_per_user` output is a
   stable contract whose fields this ADR left byte-unchanged (rpm `list` keeps
   VENDOR). On Windows, `get_installed_apps_windows()` feeds `list` and `query`, and
@@ -687,9 +765,8 @@ agent's next full report on the upgraded server.
 **Personal data.** `chassis_serial`, `board_serial` and the DIMM `serial` column join the
 serial/UUID/MAC behavioural-PII tier. The `volume` and `partition` mount-point column can name an
 account or a personal label as the OS reports it, so the agent redacts such entries before sending
-(2026-11-01 entry, "Mount points (personal data)"). The sections read has no REST/MCP/UI route yet;
-the later REST read-surface change must serve it behind the same fail-closed audit as the
-audited `inventory.device.ci` read.
+(2026-11-01 entry, "Mount points (personal data)"). As of the 2026-11-04 entry at the end of this
+file (H.7), the sections are served on REST and MCP behind the audited `inventory.device.ci` read.
 
 ### 2026-11-01 — `device_ci` blob v2 (agent writer)
 
@@ -766,7 +843,11 @@ operator action; the operator-triggered `volumes` action still works there.
 **Pipes inside a field.** The plugins write a literal `|` as `\|` and fold a literal `\` to `/`
 (`safe_output_field`). The writer splits the list rows and the three scalar groups on an unescaped
 pipe and unescapes before the clamp, so a pipe in a label or a firmware string stays in its field and
-moves no later column. The 22 v1 positions keep the raw split: their bytes are frozen.
+moves no later column. The v1 cpu and dimm aggregations (`cpu_model`, `cpu_cores`, `cpu_threads`,
+`ram_bytes`) split on an unescaped pipe too since #7040, and the Linux and macOS legs escape at the
+source as the Windows leg already did; a device whose fields hold no pipe, backslash or line break
+produces the same bytes as before. The disk, adapter and key|value positions of the 22 keep the raw
+split: their bytes are frozen.
 
 **Caps and the reserved reason slot.** Rows are projected to the wire columns, sorted
 lexicographically on the wire row (so the blob and its hash do not depend on the plugin's
@@ -808,10 +889,10 @@ kind:
 
 | Record | Fields after the kind | Meaning |
 |---|---|---|
-| `S` | `facet`, `status`, `base`, `token`, `duration_ms`, `bytes_read` | opens a section |
-| `+` | `name`, `version`, `publisher`, `install_date`, `kind`, `ecosystem`, `epoch`, `release`, `arch`, `signature_status`, `distro_id`, `distro_version`, `install_location`, *slot 14 (reserved, empty)*, `package_id`, `source` | an install row |
-| `-` | `row_hash` | a deletion by row hash (64 lowercase hex); parsed and validated, applied by a later change |
-| `comp` | `kind`, `name`, `version`, `version_source`, `path`, `size`, `mtime`, `anchor_app` | a component row; `version_source` is one of `filename`, `pom`, `manifest`, `metadata`, `package_json`, `pe`, `elf`, `macho`, `unreadable`; parsed and validated, stored by a later change |
+| `S` | `facet`, `status`, `base`, `token`, `duration_ms`, `bytes_read`, `expect` | opens a section; `expect` is the section hash after the agent applies it (64 lowercase hex, mandatory on `delta`, see the SAM-14 entry below) |
+| `+` | `name`, `version`, `publisher`, `install_date`, `kind`, `ecosystem`, `epoch`, `release`, `arch`, `signature_status`, `distro_id`, `distro_version`, `install_location`, `attributes` (slot 14: empty, or the canonical `key=value` field of the 2026-11-21 Update), `package_id`, `source` | an install row |
+| `-` | `row_hash` | a deletion by row hash (64 lowercase hex); applied by the SAM-14 delta apply below |
+| `comp` | `kind`, `name`, `version`, `version_source`, `path`, `size`, `mtime`, `anchor_app` | a component row; `version_source` is one of `filename`, `pom`, `manifest`, `metadata`, `package_json`, `pe`, `elf`, `macho`, `unreadable`; stored by the SAM-14 component store below |
 
 `facet` is a `kSoftwareSources` value (the collector source) or `component_inventory`, 1 to 64
 characters of `[a-z0-9_.]`. `status` is `full`, `delta`, `constrained`, `timeout`, `oversize`,
@@ -841,7 +922,8 @@ v2 parser is unchanged.
 **Containment.** A grammar violation inside a section refuses that section only: a `+`, `-` or
 `comp` record in a status-only section; a `-` record in a `full` section; a `+` source other
 than the facet; `+` in `component_inventory` or `comp` anywhere else; an unknown status, facet or
-record kind; a malformed row hash; an unknown `version_source`; a repeated facet; a row over the
+record kind; a malformed row hash; an unknown `version_source`; a `+` whose slot 14 is not a
+canonical attribute field (`bad_attributes`); a repeated facet; a row over the
 per-call cap; a record holding a NUL byte; a final record with no terminator. The rest of a refused section is skipped to the next `S`, and the other sections
 still apply. A defect that cannot be attributed to a facet fails the whole blob (a record before
 any section, a header with no section after it, an `S` record whose facet is empty or outside
@@ -853,7 +935,8 @@ the charset, more than 32 sections, over 3 MiB): the ingest seam answers the who
 the nack for a hash-only claim the server cannot match and for an unattributable v3 blob.
 
 **Section hash.** `canonical_section_hash(rows)` is the SHA-256 hex of the section's rows,
-sorted and de-duplicated, each written as all 16 wire slots (slot 14 empty, and no conditional
+sorted and de-duplicated, each written as all 16 wire slots (slot 14 the attribute field, empty
+when a row has none, and no conditional
 tail: unlike the v2 hash, `package_id` and `source` are always written), `0x1F`-joined and
 `0x1E`-terminated. The sort walks the stored fields in wire order: `name`, `version`,
 `publisher`, `install_date`, `kind`, `ecosystem`, `epoch`, `release`, `arch`,
@@ -890,28 +973,20 @@ advisory lock as the v2 replace):
   `last_confirmed_at`, duration, bytes). An honest-empty section deletes the facet's rows.
 - *Status-only.* Upserts status, token, duration, bytes and `enabled` (false only for
   `disabled`). Rows, the stored section hash and `last_confirmed_at` are left alone.
-- *`delta`.* Not applied. Answered with a per-section nack whatever its base: a base that is
-  not the stored section hash is a plain `need_full`, a matching base is counted as
-  `delta_unsupported` and logged (sampled), because delta apply is not built. The agent falls
-  back to a full section, so nothing is lost. The `-` records are parsed and validated here and
-  applied with the delta apply path.
-- *`component_inventory`.* Grammar-validated; its facet state is recorded with an empty section
-  hash (this store holds no component rows), so it never enters the report hash. The nack is keyed
-  on the section's STATUS, not on its record count: every `full` or `delta` component section is
-  answered `need_full`, including an honest-empty `full` one, and only a status-only one is a
-  complete report. An agent that reports the facet `full` therefore resends it on every cycle until
-  the component store lands. That is safe by the delivery order: the server's component apply ships
-  before any agent sends the section, so no fleet is left in the permanent resend.
+- *`delta`.* Applied by the SAM-14 rules in the entry below (row-hash `-` / `+` against the held
+  rows, verified against the agent's `expect`).
+- *`component_inventory`.* Applied by the SAM-14 rules in the entry below: the rows live in
+  `software_components`, the section hash is real and joins the report hash.
 - *Refused sections.* A refused section is skipped before any write, so its previously held
   rows, facet state and section hash stay as they were, and the report hash still includes that
   held section hash. A facet the agent refuses permanently therefore keeps its old rows and is
   nacked `need_full` on every cycle until the agent is fixed (`YuzuInventorySectionIngestRefused`
   alerts on it); this is by design, not a stuck state to repair on the server.
 - *Report state.* `inventory_state` (the report hash and `last_seen`) is written only by a call
-  that wrote at least one section's state: a `full`, a status-only or a `component_inventory`
-  section. A call made up only of `delta` and refused sections is a nack, not a received report:
-  it leaves the hash and `last_seen` alone, and the full section the agent sends on the resend
-  is what advances them.
+  that applied at least one section: a `full`, a status-only, a `component_inventory` or a `delta`
+  that verified. A call made up only of refused, need-full and mismatched sections is a nack, not
+  a received report: it leaves the hash and `last_seen` alone, and the section the agent sends on
+  the resend is what advances them.
 - *Failure.* A SQL failure rolls the whole call back and every section in it that was not
   refused is answered `error` and nacked. A v2 full report additionally deletes the agent's
   `software_facet_state` rows, and `delete_agent` deletes them too.
@@ -919,15 +994,24 @@ advisory lock as the v2 replace):
 **Slot 13 is stored on v3 only.** `install_location` (wire slot 13) is stored from the v3 `+`
 record. The v2 path still parses and discards it, so a v2 row's location is always empty and the
 v2 canonical hash is unchanged. Slot 14 (`uninstall_string`) stays reserved on both paths, so
-#5186 is closed for slot 13 only.
+#5186 is closed for slot 13 only. (**Superseded 2026-11-21:** slot 14 is the stored attribute field on the v3
+path, see that Update; the v2 path still discards it, and no uninstall string is collected.)
 
 *§8 outcome for slot 13 (this change re-opens §8 for the server store).* `install_location` is
 operator-tier: machine-scope roots only (ADR-0028), but a root can still name an account's home
 directory, so it is classified like the `list` column above. It is erased on decommission
 (`delete_agent` deletes the rows), and nothing in this change reads it back (no route, tool, page
-or log line carries it). The server stores it as sent after the field step, without minimisation,
+or log line carries it; the first read-back is the 2026-11-09 lookup surface below, which
+re-opens §8 again). The server stores it as sent after the field step, without minimisation,
 so **the agent writer must not send per-user paths**: that precondition is owned by the change
 that starts sending slot 13, which must also test that no profile path is emitted.
+The change ledger (the 2026-11-04 Update, schema v11) keeps a copy for its retention window:
+`software_changes.identity_key` carries the lower-cased location as its last segment for 400
+days, past the hard delete of the `installed_software` row (`delete_agent` removes the ledger
+rows with the device). That is accepted on the writer's requirement not to send per-user paths
+(the precondition above), which the server does not enforce, so the copy is expected to name
+machine-scope roots only; the writer's no-profile-path test covers the ledger copy as well, and
+nothing reads the ledger back.
 
 **`install_type` and `install_scope`.** Both are derived by the server at insert time and are
 never on the wire or in either hash. `install_type` is one of `msi`, `installer`, `store`,
@@ -942,8 +1026,9 @@ packages) is `package_manager`, so the same package reads the same with or witho
 ecosystem: `msi` → `msi`, `optional_feature` → `optional_feature`, `python` → `runtime`,
 `ibm_mq` → `middleware`, `snap` and
 `flatpak` → `store`, `brew`, `rpm`, `deb`, `apk`, `pacman` → `package_manager`, `windows`, `macos`,
-`macos_pkgutil` → `installer`, anything else `''`. `component` and `driver` are reserved for the
-component and drivers facets; no source maps to them yet. The table has a compile-time
+`macos_pkgutil` → `installer`, anything else `''`. `driver` is the install type of
+`hardware.drivers_inventory` (the 2026-11-09 Update); `component` is reserved for the component
+facet, and no source maps to it yet. The table has a compile-time
 totality check over `kSoftwareSources`, so a new collector cannot ship without an install type.
 The `pkg_inventory.managers` presence row is stored in `installed_software` today, so it is typed
 `package_manager` like the packages it manages; it is not exempted by name. `install_scope` is
@@ -985,7 +1070,8 @@ store's `derive_install_keys`) on both insert paths:
   serialisation of that one row). Rows are sorted and de-duplicated before insert, so it is
   unique per agent by construction. It is the value a `-` record names. A partial unique index on
   `(agent_id, instance_key) WHERE instance_key <> ''` enforces it.
-- `identity_key` is `norm_key(name, publisher)`, `0x1F`, `version`, `0x1F`, `arch`, `0x1F`, the
+- `identity_key` is `norm_key(name, publisher)` (an origin label `via:<ecosystem>` in `publisher` reads
+  as no vendor), `0x1F`, `version`, `0x1F`, `arch`, `0x1F`, the
   install location lower-cased with trailing path separators stripped (empty on v2 rows). It is
   stored and **not** unique and not indexed; it is the key a later consolidation step will use.
 
@@ -1017,7 +1103,7 @@ measured query, the `installed_software_name_idx` seek, into a scan of every par
 decision is reversible and is revisited when a measurement exists.
 
 **Observability.** Each section bumps `yuzu_inventory_section_ingest_total{facet,outcome}`
-(`outcome`: `stored`, `status_only`, `need_full`, `delta_unsupported`, `rejected`, `error`; `facet`
+(`outcome`: `stored`, `status_only`, `need_full`, `mismatch`, `rejected`, `error`; `facet`
 is a collector source, `component_inventory`, or `unknown`, never the agent's raw string). The
 apply is timed under `yuzu_inventory_ingest_duration_seconds{source="installed_software",phase="v3"}`,
 and the source-level
@@ -1027,9 +1113,8 @@ labels.
 
 **Hand-off to the delta apply and the agent writer.** Two facts the next changes must carry.
 `instance_key` hashes the row's whole 16-slot record, so adding a slot to that record re-keys
-every stored row once, so the agent writer and the server move together on it. Until the
-delta apply and the component store exist, every `delta` section and every `full` or `delta`
-`component_inventory` section (even one with no records) is answered `need_full`; the agent writer's golden-vector parity
+every stored row once, so the agent writer and the server move together on it. The
+delta apply and the component store are described in the SAM-14 entry below; the agent writer's golden-vector parity
 test must reproduce the section hash, the report hash and the hash membership rule above
 byte for byte, including that a facet whose status moves from `full` to a status-only status
 (for example `disabled`) leaves the report hash while its rows are kept.
@@ -1046,6 +1131,1082 @@ read is a status-only section and the rows are kept, so the writer must send `fu
 empty) to retire a facet's rows and not a status. The first v3 call of a device that applies a section also deletes
 all its v2 rows first, so it should carry `full` for every facet it holds.
 
-**Not in this change.** Delta apply and the `-` deletions; storage of component rows; the agent
-writer; any read surface returning the new columns (the existing reads select the old columns
+**Not in this change.** The agent writer; any read surface returning the new columns (the existing reads select the old columns
 only; `find_by_purl` is a store method with no caller).
+
+### 2026-11-04 — sync-now parameters, the installed-software window, and overdue catch-up
+
+This amends the trigger text of section 3 and the `__sync__.now` reserved-command contract. No
+proto field is added: both new inputs are entries in the command's existing string `parameters`
+map, and the wire, the KV keys and the heartbeat tags are unchanged.
+
+- **`__sync__.now` parameters.** `source` accepts `all`, one name, or a comma-separated list. The
+  list is all-or-nothing: any unknown name fails the command (exit 2, naming the valid set) and
+  arms nothing. `delay_max_s` is an integer from 0 to 86400; absent or 0 is the immediate path.
+  When it is above 0 the agent still forces a full report, but fires it at a stable per-agent
+  offset in `[0, delay_max_s)` from the request instead of at once; a source already armed to
+  fire sooner keeps the sooner time, so a repeated request never delays it. A malformed or
+  out-of-range value fails the command (exit 2); a present but empty value is malformed. The
+  existing `stagger_seconds` field stays ignored for `__sync__`. The server sends neither
+  `delay_max_s` nor a source list yet, so an operator's sync-now is immediate today.
+- **The sender's audit row.** The change that adds the server-side sender records `delay_max_s`
+  and the target source list in the dispatch's audit row. The sender and the agent are the same
+  build, so it needs no version or capability gate.
+- **Installed-software window.** `installed_software` is scheduled inside a nightly window of
+  01:00 to 05:00 in the machine's local time, at a stable per-agent moment
+  (`fnv1a(agent:window:source)` over the window length, to the second); a source without a window
+  fires at a phase offset of its interval. The skip backoff of #5327 is capped at that moment rather than at
+  the next phase slot. It governs the regular daily sync only: the first sync after enrolment,
+  skip-ladder and `need_full` retries, catch-up and an operator's sync-now can fall outside it.
+  The window is a compile-time default carried by the source; there is no channel to change it
+  per fleet yet, and a settings push is deferred. "Local" is the machine's own clock and time
+  zone: an agent with no zone configured (a container, a VDI image, a service with `TZ` unset)
+  runs on UTC and gets 01:00 to 05:00 UTC, which can be working hours where its users are. A
+  local time that does not exist (a spring-forward gap) resolves forward, an ambiguous one
+  (fall-back) resolves to whichever instant the C library chooses. A machine that is off or
+  asleep through its window syncs at its next wake (see catch-up) and then returns to the next
+  window. A source's full resend floor (7 days) is checked at its fire time, so across a
+  spring-forward change the seventh day's fire is an hour short of it and the full send lands on
+  the eighth: the floor is 7 to 8 days. Sources without a window keep the interval and phase-slot cadence.
+- **Capacity.** A window concentrates the day's reports. A fleet in one time zone reports
+  within four hours rather than across twenty-four: about 70 `ReportInventory` calls a second per
+  million agents at the peak, against about 12 for the uniform spread (six times), and zones
+  overlap less than a uniform spread would. Hash-skip is unchanged, so most of those calls carry
+  a hash only; the blob goes out for a changed source, at the 7 to 8 day floor (except
+  `installed_software`, which has no floor: the server's per-section checks heal it) and for an
+  operator-forced sync. A device's first contact sends its installed-software report in full (every
+  section, up to 20,000 rows or 3 MiB per call, further calls 30 s apart), which the mass-enrollment
+  figure below, a hash-only count, does not include. The handler takes a per-agent lock and no fleet-wide one, and nothing
+  rate-limits it; these figures are arithmetic from the window length, not measurements, and
+  pool sizing against them has not been measured.
+- **Catch-up.** A persisted `next_fire` more than `kMaxTickSeconds` (15 minutes) in the past,
+  which a live agent never has, or more than two days ahead (a clock stepped back, a restored
+  VM, a corrupt value: no interval plus window reaches two days), is re-armed to now plus a
+  stable offset in `[0, 30 min)`. It is checked on every batch pass, so it covers both a restart
+  and a tick that runs long after the previous one (sleep and resume). It changes the schedule
+  only: `last_hash` and `force_full` are untouched, so a catch-up sync is hash-only unless the
+  source changed. An overdue source is spread rather than fired at once, which is the startup policy section 3
+  describes. First-run jitter (10 minutes) is unchanged. After a mass reboot or
+  a server outage every overdue agent reports within 30 minutes: about 550 calls a second per
+  million agents (eight times the in-window peak). The 30 minute spread is a constant and does
+  not scale with the fleet.
+- **Forced syncs and outages.** An operator-forced sync is outside catch-up only while its pass
+  is current. If the forced pass finds nothing to send or its send fails, `next_fire` stays at
+  the request time and the batch pass retries every 30 seconds, but only for 15
+  minutes; catch-up then re-arms it to a stable offset in `[0, 30 min)` and the 30 second retries
+  resume from there, with `force_full` kept so the sync is still full. The same applies to any
+  source whose send keeps failing: during a long outage an agent retries in 15 minute bursts
+  separated by a pause of up to 30 minutes.
+  A server that comes back is reached within about 30 seconds if the agent is mid-burst and
+  otherwise within 30 minutes; a sync-now that failed on first send can arrive up to about
+  45 minutes after it was requested (15 minutes to notice, up to 30 of spread).
+- **Staleness.** A windowed source's consecutive daily syncs are 24 hours apart, 23 or 25 across
+  a clock change, because the moment is fixed in local time; a machine that missed its window
+  reports at its next wake. With the 45 minutes above, both stay inside the 48 hour "two missed
+  daily cycles" staleness threshold of `docs/user-manual/inventory.md`, and the freshness gauge
+  keys on server receipt time, so no freshness expectation is weakened.
+
+### 2026-11-04 — `installed_software` blob v3: delta apply, change ledger, component store, retention (schema v11)
+
+The server applies a verified delta section, records what every applied section changed, stores
+the component section, and prunes the ledger, so an agent can be delta-only. Schema v11 adds three
+empty tables; nothing existing is rewritten.
+
+**The `expect` field (a contract revision).** The `S` record has a seventh field after
+`bytes_read`: `expect`, the section hash the agent holds AFTER applying the section (64 lowercase
+hex). A `delta` section without a valid `expect` is refused `bad_record`; a `full` or status-only
+section ignores it (the server recomputes a full section's hash from its rows). The field is
+mandatory for `delta`, and the agent writer of the same build emits it. Like every other record
+field it follows the parse rules above: a record holding a NUL byte refuses its section (`nul_byte`,
+which covers the `S` record and so `expect`), and an `S` record cut off before its terminator fails
+the whole blob. It is the only per-section check the server has that its apply produced the
+agent's row set.
+
+**Delta apply.** Each full or delta section runs inside its own `SAVEPOINT`; a section that does
+not verify is rolled back alone and the others of the call still apply.
+
+- The facet must be held with status `full` or `delta` and a section hash equal to the delta's
+  `base`; anything else is `need_full` and writes nothing (a facet last reported status-only is
+  not a valid base).
+- The `-` set is ONE statement: `DELETE ... WHERE agent_id AND source AND instance_key =
+  ANY(...) RETURNING ...`. The rows returned must equal the UNIQUE `-` count (an agent may repeat a
+  hash); fewer means the agent's base is not what the server holds.
+- The `+` rows are inserted with the same batched statement as a full section. A collision on
+  `installed_software_instance_idx` is a producer defect, not a fault.
+- The facet's rows are re-read and their section hash must equal `expect`.
+- Any of these failing is `mismatch`: the savepoint is rolled back, the facet keeps its held rows and hash, and it is
+  nacked so the agent resends it in full. A genuine SQL fault still rolls the whole call back.
+- A facet that would hold more than the per-call cap (20,000 rows or components) after the apply is
+  `mismatch` too: the cap bounds the records one call carries, and this check bounds what deltas
+  can accumulate.
+- On success the facet state is `delta` with `expect` as its section hash and the report hash is
+  recomputed.
+
+**Change ledger (`software_changes`).** Every applied installed-software section (a component
+section writes none) writes one row per install, remove
+or upgrade, in the same transaction (one `unnest()` statement per section). `observed_at` is the
+replica's own server clock in whole seconds (not the database clock) and, with `agent_id`, groups
+the rows of one apply call: calls for an agent are serialised by its advisory lock, but two calls
+inside the same second share an `observed_at`, so rows are ordered by `change_id` within a group.
+A row's identity is its `instance_key`, stored on the ledger row. The rows come from a pure
+diff: removed = held-not-new, added = new-not-held, keyed by `instance_key`. A row's version is
+the (`epoch`, `version`, `release`) tuple, so a release-only or epoch-only change (a distribution
+backport, a Flatpak commit) is an update. Within one identity stem (`identity_key` with its
+version segment blanked) both sides are sorted by (tuple, `instance_key`): a removed and an added
+row with an EQUAL tuple pair first and write no row (install_date, signature, a location
+spelling that normalises equal, or a publisher that normalises equal, which includes one origin
+label for another); the rest pair k-th to k-th in tuple order as one
+`upgrade(from, to)` each; leftovers are `remove` and `install`. `from_version` and `to_version`
+hold `[epoch:]version[-release]`, non-empty parts only (the `:` follows a non-empty epoch, the
+`-` joins a release to a non-empty version, so a Flatpak row reads as its commit), in the
+existing text columns. A version is compared as written, so a row whose version could not be read
+(an empty version, which the collector reports when a Chocolatey package's nuspec cannot be read,
+for example when the `lib` directory is a junction) moves to or from a real version as an
+`upgrade` with an empty side, provided the row has no epoch or release either. The writer must
+also keep the spelling of `arch`, the install location and the vendor stable from one sync to the
+next: a row whose `arch`, or whose location beyond ASCII case and trailing separators, or whose
+vendor beyond what the vendor normaliser reads as equal, changes is a removal and an install, not
+an update. An origin label (`via:<ecosystem>`) reads as no vendor, so one label for another is no
+event, while a source that starts or stops declaring a vendor changes the vendor.
+**There are no tombstones on `installed_software`**: a removal is a hard
+delete plus a `remove` row carrying name, publisher and that version text, so no read needs a
+`removed_at` filter.
+
+**Baseline rule.** A `full` section is a BASELINE (rows written, no ledger rows) unless the
+server HOLDS the facet's rows. A facet is held when its state has a non-empty section hash, its
+status is not `disabled`, and the stored rows hash to that section hash. A baseline is therefore a
+device's first contact for the facet (including the first v3 call that applies a section, which
+deletes the device's v2 rows), a facet that has received only status-only sections (that creates a
+facet state with no hash), a facet switched off and then on (a status-only section over a
+`disabled` facet clears its stored hash, so a timeout following the switch-off does not turn the next
+full into a diff), and a facet whose stored rows do not hash to its section hash (an out-of-band
+delete or a partial-table restore; no product path produces one), which is baselined with a
+warning so a missing row is never recorded as a phantom `install`. The warning is the only signal
+of that last case: no counter or alert counts it, because no product path produces it. Changes made
+while a facet is disabled are never recorded, by design. A held facet's rows are in the table (a
+status-only section leaves them in place), so its full section is diffed against them: a timeout
+followed by a full carrying an upgrade writes one `upgrade`, and an honest-empty full followed by
+a populated one writes the installs.
+
+**Components (`software_components`).** The component table lives in this store's schema, owned
+by `SoftwareInventoryStore`, because a component section is applied in the same transaction as
+`software_facet_state` and the report hash and ADR-0012 §3 forbids a second store writing across
+the schema. Primary key `(agent_id, kind, path_hash)`, `path_hash` = SHA-256 of
+the exact path bytes. A component canonical record is `kind US name US version US version_source
+US path US size US mtime US anchor_app RS`; a row hash is the SHA-256 of one record (the value a
+`-` names); the section hash is the SHA-256 of the records sorted by those fields (size and mtime
+numerically) and de-duplicated. A full section deletes the agent's components then inserts
+(`first_seen` = the time the row was written); a delta deletes by
+`row_hash`, inserts, and verifies `expect`, and does not touch the rows it does not name; every `-`
+must name a held row, else the section is a mismatch and rolls back. Freshness
+of a delta-maintained facet is `software_facet_state.last_confirmed_at`, not a per-row column.
+An honest-empty full
+deletes the rows. A repeated `(kind, path)` inside one section is a producer defect: `mismatch`.
+That includes two components of one kind with an empty path, and it holds for a `full` section
+too: the resend repeats the pair, so the facet is answered `mismatch` on every cycle and none of
+it is stored until the writer sends each path once. It does not repair itself.
+
+The component writer is held to the same precondition as slot 13: `path` and `anchor_app` are
+stored as sent, the server does not enforce it, so the writer must not send per-user paths.
+
+The facet now carries a real section hash and enters the report hash. A row a delta removes is
+hard-deleted with no history row: component change history is out of scope. Components are
+current-state, bounded to the per-call cap per device by the post-apply check above, and die with
+the device, so they have no prune.
+
+**Retention.** `run_retention_prune_changes` prunes `software_changes` through the shared
+clock-guarded helper (all seven parts, `docs/clock-guarded-retention.md` register): 400-day window
+in epoch seconds, a missing anchor declines, 50,000 rows per pass, ticked hourly beside the
+deployment prune. The rows are stamped by the replica's clock while the cutoff reads Postgres
+`now()`: the two clock domains are split, which the 400-day window absorbs (the register records
+why). `decommission` (`delete_agent`) removes an agent's ledger and component rows.
+
+**Observability.** `yuzu_software_changes_total{kind}` counts ledger rows by kind (a baseline
+counts none); its closed `kind` set (`install`, `remove`, `upgrade`) is created at 0 at boot beside
+the section counter's series. `YuzuInventorySectionDeltaMismatch` (warning, `for: 1h`) watches
+`outcome="mismatch"`. A device reports about once a day, so a `rate()` over a short window
+never holds for an hour; the rule reads `increase(...[1d])` and needs both at least 5 `mismatch`
+sections for a facet and more than 5% of that facet's sections. An isolated mismatch (an agent
+restored from a snapshot, a report racing a decommission) is expected and does not fire it; the
+agent resends the facet in full, which repairs a delta that went out of step; a component section
+that repeats a `(kind, path)` does not repair itself (above).
+
+**Not in this change.** The agent writer (it must emit `expect` and mirror the component hashes);
+any read surface for the ledger or the components.
+
+### 2026-11-04 — `device_ci` read surface on REST and MCP (H.7)
+
+`GET /api/v1/hardware/{id}` and the MCP tool
+`get_hardware_ci` serve the expanded record behind the fail-closed `inventory.device.ci` audit.
+The chassis, board and DIMM serials and the machine-id hash (with its algorithm and source) are
+served. Section rows are served only for the `ok` and `constrained` levels, except a section withheld
+for an integrity mismatch (below); a section at any other level shows its reason and no rows. The record and its sections are read in one REPEATABLE READ
+snapshot (`get_device_ci_with_sections`), so the scalars and the rows are the same replace
+generation. A failed read of the sections is a `503` on REST and a retryable error on MCP
+(`retry_after_ms` 5000), with the record withheld and the audit detail `state=sections
+unreadable`; it is never a `200` with an empty sections list.
+
+Each table-backed section's status row also records `row_count` (migration v3, additive and
+nullable): the number of child rows the full replace actually inserted for it, taken from the insert in
+the same transaction and never from the agent. The read side compares it with the rows it reads in the
+same snapshot; if they differ (child rows lost outside the product, for example a partial single-table
+restore or a manual `DELETE`) an `ok` section is served `constrained` and `complete: false` with reason
+`server:row_count_mismatch` (appended after any existing reason, so `server_cap:<n>` is kept), and its
+rows are withheld (`rows: []`; #7165, owner ruling 2026-11-09).
+
+The status row also records `content_digest` (the same migration v3, additive and nullable): the
+SHA-256 of a canonical, length-prefixed serialization of the section's rows (section kind, column
+count, row count, then each row's position and cells, with any NUL byte in a cell skipped because the
+store cannot keep one), computed by the server from the rows it inserts in the same transaction,
+never taken from the agent. It is stored as `v1:<64 hex>`: the prefix names the preimage layout, and a
+stored digest that is a well-formed digest of a different layout version (`v<n>:` with a non-empty
+remainder, n one to six digits, not 1, no leading zero) is treated as unverified, never as a mismatch; every other
+non-NULL value that is not the current form (empty, whitespace, `V1:`, bare hex, a malformed version,
+`v2:` with nothing after it) IS a mismatch, because treating a damaged column as unverified would let a
+same-count edit read as complete. A later layout change or a registry column change (see the warning in
+`device_ci_kinds.hpp`) can therefore be rolled out under a new prefix without raising a false integrity
+alarm on every stored row. (A column change also needs its own ALTER migration; the registry is not the schema, see
+`docs/postgres-store-playbook.md` "Registry-backed tables".) One pure function
+(`device_ci_section_digest.hpp`) serves the writer and the read mapping, so the two cannot drift. The
+read side recomputes it from the rows it reads in the same snapshot; a difference with an unchanged
+row count (rows edited, or swapped for another sync's, out of band) serves the section `constrained`
+and `complete: false` with reason `server:content_digest_mismatch`, appended after any existing
+reason. Its rows are withheld (`rows: []`; #7165), because they are not the values the agent reported. A
+lost row is reported by the count token alone, since it changes the digest too. This is an integrity
+check against accident and non-malicious drift, not tamper resistance: anyone able to write the child
+tables can also rewrite the digest column, and the digest covers the rows only, not the section's
+level or reason. It closes the same-count content drift that the count alone could not see (finding
+`up2r-up-3`). A status-only section (chassis, baseboard, machine_id) and a section written before v3
+store NULL for both, are not verified, and read exactly as before.
+Only a full replace records the count and repairs a mismatched section: a device whose hash is
+unchanged sends only a hash, which leaves the rows alone, so this happens on a hardware change, an
+operator Sync now of the device record (`POST /api/v1/hardware/{id}/sync`; the fleet-wide route and the
+MCP `sync_hardware_software` tool re-send installed software only and do not repair a section), or the
+weekly full floor (at most 7 days); the pre-v3 fleet is therefore unverified
+for up to a week after upgrade. The wire format and the agent are unchanged. Migration 3 is a single
+additive `ALTER TABLE device_ci_section ADD COLUMN IF NOT EXISTS row_count INTEGER NULL, ADD COLUMN IF
+NOT EXISTS content_digest TEXT NULL` (the digest column is folded into v3 because v3 had not shipped;
+the runner is gated on the recorded version only, so a development database that already recorded the
+earlier row-count-only v3 must be reset with `UPDATE public.schema_meta SET version = 2 WHERE store =
+'device_inventory_store';` and a server restart, or recreated). The rollback note above
+holds after migrations 2 and 3: an older server that runs against the migrated database writes NULL
+there, so the sections it writes are unverified until a v3 server next does a full replace for that
+device.
+
+> **Update (2026-11-03):** `runtimes.dotnet` and `runtimes.jvm` are collected as ecosystems `dotnet` and `jvm` (kind `app`; name `.NET Runtime`/`.NET SDK`/`.NET Framework` or `Java JDK`/`Java JRE`; version from the plugin row; publisher Microsoft or the JVM vendor), on Windows, macOS and Linux, under the `keep_rows_if_present_seen` constrained policy (a constrained answer that lists at least one install keeps its rows; one that lists none skips the device's whole installed-software report for the cycle, retried daily on backoff, and the stored rows stay), not the `drop_source` policy of `runtimes.python`. (**Superseded 2026-11-09:** the constrained policies are retired and a constrained answer is a status-only section that keeps the stored rows, and `hardware.drivers_inventory` **is** now a daily-sync section, kind `driver`; both are set out in the Update of 2026-11-09 below. This sentence once read: "`hardware.drivers_inventory` is an on-demand action and is not a daily-sync source.")
+
+### 2026-11-04 — `installed_software`: a publisher on every row, and the `via:` origin label
+
+Every row of every `installed_software` source carries a non-empty `publisher`, so slot 3 of the
+row (hashed on both the v2 and the v3 path) is always populated. The wire layout has no extra
+slot and the parser gains no rule for it: the server parses and hashes slot 3 on both paths, so the
+mechanism is a value rule on the agent, one recognition rule in the server normaliser, and golden
+vectors on both sides.
+
+**The value rule.** A row's publisher is the vendor its source declares; when the source
+declares none it is the origin label `via:<ecosystem>`, where the ecosystem is the row's own
+`ecosystem` value (`via:unknown` when that is empty, never the bare `via:`). The fallback is applied in exactly one place, the collector loop in
+`make_installed_software_source` (`vendor_or_origin`, after each adapter has run and the row's
+`source` is stamped), not inside `installed_software_canonical_blob`. The blob builder hashes the
+publisher as given (a fixture entry with an empty publisher hashes an empty slot), so the fixture
+cross-pins (`kCrossPinHash` and the extended, tail-order and mixed-blob pins) are independent of
+the fallback.
+
+| Source (`source`) | Publisher | Fallback |
+|---|---|---|
+| `installed_apps.list_inventory`, rpm | package `VENDOR` tag, else `PACKAGER` (a person or a build-system address; kept only when no vendor is set) | `via:rpm` |
+| same, deb | `Maintainer` | `via:deb` |
+| same, pacman, apk | none: `pacman -Q` and `apk info -v` list no vendor and a second subprocess per package is not worth it | `via:pacman`, `via:apk` |
+| same, Windows | the Uninstall key's `Publisher` | `via:windows` |
+| same, macOS apps | the signing certificate's leaf common name | `via:macos` |
+| same, macOS installer receipts | none: a reverse-domain id is an identifier, not a vendor, and no heuristic turns one into the other | `via:macos_pkgutil` |
+| `pkg_inventory.packages` (Homebrew, Chocolatey), `pkg_inventory.store_packages` (snap, flatpak, Appx) | none: `pkg_inventory` starts no process by design | `via:brew`, `via:chocolatey`, `via:snap`, `via:flatpak`, `via:appx` |
+| `pkg_inventory.managers` (Homebrew presence row) | the constant `Homebrew` | n/a |
+| `pkg_inventory.managers` (Chocolatey and winget presence rows) | none: no constant vendor is declared for them | `via:chocolatey`, `via:winget` |
+| `windows_optional_features.list` | the constant `Microsoft` (DISM features are Windows components; the middleware table's `IBM` is the precedent) | n/a |
+| `msi_packages.list_inventory` | the product's `Publisher` | `via:msi` |
+| `runtimes.python`, Windows | the row's vendor column (the `PythonCore` registry tag), unescaped | `via:python` when the column is `-` |
+| `runtimes.python`, Linux | none: the Linux producer always emits `-` in the vendor column | `via:python` |
+| `runtimes.python`, macOS | none: the column is a `CFBundleIdentifier` reverse-domain id (`org.python.python`), an identifier and not a vendor, and no heuristic turns one into the other; the adapter ignores the column on macOS | `via:python` |
+| `middleware.ibm_mq` | `IBM`, from the product table | n/a |
+| `runtimes.dotnet` | the constant `Microsoft` (.NET is a Microsoft product; the adapter drops the row's vendor column, which is `-` on Linux and on the native macOS root) | n/a |
+| `runtimes.jvm` | the row's vendor column: the `release` file's self-reported `IMPLEMENTOR`, or on macOS, for a bundle with an openable `Contents` and no `release` file under `Contents/Home`, its `Info.plist` `JVMVendor` | `via:jvm` when the column is `-` (the home reports no vendor, or it is a Windows home known only by its registry tag) |
+
+Until SAM-45 (see its Update below) the rpm `list_inventory` acquisition was a subprocess with a ten-column
+query format (`kRpmInvQueryFormat`, the two free-text tags last: `%{VENDOR}` then `%{PACKAGER}`), pinned as an argv
+literal in `docs/agent-spawn-sink-manifest.md`, and `parse_rpm_inv_line` took at least nine tokens and read each free-text
+field as the text before any tab it contained. All three of those are retired: the format and the parser are
+test-only now (`tests/unit/installed_apps_old_path_oracle.hpp`), the manifest rows are removed, and the rows come
+from the database through `inv_record_from_rpm`, where a tab, pipe or newline no longer truncates a value. The
+publisher rule is unchanged: `VENDOR` when set, else `PACKAGER`. The `list` action has its own columns.
+
+**The server rule.** `normalize_vendor` returns the empty vendor when the RAW value starts with
+`kOriginLabelPrefix` (`via:`), as its first statement, before lower-casing or tokenising. The test
+is case-sensitive and exact: the agent writes the prefix in lower case, so a Windows publisher of
+`VIA:Acme` is a vendor and normalises as one, and a vendor that merely contains `via:` is not a
+label. A labelled title therefore keys like a vendorless one.
+The catalogue treats a label as no vendor in two more places: `total_publishers` excludes
+`publisher LIKE 'via:%'`, and the representative publisher of a title (the rollup statement and
+the single-device catalogue read) prefers a non-label value and falls back to the plain maximum
+only when every row of the group is labelled.
+
+**Keys of `title_dimension` and `curation_queue`.** Both are keyed on the raw
+`(raw_name, raw_publisher, ecosystem)` triple, so a title with no declared vendor is keyed under
+its `via:` label, not under an empty publisher, and a `via:<ecosystem>` triple has its own
+`title_dimension` row. A label normalises to no vendor, so a pack or curated alias with an empty
+raw publisher covers it (the shipped aliases all have one, and such a title resolves `pack` and is
+not queued); a title no alias covers is `unnormalized` and queued as an open item.
+
+**Hash.** The publisher is part of each row's hash. The agent's collector characterisation
+digests over the real capture samples include it, and the agent and the server pin the same
+labelled row to the same digests.
+
+### 2026-11-05 — per-management-group collection settings (server side)
+
+The server stores a collection settings document per management group
+(`SoftwareCollectionSettingsStore`, schema `software_collection_settings_store`, tables `settings` and
+`settings_history`) and resolves the document that applies to a device. The agent behaviour is a hard
+requirement on the settings push, below. Wire reference: `docs/user-manual/rest-api.md`, "Software
+collection settings". Settings are managed by fleet administrators: a write needs the global
+`ManagementGroup:Write` grant (the administrator role while RBAC enforcement is off), and reads take
+the standard `ManagementGroup:Read` gate; group-scoped delegation is not part of this build. This
+build sends no settings to agents.
+
+- **Document.** `interval_s` 3600 to 604800, an optional window in minutes past local midnight, a zone
+  (empty = the machine's own, else an IANA name checked against `pg_timezone_names` in the write
+  transaction; names under `posix/`, `right/` or `SystemV/` and the placeholder `Factory` are refused,
+  as an agent cannot resolve them), a boolean per collector (`installed_apps`, `middleware`, `msi_packages`,
+  `pkg_inventory`, `runtimes`, `windows_optional_features`) and a priority 0 to 1000. A window needs a
+  whole-day interval: the agent fires a window once per local day, so a 25 hour interval with a window
+  has no meaning. `installed_apps` cannot be turned off by a document. The roadmap's `evidence`
+  collector has no plugin in the tree, so it has no key.
+- **Resolution** (pure, `collection_settings_resolve.hpp`). The root group's document is the fleet
+  default layer and never a competing candidate: every device is a member of the root group and groups
+  created without a parent sit beside it at depth 0, so a competing root document would win every
+  creation-time tie against a top-level group. A branch is a group the device belongs to, not a
+  document: a membership group that is an ancestor of another membership group is dropped, so a
+  device in a group and in its descendant resolves through the descendant whatever the priorities.
+  Each remaining branch's winner is the nearest group (itself, then its ancestors, excluding root)
+  with a document; an ancestor's document therefore competes for a sibling branch that has none of
+  its own (a device in G1 and G2, both children of X, with a document on X and on G2, compares X
+  against G2). The branch winners are chosen between by priority (higher wins), depth (deeper
+  wins), group creation time (older wins), group id (smaller wins). The kill-switch snapshot is applied last and
+  always wins; the host route reads the all-OS layer only, and a degraded kill-switch read is a `503`,
+  never a document with collectors off. The per-OS withheld set belongs to the settings push, which
+  knows the target OS.
+- **Versions.** `document_version` is the SHA-256 of a fixed-order canonical text including priority
+  (so `expected_version` catches a concurrent priority-only edit); `effective_version` hashes the
+  resolved fields only (interval, window, zone, sorted switches with the overlay applied), with no priority,
+  source group or timestamps. Golden vectors are pinned in `test_collection_settings_resolve.cpp`.
+- **Read rule.** A stored row whose `plugins_json` does not parse, holds a non-boolean or an unknown key,
+  whose `version` is not 64 lowercase hex, or whose scalar fields fail the validator is `Corrupt` (a
+  `503` with no retry hint), never a default document. A
+  missing known collector key reads as that collector's fleet default (on), and the stored `version`
+  is returned as written.
+- **Writes.** Create is `INSERT ... ON CONFLICT DO NOTHING RETURNING`; replace is `SELECT ... FOR
+  UPDATE`, a version compare, then `UPDATE ... WHERE version = $n RETURNING`. A stale version is a
+  conflict (`409`), never last-writer-wins. A create is refused once 20,000 documents exist, the cap
+  the list read enforces. History keeps the newest 200 rows per group, trimmed by count in the write
+  transaction.
+- **Hard requirement on the settings push.** The agent must honour an interval of 1 hour to 7 days, run
+  a window only at a whole-day interval of 24 hours or more in whole days, apply the IANA zone, honour
+  the per-collector switch, and reject any setting it cannot honour, then report the effective version
+  it applied. Until the push lands the settings have no effect on any agent.
+
+### 2026-11-09 — the lookup read surface: v3 columns, components, and totals (SAM-17, schema v12)
+
+**Decision.** The first read surface that returns the v3 columns. `GET /api/v1/inventory/software`
+rows gain `hostname`, `last_seen`, `status`, `last_confirmed_at`, `install_type`, `install_scope`,
+`install_location` and `instance_key`, and a new `GET /api/v1/inventory/software/components`
+reads the component store (`software_components`, schema v11) the same way. One call answers
+the lookup question for an application or a component: how many installs, on which devices,
+polled when, in what state.
+
+- **Row status.** `status` is derived from the row's own collection facet (`software_facet_state`
+  for the row's `source`; `component_inventory` for a component) by ONE rule: `disabled` when the
+  facet is switched off, `current` when it last reported a `full` or `delta` section, `unconfirmed`
+  otherwise, including a device with no facet record. The rule is one SQL fragment
+  (`kRowStatusCaseSql`) used by the reads, the status filter, the rollup and the live totals, and
+  its C++ twin is pinned equal to it by a test over every (status, enabled) pair. An unconfirmed
+  row may be stale or missing and is never proof of absence; it is returned by default.
+- **Totals.** `totals` is `{installs, devices, as_of}` (components: `{instances, devices,
+  devices_unconfirmed, as_of}`). `installs` and `instances` count install ROWS everywhere (a
+  device with two architectures counts twice), `devices` distinct devices, so a rollup-served and a
+  live figure agree on one definition. Application totals come from the hourly catalogue rollup
+  (the name-only grain, which gains a `row_count` column) unless a version filter is present, in
+  which case they are ONE live aggregate over the version set (never a sum of per-version distinct
+  counts). Component totals come from a new hourly `component_rollup` (one row per kind and name,
+  refreshed by the existing rollup thread with its own advisory lock and keep-last-good), or are
+  live for a version filter or no kind. Totals are served only to an unfiltered caller for an
+  exact name; ADR-0017 records why a confined caller gets rows and `totals_omitted: "scope"`.
+- **Version range.** `version_min` / `version_max` resolve against the title's distinct versions
+  within the caller's scope (the gate's `VisibleSet` pushed into the read; an unfiltered caller
+  reads the fleet) under the catalogue comparator into a version set, for every caller; a title
+  at the 2000-version read cap in that scope is refused. The set is a predicate only. The distinct
+  versions are read LIVE (`installed_software` for a title, `software_components` for a component,
+  5 s bounded, the name indexes), never from the hourly rollups: a rollup lacks a version first
+  reported since its last refresh, which would drop that version from the set and serve a live,
+  exact-looking zero for software that is installed. The scope is pushed into this read for the
+  same reason the totals are withheld (ADR-0017): a fleet-wide cut would make the refusal a fact
+  about devices the caller cannot see, so a confined caller is answered for a title with 2000
+  versions outside its scope exactly as for an unknown title.
+- **Schema v12.** `catalog_rollup.row_count` (constant default, metadata-only; the migration also
+  sets the catalogue stamp back to `building` so no reader sees a zero row count beside a non-zero
+  device count), the two component rollup tables, and `software_components_name_idx`. The index is a plain `CREATE INDEX` in the ladder transaction:
+  `software_components` is empty in every deployment until an agent emits component rows (the
+  server apply path is live, the producer ships later), so the build holds its lock for no
+  measurable time.
+- **Component rollup ceiling (recorded, not fixed here).** `refresh_component_rollup` is one
+  `GROUP BY kind, name` with a `count(DISTINCT agent_id)` over `software_components`: measured at
+  44-47 s for 8.8M component rows (en_US collation, 4 MB and 64 MB `work_mem` alike), so it meets
+  the flat 60 s statement limit near 11M rows (about 1M devices with 10 components each); past
+  that the first refresh never completes and the kind-and-name totals stay `building`
+  (keep-last-good; rows and live totals are unaffected). Latent today: the table is empty until
+  the component producer ships (SAM-40). A per-(kind, name, agent) pre-aggregate ran the same
+  refresh in 8.2 s and is the recorded upgrade path.
+- **Recorded limits of the lookup surface (recorded, not fixed here).** (1) The live
+  version-set totals and the version-range reads (`installed_software_version_set_totals`,
+  `installed_software_distinct_versions`, `component_versions`) run under the 5 s statement
+  bound with no in-flight bound of their own (`/crypto` has one): about 3 requests per second
+  of 5-second reads can pin a 16-connection pool, which audit and revocation share; the figure
+  is 5 s divided by 16 leases, not measured. On a title above about 5M rows the live read times
+  out every time, so that `503` is deterministic and retrying does not clear it (the rows are
+  still served by paging or export). (2) The range read pushes the caller's whole scope as one
+  array with no `kScopePushdownMaxIds` cut (a cut distinct set cannot be post-filtered without
+  re-leaking the fleet property), so a confined caller with 100k or more devices sends a
+  multi-MB parameter per range request and the same 5 s bound caps it; cost at 100k and 500k
+  ids is unmeasured. (3) Rollup alerting shares the catalogue rollup's pattern: a peer holding
+  the advisory lock makes a replica's refresh a skip that counts as success and stamps the
+  liveness gauge, so replicas whose tick offsets alternate the lock winner, each timing out,
+  keep both `YuzuInventoryComponentRollup*` rules quiet while the totals age; a worker that
+  never started exports no series at all, and a throw in the catalogue leg (none expected, the
+  store returns bool) skips the components leg with no `error` increment. (4) The wide-scope
+  cursor's `skip` reaches `OFFSET` on the unbounded installs page read and a forged value can
+  hold a pool lease to the 30 s statement timeout; this is the pre-existing `read_devices_page`
+  behaviour moved verbatim into `read_scoped_page` (base `software_catalogue_model.cpp:865` and
+  `software_inventory_store.cpp:2268`), not introduced here. (5) A maximum-width CSV export
+  (1024-byte fields in 22 columns, 10,000 rows) can reach about 200 MB per request by cap
+  arithmetic; the measured exports used typical rows. Each is a candidate issue; none changes a
+  served figure.
+- **§8 re-opened for the first read-back of slot 13 and the component path.** `install_location`
+  (and a component's `path` and `anchor_app`) is served by both routes and their CSV exports to
+  every caller the gate admits with `Inventory:Read`; a confined caller sees only the paths of its
+  own rows, and a service-scoped token only those of its service's devices. Classification is
+  unchanged (operator-tier, a machine-scope path that can still name an account's directory, the
+  `list` column's class); retention is unchanged (erased with the device by `delete_agent`, kept
+  lower-cased in `software_changes.identity_key` for 400 days). The server cannot minimise the
+  value at read or store time without breaking the v3 hash agreement, so the control for
+  `install_location` is the agent writer's allowlist: the agent-side blob-v3 writer
+  (`installed_software_v3.cpp`) keeps a location only under a machine root (`kMachineRoots`) and blanks every
+  other path, fail closed, and tests that no profile path is emitted. A component's `path` and
+  `anchor_app` carry NO allowlist yet: the component writer only clamps them
+  (`component_normal_form`), and the SAM-40 producer must apply the same machine-root allowlist
+  with a no-profile-path test before it populates them. This read surface therefore depends on
+  the SAM-15 writer shipping alongside it; until it does, no agent sends slot 13 or component
+  rows and both fields are empty. An agent that does not apply the allowlist (older, forked or
+  hostile) can place a per-user path here; the row is still served as sent, which the manual
+  states beside the field.
+- **Not changed.** The MCP `query_installed_software` rows keep their 14 fields; the twin is a
+  later change (recorded in `docs/api-parity-ledger.md` and as the 2026-11-09 entry of the
+  ADR-1005 exception ledger, revisit by 2026-12-31).
+
+### 2026-11-09 — the agent's blob-v3 writer, and drivers as a daily-sync section (SAM-15)
+
+The agent now writes the sectioned report the server has accepted since the 2026-11-04 Updates, and the
+v2 writer (`installed_software_canonical_blob`, `ConstrainedPolicy`, `accept_partial` and the
+`withheld` adapter status) is deleted. It is a hard cutover: this build's agent and server move
+together, the agent has no v2 path to fall back to, and the server's v2 parser stays only for blobs
+from older agents (it is untouched). The writer is
+`agents/core/src/installed_software_v3.{hpp,cpp}` (pure: records, hashes, planning, serialising) and the
+collector in `sync_source_installed_software.cpp`.
+
+**One section per source.** The facet of a section is the source's `plugin.action`, which is also
+the `source` of every row in it. A source that answered in full is `full` the first time and after
+any `need_full`, then a `delta` against the last acknowledged set, and no section at all while its set
+is unchanged; any other answer is a status-only section (`constrained`, `timeout`, `oversize`,
+`not_collected`) that costs only that source. A status-only section is sent when its status and token
+differ from the ones the server last acknowledged for that source, and not again while they stay the same
+(memory only: a restart, or a reconnect, which rebuilds the collector, costs one resend, which the server's upsert makes harmless), so a host with
+sources its OS cannot collect still sends the report hash alone on a quiet day. The sources run one at a
+time, in the collector's table order, and the daily sync never starts a second detached worker inside a
+plugin (an operator dispatch of the same plugin is not held by this flag): the single-flight slot is per
+plugin, so the three `pkg_inventory` sources (and the three `runtimes` ones) share one (see Bounded
+workers).
+
+**Rows.** A `+` record is the 16 wire slots of the stored form: every field through `clamp_field` (scrub to
+UTF-8, clamp to 1,024 bytes on a codepoint boundary, then strip 0x1F, 0x1E and NUL, the one preparation
+step), a canonical epoch (`0` and rpm's `(none)` are written empty) and release (`(none)` is empty), a
+`install_location` kept only under a machine root, the facet as `source`, and a publisher that is never empty (the
+declared vendor, else `via:<ecosystem>`, applied by the planner to every row it plans and clamped like
+every other field). The planner normalises ONCE and the writer transmits exactly the bytes the planner
+hashed; the stored form is a fixed point of its own normalisation (`machine_install_location` iterates
+its passes to stability), so a row normalised again on either side is the same bytes. Rows are
+sorted and de-duplicated in the server's comparator order (the 15 stored fields in wire order, location
+before `package_id` and `source`). The section hash, the row hash (the server's `instance_key`), the
+`v3:` report hash and the component record, row hash and section hash reproduce the server's recipes
+byte for byte; the golden vectors of `tests/unit/server/test_software_inventory_store.cpp` are pinned in
+`tests/unit/test_installed_software_v3.cpp`. No plugin produces component rows yet (the evidence
+collector is a later change), so the component functions are shipped and pinned, not called.
+
+**The delta rule.** A `delta` is `+` for current rows whose hash is not in the acknowledged set and `-` for
+acknowledged hashes that are no longer current, with `base` the acknowledged section hash and `expect`
+the hash of the current set (emitted on every `delta` `S` record; the server refuses a delta without
+it). A delta that would carry more than 20,000 `+` or `-` records, or more bytes than a section may
+occupy, is sent as a `full` section instead. An acknowledged pair that is not self-consistent (the same
+row hashes under a different section hash) is not trusted: the facet is resent in full.
+
+**State and commit-on-ack.** The acknowledged set of a facet is one KV value,
+`sync.installed_software.<facet>.acked` = `<section hash>\n<concatenated sorted 64-hex row hashes>`,
+written by one `kv_set` (one SQLite statement, so the hash and the set commit together), plus
+`sync.installed_software.<facet>.need_full` (a torn write there costs one extra full section; the
+server's base and `expect` checks are the backstop). A value that is not exactly that shape reads as no
+acknowledged set, so the facet is sent in full. Nothing is written when a collection is made: the
+scheduler's `on_ack` hook commits what the last blob carried, after the server answered, and discards it
+when the RPC failed. A `full` or `delta` section that was acknowledged replaces the facet's set. A status-only
+section that was acknowledged **erases** the facet's set, because the server refuses a delta over any
+facet whose stored status is not `full` or `delta` (it clears a section hash only over `disabled`), so the
+first row-bearing section after any status-only section is always `full`. The held set the agent claims
+in its report hash is the facets it holds a set for, less those it sent status-only in this call, plus
+those it sent `full` or `delta`.
+
+**Acknowledgement and forced sends.** The scheduler matches a nack token that equals the source name or
+starts with `<name>:`. The whole-source token marks every facet `need_full` and makes the next send
+full (`SyncSource::on_force_full`, called before `collect()` in both tick passes whenever the
+scheduler is about to send full: `request_now`, a whole-source nack or the weekly floor (not for this
+source), so a forced blob always carries a full section per facet, and every status-only section again,
+and never a header-only blob, which the server's parser refuses). A never-acknowledged report hash sends
+the blob but does not call it: a facet with no acknowledged set is full by the collector's own rule, so first
+contact is full without it. A per-section token (`installed_software:<facet>`) marks only that
+facet `need_full`; the scheduler does not force the other facets, and it consumes a force that was owed
+(the forced blob was delivered and attributed per section) while leaving the report hash unacknowledged, so
+the retry is the collector's persisted `need_full` for the nacked facets alone: facets already acknowledged
+are not re-sent, and a section deferred by the call caps is sent on the next tick. `SyncSource::wants_blob` is OR-ed into
+the full decision after the hash comparison and is true whenever a collection wrote any section, so a
+status or token change reaches the server although the held-facet hash did not move; on a quiet pass it
+is false and the report is the hash alone.
+
+**No weekly full resend (`SyncSource::no_full_floor`).** The source is exempt from the scheduler's 7-day
+full floor (roadmap R3: no weekly forced full for v3); a force and a whole-source nack still send the
+blob, full for EVERY facet, and a never-acknowledged hash sends it full for every facet the agent holds
+no acknowledged set for. Divergence heals without a floor: the server recomputes each
+section's hash after every apply and refuses a delta over a base that no longer matches, answering
+`installed_software:<facet>`, which the agent resends in full, and a facet with no acknowledged hash is
+always sent in full. The report hash covers only the facets the agent holds, so a facet the server lost is
+named by the next mismatch. A per-source pause knob to restore the weekly full temporarily is not built:
+nothing measures the `need_full` rate yet, and the exemption is one flag on the source.
+
+**First contact larger than a call.** A call carries at most 20,000 `+`, 20,000 `-`, 20,000 `comp` and 3 MiB.
+Status-only sections are written first, then row-bearing sections in table order; one that would cross
+a cap (it fits alone) is **deferred**: not written, not claimed held. `SyncSource::has_more` is then
+true and a clean acknowledgement re-fires the source after `kMinTickSeconds` (30 s) instead of at its next
+slot; the collected rows are reused for `kPassCooldown` (10 minutes), so the follow-up calls do not dispatch
+the plugins again. A source whose rows exceed 20,000, or whose full section exceeds the section budget
+(3 MiB less the header and a status record for each possible section), is `oversize` with token
+`rows=<n>` or `bytes=<n>`: it is intrinsically unshippable and is neither deferred nor split.
+
+**Bounded workers.** Each source runs on a detached worker bounded by its time limit (`installed_apps`,
+`windows_optional_features` and `hardware.drivers_inventory` 120 s, the rest 60 s). The single-flight flag
+and the outstanding-worker count live in one object owned by the agent, not by the source (the source is
+rebuilt on every reconnect while a worker abandoned at its limit may still be inside a plugin). The flag is
+per **plugin**, not per action: a plugin is one object with shared state, so a worker of any of its actions
+that is still inside it means a second thread must not enter it through a sibling action either, and the
+outstanding count is the number of plugins with a worker in flight. Dispatch is strictly sequential, so only
+abandoned workers accumulate, one per plugin: until the two-at-once pairing of the binary-evidence plugin lands
+(see "Not in this change"), the number of workers inside plugins at once is bounded by the distinct plugins in
+the action table (and by the process-wide ceiling of `bounded_wait.hpp`), not by two. The flag is released by a
+guard inside the worker when it physically returns. Every source of a plugin whose worker is still running
+is `timeout` with token `busy` (each facet still reports for itself). That is a status-only section, and a status-only
+acknowledgement erases a facet's acknowledged set, so a healthy sibling of a hung action is sent in full once the
+plugin answers again (an accepted cost). A bounded call that could not start (the outstanding-call ceiling or thread creation)
+is `timeout` with token `rejected`; the ticket inside the never-invoked closure ends the flag (below). **Teardown:** after the worker threads
+are joined and before any plugin `shutdown()` or unload, on both teardown paths of the agent, the agent
+waits `kOrphanDrainGrace` (3 s) for the count to reach zero and otherwise logs and exits with code 3
+(`hard_exit.hpp`), the F3 precedent for a detached worker: a plugin is never shut down under a
+worker still executing it. A plugin that never returns therefore makes the restart a hard exit. The
+sync thread is joined on every reconnect and on shutdown, so it can wait out a source's time limit; the
+shutdown watchdog (20 s) is shorter than 120 s, so a stop that lands inside such a wait ends in that
+watchdog (exit code 4), exactly as an unbounded in-process collection did before this change. A
+reconnect joins the sync thread, and the pass runs its sources in sequence with no stop check between
+them, so a reconnect waits for the SUM of the limits of the plugins that newly stall in that pass (up to
+about 600 s when every one does: three at 120 s and four at 60 s; a plugin already `busy` costs nothing),
+with the agent disconnected meanwhile (no Subscribe stream, no commands). That wait is a recorded limit,
+not fixed here: it needs a plugin hang AND a disconnect inside the same pass, it is bounded by the sum
+above, and a stop check between facets would be a new `SyncSource` hook, so the seam is left as it is.
+On Windows the hard exit precedes the service's stopped report, so
+the Service Control Manager's recovery action restarts the agent after 60 s even on an operator stop
+(three restarts a day at most; systemd and launchd honour an operator stop). The single-flight flag is
+RAII: `CollectorWorkers::admit` returns a ticket that rides in the worker closure and is moved into a
+local at the worker's entry, so the flag ends when the worker returns or throws, and a closure never
+invoked (a Rejected bounded call, or an allocation failing before it) ends it when the closure is
+destroyed; no path clears it by hand.
+
+**Retired policies.** `ConstrainedPolicy`, `accept_partial` and the `withheld` status are removed.
+Every degraded answer is a status-only section: a non-zero return, a truncated capture, a
+`constrained` status row, a typed PARTIAL completeness (the provenance is the token), an answer that
+declared no completeness at all (UNKNOWN is never read as FULL: token `unknown`, counted in the
+heartbeat tag `yuzu.sync.installed_software.completeness_unknown_total`, a per-device heartbeat tag which no server page, API or fleet gauge returns yet; every plugin of the table
+declares `OK`/`FULL` on a clean pass, so this fires only for a plugin that stopped declaring) and an
+`installed_apps` listing with no rows (`no_rows`; never a deleting `full`). The server keeps the facet's rows
+and reads them as unconfirmed (R23) until a `full` section confirms them again. This changes what a
+constrained `runtimes.python` or `middleware.ibm_mq` read does (the rows were removed under v2) and what a
+constrained `runtimes.dotnet`, `runtimes.jvm` or `pkg_inventory.managers` read does (the rows it had seen were
+kept and the rest removed): none of them replace or remove rows now. To retire a facet's rows the writer
+sends `full` with no rows, which only a clean `supported` answer with zero rows produces.
+
+**Row 1.4 (completeness).** `installed_apps.list_inventory` and `windows_optional_features.list` declare
+`OK`/`FULL` on a clean pass (on every OS leg of the first, through the one `emit_inventory` chokepoint) as
+they already declared `CONSTRAINED`/`PARTIAL` on a degraded one. The `inv|` row gains a 14th token,
+`install_location` (the Windows `InstallLocation`, the macOS `.app` path, empty on Linux; a `|` in it is
+written as U+FFFD), which the collector reads as wire slot 13. On Windows a failed read of the agent
+identity's own `HKCU` Uninstall key never degrades the machine-scope collection, and the `WOW6432Node` view is absent
+only on a 32-bit OS.
+
+**No per-user paths (ADR-0016 section 8): slot 13 is an allowlist.** The writer
+(`machine_install_location`, `installed_software_v3.cpp`) canonicalises the collector's value first (quotes and
+padding trimmed; the Win32 `\\?\` and `\\.\` prefixes dropped; `\` and `/` both separators under a drive
+letter, `/` alone on a POSIX path (where `\` is a filename byte, so `x\..` never climbs, and a path that
+leads with `\` and has no drive letter has no recognised shape and is blanked), runs collapsed;
+`.` dropped and `..` resolved, an escape past the root refused; trailing dots and spaces stripped per
+Windows segment; the macOS `/System/Volumes/Data` firmlink folded; compared without regard to case; the
+pass is repeated to a fixed point, at most `kV3MaxCanonicalPasses` (8) times, and a value still moving at
+the cap is blanked) and
+then KEEPS it, in one spelling (the segments' own case is kept), only when it sits under a root of the one table `kMachineRoots`: Windows
+`Program Files`, `Program Files (x86)`, `ProgramData` and `Windows` under any drive letter; macOS
+`/Applications`, `/Library`, `/System/Applications`, `/Developer`; `/opt` and `/usr` (macOS and Linux);
+Linux `/snap`, `/var/lib/flatpak`, `/nix`, `/app`. Everything else is blanked, fail closed: a home under
+any root or volume (`C:\Users`, `/home`, `E:\Profiles\alice`, `/Volumes/<label>/Users`, `/var/home`), a
+UNC path (a home share cannot be told from an application share), a drive-relative `C:Users`, an
+unexpanded `%ProgramFiles%`, an 8.3 name (`PROGRA~1`), an NT object spelling (`\??\`, `\\?\Volume{...}`,
+`GLOBALROOT`), a bare name, a control byte. A location outside the roots (`D:\Apps\Foo`, `/Volumes/Data/Apps`)
+is therefore not reported; the row's name, version, publisher and hash are, and two same-version installs
+of one product in non-allowlisted folders collapse to one row. The decision (2026-11-09) replaced a blacklist
+of home roots, which a probe showed leaking through quoting, padding, doubled separators, dot segments, 8.3
+names, NT prefixes, relocated profile roots and `/Volumes`; a blacklist on installer-authored text is
+fail-open, an allowlist is not. The blanking is part of the stored form, so it also keeps one app installed
+under two accounts one row, and a kept location is written in one spelling, so quoting or separator variants
+of one folder are one row too. The rule is lexical: a kept path is not checked below its root, nor for links or
+junctions, and a path under a machine root is accepted as machine-scope whatever it names (`/opt/users/alice/app`
+is kept; so is a POSIX-shaped value that carries a literal `\` after a machine root, such as `/opt/x\..\..\Users\a`: it is the installer's own text, `\` is a filename byte on that shape and does not climb, and only a Windows host would read it as a rooted path). The mount-point redaction above (`mount_entry_is_personal`) stays a personal-roots
+rule (it redacts, it does not select); a shared canonical form for both is a follow-up. Customer-configurable
+extra roots are a follow-up. `tests/unit/test_installed_software_v3.cpp` pins every probed spelling and the
+kept machine paths through both `v3_record` and `plan_section`.
+
+**Drivers are a daily-sync section.** This reverses the 2026-11-03 statement that
+`hardware.drivers_inventory` is not a daily-sync source. It is the eleventh and last row of the collector's
+table: kind `driver`; ecosystem `windows` on the WMI leg (publisher the driver provider, else the signer;
+version, date and signature state from the row; class, INF and hardware id are not carried) and
+`kernel_module` on the Linux leg. The Linux provider is the fixed literal `kernel`, a label for the
+source rather than a vendor, so it is not carried and a module is `via:kernel_module`; macOS answers
+`unsupported` and is `not_collected`. The server adds `driver` to the kind vocabulary (the catalogue
+table, the REST and MCP filters), `kernel_module` to the ecosystem table (family `linux`), and the source to the
+source and install-type tables (`driver`). Drivers get no CPE treatment: `is_os_native` routes the kind and the ecosystem to
+the lane that identifies but does not assess.
+
+**State size.** An acknowledged value is at most 64 + 20,000 x 64 hex characters (about 1.3 MB) per facet and
+about 14 MB for eleven facets in the worst case; typical hosts hold 100 to 300 KB. A more compact form is a
+later change if a measurement asks for it.
+
+**Not in this change.** The component facet (no plugin produces it; its writer clamps `path` and `anchor_app` but
+applies no machine-root allowlist to them, so SAM-40 must canonicalise each component once, apply the allowlist
+there and pin planner-vs-wire equality for component sections as the installed-software tests do), the settings
+push of the 2026-11-05 Update, the binary-evidence plugin and its two-at-once pairing, the
+`software_evidence.list_inventory` source (no such plugin exists; it is deferred with the component
+facet), the `disabled` status (nothing in the agent turns a facet off yet), and a per-source off switch: drivers
+can be stopped only by the `hardware` plugin's kill switch, and the collection-settings document
+(`collection_settings_resolve.hpp`, six plugin keys, a missing key is a 400) does not carry a `hardware` key,
+because adding one changes the PUT contract for every existing client and belongs with the settings push.
+Two recorded limits of the writer: component records are still normalised inside `serialise_section`
+(idempotent, and unreachable until a producer exists; the component change plans them pre-normalised and
+drops that call), and the agent tests' server oracle is a test-local copy of the server recipe (the agent
+tests cannot link the store), so the server's golden vectors stay the cross-pin and both change together.
+
+### 2026-11-14 — the lookup read surface: purl, and `vers:` ranges (SAM-43)
+
+**Decision.** The REST lookup reads return and filter by the row's Package URL, and both lookup
+routes accept a `vers:` range. No schema change: the `purl` column and its partial index
+`installed_software_purl_idx` landed in schema v10 with the v3 apply path.
+
+- **purl on the installs route.** Rows carry `purl` (`null` when the stored value is empty: the
+  device has not yet sent a v3 report, or its ecosystem has no registered purl type) and the CSV
+  export gains a 23rd column, `purl`. `purl=` is a byte-equality filter on the stored canonical value (no prefix, no
+  case folding; it must start `pkg:`), emitted as `purl = $n AND purl <> ''` so the partial index
+  qualifies for every plan; the `agent_ids` scope push-down still applies, so a confined caller
+  gets complete pages. A purl filter makes `totals_omitted` read `filters`. The components table
+  has no purl column, so the components route takes `vers` only.
+- **One range evaluator.** `vers_range.hpp` (pure) parses `vers:<scheme>/<constraints>`, sorts the
+  constraints under the comparator, refuses a duplicate version or two lower or two upper bounds
+  in a row, and applies the VERS containment algorithm. `version_min` / `version_max` are read as
+  `vers:generic/>=min|<=max` when min is not above max (a min above max matches nothing), so
+  every range reaches the live distinct-version read through the same `resolve_version_range`,
+  with the kCatalogRowCap refusal and the empty-version rule unchanged (a row with an empty
+  version is outside every range, `*` and a `!=`-only range included). `vers` needs `name` with `match=exact` and cannot be combined with `version`,
+  `version_min` or `version_max`.
+- **Schemes.** `generic`, `semver`, `maven`, `npm`, `pypi` and `nuget` are evaluated, all under
+  the one catalogue comparator (`catalog_version_compare`), which is a recorded approximation:
+  a scheme's own ordering at the edges (Maven qualifiers, PyPI post and dev releases, written
+  epochs) can differ. `deb` and `rpm` are refused by name as not supported yet, any other scheme
+  is unknown; both are a `400`, never an unbounded match. The text is bounded (1024 bytes, 32
+  constraints), carries no control byte or space, and an error never echoes the input.
+- **The CVE matcher shares only the interval core.** `nvd_version_in_range`'s bounded branch calls
+  `vers::in_interval` once for the inclusive pair and once for the exclusive pair under
+  `nvd_version_compare`; results are identical (pinned by `test_nvd.cpp`). The matcher's
+  comparator, its epoch stripping and its CPE `exact` rule are untouched.
+- **Parity.** REST ships before the MCP tool; the gap is recorded in `docs/api-parity-ledger.md`
+  and tracked by #7749, which rides with #7396.
+- **Export width.** The maximum-width installs export is now 23 columns with a `purl` of up to
+  2048 bytes, about 245 MB per request by the same cap arithmetic as above (22 x 1024 + 2048
+  bytes, 10,000 rows).
+
+### 2026-11-14 — the host, change-feed, summary and plugin-health read surface
+
+Five REST v1 reads over the typed installed-software store, all `Inventory:Read` through the fleet-read gate as the sole authority, all audited per page, all `503` with a retry hint on a degraded read and never an empty `200` (§7):
+
+- `GET /api/v1/inventory/software/hosts` and `/hosts/{agent_id}`: reporting devices ordered by `agent_id`, each with its facet state rows. The host detail answers an unknown device, a device that has never reported and a device outside the caller's scope with the same `404`, decided before any store read for the out-of-scope case, so the response does not say whether a device outside the scope exists.
+- `GET /api/v1/inventory/software/changes`: the change ledger, scoped on every page.
+- `GET /api/v1/inventory/software/summary` and `/plugin-health`: fleet aggregates.
+
+**Settle window and feed order.** The feed publishes a row only once its `observed_at` is more than 60 seconds old (`stable_before` = now minus 60 seconds, returned in the response) and is ordered `(observed_at, change_id)`; the keyset anchor is that pair taken from the last row served. `change_id` is assigned at insert and `observed_at` is the writing replica's clock, so a `change_id`-only anchor could step over a lower id that becomes visible later. The cursor is bound to `since`, `agent_id` and `kind` but not to `stable_before` (which moves on every request), so it stays valid on the next request.
+
+**Lateness contract (decided, not a defect).** There is no watermark. A row that commits more than 60 seconds after its own `observed_at` lands behind a cursor that has already passed it and is not delivered to a consumer walking forward. Recovery is a re-read with `since`, de-duplicating on `change_id`. Ruled at the plan gate in preference to a watermark. Nothing yet counts rows that breach the window; that measurement is tracked by #7766, and the window or a watermark is revisited from it.
+
+**Known limits (tracked, not defects).** The hosts `q` search matches the device roster (seen in the last 30 days, the newest 100,000), so a roster cut at the cap is served with `roster_truncated` and `roster_cap` and a device quiet for over 30 days is listed with a null hostname and not matched; matching agent ids in the store is #7790. For a caller confined to more than 10,000 devices the change feed continues on the shared wide-scope cursor (last row served plus a count of passed-over rows, refused above 100,000 as a `400`), so a row deleted inside the passed-over span between two pages can make the next page skip a row; recovery is a re-read from an earlier `since`, de-duplicating on `change_id`, and the replacement is #7789.
+
+**Snapshot and confinement rule.** The summary and plugin-health figures for an unconfined caller come from one in-memory fleet snapshot, recomputed by the catalogue rollup thread on its hourly tick; a failed recompute publishes nothing and the last good snapshot stays, and the same tick sets the `yuzu_software_facet_*` gauges. The snapshot is fleet-wide and is therefore served ONLY to a caller whose scope is unconfined. A confined caller is never given a figure derived from the snapshot: with up to 10,000 visible devices the figure is computed live over exactly those devices, with the scope pushed into the query; with more, the blocks are `null` with `omitted` of `scope`. A block whose input is absent renders `null` with `omitted` of `scope` or `building`, never zeros. The catalogue block is the fleet rollup's own figure and is given to unconfined callers only.
+
+**Dropped from the earlier read-model plan, with reasons.**
+
+- Tombstones for removed packages: dropped. A removal is already a hard delete plus a `remove` ledger row carrying the name, publisher and version, so no read needs a `removed_at` filter and the change feed is the record of removals.
+- Reading the reserved slot 14 (`uninstall_string`): dropped. The slot stays reserved and empty in the v3 record (#5186), stays in the hash as an empty slot, and no read exposes it; nothing in the host or feed views needs it. (**Superseded 2026-11-21:** slot 14 is now the stored attribute field on the v3 path, see the 2026-11-21 Update; no uninstall string is collected, and the field is still on no read route.)
+- A separate freshness field per row: dropped. The row `status` (`current`, `unconfirmed`, `disabled`) and `last_confirmed_at`, derived from the facet state, already say how fresh a row is, and the hosts read exposes both per facet.
+- Device record fields on the host rows (OS, serial, system UUID, MAC addresses, agent version): dropped. A host row carries `agent_id`, the roster `hostname`, `last_seen` and the facet states, the same hostname join the lookup rows use. The full device record is served by the hardware list under the behavioural-PII access audit (`emit_behavioral_audit`), while these five routes audit set-and-proceed, so joining those fields here would change this route's audit contract and data tier, which this change neither planned nor reviewed. The runbook sends the operator to `GET /api/v1/devices/{id}` for the OS and the agent version. Which fields belong on a host row is tracked by #7784.
+- A `scope` parameter on the hosts list: dropped as unbacked, the same ruling that leaves `scope=expr` off the installs route; nothing in this read model resolves a scope expression. The hosts list reads `q`, `last_synced_before`, `limit` and `cursor` only, and the caller's gate scope is applied on every page, so a request cannot widen or narrow it.
+
+The MCP twins of the five routes are not part of this change (#7765).
+
+### 2026-11-16 — delivery of the collection settings to agents (`__sync__.settings`)
+
+This closes the hard requirement of the 2026-11-05 Update: the stored settings now reach the agent and change
+what it does. No proto field is added; the document and its version are entries in the command's existing string
+`parameters` map. The server is built and deployed first, then the agents; the contract below is the only one, and
+neither end carries handling for a peer that predates it.
+
+- **Delivery.** The heartbeat is the only trigger; there is no push when a document is saved and no background
+  job. The agent reports `yuzu.inv_settings_version` (the applied version, or the literal `none`) in its status
+  tags. The server accepts only that shape (`none` or 64 lower-case hex), resolves the effective settings for the
+  agent and, when the versions differ, sends one command. A `none` agent whose effective settings are the built-in
+  fleet default is left alone. The server's copy of the stored settings (documents, group tree, kill switches) is
+  re-read when older than 60 seconds (`kSnapshotTtlSecs`); an agent's group membership when older than 600 seconds
+  (`kMembershipTtlSecs`); the same version is not sent to one agent again inside 300 seconds
+  (`kMinRepushGapSecs`), while a changed version is sent at once. All server state is in memory and rebuilt from
+  heartbeats, so a restart loses nothing.
+- **The command.** Plugin `__sync__`, action `settings`, parameters `version` and `document`. The command id is
+  `__sync__-settings-<epoch seconds>-<16 hex characters>`. It is a system-reserved push (the Guardian-push shape:
+  `build_classified_command` with the system caller, `send_system_reserved`, then `forward_gateway_pending`), not
+  a `dispatch_confined` dispatch, because `__sync__` is a protocol name and no agent advertises it as a plugin.
+  No RBAC principal is consulted and the containment gate is bypassed like the other system-reserved pushes; it
+  is counted as `yuzu_server_system_reserved_push_total{capability="__sync__.settings"}`, the fifth member of that
+  closed set.
+- **The document.** Text, every line ended by `\n`, in exactly this order: `v1`; `interval=<seconds>`;
+  `window=<start_min>-<end_min>` or `window=none`; `tz=<IANA name or empty>`; then one
+  `plugin.<name>=0|1` line per collector in ascending name order. The version is the SHA-256 of that text
+  (lower-case hex). It is the effective version of the 2026-11-05 Update, so the server resolves, renders and
+  hashes in one place and the agent recomputes the hash over what it received. Two golden vectors are asserted in
+  both the server and the agent suites: every collector on with a one-day interval, no window and no zone
+  (`666dcf4bcd68fb46f953c27319ea5711cb71023ead925bcd1531a1510f329431`), and the same document with
+  `plugin.installed_apps=0` (`99e0dc3e698549c6cb149543982d0753c6401cbbd5408c29c060d767b3724561`), so a drift on
+  either side fails a test on that side.
+- **Registered apps and the kill switch.** The resolved document keeps `installed_apps` on unless that collector
+  is kill-switched, and the server alone does that: the agent applies every `plugin.<name>` value as sent and
+  adds no override, so a kill switch stops collection on the machine while the agent reports the version it
+  really applied.
+- **Agent refusals.** The agent applies nothing and answers FAILURE exit 2 with a reason when: a parameter is
+  missing; the document is over 4096 bytes, empty or not newline-terminated; the version is not 64 lower-case hex
+  characters; the first four lines are not `v1`, `interval=`, `window=` and `tz=` in place; the interval is not a
+  plain integer from 3600 to 604800; a window is not `<start>-<end>` with `0 <= start < end <= 1440`, or is set
+  with an interval that is not a whole number of days; the zone is over 64 bytes or has a character outside
+  letters, digits, `_`, `/`, `+` and `-`; a plugin line is malformed, has an invalid name, a value other than 0 or
+  1, is repeated or is out of order; one of the six collectors the server can switch has no line; or the version
+  is not the SHA-256 of the document. Names the agent does not know are accepted and stored. It answers FAILURE
+  exit 1, also changing nothing, when a KV write fails. Otherwise SUCCESS `applied|<version>`. Whether daily sync
+  is running is not a refusal: with no scheduler (`--inventory-disable`, or the scheduler of a new connection is
+  not yet published) a valid document is still persisted, held and reported in the version tag, and a scheduler
+  started later runs on it, so the server does not send it again.
+- **Persistence and restart.** The agent writes the document to the `__sync__` KV key `settings.document` and
+  then the version to `settings.version`, and only then makes the settings live. A crash between the two writes
+  leaves a pair whose hash does not match. At start-up the pair is read back and validated exactly like a live
+  command: a valid pair is applied before the scheduler exists, so the first tick already runs on it; an absent
+  pair is the default; an invalid pair is discarded, the tag reads `none` and the server sends the document
+  again. A KV failure leaves the previous settings live. A reconnect keeps the applied settings.
+- **Application.** The scheduler takes the interval and window for the `installed_software` source through
+  `apply_settings`, drained on its own thread. It never forces a sync; when the interval or window changes and a
+  fire is still ahead, that fire is re-placed to the agent's own next slot, and a fire already due is left to go.
+  A windowed source with an interval over a day is placed at the window slot of the day one interval after a
+  clean sync. A collector switched off is not dispatched and not served from the cooldown cache and writes the
+  `disabled` section with the token `switched_off`; a collector that is on but not loaded stays `not_collected`.
+  The `hardware` driver facet has no switch.
+- **Time zone.** A named zone is stored and sent, but the window runs in the machine's own local time; the agent
+  does no zone conversion and reports `yuzu.inv_settings_tz=machine_local` when a zone was sent. Zone conversion
+  is deferred.
+- **Failure handling, server.** A degraded read of the stored documents, the group tree, the kill switches, the
+  agent's groups or the resolve sends nothing for that heartbeat and is counted in
+  `yuzu_server_inventory_settings_push_degrade_total{reason}` (`snapshot`, `membership`, `resolve`); the previous
+  snapshot keeps serving, and a failed refresh is retried after the TTL, not on every heartbeat. A kill-switch read
+  that fails is a degrade, never every collector off. A send the registry did not accept is
+  `yuzu_server_inventory_settings_push_total{result="undelivered"}` and its claim stamp is kept, so it is retried
+  after the re-push gap; `sent` for a gateway agent is a queue, not a delivery. The reconcile hook runs under a
+  shared lock in the heartbeat handler, and an exception from it is caught there, logged and counted in
+  `yuzu_server_inventory_settings_reconcile_exceptions_total`; heartbeat ingestion carries on. A suppressed
+  repeat is `result="suppressed"`. The hook runs synchronously on the heartbeat thread, as the quarantine hook
+  does: one heartbeat per 60 seconds refreshes the snapshot (single flight, each read bounded by the store's
+  acquire timeout), and a failed membership read is not retried for any agent for 60 seconds
+  (`kMembershipRetrySecs`), so a degraded pool costs one acquire timeout per gap, not one per heartbeat.
+- **Not in this change.** Push on save, a settings command for any source but `installed_software`, per-OS
+  withheld collectors, carrying a per-OS or per-action kill switch (only the plugin-wide switch is carried,
+  which is the one the effective-settings route shows), and zone conversion on the agent.
+
+### 2026-11-21 — install-row attributes in wire slot 14 (SAM-46)
+
+**Decision.** Slot 14 of the blob-v3 `+` record, reserved as `uninstall_string` since #5186 and always
+sent empty, is now the **attribute field**: a validated `key=value` text that rides the synced install
+row, stored on the server and covered by the section hash. The first key is `upgrade_code` (the MSI
+UpgradeCode, the identifier shared by every version of one Windows product). The `uninstall_string`
+reservation is withdrawn: nothing sends, stores or hashes an uninstall string, and slot 14 will not
+carry one. SAM-45b (#8361) adds its keys to this field and lands after this change, with no new wire
+change, migration or parser change.
+
+- **Canonical form.** `key=value` pairs joined by `;`, keys in strictly ascending byte order, each key at
+  most once, no leading or trailing `;`, no empty key or value, the whole field at most 1,024 bytes (the
+  v3 field cap). The empty string means no attributes and is what the slot carried before this change. A
+  value holds no `;`, no `=` and no control byte (`0x00-0x1F` and `0x7F`, which covers NUL and both
+  wire separators, `0x1E` and `0x1F`). The validator checks and never repairs: a canonical value is
+  returned unchanged and anything else is refused whole, so nothing is re-ordered, re-cased or trimmed
+  into shape. The only step before it is the field step every slot gets, and the two sides differ: the
+  agent's `clamp_field` scrubs invalid UTF-8, clamps the length and then strips `0x1F`, `0x1E` and NUL,
+  so a canonical value with a stray wire separator or NUL appended is sent as the canonical value; the
+  server's scrub-and-clamp only repairs invalid UTF-8 and clamps the length and strips nothing (a NUL
+  is refused as `nul_byte`, and a stray `0x1F` or `0x1E` is a framing fault of the record, never a slot
+  value).
+- **One key registry.** `kAttributeKeys` in `common/include/yuzu/install_row_attributes.hpp` is a closed,
+  name-sorted table of `{name, validator}` (a `static_assert` pins the order), and the same header holds
+  `canonical_attributes`, `attribute_value` and `make_attributes`. The agent writer, the agent adapters
+  and the server parser all include it, so there is one definition of what a row may carry. Version 1 of
+  the table is `upgrade_code`, whose value is exactly `{8-4-4-4-12}` upper-case hex with the braces.
+- **How a key is added.** One row in `kAttributeKeys`, in name order, with its validator, and a golden
+  vector for the key pinned in both the agent and the server tests. That is the whole change: no
+  migration (the column is free text), no parser change (the parser asks the table) and no wire change.
+  #8361 lands after this change and adds its keys that way.
+- **Indexing.** Wire slot 14 is field 14 of the parsed `+` record (the `+` kind marker is field 0) and
+  index 13 of the sixteen-slot record both sides hash, between `install_location` (index 12) and
+  `package_id` (index 14). The agent's `SwEntry.attributes` and the server's `SoftwareEntry.attributes`
+  sit in that position, so member order stays wire order, and both comparators order rows by
+  `install_location`, then `attributes`, then `package_id`, then `source`.
+- **Agent.** `v3_normal_form` keeps a row's attributes, after the field step, only when they are
+  already canonical and drops them otherwise: the writer never sends what the server would refuse,
+  and the row then hashes exactly as if the slot were empty. The `msi_packages.list_inventory`
+  adapter accepts a row of five or six
+  tokens; a sixth token that is a braced GUID in either case becomes `upgrade_code={UPPER}`, and any other
+  sixth token is ignored and the row is kept. This change added no producer: until the
+  `msi_packages` producer change lands, nothing on the wire changes. That change is the
+  installer-records one: the Windows `msi_packages.list_inventory` collector then sends the sixth
+  token for a product named under exactly one upgrade code.
+- **Server.** The parser keeps field 14 and refuses a section whose `+` record carries a value that is
+  not canonical, with the new refusal `bad_attributes` (the `bad_version_source` precedent: that section
+  only, its rows cleared, the other sections of the call apply). A refused section is resent in full,
+  as every refusal is. Schema v13 adds `installed_software.attributes TEXT NOT NULL DEFAULT ''`: a
+  constant default, so metadata-only on every supported Postgres version, no rewrite and no index. The
+  comparator, the sixteen-slot record, the batched insert and the row load that recomputes a section
+  hash all carry the column. `instance_key`, the SHA-256 of the record, therefore changes when a row's
+  attributes change, and a `-` record names a row by it.
+- **Hash agreement.** An empty slot 14 hashes to the bytes it hashed to before, so no stored row, no
+  section hash and no held agent state moves, and no agent resends. A row carrying `upgrade_code` is
+  pinned by one golden vector whose literal record bytes and SHA-256 are identical in
+  `tests/unit/test_installed_software_v3.cpp` and `tests/unit/server/test_software_inventory_store.cpp`;
+  both fail if either side moves.
+- **Not in this change.** Any REST, MCP or UI field for `attributes` (stored, not yet on a read route;
+  #8441 exposes `upgrade_code` on the installed-software read routes, then the MCP twin); any use of
+  an attribute in `identity_key` or the change ledger (the ledger pairs rows by identity and
+  version, so an attribute-only change at the same version writes no ledger event); the v2 path, where
+  slot 14 is still parsed and discarded.
+### 2026-11-20 — Linux dpkg and rpm rows are read from the package databases in-process (SAM-45)
+
+**What changed.** The `installed_apps` plugin no longer runs `dpkg-query` or `rpm -qa` on Linux for
+`list_inventory`, `list`, `query` or `list_per_user`. It reads the databases itself, read-only: the dpkg
+status text (and the `status.d` directory minimal images use), and the rpm database in whichever format the
+host keeps, sqlite (Fedora, RHEL 9 and later), ndb (SUSE) or Berkeley DB hash (RHEL 7 and 8). All three rpm
+formats store the same rpm header blob, so one header parser serves them. `pacman` and `apk` keep their
+subprocess legs. The readers live in `agents/shared` (`dpkg_status_parsers.hpp`, `dpkg_list_parsers.hpp`,
+`rpmdb_parsers.hpp`, `pkgdb_budget.hpp`) and the POSIX shell is `agents/core/include/yuzu/agent/pkgdb_read.hpp` (the plugin's
+`installed_apps_pkgdb_read.hpp` keeps only the bounded wrapper).
+
+**What did not change.** The rows, the wire and the section hash. Every `inv|` and `app|` row the readers
+produce equals, as a set, the row the subprocess path produced for the same database on every capture taken
+for this change (eleven captures: Debian 12, Ubuntu 24.04, Fedora 41, AlmaLinux 8 on arm64 and on s390x,
+AlmaLinux 9, openSUSE Leap 15.6 and Tumbleweed, plus a dense variant of Debian, Fedora and Leap). Eight of them are
+committed, trimmed, as test fixtures (the dense variants are not); the eleven full captures were measured once through
+`YUZU_TEST_PKGDB_FIXTURE_ROOT` and are not in the tree. There is no server
+change, no resend and no change-ledger event on upgrade. The earlier text of this ADR that names the line
+parsers (`parse_dpkg_inv_line`, `parse_rpm_inv_line`, `kRpmInvQueryFormat`, `parse_dpkg_list`,
+`parse_rpm_list`) describes the OLD path: those functions are now test-only, kept verbatim in
+`tests/unit/installed_apps_old_path_oracle.hpp` as the independent interpreter of the old path's captured
+output. The rpm publisher rule (VENDOR, else PACKAGER, else the `via:rpm` label) and the dpkg rule (any
+`installed` state, held packages included) are the ones the subprocess path applied.
+
+**Deliberate differences.** None changes a row on any capture; each is a behaviour the old path had and this one
+does not, or the reverse.
+
+- The package manager is detected by its DATABASE file rather than its tool binary. A dpkg status is the answer only
+  when at least one stanza is `installed` (the state both row mappers require): an empty one, or one holding only
+  config-files, half-installed and other non-installed states, falls through to rpm. An rpm database that was read and
+  holds no package does not end detection either: the next candidate directory is tried, and when none yields a package
+  the host is read by the `pacman` leg (and, for `list_inventory` only, the `apk` leg) as before. The old path chose by binary and did not fall through;
+  what is new is a database present without its binary.
+- A tab, pipe or newline inside a Maintainer, VENDOR or PACKAGER value no longer truncates the value or splits
+  the row (the separators are removed from an `inv` row, or escaped in a `list` row, at format time). A host that carries
+  one has those rows hashed over the full value, so they are sent once more on the first cycle after upgrade; every
+  other row and hash is unchanged.
+- `list` renders an rpm header with no INSTALLTIME as `-` and one with no RELEASE as `VERSION-`, where the old path
+  printed `(none)` for each (the `inv` row writes both empty, as before: the old path mapped `(none)` to empty there).
+  Only a hostile or damaged header lacks either tag.
+- A dpkg `Status` is accepted only as dpkg writes it: three lowercase words of dpkg's vocabulary (want `unknown`,
+  `install`, `hold`, `deinstall` or `purge`; flag `ok` or `reinstreq`; state `not-installed`, `config-files`,
+  `half-installed`, `unpacked`, `half-configured`, `triggers-awaited`, `triggers-pending` or `installed`) separated
+  by single spaces. A word outside its table is `dpkg_status:corrupt` for the whole read, as it was for `dpkg-query`,
+  which exited nonzero on it: a package is never silently left out of a roster published as complete. `dpkg-query` also
+  read mixed case and repeated blanks, which dpkg never writes, so a hand-edited file of that kind is
+  `dpkg_status:corrupt` until dpkg next rewrites it.
+- A host whose packages live only in `/var/lib/dpkg/status.d/` (the layout minimal images with no shell use,
+  which `dpkg-query` never read) now reports them: new install rows and install events for that host. Each
+  package there is a control file with no `Status` field, plus a `.md5sums` sibling that is skipped; a present
+  file is read as installed, and a file that does carry a `Status` is held to the same three-word rule. The
+  converse is also new: a host with a healthy status file and one `status.d` control file that does not hold exactly one stanza, and that one in the installed state (a `not-installed` stanza beside it is ignored; unparseable, zero-byte and comment-only files are refused, and so is a second stanza of any other kind, or a single one in another state such as config-files or half-installed) is
+  degraded (`dpkg_status_d:corrupt`, no rows) where `dpkg-query` ignored the directory, and the status file's own
+  packages are withheld with it, because a roster without the `status.d`-only packages would be published as the
+  host's complete one. Two control files that name the same package and architecture are refused the same way (the first would hide the other). The remedy is to restore the file (from the image, or by reinstalling the package that owns it; for a duplicate pair, the one that holds the other package's record), not to delete it or hide it with a leading dot: either drops that package from a roster then read as complete. Remove or hide a file only once it is verified extraneous.
+- A symlinked leaf is refused where the tools followed it: a symlinked status file, `status.d` directory or rpm
+  database file is `symlink_refused` (the directories above the leaf are reached by path and are followed, as before).
+  An rpm candidate DIRECTORY that is a symlink is never followed and is skipped; when a database file exists behind
+  such a link, the read is `rpmdb:symlink_refused` (a stat only; nothing is opened through the link; a link whose target the
+  agent cannot search is `rpmdb:unreadable`, never taken for no database) instead of an empty list, unless the link resolves, by device and inode, to a directory whose database this reader read itself (an
+  empty one counts). That is decided when a database is about to be accepted and, if none was, once every candidate has been tried, because on
+  the older layout the sysimage link is seen before the `/var/lib/rpm` directory it points at; a populated directory read
+  after a link that hides a different database is refused too. The current Fedora, RHEL and SUSE layout
+  (`/var/lib/rpm` linking to the sysimage copy, which is read first) and the older one are unaffected; a link to a
+  populated directory elsewhere is refused when it is seen before a populated database is accepted, or whatever
+  candidate it is on when no candidate yields a package (an emptied database does not end the search). A link on a
+  candidate later than the accepted directory is not examined (#8574). A regular file where an rpm
+  candidate directory belongs is `rpmdb:not_regular`, not an absent database.
+- An rpm sqlite database without its WAL sidecars is readable by an unprivileged account (measured on one
+  AlmaLinux 9 image: `rpm -qa` fails there as `nobody`).
+- **A running rpm transaction answers `locked` on ndb and Berkeley DB.** rpm rewrites those two files in place and
+  every rpm writer holds its transaction lock (an fcntl write lock on `.rpm.lock`, beside the database) for the whole
+  run, while a read-only `rpm -qa` was isolated from a writer by the library's own lock (ndb: a shared flock on `Packages.db`; Berkeley DB: the shared environment), which a raw reader of the file does not have. The
+  reader takes the same precaution in the only way open to it: after the first change stamp and before the first
+  read it asks `fcntl(F_GETLK)` whether a write lock on `.rpm.lock` would conflict, and a held lock is
+  `<source>:locked` with no rows and the server keeping its stored ones. It never TAKES a lock, so it cannot delay
+  rpm; a missing lock file means no transaction has run; a symlinked or non-regular one is its named cause, never
+  "not locked". sqlite keeps its own isolation (a shared lock for a rollback journal, a snapshot for WAL) and does not
+  consult it. The change stamp stays as the second line of defence. Residual: rpm's lock path is configurable
+  (`%_rpmlock_path`), and a lock file moved out of the database directory is not seen.
+- **A pending dpkg update journal answers `locked`.** `dpkg-query -W` replays `/var/lib/dpkg/updates/` in memory
+  over the status file before it answers, so it printed the status MERGED with a run in progress, or left by an
+  interrupted one until dpkg next runs. This reader reads the status file alone, which in that state is the
+  pre-journal roster. It does not re-implement dpkg's record-replacement rules (multi-arch slots, a not-installed
+  record deleting an entry): a name made only of ASCII digits in that directory (dpkg's own selection rule; `tmp.i` and
+  every other name is ignored) is `dpkg_updates:locked`, with no rows, no fall-through to rpm and the status packages
+  discarded as a `status.d` failure discards them. The directory is listed by name only (nothing in it is opened); an
+  absent directory means no journal, and a link or non-directory in its place, or a listing that fails, is a named
+  failure. The operator's remedy is `dpkg --configure -a` when no dpkg run is in progress. The check runs on any host
+  with such a file, whether or not a status file or `status.d` exists, including an rpm host that carries a stale dpkg
+  tree: no dpkg exists there to run, so the leftover record is removed by hand. A merged view can be added on top of
+  this refusal later if wanted.
+- A read that fails is a degraded acquisition with a NAMED reason, `installed_apps:<source>:<cause>`, in the
+  result's provenance, the `list`/`query` error row and the agent log. The section token the daily sync sends
+  is still the generic constrained one (`sync_source_installed_software.cpp` reads only the exit code) until a
+  follow-up carries the reason end to end.
+
+**Where it runs.** The whole read is one bounded call (`bounded_call_ex`, 20 s, the inner bound; the daily sync's
+own outer bound is unchanged) on a worker, polled by the same deadline, by the plugin's stop flag and by the agent's
+shutdown latch (`subprocess_cancel_requested()`, the latch the old subprocess leg polled), so an agent stop ends a slow
+read at its next poll. `shutdown()` raises the flag and waits a fixed 5 s for callers still inside a read. What this
+cannot close is `bounded_wait.hpp`'s accepted residual: a worker blocked in a kernel read that never returns can
+outlive the unload (the ceiling on abandoned workers and the missing single-flight are #8364's). One trade is new: the
+parsers now run INSIDE the agent process, where the old path isolated `dpkg-query` and `rpm` in a child, so a memory
+error in a parser would take the agent with it. That is why every length is checked in 64-bit arithmetic before
+anything is allocated, every loop is bounded, the sqlite connection is opened read-only with the untrusted-database
+posture, and the parsers are tested against edited real databases.
+
+**Failure semantics are unchanged in kind.** A degraded answer is rc 1 with no rows and CONSTRAINED/PARTIAL,
+so the writer's status-only section keeps the server's stored rows (the `v3:` held-facet rule). Every limit
+(20 s wall clock; 50,000 packages, which for dpkg is a cap on stanzas; 32 MiB of dpkg text in total across the status
+file and `status.d`; 32 MiB per rpm header; 1 GiB of rpm headers read; and 8 MiB of text KEPT across the rpm headers
+in total, charged apart from the bytes read because one stored string can be named by several fields of a hostile
+header, so what a record keeps is a multiple of what it was charged for reading) and every damaged record
+degrades the whole read instead of returning a shorter roster (except a Berkeley DB hash page that is zeroed or retyped to free or overflow, or whose item count and item-area start are both damaged, which has no checksum: #8545). Reading rpm signer data and non-installed dpkg
+states onto the wire (slot 14 of the v3 record, which the server consumes without keeping) is NOT part of this
+change; it needs a server change and is tracked as SAM-45b (#8361).
+
+### 2026-11-29 — the component producer: one facet from one sweep dispatch
+
+**Decision.** The component facet (`component_inventory`) now has a producer. The installed-software
+source builds it as one more section of the v3 report, from ONE dispatch of the `component_inventory`
+plugin's `sweep` action per collection (a hard stop of 60 seconds for a walk whose own budget is 45
+seconds), never from the four on-demand actions: the time and entry bounds hold per collection cycle,
+not per kind. It is not a table row (its answer is a set of component rows, not software rows), so it
+has its own state beside the table's (`component_inventory.acked`, `.need_full` and `.token`). The
+`kinds` parameter of the dispatch lists the kinds whose switch is on.
+
+- **The allowlist is applied once, and the planner is the one normalisation point.**
+  `v3_component_wire_form` applies the machine-root allowlist of slot 13 to the component `path` (for a
+  nested `<archive>!<member>` path, to the archive half alone) and empties an `anchor_app` that is not
+  one folder name; a row whose path is outside a machine root is dropped and counted. The record the
+  section hash and the row hashes are taken over is the record on the wire, because
+  `plan_component_section` is the one normaliser of the facet and the writer copies its rows byte for
+  byte. The first row of each (kind, path) is kept, as the server answers a repeated pair `mismatch` for
+  ever, and a kind that lost a row this way is marked `<kind>=part`.
+- **The partial rule.** A kind whose walk did not finish sends what it reached and is marked
+  `<kind>=part` in the section token, whatever its row count. The rows of a partial kind that the walk
+  no longer reaches are deleted (the agent holds acknowledged hashes only and cannot vouch for a row it
+  did not read), all of the kind's rows when it reached none, and the server reads the device's
+  components as `unconfirmed`, never `current`. `=off`, `=na` and `lim=1` are not partial markers. A
+  status-only section (timeout, a non-zero exit, a truncated or malformed answer, an unreadable mount
+  table, an answer that declares no completeness) deletes nothing, and the next row-bearing section is
+  a full one. Clause (4) of the ADR-3008 routed invariant (a read that did not complete is never
+  diffed or stored as a complete list) does not govern the sweep walk, which uses no agent-core bounded
+  primitive: a partial kind is diffed here and is never read as complete. Moving the walk onto those
+  primitives would need this carve-out ruled again against that clause.
+- **The cut rule.** The section is cut at `kV3MaxComponents` rows and then until its full form fits
+  the section byte budget, with `cut=rows` or `cut=bytes` appended to the token, which marks it
+  partial. The component facet never answers `oversize`: a section that cannot ship whole is cut, not
+  refused.
+- **The kill-carried lines.** The collection-settings document keeps its six required collector
+  lines. `plugin.component_inventory` (the plugin-wide switch, or the switch of the `sweep` action) and
+  `plugin.component_inventory_<scan|python|node|native>` (one kind each) are optional lines, carried
+  only while the switch is set, so with no switch set the effective settings and their version are
+  unchanged. Only all-OS switches are read; a per-OS or a per-group switch is not carried. A set switch
+  makes the effective settings differ from the fleet default, so they are pushed even to a device that
+  never applied a document.
+- **The first-cycle hold.** A newly enrolled agent holds no settings document, so an absent switch
+  reads as on and its first collection could walk a kind that is switched off fleet-wide. The facet
+  therefore dispatches nothing until some installed-software section of the agent has been
+  acknowledged: it sends `not_collected` with the token `awaiting_settings`, and the device's
+  components arrive at its second collection. An agent that restarts is not held when its
+  acknowledged sets are stored. The hold covers the window only when one heartbeat reaches a healthy
+  server between the first acknowledgement and the second collection; delivering the switches at
+  registration is a protocol change that is not built.
+
+**The two writer limits of the 2026-11-09 entry.** Of the two limits recorded there, this change
+closes the first: component records are no longer normalised inside `serialise_section`, which is now
+a byte copy of what the planners produced. The second stays open: the agent tests' server oracle is a
+test-local copy of the server recipe, because the agent tests cannot link the store, so the server's
+golden vectors stay the cross-pin and both change together.
+
+**Not built.** The count of devices with incomplete coverage on the component search, the MCP and UI
+legs of the coverage filter, and a per-group switch. No measurement of a cycle on a real host is
+claimed: how long a cycle takes, how many entries it examines and how often each bound is reached are
+not measured. The reference is [The Daily Sync](../user-manual/daily-sync.md).
+
+## Routed-concern invariants
+
+Moved verbatim from the `Agent daily-sync framework` row of `.claude/routed-concerns.md` on 2026-11-12, when that always-loaded row was compressed to its catastrophic clauses plus a pointer here. This text is the authoritative long form of that row.
+
+Agent daily-sync framework + installed-software inventory (ADR-0016) — agent pushes per-source state daily over `ReportInventory` (hash-skip); sources: #1 `installed_software` (blob v3, a section per source: `installed_apps.list_inventory` — `list` rows are never hashed; `pkg_inventory.*`, `windows_optional_features.list`, `msi_packages.list_inventory`, `runtimes.*`, `middleware.ibm_mq`, `hardware.drivers_inventory`), #2 `app_perf`, #3 `device_ci` (serial/UUID/MAC = GDPR personal data → behavioural-PII tier). CRITICAL: (1) `inventory_state.last_seen`/`first_seen` = SERVER receipt time, never agent `collected_at` (#1685); (2) a new sync source is a new `plugin_data` map KEY, NOT a proto field (no `agent_pb`/`gateway_pb` regen); (3) Windows registry STRING reads use `Reg*W` via `win_str.hpp`, never `Reg*A` (#1662/#1682); (4) the v3 section hash is hashed byte-for-byte on agent (`agents/core/src/installed_software_v3.cpp`, the only writer) + server (`software_inventory_store.cpp`): 16 slots, slot 14 the attribute field (the ONE key table and canonical form of `common/include/yuzu/install_row_attributes.hpp`, included by both ends; the `uninstall_string` reservation of #5186 is withdrawn), slot 13 (install_location) an agent-side allowlist (§8: kept under a machine root, else blanked), source = facet, publisher never empty — a one-sided change breaks hash agreement for good; the writer follows the `v3:` held-facet rule and commits on ack (a status-only ack ERASES the facet's acked set); a degraded answer is a status-only section, never rows, except in a sweep answer that passed every check: a `component_inventory` kind whose walk did not finish (a bound reached, an unreadable directory or a changed file) or that had a row dropped (by the parser, or one of two rows sharing a path) sends the rows it kept marked `<kind>=part`, and rows the walk no longer reaches are deleted; a section cut at its row or byte cap is marked `cut=`; either way the device's components read `unconfirmed`; a path the component path rule refuses (outside a machine root, or a member name that is not plain) is a policy refusal and marks nothing; every other degraded component answer (non-zero return, truncated capture, malformed or contradictory answer, unknown completeness, unreadable mount table, the first-collection hold) stays status-only; collector workers drain before plugin shutdown.

@@ -6,6 +6,7 @@
  */
 
 #include "echo_fold.hpp"
+#include "echo_sqlite_progress.hpp"
 
 #include <sqlite3.h>
 #include <spdlog/spdlog.h>
@@ -234,28 +235,6 @@ void warn_rejected(std::string_view source, std::size_t n, std::optional<int64_t
                  n, source, first.value_or(0));
 }
 
-// Restores the progress handler on every exit path from a GC statement.
-struct GcProgress {
-    std::function<bool()> expired;
-    sqlite3* db;
-    GcProgress(sqlite3* d, std::function<bool()> f) : expired(std::move(f)), db(d) {
-        // Every 1000 VM instructions; a nonzero return interrupts the statement.
-        sqlite3_progress_handler(
-            db, 1000,
-            [](void* p) noexcept -> int {
-                try {
-                    return (*static_cast<std::function<bool()>*>(p))() ? 1 : 0;
-                } catch (...) {
-                    return 1;
-                }
-            },
-            &expired);
-    }
-    ~GcProgress() { sqlite3_progress_handler(db, 0, nullptr, nullptr); }
-    GcProgress(const GcProgress&) = delete;
-    GcProgress& operator=(const GcProgress&) = delete;
-};
-
 } // namespace
 
 EchoFold::EchoFold(NowFn now) : now_(std::move(now)) {}
@@ -279,7 +258,7 @@ std::expected<void, std::string> EchoFold::install_fold_schema(EchoDatabase& db)
         // EXISTS would then silently do nothing: drop the legacy table first. An empty
         // one is dropped; one that holds rows refuses the install, so it destroys no data.
         for (const auto& name : fold_view_names()) {
-            StmtPtr st = prep(h, "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?");
+            StmtPtr st = prep(h, "SELECT type FROM sqlite_master WHERE type IN ('table','view') AND name = ? COLLATE NOCASE");
             if (!st)
                 return std::unexpected(h.error());
             bind_text(st.get(), 1, name);
@@ -288,9 +267,21 @@ std::expected<void, std::string> EchoFold::install_fold_schema(EchoDatabase& db)
                 fail_sql(h, "schema probe failed");
                 return std::unexpected(h.error());
             }
-            st.reset(); // finalize the probe first: DROP TABLE needs the table unlocked
-            if (rc != SQLITE_ROW)
+            if (rc != SQLITE_ROW) {
+                st.reset();
                 continue;
+            }
+            const bool is_view = std::string_view(
+                                     reinterpret_cast<const char*>(sqlite3_column_text(st.get(), 0))) ==
+                                 "view";
+            st.reset(); // finalize the probe first: DROP needs the object unlocked
+            if (is_view) {
+                // A foreign view of this name would make CREATE VIEW IF NOT EXISTS a no-op;
+                // drop it so the DDL below recreates the current definition.
+                if (!h.exec("DROP VIEW " + name))
+                    return std::unexpected(h.error());
+                continue;
+            }
             st = prep(h, "SELECT count(*) FROM " + name);
             if (!st || sqlite3_step(st.get()) != SQLITE_ROW) {
                 if (st)
@@ -316,9 +307,23 @@ std::expected<void, std::string> EchoFold::install_fold_schema(EchoDatabase& db)
     return r;
 }
 
+std::expected<std::size_t, std::string>
+EchoFold::fold_body(TransactionHandle& h, const FoldSourceDef& def, const TierAccumulator& acc,
+                    const std::optional<StateWrite>& state,
+                    const std::unordered_map<std::string, int64_t>& cache,
+                    std::unordered_map<std::string, int64_t>& staged) {
+    Interner in(cache, staged); // its statements are finalised before the caller commits
+    const auto n = upsert_tiers(h, def, acc, in);
+    if (!n)
+        return std::unexpected(h.error());
+    if (state && !write_state(h, *state))
+        return std::unexpected(h.error());
+    return *n;
+}
+
 std::expected<FoldResult, std::string>
 EchoFold::fold_rows(EchoDatabase& db, std::string_view source, const TierAccumulator& acc,
-                    const std::optional<StateWrite>& state) {
+                    const std::optional<StateWrite>& state, const ExtraFn& extra) {
     std::lock_guard lock(op_mu_);
     const FoldSourceDef* def = fold_source(source);
     if (!def || def->own_tables)
@@ -331,15 +336,16 @@ EchoFold::fold_rows(EchoDatabase& db, std::string_view source, const TierAccumul
     std::unordered_map<std::string, int64_t> staged;
     std::size_t touched = 0;
     const auto r = db.checked_transaction([&](TransactionHandle& h) -> std::expected<void, std::string> {
-        Interner in(cache_, staged);
-        const auto n = upsert_tiers(h, *def, acc, in);
+        const auto n = fold_body(h, *def, acc, state, cache_, staged);
         if (!n)
-            return std::unexpected(h.error());
+            return std::unexpected(n.error());
         touched = *n;
-        if (state && !write_state(h, *state))
-            return std::unexpected(h.error());
         if (acc.rejected() > 0 && !bump_rejected(h, acc.rejected()))
             return std::unexpected(h.error());
+        if (extra) {
+            if (auto x = extra(h); !x)
+                return std::unexpected(std::move(x.error()));
+        }
         return {};
     });
     if (!r)
@@ -347,6 +353,24 @@ EchoFold::fold_rows(EchoDatabase& db, std::string_view source, const TierAccumul
     publish(cache_, staged);
     warn_rejected(source, acc.rejected(), acc.first_rejected_stamp());
     return FoldResult{touched, acc.rejected()};
+}
+
+std::expected<std::size_t, std::string>
+EchoFold::fold_in(TransactionHandle& h, std::string_view source, const TierAccumulator& acc,
+                  const std::optional<StateWrite>& state) {
+    const FoldSourceDef* def = fold_source(source);
+    if (!def || def->own_tables)
+        return std::unexpected(std::format("'{}' is not a fold source", source));
+    if (acc.def().name != def->name)
+        return std::unexpected(std::format("accumulator is for '{}', not '{}'", acc.def().name, source));
+    // An empty cache and a throwaway staging map: nothing learnt in the caller's transaction is
+    // published, so a rollback cannot leave an id the database does not have.
+    static const std::unordered_map<std::string, int64_t> kNoCache;
+    std::unordered_map<std::string, int64_t> staged;
+    auto n = fold_body(h, *def, acc, state, kNoCache, staged);
+    if (n && acc.rejected() > 0 && !bump_rejected(h, acc.rejected()))
+        return std::unexpected(h.error());
+    return n;
 }
 
 std::expected<CursorFoldResult, CursorFoldError>
@@ -416,6 +440,11 @@ EchoFold::fold_cursor_rows(EchoDatabase& db, std::string_view source,
         }
         int64_t seq = sqlite3_column_int64(max_seq.get(), 0);
         sqlite3_reset(max_seq.get()); // no read cursor left open across the writes below
+        // seq + 1 is bound per row: refuse before any insert rather than wrap the ring.
+        if (seq > std::numeric_limits<int64_t>::max() - static_cast<int64_t>(kept.size())) {
+            h.fail("replay ring: sequence would overflow");
+            return std::unexpected(h.error());
+        }
 
         TierAccumulator acc(*def);
         for (const KeyedContribution* c : kept) {
@@ -506,9 +535,13 @@ EchoFold::fold_cursor_rows(EchoDatabase& db, std::string_view source,
 }
 
 std::expected<GcResult, std::string> EchoFold::gc_dictionary(EchoDatabase& db,
-                                                             Clock::time_point deadline) {
+                                                             Clock::time_point deadline,
+                                                             const std::function<bool()>& cancelled) {
     std::lock_guard lock(op_mu_);
     GcResult out;
+    const auto expired = [this, deadline, &cancelled] {
+        return now() >= deadline || (cancelled && cancelled());
+    };
     // Run `sqls` in ONE transaction under the pass deadline. The RETURNING rows they
     // produced, or nullopt when the deadline fired (that transaction rolled back).
     const auto timed = [&](std::initializer_list<std::string> sqls)
@@ -516,7 +549,7 @@ std::expected<GcResult, std::string> EchoFold::gc_dictionary(EchoDatabase& db,
         int64_t rows = 0;
         bool hit = false;
         const auto r = db.checked_transaction([&](TransactionHandle& h) -> std::expected<void, std::string> {
-            GcProgress guard(h.raw(), [this, deadline] { return now() >= deadline; });
+            ScopedProgressHandler guard(h.raw(), expired);
             for (const auto& sql : sqls) {
                 // A prepare can be interrupted too (it may re-load the schema after a VACUUM).
                 const StmtPtr st = prep(h, sql);
@@ -538,7 +571,7 @@ std::expected<GcResult, std::string> EchoFold::gc_dictionary(EchoDatabase& db,
 
     // Cooperative: checked before each batch starts and by the progress handler inside a statement
     // (the batch rolls back). Not mutex acquisition, BEGIN IMMEDIATE's busy wait or COMMIT I/O.
-    if (now() >= deadline) {
+    if (expired()) {
         out.deadline_hit = true;
         return out;
     }
@@ -568,7 +601,7 @@ std::expected<GcResult, std::string> EchoFold::gc_dictionary(EchoDatabase& db,
     const std::string del_orphan =
         std::format("DELETE FROM temp.{} WHERE id IN ({})", kGcOrphanTable, batch);
     for (;;) {
-        if (now() >= deadline) {
+        if (expired()) {
             out.deadline_hit = true;
             break;
         }

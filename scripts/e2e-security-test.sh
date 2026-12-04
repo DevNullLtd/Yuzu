@@ -10,7 +10,9 @@
 #   ./scripts/e2e-security-test.sh --server-url http://host:9090
 #
 # Prerequisites:
-#   - Yuzu server running with at least one admin user configured
+#   - Yuzu server running with at least one admin user configured, started with
+#     --metrics-no-auth or --metrics-trust-loopback (the /metrics check below; the
+#     loopback exemption is opt-in)
 #   - curl available
 
 set -euo pipefail
@@ -239,9 +241,11 @@ fi
 status=$(http_status "GET" "/health")
 assert_eq "GET /health → 200" "200" "$status"
 
-# /metrics → 200 (from localhost)
+# /metrics → 200. A loopback peer is no longer exempt by default (a same-host proxy
+# makes remote callers look like 127.0.0.1), so this holds only for a server started with
+# --metrics-no-auth (every shipped UAT launcher) or the opt-in --metrics-trust-loopback.
 status=$(http_status "GET" "/metrics")
-assert_eq "GET /metrics → 200 (localhost)" "200" "$status"
+assert_eq "GET /metrics → 200 (server run with --metrics-no-auth or --metrics-trust-loopback)" "200" "$status"
 
 # #2057: /api/v1/openapi.json now gates Infrastructure:Read — no longer an
 # unauthenticated endpoint. Unauthenticated → 401; authenticated (a scratch
@@ -249,16 +253,21 @@ assert_eq "GET /metrics → 200 (localhost)" "200" "$status"
 # 200 with the OpenAPI document. A caller with NO session at all never
 # reaches the route's own perm_fn/A4 gate — the pre-routing chokepoint's
 # session-resolution check (server.cpp, "if (!session)") short-circuits
-# every unauthenticated /api/* request with its own pre-existing, non-A4
-# 401 body ({"error":{"code","message"},"meta"} — no correlation_id) BEFORE
-# routing, identically on every /api/v1/* route (verified against
-# GET /api/v1/me too) — a uniform pre-existing gap, not something #2057
-# introduced or scoped to fix.
+# every unauthenticated /api/* request BEFORE routing, identically on every
+# /api/v1/* route, with the A4 401 envelope (a correlation_id, matched by
+# the X-Correlation-Id header) and `WWW-Authenticate: Bearer`.
 status=$(http_status "GET" "/api/v1/openapi.json")
 assert_eq "GET /api/v1/openapi.json (unauthenticated) → 401" "401" "$status"
 OPENAPI_UNAUTH_BODY=$(curl -s "${SERVER_URL}/api/v1/openapi.json" 2>/dev/null || echo "")
 assert_contains "GET /api/v1/openapi.json (unauthenticated) body has error code 401" \
     '"code":401' "$OPENAPI_UNAUTH_BODY"
+assert_contains "GET /api/v1/openapi.json (unauthenticated) body carries a correlation_id" \
+    '"correlation_id":"req-' "$OPENAPI_UNAUTH_BODY"
+OPENAPI_UNAUTH_HEADERS=$(curl -s -D - -o /dev/null "${SERVER_URL}/api/v1/openapi.json" 2>/dev/null | tr -d '\r' || echo "")
+assert_contains "GET /api/v1/openapi.json (unauthenticated) carries WWW-Authenticate: Bearer" \
+    'WWW-Authenticate: Bearer' "$OPENAPI_UNAUTH_HEADERS"
+assert_contains "GET /api/v1/openapi.json (unauthenticated) carries X-Correlation-Id" \
+    'X-Correlation-Id: req-' "$OPENAPI_UNAUTH_HEADERS"
 
 if [[ -n "$ADMIN_PASS" ]]; then
     OPENAPI_COOKIE_JAR=$(mktemp /tmp/yuzu-sec-openapi-cookies.XXXXXX)
@@ -741,8 +750,12 @@ if [[ -n "$ADMIN_PASS" ]]; then
         -b "$COOKIE_JAR" -H "Sec-Fetch-Site: cross-site"
     ss_expect_refused "cookie-session guarded HEAD without fetch metadata, Origin or Referer is refused" no_origin_no_referer \
         -b "$COOKIE_JAR"
-    ss_expect_answered "cookie-session guarded HEAD with same-origin fetch metadata reaches the handler" \
+    # An admitted HEAD passes the same-site gate and is then refused by the response policy
+    # (405, Allow: GET) without running the handler, so it never reaches the 400 above.
+    SS_ADMIT_RE='^405$'
+    ss_expect_answered "cookie-session guarded HEAD with same-origin fetch metadata passes the same-site gate and is then refused with 405" \
         -b "$COOKIE_JAR" -H "Sec-Fetch-Site: same-origin"
+    SS_ADMIT_RE='^400$'
 
     # The v1 twin of a guarded read follows the same rule for cookie sessions.
     SS_METHOD="GET"

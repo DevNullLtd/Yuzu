@@ -27,6 +27,8 @@
 /// the legacy file so an environment where "no production fleet" turns out
 /// to be locally wrong gets a loud signal instead of silent loss.
 
+#include "approval_request_limits.hpp" // kMaxRequestJsonBytes
+
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -262,11 +264,8 @@ struct Approval {
     std::string row_position;
 };
 
-/// Bounds on a bound ticket's frozen request (#6062). `request_json` is returned by
-/// every list/read of the table and rendered on the Approvals page, so it is capped;
-/// a request that does not fit is refused at mint, never truncated (a truncated
-/// request is a different request than the one that will be redeemed).
-inline constexpr std::size_t kMaxRequestJsonBytes = 16 * 1024;
+/// Bounds on a bound ticket's frozen request (#6062). `kMaxRequestJsonBytes` (the size cap) lives
+/// in approval_request_limits.hpp so the page renderer need not include this header.
 inline constexpr std::size_t kMaxRequestJsonDepth = 16; ///< nesting limit of the frozen request
 inline constexpr std::size_t kMaxExcludedRoots = 32;
 inline constexpr std::size_t kMaxExcludedRootBytes = 256;
@@ -842,6 +841,27 @@ public:
     /// (the scheduler) holds the occurrence rather than treating an unreadable ticket as
     /// a dead one. Read-only; consumes nothing.
     [[nodiscard]] std::expected<bool, std::string> ticket_is_live(const std::string& id) const;
+
+    /// Does the already-SPENT ticket `id` still cover a continuation call (`approval_continuation.hpp`)
+    /// by `principal` on the `expected_origin` surface, for exactly `definition_id` and
+    /// `scope_expression`? ONE read-only SELECT, no write, on the database clock. True only
+    /// when ALL hold: status approved; origin, definition_id and scope_expression equal; submitted_by
+    /// and consumed_by both equal `principal` (a non-empty one); reviewed_by non-empty and not the
+    /// submitter; request_json, request_digest and excluded_roots all empty (an UNBOUND ticket only:
+    /// a four-eyes ticket binds one request and never covers a second); consumed_at is set, no
+    /// older than `approval_continuation::kCoverSeconds` and not ahead of now by more than
+    /// `kApprovalReviewedAtSlackSeconds`; and the ticket is still inside its own 7-day lifetime
+    /// (the `ticket_is_live()` predicate), so the cover ends at whichever of the two comes first.
+    /// Anything else is `false`, never an error: a caller that
+    /// is refused learns nothing about WHICH condition failed. An empty argument or an origin that
+    /// names no concrete surface is `false` too. A store failure is an error, never `false`, so the
+    /// caller can answer it as it answers any other store fault on the lookup (fail closed, retry).
+    /// One production caller, the MCP C8 cover arm; a second caller is a security decision (the
+    /// #1398 routed row).
+    [[nodiscard]] std::expected<bool, StoreReadError>
+    covers_continuation(const std::string& id, const std::string& principal,
+                        ApprovalOrigin expected_origin, const std::string& definition_id,
+                        const std::string& scope_expression) const;
 
     /// The schedule-origin retire (#6096): settle the approved or rejected tickets `ids` of
     /// `schedule_id` once the ScheduleRunner has settled an occurrence, so a scheduled

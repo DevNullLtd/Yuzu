@@ -23,10 +23,12 @@
 #include <sqlite3.h>
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <iterator>
 #include <string>
@@ -36,6 +38,7 @@
 #ifndef _WIN32
 #include <csignal>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -266,6 +269,52 @@ TEST_CASE("CommandDedupStore: retention evicts oldest TERMINAL rows",
 
     // The oldest TERMINAL row was evicted, so it re-claims fresh.
     CHECK(t.store.claim("cmd-oldest").status == ClaimStatus::Claimed);
+}
+
+// #3678: the boundary the server's redelivery horizon is sized against. The ring keeps the newest
+// `max` TERMINAL rows by rowid and prunes only on every kPruneInterval-th record_terminal. With
+// `max == kPruneInterval` the FIRST prune runs while the table holds EXACTLY `max` terminal rows,
+// so it pins both sides of the boundary at once:
+//   * a command followed by `max - 1` newer terminals is still the oldest of `max` retained rows,
+//     and must survive that prune (a bound of `max - 1`, or an off-by-one in the LIMIT, evicts it
+//     and fails the first assertion);
+//   * after `max` MORE newer terminals the next prune must evict it (a bound that keeps extra rows,
+//     or a prune that no longer fires on cadence, fails the second assertion).
+// An earlier version used a bound of 600 beside the 512 cadence: its only prune ran with fewer
+// than 600 rows, so it passed for ANY bound from 512 to 1500 and proved nothing about the limit.
+// Reduced ring (the idiom above): this proves the SHAPE of the boundary, not the 20000 figure.
+TEST_CASE("CommandDedupStore: a terminal command survives max-1 newer terminals through a prune "
+          "and is evicted by the next prune after max more (#3678)",
+          "[command_dedup][retention][3678]") {
+    static_assert(CommandDedupStore::kMaxDedupRows == ::yuzu::kAgentDedupRingRows,
+                  "the ring bound is single-sourced in command_replay_horizon.hpp");
+    constexpr std::int64_t kRing = static_cast<std::int64_t>(CommandDedupStore::kPruneInterval);
+    auto t = make_store();
+    t.store.set_max_dedup_rows_for_test(kRing);
+
+    REQUIRE(t.store.claim("cmd-x").status == ClaimStatus::Claimed);
+    REQUIRE(t.store.record_terminal("cmd-x", "SUCCESS-X") == RecordOutcome::Recorded);
+
+    // kRing - 1 newer terminals => kRing terminal rows in total; the kRing-th record_terminal
+    // triggers the first prune with exactly kRing rows held. cmd-x must survive it.
+    for (std::int64_t i = 0; i < kRing - 1; ++i) {
+        auto id = "newer-" + std::to_string(i);
+        REQUIRE(t.store.claim(id).status == ClaimStatus::Claimed);
+        REQUIRE(t.store.record_terminal(id, "SUCCESS") == RecordOutcome::Recorded);
+    }
+    auto inside = t.store.claim("cmd-x");
+    CHECK(inside.status == ClaimStatus::Duplicate);
+    CHECK(inside.state == DedupState::Terminal);
+    CHECK(inside.response == "SUCCESS-X"); // replayed with its ORIGINAL outcome
+
+    // kRing more newer terminals => the next prune (kRing record_terminals later) keeps only the
+    // newest kRing rows, and cmd-x is no longer among them: a redelivery is a fresh claim.
+    for (std::int64_t i = 0; i < kRing; ++i) {
+        auto id = "pushout-" + std::to_string(i);
+        REQUIRE(t.store.claim(id).status == ClaimStatus::Claimed);
+        REQUIRE(t.store.record_terminal(id, "SUCCESS") == RecordOutcome::Recorded);
+    }
+    CHECK(t.store.claim("cmd-x").status == ClaimStatus::Claimed);
 }
 
 TEST_CASE("CommandDedupStore: a live in-flight row is NEVER evicted by retention (UP-1)",
@@ -809,7 +858,7 @@ TEST_CASE("dedup_quarantine: non-empty sidecars travel with the main file, empty
     write_bytes(fs::path(db.string() + "-journal"), "journal bytes");
     write_bytes(fs::path(db.string() + "-shm"), ""); // empty: holds no evidence
 
-    const auto dest = dq::quarantine_corrupt_db(db, 1234);
+    const auto dest = dq::quarantine_corrupt_db(db, 1234).dest;
     REQUIRE(dest.has_value());
     CHECK(dest->filename().string() == "command_dedup.db.corrupt-1234");
     CHECK(read_bytes(*dest) == "main");
@@ -832,7 +881,7 @@ TEST_CASE("dedup_quarantine: a taken name gets a -n suffix and an earlier quaran
     write_bytes(taken, "earlier");
     write_bytes(db, "second");
 
-    const auto dest = dq::quarantine_corrupt_db(db, 1234);
+    const auto dest = dq::quarantine_corrupt_db(db, 1234).dest;
     REQUIRE(dest.has_value());
     CHECK(dest->filename().string() == "command_dedup.db.corrupt-1234-1");
     CHECK(read_bytes(taken) == "earlier");
@@ -862,7 +911,7 @@ TEST_CASE("dedup_quarantine: a clock before 1970 still yields a name the pruner 
     yuzu::test::TempDir dir{"yuzu_test_cmddedup_qfs_"};
     const auto db = dir.path / "command_dedup.db";
     write_bytes(db, "main");
-    const auto dest = dq::quarantine_corrupt_db(db, -5);
+    const auto dest = dq::quarantine_corrupt_db(db, -5).dest;
     REQUIRE(dest.has_value());
     CHECK(dest->filename().string() == "command_dedup.db.corrupt-0");
     CHECK(dq::parse_quarantine_name("command_dedup.db.corrupt-", dest->filename().string())
@@ -919,6 +968,1020 @@ TEST_CASE("dedup_quarantine: prune keeps the newest groups and touches only well
     CHECK(fs::exists(dir.path / "echo.db.corrupt-1"));
 }
 
+namespace sq = yuzu::shared::sqlite_quarantine;
+
+TEST_CASE("dedup_quarantine: a sidecar whose rename fails is copied before the original is removed",
+          "[command_dedup][corruption][quarantine_fs]") {
+    yuzu::test::TempDir dir{"yuzu_test_cmddedup_qfs_"};
+    const auto db = dir.path / "command_dedup.db";
+    write_bytes(db, "main");
+    write_bytes(fs::path(db.string() + "-wal"), "wal bytes");
+
+    sq::FsOps ops;
+    ops.move = [](const fs::path&, const fs::path&, std::error_code& ec) {
+        ec = std::make_error_code(std::errc::permission_denied); // the injected rename failure
+    };
+    const auto r = dq::quarantine_corrupt_db(db, 1234, ops);
+    REQUIRE(r.dest.has_value());
+    CHECK(read_bytes(*r.dest) == "main");
+    CHECK(read_bytes(fs::path(r.dest->string() + "-wal")) == "wal bytes"); // preserved by copy
+    CHECK_FALSE(fs::exists(fs::path(db.string() + "-wal")));             // original gone
+    // The note replaces the former spdlog::warn: the caller logs it.
+    REQUIRE(r.notes.size() == 1);
+    CHECK(r.notes[0].find("copied") != std::string::npos);
+}
+
+#ifndef _WIN32
+TEST_CASE("dedup_quarantine: a sidecar that is a link and cannot be renamed is removed and never copied through",
+          "[command_dedup][corruption][quarantine_fs]") {
+    // copy_file follows a symlink, so without the no-follow gate a link planted at the sidecar
+    // name would have its TARGET's bytes copied into the quarantine set as evidence.
+    yuzu::test::TempDir dir{"yuzu_test_cmddedup_qfs_"};
+    const auto db = dir.path / "command_dedup.db";
+    write_bytes(db, "main");
+    const auto victim = dir.path / "victim.bin";
+    write_bytes(victim, "victim bytes");
+    const fs::path wal{db.string() + "-wal"};
+    std::error_code lec;
+    fs::create_symlink(victim, wal, lec);
+    REQUIRE_FALSE(lec);
+
+    sq::FsOps ops;
+    ops.move = [](const fs::path&, const fs::path&, std::error_code& ec) {
+        ec = std::make_error_code(std::errc::permission_denied); // the injected rename failure
+    };
+    const auto r = dq::quarantine_corrupt_db(db, 1234, ops);
+    REQUIRE(r.dest.has_value());
+    CHECK_FALSE(fs::exists(fs::path(r.dest->string() + "-wal"))); // nothing copied through
+    CHECK(fs::symlink_status(wal).type() == fs::file_type::not_found);     // link removed
+    CHECK(read_bytes(victim) == "victim bytes");                              // target untouched
+    REQUIRE(r.notes.size() == 1);
+    CHECK(r.notes[0].find("its content is not kept") != std::string::npos);
+}
+#endif
+
+TEST_CASE("dedup_quarantine: a sidecar quarantine name that is taken is never overwritten",
+          "[command_dedup][corruption][quarantine_fs]") {
+    yuzu::test::TempDir dir{"yuzu_test_cmddedup_qfs_"};
+    const auto db = dir.path / "command_dedup.db";
+    write_bytes(db, "main");
+    write_bytes(fs::path(db.string() + "-wal"), "new wal");
+    write_bytes(fs::path(db.string() + ".corrupt-1234-wal"), "stray older wal");
+
+    const auto r = dq::quarantine_corrupt_db(db, 1234);
+    REQUIRE(r.dest.has_value());
+    CHECK(r.dest->filename().string() == "command_dedup.db.corrupt-1234");
+    CHECK(read_bytes(fs::path(r.dest->string() + "-wal")) == "stray older wal"); // not replaced
+    CHECK_FALSE(fs::exists(fs::path(db.string() + "-wal"))); // the stale original still goes
+    REQUIRE(r.notes.size() == 1);
+    CHECK(r.notes[0].find("could not preserve") != std::string::npos);
+}
+
+TEST_CASE("sqlite_quarantine: a sidecar whose copy fails part-way leaves no partial file in the set",
+          "[command_dedup][corruption][quarantine_fs]") {
+    // #7472: a full disk can leave a truncated `<claimed>-wal` that would pass for the evidence.
+    yuzu::test::TempDir dir{"yuzu_test_cmddedup_qfs_"};
+    const auto db = dir.path / "command_dedup.db";
+    write_bytes(db, "main");
+    const fs::path wal{db.string() + "-wal"};
+    write_bytes(wal, "wal bytes");
+
+    int copy_calls = 0;
+    sq::FsOps ops;
+    ops.move = [](const fs::path&, const fs::path&, std::error_code& ec) {
+        ec = std::make_error_code(std::errc::permission_denied); // the injected rename failure
+    };
+    ops.copy = [&](const fs::path&, const fs::path& to, std::error_code& ec) {
+        ++copy_calls;
+        write_bytes(to, "wal"); // the part that landed before the disk filled
+        ec = std::make_error_code(std::errc::no_space_on_device);
+    };
+    const auto r = dq::quarantine_corrupt_db(db, 1234, ops);
+    REQUIRE(copy_calls == 1);
+    REQUIRE(r.dest.has_value());
+    CHECK(read_bytes(*r.dest) == "main");
+    CHECK(fs::symlink_status(fs::path(r.dest->string() + "-wal")).type() ==
+          fs::file_type::not_found);
+    CHECK(fs::symlink_status(wal).type() == fs::file_type::not_found); // source sidecar gone
+    REQUIRE(r.notes.size() == 1);
+    CHECK(r.notes[0].find("its content is not kept") != std::string::npos);
+    CHECK(r.notes[0].find("partial copy") != std::string::npos);
+    CHECK(r.notes[0].find("was removed") != std::string::npos);
+}
+
+TEST_CASE("sqlite_quarantine: a failed copy onto a quarantine name that already exists never removes it",
+          "[command_dedup][corruption][quarantine_fs]") {
+    // The destructive step must be unreachable when anything was already at the name: the copy
+    // seam fails with a NON-file_exists error, which would trigger the removal if the destination
+    // check were bypassed.
+    yuzu::test::TempDir dir{"yuzu_test_cmddedup_qfs_"};
+    const auto db = dir.path / "command_dedup.db";
+    write_bytes(db, "main");
+    const fs::path wal{db.string() + "-wal"};
+    write_bytes(wal, "new wal");
+    const fs::path kept{db.string() + ".corrupt-1234-wal"};
+    write_bytes(kept, "stray older wal");
+
+    int copy_calls = 0;
+    sq::FsOps ops;
+    ops.move = [](const fs::path&, const fs::path&, std::error_code& ec) {
+        ec = std::make_error_code(std::errc::permission_denied);
+    };
+    ops.copy = [&](const fs::path&, const fs::path&, std::error_code& ec) {
+        ++copy_calls;
+        ec = std::make_error_code(std::errc::no_space_on_device);
+    };
+    const auto r = dq::quarantine_corrupt_db(db, 1234, ops);
+    REQUIRE(r.dest.has_value());
+    CHECK(copy_calls == 0);
+    REQUIRE(fs::is_regular_file(kept));
+    CHECK(read_bytes(kept) == "stray older wal");
+    CHECK(fs::symlink_status(wal).type() == fs::file_type::not_found);
+    REQUIRE(r.notes.size() == 1);
+    CHECK(r.notes[0].find("its content is not kept") != std::string::npos);
+    CHECK(r.notes[0].find("partial copy") == std::string::npos);
+}
+
+TEST_CASE("sqlite_quarantine: a copy that reports file_exists leaves what it found at the name alone",
+          "[command_dedup][corruption][quarantine_fs]") {
+    // #7472: the name was free when this call checked it, and something took it before the copy
+    // landed (the copy seam stands in for that racer and answers file_exists). Whatever is there
+    // is not ours: it is not removed and the note does not claim a partial copy.
+    yuzu::test::TempDir dir{"yuzu_test_cmddedup_qfs_"};
+    const auto db = dir.path / "command_dedup.db";
+    write_bytes(db, "main");
+    const fs::path wal{db.string() + "-wal"};
+    write_bytes(wal, "wal bytes");
+
+    int copy_calls = 0;
+    sq::FsOps ops;
+    ops.move = [](const fs::path&, const fs::path&, std::error_code& ec) {
+        ec = std::make_error_code(std::errc::permission_denied);
+    };
+    ops.copy = [&](const fs::path&, const fs::path& to, std::error_code& ec) {
+        ++copy_calls;
+        write_bytes(to, "racer bytes");
+        ec = std::make_error_code(std::errc::file_exists);
+    };
+    const auto r = dq::quarantine_corrupt_db(db, 1234, ops);
+    REQUIRE(copy_calls == 1);
+    REQUIRE(r.dest.has_value());
+    const fs::path racer{r.dest->string() + "-wal"};
+    REQUIRE(fs::is_regular_file(racer));
+    CHECK(read_bytes(racer) == "racer bytes");
+    CHECK(fs::symlink_status(wal).type() == fs::file_type::not_found); // source sidecar gone
+    REQUIRE(r.notes.size() == 1);
+    CHECK(r.notes[0].find("its content is not kept") != std::string::npos);
+    CHECK(r.notes[0].find("partial copy") == std::string::npos);
+}
+
+#ifndef _WIN32
+TEST_CASE("sqlite_quarantine: a dangling link at the sidecar quarantine name is neither followed nor removed",
+          "[command_dedup][corruption][quarantine_fs]") {
+    // exists() reads a dangling link as absent, so the rename step runs; the move hook plants the
+    // link at its destination (as a racing writer could) and fails. The copy step must then treat
+    // the link as an entry: no copy through it, and the link stays.
+    yuzu::test::TempDir dir{"yuzu_test_cmddedup_qfs_"};
+    const auto db = dir.path / "command_dedup.db";
+    write_bytes(db, "main");
+    const fs::path wal{db.string() + "-wal"};
+    write_bytes(wal, "wal bytes");
+    const auto nowhere = dir.path / "nowhere.bin";
+
+    int copy_calls = 0;
+    bool planted = false;
+    sq::FsOps ops;
+    ops.move = [&](const fs::path&, const fs::path& to, std::error_code& ec) {
+        std::error_code lec;
+        fs::create_symlink(nowhere, to, lec);
+        planted = !lec;
+        ec = std::make_error_code(std::errc::permission_denied);
+    };
+    ops.copy = [&](const fs::path&, const fs::path&, std::error_code& ec) {
+        ++copy_calls;
+        ec = std::make_error_code(std::errc::no_space_on_device);
+    };
+    const auto r = dq::quarantine_corrupt_db(db, 1234, ops);
+    REQUIRE(planted);
+    REQUIRE(r.dest.has_value());
+    const fs::path link{r.dest->string() + "-wal"};
+    CHECK(copy_calls == 0);
+    CHECK(fs::is_symlink(link));
+    CHECK_FALSE(fs::exists(nowhere)); // nothing was created through the link
+    CHECK(fs::symlink_status(wal).type() == fs::file_type::not_found);
+    REQUIRE(r.notes.size() == 1);
+    CHECK(r.notes[0].find("its content is not kept") != std::string::npos);
+}
+
+TEST_CASE("sqlite_quarantine: a partial sidecar copy that cannot be removed is reported and left in place",
+          "[command_dedup][corruption][quarantine_fs]") {
+    // #7472: the removal is the one destructive step, so its failure is reported, never hidden.
+    // The copy seam leaves a partial file and then makes the directory read-only, which fails the
+    // removal of that partial and of the source sidecar alike (the second note).
+    if (::geteuid() == 0)
+        SKIP("root bypasses directory permissions; the removal cannot be made to fail");
+    yuzu::test::TempDir dir{"yuzu_test_cmddedup_qfs_"};
+    const auto db = dir.path / "command_dedup.db";
+    write_bytes(db, "main");
+    const fs::path wal{db.string() + "-wal"};
+    write_bytes(wal, "wal bytes");
+
+    struct RestorePerms {
+        fs::path d;
+        ~RestorePerms() {
+            std::error_code e;
+            fs::permissions(d, fs::perms::owner_all, fs::perm_options::replace, e);
+        }
+    } restore{dir.path};
+    int copy_calls = 0;
+    sq::FsOps ops;
+    ops.move = [](const fs::path&, const fs::path&, std::error_code& ec) {
+        ec = std::make_error_code(std::errc::permission_denied);
+    };
+    ops.copy = [&](const fs::path&, const fs::path& to, std::error_code& ec) {
+        ++copy_calls;
+        write_bytes(to, "wal");
+        std::error_code pec;
+        fs::permissions(dir.path, fs::perms::owner_read | fs::perms::owner_exec,
+                        fs::perm_options::replace, pec);
+        REQUIRE_FALSE(pec);
+        ec = std::make_error_code(std::errc::no_space_on_device);
+    };
+    const auto r = dq::quarantine_corrupt_db(db, 1234, ops);
+    REQUIRE(copy_calls == 1);
+    REQUIRE(r.dest.has_value());
+    const fs::path partial{r.dest->string() + "-wal"};
+    CHECK(fs::is_regular_file(partial)); // the removal failed, so the partial is still there
+    REQUIRE(r.notes.size() == 2);
+    CHECK(r.notes[0].find("its content is not kept") != std::string::npos);
+    CHECK(r.notes[0].find("could not be removed") != std::string::npos);
+    CHECK(r.notes[0].find("was removed") == std::string::npos);
+    CHECK(r.notes[1].find("a stale sidecar may remain") != std::string::npos); // the source too
+}
+#endif
+
+#ifndef _WIN32
+TEST_CASE("dedup_quarantine: a dangling symlink at a sidecar name travels into the quarantine set as a link",
+          "[command_dedup][corruption][quarantine_fs]") {
+    // exists() FOLLOWS a link, so a dangling `<db>-wal` read as absent and stayed at the live
+    // name, where the fresh store's SQLite would create its WAL through it.
+    yuzu::test::TempDir dir{"yuzu_test_cmddedup_qfs_"};
+    const auto db = dir.path / "x.db";
+    write_bytes(db, "main");
+    const fs::path wal{db.string() + "-wal"};
+    std::error_code lec;
+    fs::create_symlink(dir.path / "nowhere.bin", wal, lec);
+    if (lec == std::errc::operation_not_permitted || lec == std::errc::permission_denied)
+        SKIP("cannot create a symlink here: " << lec.message());
+    REQUIRE_FALSE(lec);
+
+    const auto r = dq::quarantine_corrupt_db(db, 5);
+    REQUIRE(r.dest.has_value());
+    CHECK(fs::is_symlink(fs::path(r.dest->string() + "-wal")));                // carried as a link
+    CHECK(fs::symlink_status(wal).type() == fs::file_type::not_found);        // nothing at the live name
+    CHECK_FALSE(fs::exists(dir.path / "nowhere.bin"));                         // nothing created through it
+}
+#endif
+
+#ifndef _WIN32
+// The descriptor copy (the default sidecar copy on POSIX). The helper is called directly where the
+// case needs a state the pre-checks in quarantine_corrupt_db would refuse first: a link at the
+// source or an entry at the destination that appears after the pre-check.
+namespace {
+int g_write_calls = 0;
+// Writes at most 3 bytes per call (a short write the copy loop must continue).
+ssize_t short_write(int fd, const void* b, std::size_t n) {
+    ++g_write_calls;
+    return ::write(fd, b, n < 3 ? n : 3);
+}
+// Lands 3 bytes, then fails like a full disk.
+ssize_t full_disk_write(int fd, const void* b, std::size_t n) {
+    if (g_write_calls++ == 0)
+        return ::write(fd, b, n < 3 ? n : 3);
+    errno = ENOSPC;
+    return -1;
+}
+// A publish that fails with something other than file_exists (a full directory).
+void full_directory_link(const fs::path&, const fs::path&, std::error_code& ec) {
+    ec = std::make_error_code(std::errc::no_space_on_device);
+}
+int g_fsync_calls = 0;
+int failing_fsync(int) {
+    ++g_fsync_calls;
+    errno = EIO;
+    return -1;
+}
+int eintr_once_fsync(int fd) {
+    if (g_fsync_calls++ == 0) {
+        errno = EINTR;
+        return -1;
+    }
+    return ::fsync(fd);
+}
+// Entries of the temporary-name form the descriptor copy writes before it links a file into place.
+std::size_t partial_temporaries(const fs::path& dir) {
+    std::size_t n = 0;
+    for (const auto& e : fs::directory_iterator(dir)) {
+        if (e.path().filename().string().find(std::string{sq::detail::kPartialInfix}) !=
+            std::string::npos)
+            ++n;
+    }
+    return n;
+}
+// The name of a temporary in `dir` (empty when there is none).
+std::string temporary_name_in(const fs::path& dir) {
+    for (const auto& e : fs::directory_iterator(dir)) {
+        const auto name = e.path().filename().string();
+        if (name.find(std::string{sq::detail::kPartialInfix}) != std::string::npos)
+            return name;
+    }
+    return {};
+}
+// Records, at every write, whether anything is at the destination name and how many temporaries exist.
+std::string g_probe_temp_name;
+fs::path g_probe_dst;
+bool g_dst_seen = false;
+std::size_t g_probe_temps = 0;
+ssize_t probing_write(int fd, const void* b, std::size_t n) {
+    std::error_code pec;
+    if (fs::symlink_status(g_probe_dst, pec).type() != fs::file_type::not_found)
+        g_dst_seen = true;
+    const auto t = partial_temporaries(g_probe_dst.parent_path());
+    g_probe_temps = t > g_probe_temps ? t : g_probe_temps;
+    if (auto name = temporary_name_in(g_probe_dst.parent_path()); !name.empty())
+        g_probe_temp_name = std::move(name);
+    return ::write(fd, b, n);
+}
+std::string mode_of(const fs::path& p) {
+    struct stat st {};
+    REQUIRE(::lstat(p.c_str(), &st) == 0);
+    return std::format("{:o}", static_cast<unsigned>(st.st_mode & 0777));
+}
+} // namespace
+
+TEST_CASE("sqlite_quarantine: the descriptor copy never reads through a link at the source",
+          "[command_dedup][corruption][quarantine_fs]") {
+    // #7472: a link swapped in at the sidecar's live name after the regular-file check must not
+    // have its TARGET copied into the quarantine set as evidence.
+    yuzu::test::TempDir dir{"yuzu_test_cmddedup_qfs_"};
+    const auto victim = dir.path / "victim.bin";
+    write_bytes(victim, "victim bytes");
+    const auto src = dir.path / "x.db-wal";
+    std::error_code lec;
+    fs::create_symlink(victim, src, lec);
+    if (lec == std::errc::operation_not_permitted || lec == std::errc::permission_denied)
+        SKIP("cannot create a symlink here: " << lec.message());
+    REQUIRE_FALSE(lec);
+    const auto dst = dir.path / "x.db.corrupt-1-wal";
+
+    std::error_code ec;
+    sq::detail::PartialCopy partial;
+    sq::detail::copy_sidecar_by_descriptor(src, dst, ec, partial);
+    CHECK(ec == std::errc::too_many_symbolic_link_levels);
+    CHECK_FALSE(partial.created);
+    CHECK(fs::symlink_status(dst).type() == fs::file_type::not_found); // nothing copied through
+    CHECK(read_bytes(victim) == "victim bytes");
+}
+
+TEST_CASE("sqlite_quarantine: the descriptor copy refuses a source that is not a regular file",
+          "[command_dedup][corruption][quarantine_fs]") {
+    yuzu::test::TempDir dir{"yuzu_test_cmddedup_qfs_"};
+    const auto src = dir.path / "x.db-wal";
+    const auto dst = dir.path / "x.db.corrupt-1-wal";
+    REQUIRE(fs::create_directories(dir.path));
+    SECTION("a directory") {
+        REQUIRE(fs::create_directory(src));
+    }
+    SECTION("a fifo (the open must not block)") {
+        REQUIRE(::mkfifo(src.c_str(), 0600) == 0);
+    }
+    std::error_code ec;
+    sq::detail::PartialCopy partial;
+    sq::detail::copy_sidecar_by_descriptor(src, dst, ec, partial);
+    CHECK(ec == std::errc::not_supported);
+    CHECK_FALSE(partial.created);
+    CHECK(fs::symlink_status(dst).type() == fs::file_type::not_found); // nothing created
+}
+
+TEST_CASE("sqlite_quarantine: the descriptor copy publishes exclusively",
+          "[command_dedup][corruption][quarantine_fs]") {
+    // #7472: an entry that appears at the quarantine name after the pre-check is neither
+    // overwritten nor written through, and is never removed as if it were a partial copy.
+    yuzu::test::TempDir dir{"yuzu_test_cmddedup_qfs_"};
+    const auto src = dir.path / "x.db-wal";
+    write_bytes(src, "wal bytes");
+    const auto dst = dir.path / "x.db.corrupt-1-wal";
+    std::error_code ec;
+    sq::detail::PartialCopy partial;
+
+    SECTION("a regular file keeps its bytes") {
+        write_bytes(dst, "racer bytes");
+        sq::detail::copy_sidecar_by_descriptor(src, dst, ec, partial);
+        CHECK(ec == std::errc::file_exists);
+        CHECK_FALSE(partial.created);
+        CHECK(read_bytes(dst) == "racer bytes");
+    }
+    SECTION("a dangling link stays a link and nothing is created through it") {
+        const auto nowhere = dir.path / "nowhere.bin";
+        std::error_code lec;
+        fs::create_symlink(nowhere, dst, lec);
+        if (lec == std::errc::operation_not_permitted || lec == std::errc::permission_denied)
+            SKIP("cannot create a symlink here: " << lec.message());
+        REQUIRE_FALSE(lec);
+        sq::detail::copy_sidecar_by_descriptor(src, dst, ec, partial);
+        CHECK(ec == std::errc::file_exists);
+        CHECK_FALSE(partial.created);
+        CHECK(fs::is_symlink(dst));
+        CHECK_FALSE(fs::exists(nowhere));
+    }
+    SECTION("a link to an existing file leaves that file as it was") {
+        const auto victim = dir.path / "victim.bin";
+        write_bytes(victim, "victim bytes");
+        std::error_code lec;
+        fs::create_symlink(victim, dst, lec);
+        if (lec == std::errc::operation_not_permitted || lec == std::errc::permission_denied)
+            SKIP("cannot create a symlink here: " << lec.message());
+        REQUIRE_FALSE(lec);
+        sq::detail::copy_sidecar_by_descriptor(src, dst, ec, partial);
+        CHECK(ec == std::errc::file_exists);
+        CHECK(fs::is_symlink(dst));
+        CHECK(read_bytes(victim) == "victim bytes");
+    }
+    CHECK(read_bytes(src) == "wal bytes"); // the source is never touched by the copy
+    CHECK(partial_temporaries(dir.path) == 0); // the temporary of a refused publish is removed
+}
+
+TEST_CASE("sqlite_quarantine: the descriptor copy is byte-exact, owner-only and continues short writes",
+          "[command_dedup][corruption][quarantine_fs]") {
+    yuzu::test::TempDir dir{"yuzu_test_cmddedup_qfs_"};
+    const auto src = dir.path / "x.db-wal";
+    const auto dst = dir.path / "x.db.corrupt-1-wal";
+    std::error_code ec;
+    sq::detail::PartialCopy partial;
+
+    SECTION("larger than one chunk, with embedded NULs") {
+        std::string big(200'000, '\0');
+        for (std::size_t i = 0; i < big.size(); ++i)
+            big[i] = static_cast<char>(i * 31 + 7);
+        write_bytes(src, big);
+        sq::detail::copy_sidecar_by_descriptor(src, dst, ec, partial);
+        CHECK_FALSE(ec);
+        CHECK(read_bytes(dst) == big);
+        CHECK(mode_of(dst) == "600");
+    }
+    SECTION("a write that lands 3 bytes at a time") {
+        write_bytes(src, "wal bytes!");
+        g_write_calls = 0;
+        sq::detail::copy_sidecar_by_descriptor(src, dst, ec, partial, &short_write);
+        CHECK_FALSE(ec);
+        CHECK(g_write_calls == 4); // 10 bytes in 3+3+3+1
+        CHECK(read_bytes(dst) == "wal bytes!");
+    }
+}
+
+TEST_CASE("sqlite_quarantine: a descriptor copy that fails part-way removes the temporary it wrote",
+          "[command_dedup][corruption][quarantine_fs]") {
+    yuzu::test::TempDir dir{"yuzu_test_cmddedup_qfs_"};
+    const auto src = dir.path / "x.db-wal";
+    write_bytes(src, "wal bytes");
+    const auto dst = dir.path / "x.db.corrupt-1-wal";
+    std::error_code ec;
+    sq::detail::PartialCopy partial;
+    g_write_calls = 0;
+    sq::detail::copy_sidecar_by_descriptor(src, dst, ec, partial, &full_disk_write);
+    CHECK(ec == std::errc::no_space_on_device);
+    CHECK(partial.created);
+    CHECK_FALSE(partial.removal);
+    CHECK(fs::symlink_status(dst).type() == fs::file_type::not_found); // 3 bytes landed, then gone
+    CHECK(partial_temporaries(dir.path) == 0); // and the temporary that held them is removed
+    CHECK(read_bytes(src) == "wal bytes");
+}
+
+TEST_CASE("sqlite_quarantine: the descriptor copy never has a file at the quarantine name until it is complete",
+          "[command_dedup][corruption][quarantine_fs]") {
+    // #8427: a process that dies mid-copy must not leave a truncated file at the quarantine name.
+    // The probe runs inside every write of a multi-chunk copy: the name is still free and exactly
+    // one temporary holds the bytes; afterwards only the final file is left.
+    yuzu::test::TempDir dir{"yuzu_test_cmddedup_qfs_"};
+    const auto src = dir.path / "x.db-wal";
+    std::string big(200'000, 'w');
+    write_bytes(src, big);
+    const auto dst = dir.path / "x.db.corrupt-1-wal";
+    std::error_code ec;
+    sq::detail::PartialCopy partial;
+    g_probe_dst = dst;
+    g_dst_seen = false;
+    g_probe_temps = 0;
+    sq::detail::copy_sidecar_by_descriptor(src, dst, ec, partial, &probing_write);
+    CHECK_FALSE(ec);
+    CHECK_FALSE(g_dst_seen);
+    CHECK(g_probe_temps == 1);
+    CHECK(read_bytes(dst) == big);
+    CHECK(partial_temporaries(dir.path) == 0);
+}
+
+TEST_CASE("sqlite_quarantine: a publish that fails with another error keeps the complete copy",
+          "[command_dedup][corruption][quarantine_fs]") {
+    // The original sidecar is dropped right after a failed copy, so a complete, synced copy whose
+    // only failure is the publish (the directory has no room for a second entry) is the last one:
+    // it is kept under its temporary name and the helper says where.
+    yuzu::test::TempDir dir{"yuzu_test_cmddedup_qfs_"};
+    const auto src = dir.path / "x.db-wal";
+    write_bytes(src, "wal bytes");
+    const auto dst = dir.path / "x.db.corrupt-1-wal";
+    std::error_code ec;
+    sq::detail::PartialCopy partial;
+    sq::detail::copy_sidecar_by_descriptor(src, dst, ec, partial, &::write, &::fsync,
+                                           &full_directory_link);
+    CHECK(ec == std::errc::no_space_on_device);
+    CHECK(partial.kept);
+    CHECK(partial.created);
+    CHECK(partial.temporary.filename().string().find(std::string{sq::detail::kPartialInfix}) !=
+          std::string::npos);
+    CHECK(read_bytes(partial.temporary) == "wal bytes");
+    CHECK(mode_of(partial.temporary) == "600");
+    CHECK(fs::symlink_status(dst).type() == fs::file_type::not_found);
+    CHECK(partial_temporaries(dir.path) == 1);
+    CHECK(read_bytes(src) == "wal bytes");
+}
+
+TEST_CASE("sqlite_quarantine: the failed-copy note names what became of the bytes",
+          "[command_dedup][corruption][quarantine_fs]") {
+    const fs::path side{"/data/echo.db-wal"};
+    const fs::path dest{"/data/echo.db.corrupt-1-wal"};
+    const fs::path temp{"/data/echo.db.corrupt-1-wal.partial-7-0"};
+
+    const auto kept = sq::detail::failed_copy_note(side, dest, "No space left on device", "",
+                                                   temp.string());
+    CHECK(kept.find("the complete copy was kept as " + temp.string()) != std::string::npos);
+    CHECK(kept.find("its content is not kept") == std::string::npos);
+
+    const auto removed = sq::detail::failed_copy_note(
+        side, dest, "No space left on device", sq::detail::removal_note({}, temp), "");
+    CHECK(removed.find("its content is not kept; the partial copy was removed") !=
+          std::string::npos);
+
+    const auto stuck = sq::detail::failed_copy_note(
+        side, dest, "No space left on device",
+        sq::detail::removal_note(std::make_error_code(std::errc::permission_denied), temp), "");
+    CHECK(stuck.find("the partial copy could not be removed from " + temp.string()) !=
+          std::string::npos);
+    CHECK(stuck.find(std::make_error_code(std::errc::permission_denied).message()) !=
+          std::string::npos);
+}
+
+TEST_CASE("sqlite_quarantine: the descriptor copy never reuses a stale temporary name",
+          "[command_dedup][corruption][quarantine_fs]") {
+    // A temporary left by a crashed copy (same pid, a later counter value) is never overwritten or
+    // reused: the copy takes the next name, and gives up with file_exists after eight collisions.
+    // The first copy reveals the counter value in use through the probe.
+    yuzu::test::TempDir dir{"yuzu_test_cmddedup_qfs_"};
+    const auto src = dir.path / "x.db-wal";
+    write_bytes(src, "wal bytes");
+    std::error_code ec;
+    sq::detail::PartialCopy partial;
+
+    const auto first = dir.path / "x.db.corrupt-1-wal";
+    g_probe_dst = first;
+    g_probe_temp_name.clear();
+    sq::detail::copy_sidecar_by_descriptor(src, first, ec, partial, &probing_write);
+    REQUIRE_FALSE(ec);
+    REQUIRE_FALSE(g_probe_temp_name.empty());
+    const auto used = std::stoul(g_probe_temp_name.substr(g_probe_temp_name.rfind('-') + 1));
+    const auto pid = ::getpid();
+    const auto stale_for = [&](const fs::path& to, unsigned long n) {
+        return fs::path(to.string() + std::string{sq::detail::kPartialInfix} + std::to_string(pid) +
+                        "-" + std::to_string(n));
+    };
+
+    SECTION("one stale name is skipped and left as found") {
+        const auto second = dir.path / "x.db.corrupt-2-wal";
+        const auto stale = stale_for(second, used + 1); // the name the next copy tries first
+        write_bytes(stale, "stale bytes");
+        sq::detail::copy_sidecar_by_descriptor(src, second, ec, partial);
+        CHECK_FALSE(ec);
+        CHECK(read_bytes(second) == "wal bytes");
+        CHECK(read_bytes(stale) == "stale bytes");
+    }
+    SECTION("eight stale names exhaust the retries without touching any of them") {
+        const auto third = dir.path / "x.db.corrupt-3-wal";
+        for (unsigned long n = used + 1; n <= used + 8; ++n)
+            write_bytes(stale_for(third, n), "stale bytes");
+        sq::detail::copy_sidecar_by_descriptor(src, third, ec, partial);
+        CHECK(ec == std::errc::file_exists);
+        CHECK_FALSE(partial.created);
+        CHECK(fs::symlink_status(third).type() == fs::file_type::not_found);
+        for (unsigned long n = used + 1; n <= used + 8; ++n)
+            CHECK(read_bytes(stale_for(third, n)) == "stale bytes");
+    }
+    CHECK(read_bytes(src) == "wal bytes");
+}
+
+TEST_CASE("sqlite_quarantine: a stray temporary of a crashed copy is never read as quarantined evidence",
+          "[command_dedup][corruption][quarantine_fs]") {
+    yuzu::test::TempDir dir{"yuzu_test_cmddedup_qfs_"};
+    const std::string stem = "x.db.corrupt-";
+    CHECK(sq::parse_quarantine_name(stem, "x.db.corrupt-1-wal").has_value());
+    CHECK_FALSE(sq::parse_quarantine_name(stem, "x.db.corrupt-1-wal.partial-123-0").has_value());
+
+    const auto db = dir.path / "x.db";
+    for (const char* e : {"1", "2", "3", "4", "5"})
+        write_bytes(fs::path(db.string() + ".corrupt-" + e), "old");
+    const fs::path stray{db.string() + ".corrupt-3-wal.partial-123-0"};
+    write_bytes(stray, "truncated");
+    sq::prune_old_quarantines(db, fs::path(db.string() + ".corrupt-5"), 3);
+    CHECK(fs::exists(stray)); // a bystander: never counted, never pruned
+    CHECK_FALSE(fs::exists(fs::path(db.string() + ".corrupt-1")));
+    CHECK(fs::exists(fs::path(db.string() + ".corrupt-5")));
+}
+
+TEST_CASE("sqlite_quarantine: a failed flush keeps the complete copy and reports it",
+          "[command_dedup][corruption][quarantine_fs]") {
+    // The earlier copy_file never fsynced, so a flush error must not turn a finished copy into none.
+    yuzu::test::TempDir dir{"yuzu_test_cmddedup_qfs_"};
+    const auto src = dir.path / "x.db-wal";
+    write_bytes(src, "wal bytes");
+    const auto dst = dir.path / "x.db.corrupt-1-wal";
+    std::error_code ec;
+    sq::detail::PartialCopy partial;
+    g_fsync_calls = 0;
+    sq::detail::copy_sidecar_by_descriptor(src, dst, ec, partial, &::write, &failing_fsync);
+    CHECK_FALSE(ec);
+    CHECK(partial.created);
+    CHECK(partial.unsynced);
+    CHECK(partial.sync_error == std::errc::io_error);
+    CHECK(g_fsync_calls == 1);
+    CHECK(read_bytes(dst) == "wal bytes");
+    CHECK(mode_of(dst) == "600");
+    CHECK(partial_temporaries(dir.path) == 0);
+}
+
+TEST_CASE("sqlite_quarantine: an interrupted flush is retried",
+          "[command_dedup][corruption][quarantine_fs]") {
+    yuzu::test::TempDir dir{"yuzu_test_cmddedup_qfs_"};
+    const auto src = dir.path / "x.db-wal";
+    write_bytes(src, "wal bytes");
+    const auto dst = dir.path / "x.db.corrupt-1-wal";
+    std::error_code ec;
+    sq::detail::PartialCopy partial;
+    g_fsync_calls = 0;
+    sq::detail::copy_sidecar_by_descriptor(src, dst, ec, partial, &::write, &eintr_once_fsync);
+    CHECK_FALSE(ec);
+    CHECK_FALSE(partial.unsynced);
+    CHECK(g_fsync_calls == 2);
+    CHECK(read_bytes(dst) == "wal bytes");
+}
+
+TEST_CASE("sqlite_quarantine: the default sidecar copy preserves the bytes owner-only and drops the original",
+          "[command_dedup][corruption][quarantine_fs]") {
+    // The whole path with no copy seam: only the rename is made to fail.
+    yuzu::test::TempDir dir{"yuzu_test_cmddedup_qfs_"};
+    const auto db = dir.path / "command_dedup.db";
+    write_bytes(db, "main");
+    const fs::path wal{db.string() + "-wal"};
+    write_bytes(wal, "wal bytes");
+
+    sq::FsOps ops;
+    ops.move = [](const fs::path&, const fs::path&, std::error_code& ec) {
+        ec = std::make_error_code(std::errc::permission_denied);
+    };
+    const auto r = dq::quarantine_corrupt_db(db, 1234, ops);
+    REQUIRE(r.dest.has_value());
+    const fs::path copied{r.dest->string() + "-wal"};
+    CHECK(read_bytes(copied) == "wal bytes");
+    CHECK(mode_of(copied) == "600");
+    CHECK(fs::symlink_status(wal).type() == fs::file_type::not_found);
+    REQUIRE(r.notes.size() == 1);
+    CHECK(r.notes[0].find("copied") != std::string::npos);
+}
+#endif
+
+TEST_CASE("sqlite_quarantine: claim_quarantine_name moves one file and no sidecar",
+          "[command_dedup][corruption][quarantine_fs]") {
+    yuzu::test::TempDir dir{"yuzu_test_cmddedup_qfs_"};
+    const auto db = dir.path / "x.db";
+    write_bytes(db, "main");
+    write_bytes(fs::path(db.string() + "-wal"), "wal");
+
+    const auto dest = sq::claim_quarantine_name(db, 77, ".planted-");
+    REQUIRE(dest.has_value());
+    CHECK(dest->filename().string() == "x.db.planted-77");
+    CHECK(read_bytes(*dest) == "main");
+    CHECK_FALSE(fs::exists(db));
+    CHECK(read_bytes(fs::path(db.string() + "-wal")) == "wal"); // the sidecar stays put
+    CHECK_FALSE(fs::exists(fs::path(dest->string() + "-wal")));
+}
+
+TEST_CASE("sqlite_quarantine: two claims in the same second never overwrite each other",
+          "[command_dedup][corruption][quarantine_fs]") {
+    yuzu::test::TempDir dir{"yuzu_test_cmddedup_qfs_"};
+    const auto db = dir.path / "x.db";
+    write_bytes(db, "first");
+    const auto a = sq::claim_quarantine_name(db, 5, ".corrupt-");
+    write_bytes(db, "second");
+    const auto b = sq::claim_quarantine_name(db, 5, ".corrupt-");
+    write_bytes(db, "third");
+    const auto c = sq::claim_quarantine_name(db, -9, ".corrupt-"); // clamps to 0
+    REQUIRE((a && b && c));
+    CHECK(a->filename().string() == "x.db.corrupt-5");
+    CHECK(b->filename().string() == "x.db.corrupt-5-1");
+    CHECK(c->filename().string() == "x.db.corrupt-0");
+    CHECK(read_bytes(*a) == "first");
+    CHECK(read_bytes(*b) == "second");
+}
+
+TEST_CASE("sqlite_quarantine: a filesystem without hard links fails the claim closed and names the cause",
+          "[command_dedup][corruption][quarantine_fs]") {
+    yuzu::test::TempDir dir{"yuzu_test_cmddedup_qfs_"};
+    const auto db = dir.path / "x.db";
+    write_bytes(db, "main");
+    sq::FsOps ops;
+    ops.link = [](const fs::path&, const fs::path&, std::error_code& ec) {
+        ec = std::make_error_code(std::errc::operation_not_permitted); // e.g. FAT
+    };
+    std::vector<std::string> notes;
+    CHECK_FALSE(sq::claim_quarantine_name(db, 5, ".corrupt-", &notes, ops).has_value());
+    REQUIRE(notes.size() == 1);
+    CHECK(notes[0].find("hard links") != std::string::npos);
+    CHECK(read_bytes(db) == "main"); // untouched, and no rename fallback ran
+    for (const auto& e : fs::directory_iterator(dir.path))
+        CHECK(e.path() == db);
+}
+
+TEST_CASE("sqlite_quarantine: when every quarantine name is taken the claim gives up and the file stays",
+          "[command_dedup][corruption][quarantine_fs]") {
+    // The injected link answers "exists" for every name, so the claim must stop after exactly
+    // kMaxClaimAttempts tries (no unbounded loop) and refuse rather than overwrite anything.
+    yuzu::test::TempDir dir{"yuzu_test_cmddedup_qfs_"};
+    const auto db = dir.path / "x.db";
+    write_bytes(db, "main");
+    int calls = 0;
+    sq::FsOps ops;
+    ops.link = [&calls](const fs::path&, const fs::path&, std::error_code& ec) {
+        ++calls;
+        ec = std::make_error_code(std::errc::file_exists);
+    };
+    std::vector<std::string> notes;
+    CHECK_FALSE(sq::claim_quarantine_name(db, 5, ".corrupt-", &notes, ops).has_value());
+    CHECK(calls == sq::kMaxClaimAttempts);
+    REQUIRE(notes.size() == 1);
+    CHECK(notes[0].find("every quarantine name") != std::string::npos);
+    CHECK(read_bytes(db) == "main"); // the original is untouched
+}
+
+TEST_CASE("sqlite_quarantine: a failed drop of the original gives the claim back",
+          "[command_dedup][corruption][quarantine_fs]") {
+    // The real link succeeds but the original name cannot be dropped (the injected remove refuses
+    // it, as a read-only directory or a Windows sharing violation would). The claim must be
+    // released, so the file is at ONE name, not two.
+    yuzu::test::TempDir dir{"yuzu_test_cmddedup_qfs_"};
+    const auto file = dir.path / "x.db";
+    write_bytes(file, "main");
+    fs::path dest = file;
+    dest += ".corrupt-5";
+    sq::FsOps ops;
+    ops.remove = [&](const fs::path& name, std::error_code& ec) {
+        if (name == file)
+            ec = std::make_error_code(std::errc::permission_denied);
+        else
+            fs::remove(name, ec);
+    };
+    std::vector<std::string> notes;
+    CHECK_FALSE(sq::claim_quarantine_name(file, 5, ".corrupt-", &notes, ops).has_value());
+    REQUIRE(notes.size() == 1);
+    CHECK(notes[0].find("could not drop") != std::string::npos);
+    CHECK_FALSE(fs::exists(dest));      // the claim was given back
+    CHECK(read_bytes(file) == "main");  // the original is untouched
+    CHECK(fs::hard_link_count(file) == 1);
+}
+
+TEST_CASE("sqlite_quarantine: a claim that cannot be given back is reported as a stray name",
+          "[command_dedup][corruption][quarantine_fs]") {
+    // As above, but the undo remove fails too: the caller is told which stray name is left
+    // behind, and both names still refer to the one file (nothing was lost).
+    yuzu::test::TempDir dir{"yuzu_test_cmddedup_qfs_"};
+    const auto file = dir.path / "x.db";
+    write_bytes(file, "main");
+    fs::path dest = file;
+    dest += ".corrupt-5";
+    sq::FsOps ops;
+    ops.remove = [](const fs::path&, std::error_code& ec) {
+        ec = std::make_error_code(std::errc::permission_denied);
+    };
+    std::vector<std::string> notes;
+    CHECK_FALSE(sq::claim_quarantine_name(file, 5, ".corrupt-", &notes, ops).has_value());
+    REQUIRE(notes.size() == 2);
+    CHECK(notes[0].find("could not drop") != std::string::npos);
+    CHECK(notes[1].find("could not release the claim") != std::string::npos);
+    CHECK(notes[1].find("stray name") != std::string::npos);
+    CHECK(read_bytes(dest) == "main"); // the stray name is still there, the same file
+    CHECK(read_bytes(file) == "main"); // the original is untouched
+    CHECK(fs::hard_link_count(file) == 2);
+}
+
+// #1527. The claim is bound to the regular file that was judged, not to a name. The three cases
+// below drive the binding directly: a link already at the name is refused before any link; a
+// link the link step leaves at the claimed name (what Linux link(2) does to a symlink source) is
+// released, its target untouched; and a claim that lands on a DIFFERENT regular file than the one
+// judged (a second recovery put a fresh healthy file at the name, the two-process race) is
+// released and that file left alone. Identity is lstat device+inode, so POSIX only; Windows has
+// the no-follow regular-file checks and no identity (a recorded residual there).
+#ifndef _WIN32
+TEST_CASE("sqlite_quarantine: a symlink at the name is never claimed and its target untouched",
+          "[command_dedup][corruption][quarantine_fs]") {
+    yuzu::test::TempDir dir{"yuzu_test_cmddedup_qfs_"};
+    const auto victim = dir.path / "victim.bin";
+    write_bytes(victim, "victim");
+    const auto victim_mode = fs::status(victim).permissions();
+    const auto file = dir.path / "x.db";
+    std::error_code ec;
+    fs::create_symlink(victim, file, ec);
+    if (ec == std::errc::operation_not_permitted || ec == std::errc::permission_denied)
+        SKIP("cannot create a symlink here: " << ec.message());
+    REQUIRE_FALSE(ec);
+    std::vector<std::string> notes;
+    CHECK_FALSE(sq::claim_quarantine_name(file, 5, ".corrupt-", &notes).has_value());
+    REQUIRE(notes.size() == 1);
+    CHECK(notes[0].find("not a regular file") != std::string::npos);
+    CHECK(fs::hard_link_count(victim) == 1);
+    CHECK(fs::status(victim).permissions() == victim_mode);
+    CHECK(fs::is_symlink(file));
+    for (const auto& e : fs::directory_iterator(dir.path))
+        CHECK((e.path() == file || e.path() == victim));
+}
+
+TEST_CASE("sqlite_quarantine: a link left at the claimed name is released and its target never secured",
+          "[command_dedup][corruption][quarantine_fs]") {
+    yuzu::test::TempDir dir{"yuzu_test_cmddedup_qfs_"};
+    const auto victim = dir.path / "victim.bin";
+    write_bytes(victim, "victim");
+    std::error_code pec;
+    fs::permissions(victim, fs::perms::owner_all | fs::perms::group_read | fs::perms::others_read,
+                    fs::perm_options::replace, pec);
+    REQUIRE_FALSE(pec);
+    const auto victim_mode = fs::status(victim).permissions();
+    const auto db = dir.path / "x.db";
+    write_bytes(db, "corrupt");
+    std::error_code planted;
+    sq::FsOps ops;
+    ops.link = [&](const fs::path&, const fs::path& to, std::error_code& lec) {
+        fs::create_symlink(victim, to, planted); // Linux link(2) over a symlink source
+        lec = planted;
+    };
+    const auto r = sq::quarantine_corrupt_db(db, 5, ops);
+    if (planted == std::errc::operation_not_permitted || planted == std::errc::permission_denied)
+        SKIP("cannot create a symlink here: " << planted.message());
+    REQUIRE_FALSE(planted);
+    CHECK_FALSE(r.dest.has_value());
+    REQUIRE(r.notes.size() == 1);
+    CHECK(r.notes[0].find("not the file that was judged") != std::string::npos);
+    CHECK(fs::status(victim).permissions() == victim_mode); // secure() never reached it
+    CHECK(read_bytes(db) == "corrupt");                     // the original is untouched
+    fs::path dest = db;
+    dest += ".corrupt-5";
+    CHECK(fs::symlink_status(dest).type() == fs::file_type::not_found); // released
+}
+
+TEST_CASE("sqlite_quarantine: a claim landing on a file other than the one judged is released",
+          "[command_dedup][corruption][quarantine_fs]") {
+    yuzu::test::TempDir dir{"yuzu_test_cmddedup_qfs_"};
+    const auto db = dir.path / "x.db";
+    write_bytes(db, "corrupt");
+    const auto judged = sq::file_identity(db);
+    REQUIRE(judged.has_value());
+    // A second name keeps the judged inode alive while the seam frees the original name, so the
+    // fresh file below can never be handed the same inode number (ext4 recycles freed inodes).
+    const auto keep = dir.path / "judged.keep";
+    fs::create_hard_link(db, keep);
+    sq::FsOps ops;
+    ops.link = [&](const fs::path& from, const fs::path& to, std::error_code& lec) {
+        // Another recovery finished first: the corrupt file is gone and a fresh one sits at the
+        // name. The real link then claims THAT file.
+        fs::remove(from);
+        write_bytes(from, "fresh healthy rows");
+        fs::create_hard_link(from, to, lec);
+    };
+    const auto r = sq::quarantine_corrupt_db(db, 5, ops, judged);
+    CHECK_FALSE(r.dest.has_value());
+    REQUIRE(r.notes.size() == 1);
+    CHECK(r.notes[0].find("not the file that was judged") != std::string::npos);
+    CHECK(read_bytes(db) == "fresh healthy rows"); // the other recovery's file is left alone
+    CHECK(fs::hard_link_count(db) == 1);           // the claim on it was released
+    CHECK(fs::hard_link_count(keep) == 1);         // and nothing was linked to the judged file
+    fs::path dest = db;
+    dest += ".corrupt-5";
+    CHECK_FALSE(fs::exists(dest));
+}
+
+TEST_CASE("sqlite_quarantine: an original replaced after the claim: the judged file is kept under its claimed name and the fresh file keeps its name",
+          "[command_dedup][corruption][quarantine_fs]") {
+    yuzu::test::TempDir dir{"yuzu_test_cmddedup_qfs_"};
+    const auto db = dir.path / "x.db";
+    write_bytes(db, "corrupt");
+    const auto judged = sq::file_identity(db);
+    REQUIRE(judged.has_value());
+    sq::FsOps ops;
+    ops.link = [&](const fs::path& from, const fs::path& to, std::error_code& lec) {
+        // The claim lands on the judged file, then another recovery replaces the original name
+        // with a fresh file before it is dropped: that fresh file must keep its name, and the
+        // claimed name is now the judged file's only name, so it must not be unlinked either.
+        fs::create_hard_link(from, to, lec);
+        fs::remove(from);
+        write_bytes(from, "fresh healthy rows");
+    };
+    const auto r = sq::quarantine_corrupt_db(db, 5, ops, judged);
+    CHECK_FALSE(r.dest.has_value()); // still fail closed: the name holds a file nobody judged
+    REQUIRE(r.notes.size() == 1);
+    CHECK(r.notes[0].find("kept at") != std::string::npos);
+    CHECK(read_bytes(db) == "fresh healthy rows");
+    CHECK(fs::hard_link_count(db) == 1);
+    fs::path dest = db;
+    dest += ".corrupt-5";
+    CHECK(read_bytes(dest) == "corrupt"); // the evidence survives under its claimed name
+    CHECK(fs::hard_link_count(dest) == 1);
+}
+
+TEST_CASE("sqlite_quarantine: an original removed after the claim leaves the judged file under its claimed name",
+          "[command_dedup][corruption][quarantine_fs]") {
+    yuzu::test::TempDir dir{"yuzu_test_cmddedup_qfs_"};
+    const auto db = dir.path / "x.db";
+    write_bytes(db, "corrupt");
+    const auto judged = sq::file_identity(db);
+    REQUIRE(judged.has_value());
+    sq::FsOps ops;
+    ops.link = [&](const fs::path& from, const fs::path& to, std::error_code& lec) {
+        fs::create_hard_link(from, to, lec);
+        fs::remove(from); // another recovery dropped the name after our claim landed
+    };
+    std::vector<std::string> notes;
+    fs::path dest = db;
+    dest += ".corrupt-5";
+    CHECK_FALSE(sq::claim_quarantine_name(db, 5, ".corrupt-", &notes, ops, judged).has_value());
+    REQUIRE(notes.size() == 1);
+    CHECK(notes[0].find("kept at") != std::string::npos);
+    CHECK_FALSE(fs::exists(db));
+    CHECK(read_bytes(dest) == "corrupt");
+    CHECK(fs::hard_link_count(dest) == 1);
+}
+
+TEST_CASE("sqlite_quarantine: a claim that is not the judged file and cannot be released is reported as a stray name",
+          "[command_dedup][corruption][quarantine_fs]") {
+    // The claim lands on a DIFFERENT regular file (the injected link), so it is released; the
+    // release itself is refused. The caller is told which stray name is left, and the judged
+    // file is untouched at its one name.
+    yuzu::test::TempDir dir{"yuzu_test_cmddedup_qfs_"};
+    const auto db = dir.path / "x.db";
+    write_bytes(db, "corrupt");
+    const auto victim = dir.path / "victim.bin";
+    write_bytes(victim, "victim bytes");
+    fs::path dest = db;
+    dest += ".corrupt-5";
+    sq::FsOps ops;
+    ops.link = [&](const fs::path&, const fs::path& to, std::error_code& lec) {
+        fs::create_hard_link(victim, to, lec);
+    };
+    ops.remove = [&](const fs::path& name, std::error_code& ec) {
+        if (name == dest)
+            ec = std::make_error_code(std::errc::permission_denied);
+        else
+            fs::remove(name, ec);
+    };
+    std::vector<std::string> notes;
+    CHECK_FALSE(sq::claim_quarantine_name(db, 5, ".corrupt-", &notes, ops).has_value());
+    REQUIRE(notes.size() == 2);
+    CHECK(notes[0].find("not the file that was judged") != std::string::npos);
+    CHECK(notes[1].find("could not release the claim") != std::string::npos);
+    CHECK(notes[1].find("stray name") != std::string::npos);
+    CHECK(read_bytes(dest) == "victim bytes"); // the stray name is left in place
+    CHECK(fs::hard_link_count(victim) == 2);   // as the victim's second name
+    CHECK(read_bytes(db) == "corrupt");        // the judged file is intact at its one name
+    CHECK(fs::hard_link_count(db) == 1);
+}
+
+TEST_CASE("sqlite_quarantine: a name replaced before the claim is refused when the judged identity is given",
+          "[command_dedup][corruption][quarantine_fs]") {
+    yuzu::test::TempDir dir{"yuzu_test_cmddedup_qfs_"};
+    const auto db = dir.path / "x.db";
+    write_bytes(db, "corrupt");
+    const auto judged = sq::file_identity(db);
+    REQUIRE(judged.has_value());
+    // A second name keeps the judged inode alive across the replacement, so the fresh file can
+    // never be handed the same inode number (ext4 recycles freed inodes) and pass for it.
+    const auto keep = dir.path / "judged.keep";
+    fs::create_hard_link(db, keep);
+    fs::remove(db);
+    write_bytes(db, "fresh healthy rows");
+    std::vector<std::string> notes;
+    CHECK_FALSE(sq::claim_quarantine_name(db, 5, ".corrupt-", &notes, {}, judged).has_value());
+    REQUIRE(notes.size() == 1);
+    CHECK(notes[0].find("no longer the file that was judged") != std::string::npos);
+    CHECK(read_bytes(db) == "fresh healthy rows");
+    CHECK(fs::hard_link_count(keep) == 1); // no claim was ever linked to the judged file
+    for (const auto& e : fs::directory_iterator(dir.path))
+        CHECK((e.path() == db || e.path() == keep));
+}
+#endif
+
 #ifndef _WIN32
 TEST_CASE("dedup_quarantine: a dangling symlink on the wanted name is not replaced",
           "[command_dedup][corruption][quarantine_fs]") {
@@ -937,7 +2000,7 @@ TEST_CASE("dedup_quarantine: a dangling symlink on the wanted name is not replac
     REQUIRE_FALSE(ec);
     write_bytes(db, "corrupt");
 
-    const auto dest = dq::quarantine_corrupt_db(db, 1234);
+    const auto dest = dq::quarantine_corrupt_db(db, 1234).dest;
     REQUIRE(dest.has_value());
     CHECK(dest->filename().string() == "command_dedup.db.corrupt-1234-1");
     CHECK(fs::is_symlink(wanted));        // untouched
@@ -945,10 +2008,13 @@ TEST_CASE("dedup_quarantine: a dangling symlink on the wanted name is not replac
     CHECK(read_bytes(*dest) == "corrupt");
 }
 
-TEST_CASE("dedup_quarantine: when the hard link fails the rename fallback still moves it aside",
+TEST_CASE("dedup_quarantine: a directory at the database name is refused before any link and nothing moves",
           "[command_dedup][corruption][quarantine_fs]") {
-    // link(2) on a DIRECTORY fails with EPERM (not EEXIST), which is the "hard links are unavailable
-    // here" arm: the fallback must skip a taken name and rename onto the next free one.
+    // Only a regular file is ever claimed: a DIRECTORY is refused by the no-follow regular-file
+    // check before link(2) runs (a directory cannot be hard-linked anyway). There is no
+    // check-then-rename fallback (it could overwrite evidence), so the claim returns nullopt, names
+    // the cause, and the original and the earlier quarantine are untouched. The hard-links-
+    // unavailable arm itself is driven by the injected link above.
     yuzu::test::TempDir dir{"yuzu_test_cmddedup_qfs_"};
     const auto db = dir.path / "command_dedup.db";
     std::error_code ec;
@@ -959,12 +2025,12 @@ TEST_CASE("dedup_quarantine: when the hard link fails the rename fallback still 
     taken += ".corrupt-1234";
     write_bytes(taken, "earlier");
 
-    const auto dest = dq::quarantine_corrupt_db(db, 1234);
-    REQUIRE(dest.has_value());
-    CHECK(dest->filename().string() == "command_dedup.db.corrupt-1234-1");
-    CHECK(read_bytes(*dest / "inside.txt") == "payload");
-    CHECK_FALSE(fs::exists(db));
-    CHECK(read_bytes(taken) == "earlier"); // not replaced by the fallback either
+    const auto r = dq::quarantine_corrupt_db(db, 1234);
+    CHECK_FALSE(r.dest.has_value());
+    REQUIRE(r.notes.size() == 1);
+    CHECK(r.notes[0].find("not a regular file") != std::string::npos);
+    CHECK(read_bytes(db / "inside.txt") == "payload");
+    CHECK(read_bytes(taken) == "earlier");
 }
 
 namespace {
@@ -1031,6 +2097,34 @@ TEST_CASE("CommandDedupStore: a fresh store that cannot be created after a quara
     auto next = CommandDedupStore::open(path);
     REQUIRE(next.has_value());
     CHECK(next->claim("cmd-after-recovery").status == ClaimStatus::Claimed);
+}
+
+TEST_CASE("sqlite_quarantine: a failed default sidecar copy reports the partial copy removed "
+          "(whole path, no copy seam)",
+          "[command_dedup][corruption][quarantine_fs]") {
+    // Only the rename is made to fail; the real descriptor copy then creates its temporary and
+    // every write fails (EFBIG), so it removes what it made. The note must carry that outcome: it
+    // is the one branch that turns the descriptor copy's result into the operator's note.
+    yuzu::test::TempDir dir{"yuzu_test_cmddedup_qfs_"};
+    const auto db = dir.path / "command_dedup.db";
+    write_bytes(db, "main");
+    const fs::path wal{db.string() + "-wal"};
+    write_bytes(wal, "wal bytes"); // fixtures are written before the size limit is in force
+
+    sq::FsOps ops;
+    ops.move = [](const fs::path&, const fs::path&, std::error_code& ec) {
+        ec = std::make_error_code(std::errc::permission_denied);
+    };
+    FileSizeLimit no_writes;
+    const auto r = dq::quarantine_corrupt_db(db, 1234, ops);
+    REQUIRE(r.dest.has_value());
+    const fs::path partial{r.dest->string() + "-wal"};
+    CHECK(fs::symlink_status(partial).type() == fs::file_type::not_found);
+    CHECK(fs::symlink_status(wal).type() == fs::file_type::not_found);
+    REQUIRE(r.notes.size() == 1);
+    CHECK(r.notes[0].find("its content is not kept") != std::string::npos);
+    CHECK(r.notes[0].find("the partial copy was removed") != std::string::npos);
+    CHECK(partial_temporaries(dir.path) == 0); // the quarantine set holds nothing stray either
 }
 #endif
 

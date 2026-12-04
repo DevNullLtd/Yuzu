@@ -96,6 +96,21 @@ curl -s -b cookies.txt \
   --data-urlencode "yaml_source@definitions/process-list.yaml"
 ```
 
+**Versioned and MCP twins (#2146 batch C).** The same operations are available as JSON REST v1 routes and MCP tools: `POST /api/v1/instructions/yaml` (MCP `save_definition_yaml`; body `{"yaml_source": ..., "id"?: ..., "updated_at"?: ...}`, create or update) and `POST /api/v1/instructions/validate-yaml` (MCP `validate_definition_yaml`; answers `{"valid": ..., "errors": [...]}` as JSON instead of an HTML fragment). Fields-based authoring is `POST /api/v1/instructions`, `PUT` and `DELETE /api/v1/instructions/{id}` (MCP `create_definition`, `update_definition`, `delete_definition`), and `POST /api/v1/instructions/import` / `import_definition` imports an exported document. Instruction sets: `GET` and `POST /api/v1/instruction-sets`, `DELETE /api/v1/instruction-sets/{id}` (MCP `list_instruction_sets`, `create_instruction_set`, `delete_instruction_set`). See the REST API reference section "Instruction Authoring and Instruction Sets" and the MCP tool table for the exact fields.
+
+Things that differ from the legacy routes:
+
+- **Audit-first.** The twin write routes and tools write an `attempted` audit row before they change anything, and refuse (503 with `Sec-Audit-Failed: true`, or an MCP error) without changing anything when that row cannot be stored.
+- **Approval at the supervised MCP tier.** `InstructionDefinition:Write` now requires an approval ticket at that tier, because an unticketed update could set `approval_mode` to `auto` or repoint `plugin` and `action`, after which an existing schedule or an operator-tier run needs no human. A supervised-tier MCP token therefore gets `403` on the legacy `POST /api/instructions`, `PUT /api/instructions/{id}`, `POST /api/instructions/import` and `POST /api/instructions/yaml` routes and on the response-template write routes, as well as on the twins. Instruction-set writes are not gated.
+- **Default `approval_mode`.** A create without `approval_mode` stores `auto`, which means later runs by schedules or by an operator-tier caller need no human approval. Set `role-gated` or `always` when a person must approve each run.
+- **Bounds.** The field twins (`POST /api/v1/instructions`, `PUT /api/v1/instructions/{id}` and the MCP tools) require `plugin` and `action` to be at most 128 characters of `A-Za-z0-9._-`, `gather_ttl_seconds` to be 1 to 86400 and `response_ttl_days` to be 1 to 3650, and refuse an unknown key. A `plugin` that is present must be non-empty (`{"plugin":""}` is a `400`, so an update cannot blank the column; the legacy `PUT /api/instructions/{id}` refuses it the same way when the stored plugin is set); an empty `action` is still storable. The YAML twins (`validate-yaml`, `yaml`, and the MCP `validate_definition_yaml` / `save_definition_yaml`) apply the same `name` (1 to 128) and `version` (at most 64) bounds to the parsed YAML, and a `description` of at most 16384 bytes (not the 512 of the JSON field twins: the bundled content carries descriptions past 512 bytes), in the one error list validate and save share, and refuse a YAML source with a NUL byte or over 1 MiB without parsing it. The `id` of a YAML save is at most 128 bytes. The operator import (the twins and the legacy `POST /api/instructions/import`, not the boot seed) bounds `name`, `version`, `instruction_set_id` and `description` (16384 bytes), applies the `plugin` / `action` character and length check (a signed document's `yaml_source` values included) and lowercases `action`. A new definition's `id` may not be `.` or `..` (any create path, including the import, the YAML save and the dashboard create; a stored row with such an id is unchanged). A NUL byte in `type`, `parameter_schema`, `result_schema`, `concurrency_mode`, `visualization_spec` or `response_templates_spec` is refused `400` naming the field on every create, import and update path (an import document's `\u0000` escape included), where it would otherwise be a store fault. The dashboard create and the dashboard `validate-yaml` apply the `plugin` / `action` rule, and the dashboard update applies it to a `plugin` or `action` the request changes (a stored odd value stays editable through other fields); the dashboard routes do not apply the other bounds, and the dashboard YAML save applies none of these; the NUL refusal is in the store and applies to them too.
+- **Optimistic concurrency.** `PUT /api/v1/instructions/{id}` and `DELETE /api/v1/instructions/{id}?expected_updated_at=<n>` take an optional `expected_updated_at` (MCP: `update_definition` and `delete_definition`); when the stored definition no longer carries that `updated_at` the call is refused 409 and the row is unchanged. `updated_at` is a monotonic version token that moves on every write of the row (it is no longer exactly the epoch second of the write, so do not show it as a time of day). At the supervised MCP tier the MCP `update_definition`, `delete_definition` and an id-bearing `save_definition_yaml` require it, because the approver approves one version of the definition; a token that is already stale, missing or out of range is refused before an approval ticket is minted.
+- **Import size and trust.** The REST v1 import route and the MCP tool admit 4 MiB where the legacy import route admits 16 MiB. An import may carry a signature, which is checked against the `publicKey` in the same request (there is no trust anchor), so it proves the document was not altered, not who authored it (a holder of `InstructionDefinition:Write` can sign with a key of their own; unsigned create and YAML save are separate paths, and `POST /api/product-packs` is the only other signature-gated route). An export carries no `signature` or `publicKey`, so a signed document is produced outside the product.
+- **Legacy update audit.** The success row of the legacy `PUT /api/instructions/{id}` and of the dashboard YAML save (`POST /api/instructions/yaml`, update branch) records a change of `plugin`, `action`, `approval_mode`, `concurrency_mode` or `enabled` as `old -> new` (the YAML save cannot change `enabled`). `concurrency_mode` is recorded because it is bound into what a run executes. `name`, `version`, `type` and `description` are recorded only when the change also clears the stored YAML (see "A field edit clears a stored YAML" below), so `type` is recorded only in that case. The success row of the legacy `DELETE /api/instructions/{id}` carries the deleted definition's `name`, `plugin`, `action`, `approval_mode`, `concurrency_mode` and `enabled`.
+- **Import creator.** The v1 and MCP import twins record the authenticated principal as `created_by` and ignore the document's `created_by` (the signature covers `yaml_source` only, so the field is unsigned). The legacy import route does the same: the document's `created_by` is ignored there too, and a caller with no resolvable session is stored with an empty creator.
+- **Deleting a referenced definition (v1 `DELETE` and MCP `delete_definition`).** A definition that a schedule, a live workflow step or a policy fragment (check, fix or post-check) names is refused `409` with the referrers listed, instead of leaving them silently inert (a schedule would skip as `definition_unknown`, a policy check would stop maturing verdicts). Remove each referrer or point it at another definition, then delete. A failed or unconfigured reference check is `503` and deletes nothing. The legacy `DELETE /api/instructions/{id}` runs the same check, and so does a product-pack uninstall for every definition the pack carries (`DELETE /api/product-packs/{id}` is refused `409` before any item is deleted; the pack's own workflows are not counted, nor are its own policy fragments unless a policy still uses one, because that fragment survives the uninstall and stays live; the `409` then names the policy, and the way forward is to delete that policy and retry; a store error part-way through the uninstall is a `503` that leaves the earlier deletes done and the pack listed, and retrying the same `DELETE` finishes it). The Instructions page's Delete button shows a refusal as an error toast. A product pack that merely contains the definition is advisory: the delete's success audit row ends with `packs=<id>,...` and the delete goes ahead. The check is advisory, not transactional: a schedule created between the check and the delete is not seen.
+- **A field edit clears a stored YAML.** `PUT /api/v1/instructions/{id}` and MCP `update_definition` clear the stored `yaml_source` when they change `name`, `description`, `version`, `type`, `plugin`, `action` or `approval_mode` on a definition that has one (the legacy `PUT /api/instructions/{id}` does the same), so a later YAML round trip cannot silently revert the edit; the audit detail ends with `yaml_source cleared yaml_source_bytes=<n> yaml_source_sha256=<hex>` (`yaml_source_sha256` is left out if the digest cannot be computed), the size and SHA-256 of the cleared text, so it can be matched to a backup or an export. When a clear happens, the detail also says which of `name`, `version` and `type` changed (`old -> new`) and that the `description` did (`description: changed <old> -> <new> bytes`, sizes only), just before that suffix. A change to `enabled` alone does not clear it, because a YAML save never writes `enabled`. To keep a YAML as the source of truth, edit it and save it with `POST /api/v1/instructions/yaml` instead.
+
 ### Dashboard YAML Editor
 
 The Instruction Management page provides two authoring modes:
@@ -264,7 +279,7 @@ spec:
 | `parameters` | object | No | `{}` | Input parameter schema. See [Section 5](#5-parameter-type-system). |
 | `result` | object | No | `{}` | Output column schema. See [Section 6](#6-result-schema-and-aggregation). |
 | `readablePayload` | string | No | `""` | Template for audit display. Supports `${paramName}` interpolation. |
-| `gather` | object | No | -- | `ttlSeconds`: agent response window (default 300). |
+| `gather` | object | No | -- | `ttlSeconds`: response window (default 300). A silent device is marked `timed_out` after max(`ttlSeconds`, 660) seconds without a signal. See [Execution lifecycle](#10-execution-lifecycle). |
 | `response` | object | No | -- | `retentionDays`: how long to keep response data (default 90). |
 | `approval` | object | No | -- | `mode`: `auto`, `role-gated`, or `always`. See [Section 7](#7-approval-workflows). |
 | `permissions` | object | No | -- | `executeRoles` and `authorRoles` arrays. |
@@ -280,7 +295,7 @@ spec:
 | `concurrency` | string | `per-device` | One of: `per-device`, `per-definition`, `per-set`, `global:<N>`, `unlimited`. Only `per-device` is enforced — see [Section 8](#8-concurrency-model). |
 | `stagger.maxDelaySeconds` | int | `0` | Max random delay per agent before execution. `0` = no stagger. |
 | `stagger.fixedDelaySeconds` | int | `0` | Fixed delay per agent before execution, added before the random stagger. `0` = no fixed delay. Total wait = `fixedDelaySeconds` + random(`0`, `maxDelaySeconds`). |
-| `minSuccessPercent` | int | `100` | Minimum success percentage. `0` = best-effort. |
+| `minSuccessPercent` | int | `100` | Minimum success percentage. `0` = best-effort. Not applied to run status: `succeeded` requires every intended device. |
 
 ### Compatibility
 
@@ -364,7 +379,7 @@ curl -s -b cookies.txt \
     "description": "Service inspect, start, stop, restart"
   }'
 
-# Delete a set (cascades to contained definitions)
+# Delete a set (the definitions in it are kept; their instruction_set_id is cleared)
 curl -s -b cookies.txt \
   -H "Origin: http://localhost:8080" \
   -X DELETE http://localhost:8080/api/instruction-sets/abc123
@@ -508,14 +523,15 @@ publisher authentication. See [REST API](rest-api.md).
   Any public import skips the tombstone, whether signed or unsigned under `--allow-unsigned-definitions`
   (both run as a non-seed insert), so the replacement lands and later boots leave it alone. The tombstone is
   permanent: a replaced bundled definition never receives later bundled corrections from the reseed.
-- The delete removes only the definition row. A schedule that references the id has its occurrences skipped
+- The delete removes only the definition row (this step uses the legacy `DELETE /api/instructions/{id}`; both it and `DELETE /api/v1/instructions/{id}` refuse a definition that a schedule, live workflow or policy fragment names with a `409`, so this replacement needs those unlinked first and re-created after step 5). A schedule that references the id (only possible when it was created after the delete's check) has its occurrences skipped
   and audited as `definition_unknown` until the id exists again. A policy does not name the instruction; its
   fragment does (`check_instruction`, `fix_instruction` and `post_check_instruction`, which falls back to
   `check_instruction`). Check, fix and verify dispatches that name a missing id log `unknown check/fix instruction`
   and send nothing, a remediation then reports `fix dispatch failed (unknown instruction or no agents)`, `POST /api/workflows/{id}/execute` for
   a workflow with a step that names it answers `400` (`references unknown instruction`), and a pending
-  approval keeps its `definition_id` (no foreign key was found). Check policy fragments, stored workflows and
-  pending approvals for the id before deleting. Other references were not checked.
+  approval keeps its `definition_id` (no foreign key was found). The delete itself now refuses while a schedule, a live workflow or a policy fragment names the id
+  (see the `409` above), so unlink those first; pending approvals for the id are not checked, so look at them before
+  deleting. Other references were not checked.
 - Between steps 4 and 5 the definition does not exist, and a refused import leaves it deleted. Have the corrected (and, unless the unsigned flag is set, signed) document ready and rehearsed before step 4, and do both in one maintenance window.
 
 ---
@@ -583,6 +599,7 @@ Yuzu supports three approval modes that control whether an execution requires hu
 - **Submitter cannot approve.** The account that submits an execution request cannot be the one to approve it. A different account with the appropriate role must review it (the check compares account names; see the known limitation under [Who can approve](#who-can-approve)).
 - **Comments are supported.** Both approve and reject actions accept an optional comment for the audit trail.
 - **Pending count.** The API provides a pending approval count for dashboard badges and automation polling.
+- **A policy does not run an instruction whose approval mode is not `auto`.** Policy evaluation has no approval step, so a policy check, fix or post-fix check that names such an instruction is refused and its devices show `blocked` with reason `approval_required`; creating a fragment or a policy, or enabling a policy, with such an instruction answers `400`. See [Action approval and the `blocked` status](policy-engine.md#action-approval-and-the-blocked-status).
 
 ### YAML Configuration
 
@@ -625,14 +642,13 @@ the same route, and to `POST /api/approvals/{id}/approve` and `POST /api/approva
     request returns `401` with `meta.mfa_step_up_required: true`; the dashboard prompts for the code
     inline, and a script posts the code to `/login/mfa/stepup` and retries (see
     [Step-up on high-risk surfaces](authentication.md#step-up-on-high-risk-surfaces-pr-2)). A proof
-    made before the account's current enrolment does not count: if MFA was disabled and enrolled again,
-    enter a fresh code. If the account itself has been deleted or deactivated while you were signed in,
+    must belong to the factor enrolled now: if MFA was disabled and enrolled again, the request returns the same `401` and you enter a fresh code. If the account itself has been deleted or deactivated while you were signed in,
     the decision is refused: with step-up on (the default) the central check answers first with `401`
     `MFA step-up required`, and `403` `approver_assurance_required:account_unavailable` appears only with
     `--mfa-step-up-window-secs=0` (or when the account is removed in the middle of the request). Either way, sign in again or contact an administrator.
   - **OIDC single sign-on.** There is no local factor to check. The sign-in must have carried an MFA
     method claim (`amr`) from your identity provider, on an ID token issued within the approver window
-    (at most 300 seconds, and shorter if `--mfa-step-up-window-secs` is lower). "Fresh" here means the
+    (at most 300 seconds, and shorter if `--mfa-step-up-window-secs` is set between `1` and `299`). "Fresh" here means the
     provider issued an ID token with an MFA `amr` within the window; the MFA itself may predate the token,
     because the provider can reuse its own session. You are **not** asked for a
     second factor again when you approve; real re-authentication at approval time is a planned
@@ -692,8 +708,8 @@ the same route, and to `POST /api/approvals/{id}/approve` and `POST /api/approva
   tracked in #6098 (the SAML step-up decision is #4935).
 - **`--mfa-step-up-window-secs=0` no longer lowers approval assurance.** The setting turns the step-up
   gate off for the other step-up endpoints, but approve and reject keep their enrolled-factor and
-  300-second proof requirement. A decision made before the upgrade gains no retroactive assurance;
-  see [Upgrading](upgrading.md) for how to review those.
+  300-second proof requirement. A decision made before this control existed gains no retroactive assurance;
+  see [Upgrading](upgrading.md).
 
 **MCP clients cannot approve.** MCP callers authenticate with a bearer token and the MCP transport runs no MFA step-up, so the MCP tools
 `approve_request` and `reject_request` always return a typed refusal, whatever credential the caller used
@@ -848,7 +864,7 @@ The ScheduleEngine supports recurring instruction executions with four frequency
 A server-side poller checks for due schedules every 30 seconds, so a fire can
 land up to ~30 seconds after its due time — but firing is now two stages, not
 one. At fire time the poller creates a tracked execution (attributed to the
-schedule's creator, appearing immediately in the Executions history) and
+schedule's creator, appearing immediately in the Executions history; the creator is re-authorized at every fire, and with RBAC off a creator who is no longer an administrator can no longer fire a mutating action, while Read-class actions still fire; the hold rule is in [server-admin.md](server-admin.md)) and
 commits a durable occurrence to the command outbox, emitting an
 `instruction.schedule_fired` audit event with result `queued`. A leader-gated
 delivery loop then drains the outbox and performs the actual dispatch, within
@@ -856,11 +872,89 @@ delivery loop then drains the outbox and performs the actual dispatch, within
 Delivery emits its own `command.outbox_delivered` audit event recording the
 real send outcome: `success` (dispatched, with the agents-reached count),
 `failure` (no agents currently in scope — recorded and skipped, not retried;
-or a malformed occurrence), or `denied` (authority was revoked between
-enqueue and delivery). The execution row's targeted-agent count fills in at
+a malformed occurrence; or a redelivery-limit dead-letter, below), or `denied`
+(authority was revoked between enqueue and delivery). The execution row's targeted-agent count fills in at
 delivery, once the real outcome is known. A systemic delivery-gate failure
 (for example, containment status unreadable) is treated as transient: the
 same occurrence is retried with back-off rather than failed outright.
+
+A retry re-sends the occurrence's original command ID, so that an agent which
+already ran it can recognise and absorb the repeat. An agent only remembers the
+most recent 20,000 completed commands, so the server bounds how long an
+occurrence may keep being retried. It records the server's dispatch counts just
+before the first delivery attempt and, once they have advanced by 10,000 (half
+the agent's memory) before a retry, it stops: the occurrence is marked failed
+with the note `redelivery_horizon_exceeded`, a `failure`
+`command.outbox_delivered` audit event is written, and it is never sent again.
+The note is `redelivery_sequence_regressed` instead if the shared dispatch count
+went backwards, which means a database restore or a failover that lost recent
+writes.
+
+A first delivery attempt that reached no agent at all (the delivery gate was
+unreadable) does not start that count: it is recorded again at the next
+attempt. If the dispatch counts cannot be read, or recording them does not
+commit, the occurrence is held (neither sent nor failed) and tried again on the
+next cycle; an unreadable count holds every pending occurrence for that cycle.
+The `yuzu_server_command_outbox_deliver_degrade_total` and
+`yuzu_server_command_outbox_deliver_hold_cause_total{cause}` counters rise while
+that lasts. The `YuzuOutboxHeld` alert fires after a hold of several minutes,
+and `YuzuOutboxStampFailing` if recording the counts keeps failing for roughly 35 to 45 minutes or more.
+An occurrence that was already being retried keeps counting dispatches during a
+hold, so it can be dead-lettered once the counts are readable again.
+
+**After a dead-letter (the run was marked failed and will not be retried).** The failed occurrence may have executed once, or may
+never have been sent at all (for example while a delivery gate stayed unreadable
+on some agents). To find it, use the `query_audit_log` tool (or the dashboard's
+audit page) with action `command.outbox_delivered`, and look for rows whose
+result is `failure` and whose detail contains `redelivery_horizon_exceeded` or
+`redelivery_sequence_regressed`. The detail starts with the scheduled run's
+source, occurrence, plugin and action, so search within it rather than for a
+prefix. Every successful scheduled run writes a row for the same action, so on a
+busy server a failure can be several pages back: give `query_audit_log` a `since`
+and `until` and page with `offset`. The row names the command ID as its target and
+carries the execution ID and the first eight characters of any approval ID. Open
+that execution in the Executions history, check which agents responded, then run
+the instruction again by hand if it did not complete. If the occurrence needed an approval, that ticket is spent (a failed
+occurrence keeps its ticket consumed), so request a new one (see
+[Who can approve](#who-can-approve)). The next scheduled occurrence is
+unaffected and fires normally. The occurrence's execution row is not cancelled by
+this step. If no agent has answered by the next stuck-execution sweep, which runs
+roughly every 15 minutes and looks at executions that are over 30 minutes old,
+the sweep may cancel it, including an execution whose agents were reached but
+have not responded yet; until then it can look in-flight.
+
+The count is an estimate, not a clock, and it can err in both directions.
+
+*It can end a run early (the safe direction).* It is fleet-wide, so any
+operator's or any push's dispatches advance it: a Guardian, asset-tag or sync
+push counts once for every target, and one push to 10,000 devices ends every
+occurrence that is waiting to be retried at that moment. Guardian control messages
+count although they take no place in the agent's memory. A long gateway-directory
+outage in which many occurrences are being retried also ages them, because each
+retry counts as a dispatch. After a change of leadership on the server, the new
+leader also charges every unrecorded dispatch it has made since it started,
+however old, so a server that once failed to record 10,000 dispatches ends every
+waiting occurrence at each later leadership change until it is restarted.
+
+*It can fail to end a run in time (the unsafe direction).* Dispatches whose
+record failed to write are counted only by the server process that made them. A
+different server replica, or an earlier run of the same server that has since
+restarted or been taken over by another replica, takes that count with it: after a
+restart the server cannot tell how many such dispatches passed, so the limit can
+trip late. Four other cases also let it trip late: a command dispatched before the
+first attempt but delivered to the agent after it is not counted; a database
+restore that leaves the dispatch count still above a waiting occurrence's recorded
+value reads as small progress; a server replica working from an out-of-date view
+can still send an occurrence that another replica has just marked failed; and the
+dispatch count cannot see an agent whose own memory was lost. Agents running
+without a working command-dedup store are not protected at all: they re-run every
+redelivery. None of this is closed by this change; the sound close, in which the
+agent refuses an ID older than its own memory, is a protocol change and is not part
+of it.
+
+It is not a time limit, so an occurrence stuck on a quiet fleet is not ended by
+it. The dispatch-count part of the retry limit is delivered under #3678; a
+time-based cap and a retry-count cap remain open under #4167.
 
 Approval-gated runs (the schedule's `requires_approval` flag, or a definition
 whose `approvalMode` is not `auto` — there is no operator session on the
@@ -947,13 +1041,27 @@ Each scheduled dispatch creates a normal `Execution` record. The schedule tracks
 
 ### States
 
-An execution progresses through these states:
+An execution record has one of these statuses:
 
 ```
-pending → dispatching → gathering → completed
-                                  → failed
-                                  → cancelled
+running → succeeded
+        → completed
+        → cancelled
+pending   (a rerun record: nothing is sent)
 ```
+
+| Status | Meaning |
+|---|---|
+| `running` | At least one contacted device is still awaited, or the run is not yet finished. |
+| `succeeded` | Every intended device answered successfully. |
+| `completed` | Finished, but not recorded as fully successful: a device failed, timed out, could not be delivered to, has an unknown outcome or was never reached, or the run's device list was partial or not saved. |
+| `cancelled` | Marked cancelled. |
+
+On the Executions page a `completed` run shows "N failed" or "Not fully successful" and is never shown as successful; the status filter for it is "Completed, not fully successful".
+
+**Coverage.** `GET /api/v1/executions/{id}` and the MCP tool `get_execution_status` carry a `coverage` object counting the intended devices and what happened to them. It gives counts only. The `?include=agents` expansion and `get_execution_status` list the devices the server gave up on as `timed_out` or `unknown`; no route lists the devices that were never reached. See [the REST reference](rest-api.md#get-apiv1executionsidincludeagents).
+
+**Response deadline.** A contacted device that sends nothing is marked `timed_out` after the response window: the definition's `gather.ttlSeconds` (300 when none applies; software sync 300 plus `delay_max_s`), never less than 660 seconds without a signal. `timed_out` means the server recorded no result. A longer window does not help a gateway-routed command, which the gateway forward ends at 300 seconds; a command still running then reads `unknown`. An agent does not re-send the result of a command that finishes while it is disconnected.
 
 ### Per-Agent Tracking
 
@@ -975,11 +1083,11 @@ The execution record maintains real-time counters:
 
 | Counter | Description |
 |---|---|
-| `agents_targeted` | Total agents in scope at dispatch time. |
-| `agents_responded` | Agents that have sent at least one response. |
+| `agents_targeted` | Devices the send accepted. Devices never reached are counted in `coverage`, not here. |
+| `agents_responded` | Devices with a final reported result, including a server- or gateway-made delivery failure; excludes devices the deadline sweep marked `timed_out` or `unknown`. |
 | `agents_success` | Agents that completed successfully. |
-| `agents_failure` | Agents that reported failure. |
-| `progress_pct` | `(agents_responded / agents_targeted) * 100`. |
+| `agents_failure` | Devices with failure, timeout, rejection, `not_delivered`, `timed_out` or `unknown`. |
+| `progress_pct` | `(agents_success + agents_failure) / agents_targeted * 100`. |
 
 ### Rerun
 
@@ -993,7 +1101,7 @@ curl -s -b cookies.txt \
   -H "Content-Type: application/json" \
   -d '{"scope": "all"}'
 
-# Rerun only failed agents
+# Rerun record for the devices that did not succeed
 curl -s -b cookies.txt \
   -H "Origin: http://localhost:8080" \
   -X POST http://localhost:8080/api/executions/EXEC-001/rerun \
@@ -1001,7 +1109,7 @@ curl -s -b cookies.txt \
   -d '{"scope": "failed_only"}'
 ```
 
-The `scope` field controls which agents are included. Set `"scope": "failed_only"` to target only agents that reported failure; any other value (or omitting the field) reruns all agents.
+The `scope` field sizes the new record. With `"scope": "failed_only"` it counts, for an original with a saved device list, the listed devices without a successful result (failed, rejected, timed out, not delivered or unknown; devices never reached are not counted), and otherwise the devices that reported failure, timeout or rejection plus any the server gave up on. Any other value (or omitting the field) takes the original's targeted count.
 
 **What a rerun does.** It creates a new `pending` execution record linked to the original; it does not send anything to any device. The REST v1 route `POST /api/v1/executions/{id}/rerun` and the MCP tool `record_execution_rerun` do the same, take a boolean `failed_only` instead of the `scope` string, and answer `dispatched_to_devices: false`. Likewise `POST /api/v1/executions/{id}/cancel` and `cancel_execution` only mark the execution cancelled; they do not stop a command a device already received. See `docs/user-manual/rest-api.md`.
 
@@ -1374,7 +1482,7 @@ curl -s -b cookies.txt \
 DELETE /api/instruction-sets/{id}
 ```
 
-Cascade-deletes all definitions in the set.
+Definitions in the set are not deleted: their `instruction_set_id` is cleared.
 
 ```bash
 curl -s -b cookies.txt \
@@ -1582,7 +1690,7 @@ POST /api/executions/{id}/rerun
 ```
 
 ```bash
-# Rerun failed agents only
+# Rerun record for the devices that did not succeed
 curl -s -b cookies.txt \
   -H "Origin: http://localhost:8080" \
   -X POST http://localhost:8080/api/executions/EXEC-001/rerun \
@@ -1615,17 +1723,17 @@ The Instruction Management page is accessible from the main dashboard. It uses H
 | Tab | Description |
 |---|---|
 | **Definitions** | Browse, search, create, edit, and delete instruction definitions. Supports both form mode and CodeMirror YAML editor. |
-| **Executions** | Execute instructions and view results. The top section provides an execution form: select a definition from the dropdown (grouped by plugin), fill in parameters (auto-populated from the definition's schema), choose a scope (all agents, a group, or an individual agent), and click Execute. Below the form, the execution history table shows each run with a 4-segment status sparkbar (succeeded / failed / running / pending — length encodes count, hue encodes status), the resolved definition name, the wall-clock dispatch time in the operator's local timezone (`HH:MM:SS.mmm <TZ>`, e.g. `12:22:33.251 BST`; full ISO-8601 UTC on hover), and — on failed rows — an 80-character preview of the most recent agent error. The "Fan-out" cell shows succeeded / failed / targeted counts that update in real time as agents respond. Click any row to expand an inline drawer that **live-updates via SSE as responses arrive** — no page reload required. The drawer shows a KPI strip (Total / Succeeded / Failed / p50 / p95 duration), a small-multiples agent grid colored by status (decile-bucketed when the execution targets more than 1024 agents), a per-agent table sorted failed-first with inline duration bars, and a responses table with a **Time** column showing the server-side response arrival time at millisecond precision (same wall-clock format as above). The drawer is keyboard-reachable via Tab and Enter/Space. The Executions page (`/executions`) takes `?definition_id=<id>` and `?status=<s>` to pre-filter the list and `?id=<execution>` to open one. The drawer's responses table, its live updates and the page detail omit the rows of Forensics-tier plugins (`app_usage`, `browser_inventory`, `execution_artifacts`, `privacy_permissions`, `remote_access_audit`) for a caller without `Forensics:Read`, with no marker, and the failure preview of such a command is a short machine token; see "Forensics-tier rows" in `rest-api.md`. |
+| **Executions** | Execute instructions and view results. The top section provides an execution form: select a definition from the dropdown (grouped by plugin), fill in parameters (auto-populated from the definition's schema), choose a scope (all agents, a group, or an individual agent), and click Execute. Below the form, the execution history table shows each run with a 4-segment status sparkbar (succeeded / failed / running / pending — length encodes count, hue encodes status), the resolved definition name, the wall-clock dispatch time in the operator's local timezone (`HH:MM:SS.mmm <TZ>`, e.g. `12:22:33.251 BST`; full ISO-8601 UTC on hover), and — on failed rows — an 80-character preview of the most recent agent error. The "Fan-out" cell shows succeeded / failed / targeted counts that update in real time as agents respond. Click any row to expand an inline drawer that **live-updates via SSE as responses arrive** — no page reload required. The drawer shows a KPI strip (Total / Succeeded / Failed / p50 / p95 duration), a small-multiples agent grid colored by status (decile-bucketed when the execution targets more than 1024 agents), a per-agent table sorted failed-first with inline duration bars, and a responses table with a **Time** column showing the server-side response arrival time at millisecond precision (same wall-clock format as above). A device the server gave up on (`timed_out` or `unknown`) is counted and listed as failed, with no exit code or duration, and its duration is left out of the p50 and p95 figures (the `kpi` object that REST `?include=agents` and the MCP `get_execution_status` return keeps the stored duration of one that answered late); if those outcomes cannot be read, the drawer says its figures may be incomplete. The drawer re-reads the run when it finishes and when connecting or reconnecting to its live stream is refused. The drawer is keyboard-reachable via Tab and Enter/Space. The Executions page (`/executions`) takes `?definition_id=<id>` and `?status=<s>` to pre-filter the list and `?id=<execution>` to open one. The drawer's responses table, its live updates and the page detail omit the rows of Forensics-tier plugins (`app_usage`, `browser_inventory`, `execution_artifacts`, `file_search`, `privacy_permissions`, `process_introspect`, `remote_access_audit`) for a caller without `Forensics:Read`, with no marker, and the failure preview of such a command is a short machine token; see "Forensics-tier rows" in `rest-api.md`. |
 | **Schedules** | Create, enable/disable, and delete recurring schedules. Shows next and last execution times. |
 | **Approvals** | Review pending approval requests. Approve or reject with comments. The sidebar's Approvals entry shows the pending count. A submitting account cannot review its own request (account names are compared; see [Who can approve](#who-can-approve)). A pending row you submitted shows a "You submitted this" hint saying another reviewer must approve, instead of buttons, and any backend denial (self-review, already-reviewed) surfaces as an error toast. |
 
-**Executions and Approvals pages.** `/executions` and `/approvals` are read-only pages in the sidebar under Instructions: Executions lists the dispatch history with the same status counters as the tab, and Approvals lists the approval queue, pending first. Both honour your access scope and show a note, not an empty list, when a store cannot be read. Executing stays on the Instructions tab. On `/approvals`, pending rows carry Approve and Reject buttons (dialog with an optional comment). On `/executions`, selecting a row shows per-device results; a running execution updates live over SSE (a chip shows the stream state); and **Cancel execution** (dialog, shown when you may cancel and the execution is not finished) cancels it. Fleet-wide figures (today, all time, device success rate, average duration) appear for unconfined operators only and are hidden when the store cannot be read.
+**Executions and Approvals pages.** `/executions` and `/approvals` are read-only pages in the sidebar under Instructions: Executions lists the dispatch history with the same status counters as the tab, and Approvals lists the approval queue, pending first. Both honour your access scope and show a note, not an empty list, when a store cannot be read. Executing stays on the Instructions tab. On `/approvals`, pending rows carry Approve and Reject buttons (dialog with an optional comment). The page shows a request's scope in full up to 17,408 bytes (a bound request is at most 16 KiB, so it is always shown whole). The scope of an `import_definition` or `save_definition_yaml` ticket opens with the tool and the definition's `approval_mode`, `plugin`, `action`, `definition_id` and `name` (or `parse_error: true` when the document could not be read), and ends with the byte length and SHA-256 of the document, so the digest identifies the exact bytes. The short scope cell shows only the START of that subject (the dispatch-relevant fields come first); open the request for the whole subject. An import always shows the `approval_mode` it will store: the document's, else for a signed document the one in its `yaml_source`, else `auto` (a signed document's `yaml_source` is read for `plugin`, `action` and `approval_mode` only; the id and name come from the document, and an omitted id is generated by the server at import); a YAML save shows the YAML's `approval_mode` when it states one, otherwise `auto` for a create (which stores `auto`) and none for an update (which keeps the stored value). A larger scope, which only an unbound request from a tool with no bound of its own can have, is shown clipped: the row is tagged "Scope clipped", the detail panel states the true size, Approve is withheld and Reject stays. Read the full scope with `GET /api/v1/approvals`, then approve with `POST /api/approvals/{id}/approve` from a signed-in session (an API token or an MCP client cannot approve). The older Approvals tab does the same. On `/executions`, selecting a row shows per-device results; a running execution updates live over SSE (a chip shows the stream state); and **Cancel execution** (dialog, shown when you may cancel and the execution is not finished) marks the record cancelled; it sends nothing to devices. Fleet-wide figures (today, all time, device success rate, average duration) appear for unconfined operators only and are hidden when the store cannot be read. The device success rate is successes divided by contacted devices over finished runs; devices that were never reached are not in it.
 
 **Workflows page.** `/workflows` is a page in the sidebar under Instructions (its workflow actions are described below): the workflow definitions (name, description, step count; selecting one lists its steps with each step's failure policy) and the recurring schedules. Schedules run a single instruction on the cadence the scheduler really applies (once, every N minutes, daily, weekly or monthly; time of day, weekday and day of month are stored but not used) and are not linked to workflows. A schedule you did not create shows only whether it targets all devices or a subset.
 
 The definitions table also shows each workflow's Last run and Result (the newest run you may see: "Not run" when there is none, "None visible" when runs exist only on devices outside your scope, "Unknown" when the list of newest runs was cut off before it reached that workflow). Selecting a workflow loads its latest run in the **Latest run** panel (status, start, duration, device count and one row per step) and the **Recent runs** disclosure lists its ten newest runs; selecting one loads it. A step shown as *Dispatched* means the command was sent: it says nothing about the result on a device, and for a caller confined to a device scope it reads *Dispatched (run-wide)* because the send covered the run's whole target list. A skipped step says why only for the three reasons the engine writes (condition not met, previous step failed, workflow aborted); a failed step shows its error text when the engine stored one, otherwise "No detail.". A run is visible to you only if at least one of its target devices is in your scope; a run you may not see and a run that does not exist look the same.
 
-**Workflow actions.** **New workflow** (shown when you hold `Workflow:Write`) opens a dialog for the workflow's YAML; the server's message is shown if the YAML is refused, and nothing runs until you run it. Each row's **Run now** (needs `Workflow:Execute`) opens a device checklist built from the connected devices you may see (filter box, the first 200 matches shown, at most 500 selected); without permission to list devices it falls back to a box of device ids, one per line. Each step is sent to every selected device in order; a step whose instruction needs approval is refused, and device results are not collected on this page. The server runs the whole workflow before it answers, so the page waits 8 seconds, then says the run may keep running on the server, disables that workflow's Run now and checks its newest run every 5 seconds for up to 10 minutes. Check Recent runs before running it again. **Delete** in the Steps panel (needs `Workflow:Delete`) retires the workflow after a confirmation; run history is kept and there is no undelete in the console. A control you may not use is shown disabled with the permission it needs. Instruction names appear on step rows only if you also hold `InstructionDefinition:Read`; otherwise the step's label or instruction id is shown. **Schedule actions.** Each schedule row has **Enable**/**Disable** and **Delete**, enabled only on schedules you created (a schedule with no recorded creator is nobody's, so both stay disabled). **Enable** needs `Schedule:Write` and `Execution:Execute` and asks for confirmation because the schedule then runs without anyone present; **Disable** needs `Schedule:Write` and is one click; **Delete** needs `Schedule:Delete` and confirms first. After a change the list is re-read and the stored state shown. **New schedule** (needs `Schedule:Write` and `Execution:Execute`; the instruction list needs `InstructionDefinition:Read`) takes a name, an enabled instruction, a cadence (once runs at the next scheduler tick, about now; the scheduler ignores time of day), targets, whether each run needs approval and parameters as JSON. Leaving targets empty needs an explicit acknowledgement that it reaches every device. A final summary shows the instruction's approval mode before the schedule is created enabled; a run can still be refused when it fires. Not verified by running a workflow against a live fleet: that the server keeps running a workflow after the page stops waiting.
+**Workflow actions.** **New workflow** (shown when you hold `Workflow:Write`) opens a dialog for the workflow's YAML; the server's message is shown if the YAML is refused, and nothing runs until you run it. Each row's **Run now** (needs `Workflow:Execute`) opens a device checklist built from the connected devices you may see (filter box, the first 200 matches shown, at most 500 selected); without permission to list devices it falls back to a box of device ids, one per line. Each step is sent to every selected device in order; a step whose instruction needs approval is refused, and device results are not collected on this page. The server runs the whole workflow before it answers, so the page waits 8 seconds, then says the run may keep running on the server, disables that workflow's Run now and checks its newest run every 5 seconds for up to 10 minutes. Check Recent runs before running it again. The server stops a run 60 seconds after the call, and the page's own wait ends at 8 seconds with only the timeout message, so read the run in Recent runs to see how it ended. An account may have 2 runs in progress at once, and the server as a whole has a limit shared with its other open streams; a refused click shows the server's message; an HTTP 429 adds "Try again in N seconds", and a 503 (the server is shutting down or a store is unavailable) shows the server's own advice, or "Try again shortly.", with no retry time. A run the page stopped waiting for still holds one of your two slots until it ends, which can take up to a minute, so another click can be refused for that long. **Delete** in the Steps panel (needs `Workflow:Delete`) retires the workflow after a confirmation; run history is kept and there is no undelete in the console. A control you may not use is shown disabled with the permission it needs. Instruction names appear on step rows only if you also hold `InstructionDefinition:Read`; otherwise the step's label or instruction id is shown. **Schedule actions.** Each schedule row has **Enable**/**Disable** and **Delete**, enabled only on schedules you created (a schedule with no recorded creator is nobody's, so both stay disabled). **Enable** needs `Schedule:Write` and `Execution:Execute` and asks for confirmation because the schedule then runs without anyone present; **Disable** needs `Schedule:Write` and is one click; **Delete** needs `Schedule:Delete` and confirms first. After a change the list is re-read and the stored state shown. **New schedule** (needs `Schedule:Write` and `Execution:Execute`; the instruction list needs `InstructionDefinition:Read`) takes a name, an enabled instruction, a cadence (once runs at the next scheduler tick, about now; the scheduler ignores time of day), targets, whether each run needs approval and parameters as JSON. Leaving targets empty needs an explicit acknowledgement that it reaches every device. A final summary shows the instruction's approval mode before the schedule is created enabled; a run can still be refused when it fires. Not verified by running a workflow against a live fleet: how the page behaves when the server stops a run at the 60 second bound after the page has stopped waiting.
 
 Who sees what: Administrator, Operator, PlatformEngineer, Viewer and ITServiceOwner hold `Workflow:Read` and see all definitions; runs follow the fleet-read scope of the account. A caller scoped only to management groups is refused the definitions and schedules panels (the existing global-grant rule) but sees runs that include a device in scope. ITServiceOwner can create, enable and delete its own schedules elsewhere but has no Run, New workflow or Delete workflow control, and a service-scoped token is refused the schedules panel outright.
 

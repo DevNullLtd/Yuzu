@@ -22,6 +22,7 @@
 #include "dex_score_policy_writer.hpp" // DexScorePolicyWriteDeps: PUT/DELETE /dex/score-policy
 #include "dex_perf_api.hpp" // ADR-0031 WS-A4: the public in-process DEX app-perf-over-time API seam
 #include "device_api.hpp" // ADR-0031 WS-A4 wave 2: the public in-process DEVICE API seam
+#include "guardian_push_intent.hpp" // #5718: PushIntentFn -- GuardianPushFn's fourth parameter
 #include "guardian_api.hpp" // ADR-0031 WS-A4 (ninth family): the public in-process Guardian-read API seam
 #include "network_perf_model.hpp"
 #include "event_emit.hpp"     // EmitEventFn: the httplib adapter half (execution_mutation.hpp takes only the request-free hook)
@@ -39,6 +40,8 @@
 #include "response_store.hpp"
 #include "result_set_store.hpp"
 #include "schedule_engine.hpp"
+#include "scoped_gate_outcome.hpp" // ScopedGateFn's return type: the per-device gate's refusal class
+#include "live_service_ceiling.hpp" // ServiceCeilingFn: the service-token ceiling over a live kind's pairs
 #include "scope_eval_error.hpp" // #4981 PR-2: ScopeEvalError — ScopeEvaluateFn's typed failure surface
 #include "scope_engine.hpp"     // #4981 PR-2: yuzu::scope::Expression — ScopeEvaluateFn's parsed-expr param
 #include "software_deployment_store.hpp"
@@ -83,6 +86,7 @@ class SoftwareInventoryStore;
 // use the MEMBER threaded via set_engine_principal_store. Forward-declared;
 // the .cpp includes engine_principal_store.hpp.
 class EnginePrincipalStore;
+class AccessReviewGrantOwner; // #6969, borrowed (access-review grant population)
 // Periodic Access Reviews (SOC 2 CC6.2). AccessReviewStore is the campaign
 // persistence (open/attest/close); DirectorySync is optional read-model
 // enrichment (user email best-effort). Both forward-declared (pointer-only in
@@ -110,14 +114,26 @@ namespace yuzu::server {
 
 namespace detail {
 // --- /api/v1/dex/devices/{id}/live tuning (TEST SEAM, not a request knob) ---
-// The synchronous live-read handler bounds its blast radius with an in-flight cap
-// (UP-1/2/3: keeps httplib workers free for the dashboard, SSE and health probes)
-// and a bounded poll. These default to production values; unit tests lower them to
-// exercise the 429 (cap) and 504 (timeout) branches without real concurrency or a
-// ~20s wall. Process-global by design — the cap is a whole-server budget.
-std::atomic<int>& live_max_inflight();     // default 4 (strictly below the worker pool)
+// The synchronous live-read handler bounds its blast radius with a bounded poll. The poll
+// budget defaults to its production value; unit tests lower it to exercise the 504 (timeout)
+// branch without a ~20s wall. The concurrency cap is not a seam: it is the `kLiveRead` surface of
+// the shared held-open `StreamBudget` (per principal `kPerPrincipalLiveRead`, across principals
+// `kLiveReadSurfaceCap`), so a test exercises it by passing a budget of its own.
 std::atomic<int>& live_poll_max_polls();   // default 40
 std::atomic<int>& live_poll_interval_ms(); // default 500
+// How long after an ok first command a two-command kind (process_tree) keeps reading its second
+// command (live_read_poll.hpp `LivePairLimits::secondary_grace`), in ms. Default 3000.
+std::atomic<int>& live_pair_grace_ms();
+// DELETE /api/v1/quarantine/{agent_id}: how many times (one per live_poll_interval_ms) the handler
+// reads the device's reply to its firewall.release before answering 202. Same seam, same reason.
+std::atomic<int>& release_confirm_max_polls(); // default 10
+// TEST SEAM, in the pattern of the two above and never set outside tests: called by the DELETE
+// handler's reply wait before every poll after the first, just ahead of the interval sleep. A test
+// stores the device's reply from it, so a reply that arrives BETWEEN polls (the late confirmation,
+// #7584a) is produced without a thread or a sleep. Empty in production. Unlike the atomics above it
+// is not synchronised: set it only while no request is in flight (the tests run the handler on
+// their own thread through TestRouteSink).
+std::function<void()>& release_confirm_pause_hook();
 } // namespace detail
 
 /// Versioned REST API v1 — registers all /api/v1/ routes on the httplib::Server.
@@ -157,6 +173,21 @@ public:
                                                              yuzu::server::detail::DispatchDenial>(
         const yuzu::server::DispatchCaller& caller, std::string_view plugin,
         std::string_view action)>;
+    /// agent_id -> hostname over the device table's roster (the 30-day roster, offline devices
+    /// included — the same read the dashboard's Software devices table uses), one call per page.
+    /// Consumers: the `hostname` field of GET /api/v1/inventory/software[/components] rows.
+    /// Set via `set_hostnames_fn` (below), BEFORE `register_routes()`; `{}` leaves those
+    /// hostnames `null` (unknown).
+    using HostnamesFn = std::function<std::unordered_map<std::string, std::string>()>;
+    /// The per-device scoped gate (`AuthRoutes::require_scoped_permission_outcome`) WITH its
+    /// refusal class: the gate writes its own response and audit row, and returns why it refused
+    /// so a route can tell a denial from an unavailable or degraded authorization read. Sole
+    /// consumer: POST /api/v1/echo/retention-paused/purge. Set via `set_scoped_gate_fn` (below),
+    /// BEFORE `register_routes()`; unset makes that route answer its fail-closed 500
+    /// `scope gate not configured`.
+    using ScopedGateFn = std::function<yuzu::server::ScopedGateOutcome(
+        const httplib::Request&, httplib::Response&, const std::string& securable_type,
+        const std::string& operation, const std::string& agent_id)>;
     /// ADR-0017 admit-then-filter list-read gate for a list/fan-out route
     /// over per-agent data (`AuthRoutes::require_list_read`). Unlike PermFn/
     /// ScopedPermFn (bool: caller re-derives the session separately if
@@ -318,7 +349,18 @@ public:
     /// in-scope agents, build the GuaranteedStatePush from the store, and deliver via
     /// the agent dispatch path. Returns the number of agents pushed to, or -1 on an
     /// invalid scope expression. Injected from server.cpp where the registry/scope live.
-    using GuardianPushFn = std::function<int(const std::string& scope, bool full_sync)>;
+    /// `emit_verdicts` (#5718) is the per-push census-resync flag: it asks each agent for a
+    /// fresh verdict from every healthy, unchanged rule. It rides GuaranteedStatePush field 4
+    /// and is never persisted.
+    ///
+    /// `on_intent` (#5718, G8-CO-B): called ONCE by the fan-out with the resolved target list,
+    /// after every read the push depends on and before the first send; the route writes its
+    /// `attempted` audit row from it (guardian_push_intent.hpp). It returning false (the row
+    /// could not be stored; the route has already answered 503) makes the fan-out send nothing
+    /// and return `guardian::kPushAuditRefused` (-3). An empty `on_intent` is skipped.
+    using GuardianPushFn = std::function<int(const std::string& scope, bool full_sync,
+                                             bool emit_verdicts,
+                                             const guardian::PushIntentFn& on_intent)>;
     // ADR-0031 WS-A4 (fifth family): the former `DexFleetFn` register_routes
     // param is RETIRED. The DEX read handlers now route through the `DexApi`
     // seam, which obtains the fleet denominator via its OWN FleetFn (wired into
@@ -397,7 +439,7 @@ public:
         std::function<SessionRevokeResult(const std::string& username, bool revoke_api_tokens)>;
 
     /// Clear a user's account-lockout counter (admin unlock — SOC 2 CC6.3).
-    /// Wraps `AuthDB::clear_failed_logins` so RestApiV1 stays decoupled from
+    /// Wraps `AuthDB::clear_account_lockouts` (password lockout AND MFA failure budget) so RestApiV1 stays decoupled from
     /// AuthDB (same injection pattern as SessionRevokeFn). Returns true when
     /// the underlying auth.db write succeeded. Empty/missing callback =
     /// `POST /api/v1/users/<name>/unlock` returns 503.
@@ -610,8 +652,8 @@ public:
     /// Guardian rule create/update/delete/push, software package create,
     /// software deploy start, user delete/role-change, and the engine-principal
     /// and RBAC assignment routes). The routes that need step-up are classified
-    /// in step_up_policy.hpp; for those, the central check in server.cpp's
-    /// pre-request handler (step_up_gate.hpp) evaluates the same decision
+    /// in step_up_policy.hpp; for those, the central check in the post-read
+    /// stage `server.cpp` installs (step_up_gate.hpp) evaluates the same decision
     /// BEFORE the handler runs, ahead of the handler's own permission and
     /// its own cross-site copy (a cookie write has already met the server-wide
     /// same-site gate in pre-routing), and this functor repeats it from that
@@ -714,6 +756,15 @@ public:
     /// engine-principal routes answer 503.
     void set_engine_principal_store(EnginePrincipalStore* store) { engine_principal_store_ = store; }
 
+    /// #6969 - the cross-store grant owner the access-review export and campaign open read the
+    /// grant population through (fleet-wide AND management-group role grants, one statement).
+    /// Borrowed; MUST outlive this object and be set BEFORE `register_routes()`, same timing
+    /// contract as `set_engine_principal_store`. Unset (nullptr) = the export and the open
+    /// answer 503, never a fleet-grants-only list.
+    void set_access_review_grant_owner(const AccessReviewGrantOwner* owner) {
+        access_review_grant_owner_ = owner;
+    }
+
     /// PR 4.3 — see `UserExistsFn`'s doc comment above. MUST be called
     /// BEFORE `register_routes()`, same timing contract as
     /// `set_engine_principal_store`.
@@ -746,6 +797,28 @@ public:
     /// `device_ids` is supplied (misconfiguration) — a request with no
     /// `device_ids` is unaffected either way.
     void set_all_agent_ids_fn(AllAgentIdsFn fn) { all_agent_ids_fn_ = std::move(fn); }
+
+    /// The device-table roster behind the `hostname` field of GET /api/v1/inventory/software and
+    /// .../components (see `HostnamesFn`). A setter, not a `register_routes()` parameter: the
+    /// tier-policy lexical gate pins `authorize_dispatch` as that call's trailing argument. MUST be
+    /// called BEFORE `register_routes()`, same timing contract as `set_engine_principal_store`.
+    /// Unset (`{}`, the default) leaves those hostnames `null`.
+    void set_hostnames_fn(HostnamesFn fn) { hostnames_fn_ = std::move(fn); }
+
+    /// The typed per-device scoped gate (see `ScopedGateFn`). MUST be called BEFORE
+    /// `register_routes()`: the purge route copies the function by value when routes register, so
+    /// a call after that point leaves the route on its 500 for good. Unset (`{}`, the default)
+    /// leaves POST /api/v1/echo/retention-paused/purge on its fail-closed 500.
+    void set_scoped_gate_fn(ScopedGateFn fn) { scoped_gate_fn_ = std::move(fn); }
+
+    /// The service-token ceiling over the (securable, operation) pairs a live kind dispatches
+    /// (`live::ServiceCeilingFn`, bound to `AuthRoutes::service_ceiling_pair`). POST
+    /// /api/v1/dex/devices/{id}/live decides it for a service-scoped session before the
+    /// `requested` audit row and again at the #7110 re-decision. MUST be called BEFORE
+    /// `register_routes()`: the live route copies the function by value when routes register.
+    /// Unset (`{}`, the default) refuses every service-scoped session on that route (fail closed);
+    /// a session that is not service-scoped is unaffected.
+    void set_service_ceiling_fn(live::ServiceCeilingFn fn) { service_ceiling_fn_ = std::move(fn); }
 
     /// TEST SEAM for POST /api/v1/executions/{id}/cancel and .../rerun. Production leaves this
     /// unset and the routes bind `make_tracker_mutation_ports(execution_tracker)`; a test that
@@ -853,6 +926,14 @@ public:
         const std::string& target_type, const std::string& target_id, const std::string& detail)>;
     void set_audit_as_session_fn(AuditAsSessionFn fn) { audit_as_session_fn_ = std::move(fn); }
 
+    /// True while the server is draining or stopping (`ServerImpl::draining_` or
+    /// `stop_requested_`, the same predicate MCP's `set_draining_fn` reads). The per-device live
+    /// read and the quarantine release-confirm wait refuse a NEW wait while it holds: a live read
+    /// holds an HTTP worker for up to the poll budget, and the shutdown drain waits only for the
+    /// reads it counted. Unset (tests, a deployment with no drain) = never draining. MUST be
+    /// called BEFORE `register_routes()` (captured by value).
+    void set_draining_fn(std::function<bool()> fn) { draining_fn_ = std::move(fn); }
+
     /// The score policy writer behind GET/PUT/DELETE /api/v1/dex/score-policy: the observed
     /// store read, the store conditional writes and the provider (`audit` is bound per request
     /// by the handler). Unset = the three routes answer 503 "runtime config store
@@ -865,7 +946,9 @@ public:
 private:
     std::optional<DexScorePolicyWriteDeps> dex_score_policy_writer_;
     AuditAsSessionFn audit_as_session_fn_;
+    std::function<bool()> draining_fn_; // see set_draining_fn
     EnginePrincipalStore* engine_principal_store_{nullptr};
+    const AccessReviewGrantOwner* access_review_grant_owner_{nullptr}; // #6969, borrowed
     UserExistsFn user_exists_fn_;
     const ForensicsPluginSet* forensics_plugins_{nullptr}; // #4990 - see set_forensics_plugin_set
     ForensicsVisibilityFn forensics_visibility_fn_;         // #4990 - see set_forensics_visibility_fn
@@ -873,6 +956,9 @@ private:
     std::vector<std::string> csrf_trusted_origins_;
     ScopeEvaluateFn scope_evaluate_fn_;
     AllAgentIdsFn all_agent_ids_fn_;
+    HostnamesFn hostnames_fn_; // see set_hostnames_fn
+    ScopedGateFn scoped_gate_fn_; // see set_scoped_gate_fn
+    live::ServiceCeilingFn service_ceiling_fn_; // see set_service_ceiling_fn
     ExecutionMutationPorts execution_mutation_ports_; // see set_execution_mutation_ports_for_test
     EmitEventFn emit_event_fn_;                       // see set_emit_event_fn
 };

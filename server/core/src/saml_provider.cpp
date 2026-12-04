@@ -3,6 +3,7 @@
 #include <spdlog/spdlog.h>
 
 #include <yuzu/secure_zero.hpp> // sanctioned std::string zeroizer — used on BOTH platform branches
+#include <yuzu/log_token.hpp> // log_key_token: IdP-controlled NameID in the accepted-assertion log line
 
 // ──────────────────────────────────────────────────────────────────────────────
 // Windows: compile stubs only — SAML is unsupported on Windows (N4).
@@ -156,6 +157,11 @@ static void ensure_xmlsec_initialized() {
 /// reject what it accepts — they were two different loaders (OpenSSL
 /// PEM_read_bio_X509 vs xmlsec's PEM_read_bio_X509_AUX), which false-rejected a
 /// `BEGIN TRUSTED CERTIFICATE` file and false-accepted an Ed25519 certificate.
+/// A key whose type the verifier's allowlist does not enable (RSA and EC key data
+/// only, see validate_response step 10.5) is refused HERE, not by the signature
+/// check: xmlsec 1.3.12 adopts Ed25519 and Ed448 keys that 1.3.9 refused, and without
+/// this check the probe would report such a certificate usable while every assertion
+/// failed verification.
 /// Returns an OWNED key (caller must xmlSecKeyDestroy or hand it to a context),
 /// or nullptr. Precondition: ensure_xmlsec_initialized() has succeeded.
 /// The xmlSecSize narrowing is safe because server.cpp caps the certificate
@@ -164,11 +170,19 @@ static void ensure_xmlsec_initialized() {
 static xmlSecKeyPtr load_idp_key(const std::string& idp_cert_pem) {
     constexpr std::size_t kMaxPemBytes = 1u << 20; // 1 MiB, far above any real certificate
     if (idp_cert_pem.empty() || idp_cert_pem.size() > kMaxPemBytes) return nullptr;
-    return xmlSecOpenSSLAppKeyLoadMemory(
+    xmlSecKeyPtr key = xmlSecOpenSSLAppKeyLoadMemory(
         reinterpret_cast<const xmlSecByte*>(idp_cert_pem.data()),
         static_cast<xmlSecSize>(idp_cert_pem.size()),
         xmlSecKeyDataFormatCertPem,
         nullptr, nullptr, nullptr);
+    if (!key) return nullptr;
+    const xmlSecKeyDataPtr data = xmlSecKeyGetValue(key);
+    if (!data || !(xmlSecKeyDataCheckId(data, xmlSecOpenSSLKeyDataRsaId) ||
+                   xmlSecKeyDataCheckId(data, xmlSecOpenSSLKeyDataEcId))) {
+        xmlSecKeyDestroy(key);
+        return nullptr;
+    }
+    return key;
 }
 
 // ── Standard base64 codec (not URL-safe) ────────────────────────────────────
@@ -1206,7 +1220,8 @@ SamlProvider::validate_response(const std::string& saml_response_b64,
         }
     }
 
-    spdlog::debug("SamlProvider: signature verified (assertion_id={})", assertion_id);
+    spdlog::debug("SamlProvider: signature verified (assertion_id={})",
+                  ::yuzu::log_key_token(assertion_id));
 
     // ── 11.5. Validate Assertion-level <saml:Issuer> ─────────────────────────
     // Read the Issuer from the VERIFIED assertion node.  The SAML 2.0 WebSSO
@@ -1433,7 +1448,8 @@ SamlProvider::validate_response(const std::string& saml_response_b64,
 
     spdlog::info("SamlProvider: assertion accepted (name_id={}, groups={}, has_display={}, "
                  "has_email={})",
-                 name_id, groups.size(), !display_name.empty(), !email.empty());
+                 ::yuzu::log_key_token(name_id), groups.size(), !display_name.empty(),
+                 !email.empty());
     return SamlAssertion{std::move(name_id),   std::move(name_id_format), std::move(groups),
                          group_cap_truncated,  std::move(display_name),   std::move(email)};
 }

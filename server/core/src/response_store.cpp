@@ -407,8 +407,10 @@ const std::vector<pg::PgMigration>& migrations() {
         // Landed as a NEW migration, not folded into v1's CREATE TABLE:
         // PgMigrationRunner stamps schema_meta(store, version) once per
         // numbered migration and never replays a modified one, so editing
-        // v1 in place would silently no-op on any database that already
-        // ran this store's migrations (#2691, Sol plan review).
+        // v1 in place would not run on any database that already ran this
+        // store's migrations (#2691, Sol plan review); since #7158 the runner
+        // also refuses such a database at start, because the recorded hash of
+        // v1 no longer matches.
         {2, R"(
             ALTER TABLE responses ADD COLUMN plugin_result_status INTEGER NOT NULL DEFAULT 0;
         )"},
@@ -502,10 +504,10 @@ void seed_response_facet_metrics(yuzu::MetricsRegistry& m) {
 
 // ── Ingest (fail-soft) ────────────────────────────────────────────────────────
 
-void ResponseStore::store(const StoredResponse& resp) {
+StoreOutcome ResponseStore::store(const StoredResponse& resp) {
     if (!open_) {
         note_ingest_dropped(metrics_, kReasonStoreNotOpen);
-        return;
+        return StoreOutcome::Failed;
     }
 
     // #2691 (UP-5, widened by Gate 8 security-guardian): reject before
@@ -522,7 +524,7 @@ void ResponseStore::store(const StoredResponse& resp) {
                      "instruction_id/execution_id/plugin/agent_id (agent={})",
                      ::yuzu::log_id_token(resp.agent_id));
         note_ingest_dropped(metrics_, kReasonMalformedIdentity);
-        return;
+        return StoreOutcome::Failed;
     }
 
     const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -812,7 +814,7 @@ void ResponseStore::store(const StoredResponse& resp) {
                      ::yuzu::log_id_token(resp.instruction_id),
                      ::yuzu::log_id_token(resp.agent_id), pool_.last_error());
         note_ingest_dropped(metrics_, reached_txn ? kReasonQueryError : kReasonPoolTimeout);
-        return;
+        return StoreOutcome::Failed;
     }
     if (capped) {
         // The counter is unsampled; only the log line is budgeted (bounded_audit_budget.hpp), so
@@ -828,11 +830,14 @@ void ResponseStore::store(const StoredResponse& resp) {
                          "agent={}; frame dropped",
                          max_rows_per_agent_, ::yuzu::log_id_token(resp.instruction_id),
                          ::yuzu::log_id_token(resp.agent_id));
-        return;
+        // A refused TERMINAL frame means the pair already holds a terminal row (response_cap_rules),
+        // so its answer is durable; a refused non-terminal frame's output is lost.
+        return resp.status != 0 ? StoreOutcome::CappedTerminal : StoreOutcome::CappedRunning;
     }
     note_facets_dropped(metrics_, kFacetDropValueTooLong, facets_too_long);
     note_facets_dropped(metrics_, kFacetDropCap, facets_capped);
     note_facets_dropped(metrics_, kFacetDropBatchFailed, facets_batch_failed);
+    return StoreOutcome::Stored;
 }
 
 ResponseStore::FinalizeResult ResponseStore::finalize_terminal_status(
@@ -877,6 +882,26 @@ ResponseStore::FinalizeResult ResponseStore::finalize_terminal_status(
         return FinalizeResult::Error;
     }
     return affected_rows(res) > 0 ? FinalizeResult::Updated : FinalizeResult::NoRow;
+}
+
+bool ResponseStore::shorten_ttl(const std::string& instruction_id, const std::string& agent_id,
+                                std::chrono::seconds keep) {
+    if (!open_)
+        return false;
+    auto lease = pool_.try_acquire_for(kIngestTimeout);
+    if (!lease)
+        return false;
+    const std::string expires = std::to_string(now_epoch() + static_cast<int64_t>(keep.count()));
+    // Only SHORTENS a lifetime. A row with an earlier expiry keeps it, and a row with no expiry
+    // (0 = kept forever, a server set to keep responses forever) is left alone: the operator's
+    // retention choice outranks this reconciler's wish to tidy its own replies. (The reaper takes
+    // only `ttl_expires_at > 0`, so giving such a row an expiry would delete it.)
+    pg::PgResult res = pg::exec_params(
+        lease.get(),
+        "UPDATE response_store.responses SET ttl_expires_at = $1::bigint WHERE instruction_id = $2 "
+        "AND agent_id = $3 AND ttl_expires_at > $1::bigint",
+        std::vector<std::string>{expires, instruction_id, agent_id});
+    return res.status() == PGRES_COMMAND_OK;
 }
 
 // ── Reads (degrade-distinguishable) ──────────────────────────────────────────
@@ -1084,26 +1109,64 @@ ResponseStore::query_bounded(const std::string& instruction_id, const ResponseTi
             // `meta`: the candidate count and how many in-limit rows the cap dropped.
             // Only `kept` rows are joined back for the full columns, so a cut-off row's
             // output/error_detail is never sent over the wire or parsed.
+            // The ranking is one of two fixed literals, never caller text.
+            const char* const rank = q.order_by_id ? "id DESC" : "timestamp DESC, id DESC";
+            const char* const out_rank = q.order_by_id ? "r.id DESC" : "r.timestamp DESC, r.id DESC";
+            // Decision facts (live poll only): computed over EVERY row the WHERE admits, before the
+            // row limit and the byte cut, so the cut cannot hide a failure, a terminal row or an
+            // `error|` head chunk. The same `where` (scope and tier included) is repeated, so a row
+            // the caller may not read cannot reach a fact. Absent unless requested: other callers
+            // keep byte-identical SQL.
+            const std::string chars = std::to_string(kBoundedFactsTextChars);
+            std::string facts_cte;
+            std::string facts_cols;
+            std::string facts_join;
+            // Facts are per agent: with no agent predicate they would span the whole command.
+            const bool want_facts = q.with_decision_facts && !q.agent_id.empty();
+            if (want_facts) {
+                // `id + 0` in the two top-1 subselects: a bare `ORDER BY id` lets the planner walk
+                // `responses_pkey` and filter on the pair, which reads every older row of the table
+                // (measured 41 to 95 ms against 0.5 ms); the expression keeps the pair's index plan.
+                // MATERIALIZED: the CTE is referenced once, so Postgres would inline it, and the
+                // planner (which underestimates the pair's rows) then re-runs the aggregate once
+                // per kept row (measured 4 ms against 0.8 ms at 256 rows).
+                facts_cte =
+                    ", facts AS MATERIALIZED (SELECT COALESCE(bool_or(status >= 2), false) AS any_failed, "
+                    "COALESCE(bool_or(status >= 1), false) AS any_terminal, "
+                    "COALESCE((SELECT left(error_detail, " + chars +
+                    ") FROM response_store.responses" + where +
+                    " AND status >= 2 ORDER BY id + 0 DESC LIMIT 1), '') AS failed_detail, "
+                    "COALESCE((SELECT left(output, " + chars + ") FROM response_store.responses" +
+                    where +
+                    " AND COALESCE(output, '') <> '' ORDER BY id + 0 ASC LIMIT 1), '') AS head_output "
+                    "FROM response_store.responses" + where + ")";
+                facts_cols = ", facts.any_failed, facts.any_terminal, facts.failed_detail, "
+                             "facts.head_output";
+                facts_join = " CROSS JOIN facts";
+            }
             std::string sql =
                 "WITH lim AS (SELECT id, timestamp, "
                 "COALESCE(octet_length(output), 0) + COALESCE(octet_length(error_detail), 0) "
                 "AS sz FROM response_store.responses" +
-                where + " ORDER BY timestamp DESC, id DESC LIMIT (" + limit_ph +
+                where + " ORDER BY " + rank + " LIMIT (" + limit_ph +
                 " + 1)), "
                 "ranked AS (SELECT id, sz, ROW_NUMBER() OVER w AS rn, SUM(sz) OVER w AS running "
-                "FROM lim WINDOW w AS (ORDER BY timestamp DESC, id DESC)), "
+                "FROM lim WINDOW w AS (ORDER BY " +
+                rank +
+                ")), "
                 "meta AS (SELECT COUNT(*) AS total, "
                 "COUNT(*) FILTER (WHERE rn <= " +
                 limit_ph + " AND rn > 1 AND running - sz >= " + cap_ph +
                 ") AS cut_bytes FROM ranked), "
                 "kept AS (SELECT id FROM ranked WHERE rn <= " +
                 limit_ph + " AND (rn = 1 OR running - sz < " + cap_ph +
-                ")) "
-                "SELECT r.id, r.instruction_id, r.agent_id, r.timestamp, r.status, r.output, "
+                "))" + facts_cte +
+                " SELECT r.id, r.instruction_id, r.agent_id, r.timestamp, r.status, r.output, "
                 "r.error_detail, r.ttl_expires_at, r.plugin, r.execution_id, r.received_at_ms, "
-                "COALESCE(r.plugin_result_status, 0), meta.total, meta.cut_bytes "
-                "FROM kept JOIN response_store.responses r ON r.id = kept.id CROSS JOIN meta "
-                "ORDER BY r.timestamp DESC, r.id DESC";
+                "COALESCE(r.plugin_result_status, 0), meta.total, meta.cut_bytes" +
+                facts_cols +
+                " FROM kept JOIN response_store.responses r ON r.id = kept.id CROSS JOIN meta" +
+                facts_join + " ORDER BY " + std::string(out_rank);
             pg::PgResult res = pg::exec_params(conn, sql.c_str(), binds);
             if (res.status() != PGRES_TUPLES_OK)
                 return std::nullopt;
@@ -1112,12 +1175,20 @@ ResponseStore::query_bounded(const std::string& instruction_id, const ResponseTi
             out.rows.reserve(static_cast<std::size_t>(n));
             for (int i = 0; i < n; ++i)
                 out.rows.push_back(parse_response_row(res.get(), i));
+            if (want_facts)
+                out.facts = BoundedFacts{}; // no kept row means no permitted row: all facts empty
             if (n > 0) {
                 // A zero-row result still carries its column descriptors, so the memory
                 // size is only reported when rows came back (0 otherwise, as documented).
                 out.result_bytes = PQresultMemorySize(res.get());
                 out.row_cap_hit = to_i64(PQgetvalue(res.get(), 0, 12)) > limit;
                 out.byte_cap_hit = to_i64(PQgetvalue(res.get(), 0, 13)) > 0;
+                if (want_facts) {
+                    out.facts->any_failed = PQgetvalue(res.get(), 0, 14)[0] == 't';
+                    out.facts->any_terminal = PQgetvalue(res.get(), 0, 15)[0] == 't';
+                    out.facts->failed_detail = PQgetvalue(res.get(), 0, 16);
+                    out.facts->head_output = PQgetvalue(res.get(), 0, 17);
+                }
             }
             return out;
         });
@@ -1156,9 +1227,25 @@ ResponseStore::query_by_execution(const std::string& execution_id, const Respons
                 sql += " AND timestamp <= $" + std::to_string(idx++) + "::bigint";
                 binds.push_back(std::to_string(*q.until));
             }
+            if (q.continue_after) {
+                // Keyset cursor over the read's total order (`timestamp DESC, id DESC`): the
+                // row comparison selects the rows strictly after the cursor in that order.
+                // Two placeholders: number them in separate statements, because the operand
+                // order of one `+` chain is unspecified and a swap would silently compare the
+                // id against the timestamp.
+                const int ts_idx = idx++;
+                const int id_idx = idx++;
+                sql += " AND (timestamp, id) < ($" + std::to_string(ts_idx) + "::bigint, $" +
+                       std::to_string(id_idx) + "::bigint)";
+                binds.push_back(std::to_string(q.continue_after->first));
+                binds.push_back(std::to_string(q.continue_after->second));
+            }
             append_scope_clause(sql, binds, idx, scope);
             append_tier_clause(sql, binds, idx, tier);
-            sql += " ORDER BY timestamp DESC LIMIT $" + std::to_string(idx++) + "::integer";
+            // `id DESC` makes the order total: timestamps are epoch seconds and a fleet answers
+            // in bursts, so a page boundary inside a tie must be deterministic.
+            sql += " ORDER BY timestamp DESC, id DESC LIMIT $" + std::to_string(idx++) +
+                   "::integer";
             binds.push_back(std::to_string(sanitize_limit(q.limit)));
             if (q.offset > 0) {
                 sql += " OFFSET $" + std::to_string(idx++) + "::integer";

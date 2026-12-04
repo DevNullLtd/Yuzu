@@ -29,6 +29,8 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <cstddef>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -210,7 +212,7 @@ TEST_CASE("system-reserved ids: a present-EMPTY visible set reaches NOBODY",
 
 TEST_CASE("system-reserved ids: the fail-closed containment gate is not applied (a contained device still answers)",
           "[server][dispatch][scope][security][sync_fanout]") {
-    // The quarantine plugin gate itself is exercised in test_quarantine_dispatch_gate.cpp; this pins
+    // The containment gate itself is exercised in test_quarantine_dispatch_gate.cpp; this pins
     // only that this arm does not fail closed on an empty quarantine set.
     std::vector<std::string> sent_to;
     const auto r = dispatch_system_reserved_ids(
@@ -723,6 +725,25 @@ TEST_CASE("resolve_scope_targets: an Unresolvable registry evaluation aborts as 
     CHECK(*result.abort_reason == ScopeAbortReason::Unresolvable);
 }
 
+TEST_CASE("resolve_scope_targets: a ResultSetUnusable registry evaluation aborts as "
+          "result_set_unusable and matched is absent",
+          "[server][dispatch][scope]") {
+    std::string aborted_reason;
+    ScopeLadderAudit audit;
+    audit.evaluation_aborted = [&](const std::string& reason) { aborted_reason = reason; };
+    const auto result = resolve_scope_targets(
+        "ostype == \"Windows\"", "alice", nullptr,
+        [](const yuzu::scope::Expression&) -> std::expected<std::vector<std::string>, ScopeEvalError> {
+            return std::unexpected(ScopeEvalError{ScopeEvalError::Kind::ResultSetUnusable, "rs_x"});
+        },
+        audit);
+    CHECK_FALSE(result.matched.has_value());
+    CHECK(aborted_reason == "result_set_unusable");
+    REQUIRE(result.abort_reason.has_value());
+    CHECK(*result.abort_reason == ScopeAbortReason::ResultSetUnusable);
+    CHECK(result.abort_detail == "rs_x"); // the registry's detail is carried for this reason
+}
+
 TEST_CASE("scope_eval_error/scope_abort_reason string vocabularies agree pairwise",
           "[server][dispatch][scope]") {
     // #4981 PR-1: scope_eval_error.hpp's to_string(ScopeEvalError::Kind) and
@@ -742,6 +763,19 @@ TEST_CASE("scope_eval_error/scope_abort_reason string vocabularies agree pairwis
           to_string(to_abort_reason(Kind::OwnerCheckFailed)));
     CHECK(std::string(to_string(Kind::PresenceDegraded)) ==
           to_string(to_abort_reason(Kind::PresenceDegraded)));
+    CHECK(std::string(to_string(Kind::ResultSetUnusable)) ==
+          to_string(to_abort_reason(Kind::ResultSetUnusable)));
+    CHECK(std::string(to_string(Kind::ResultSetUnusable)) == "result_set_unusable");
+    // A pending set may fill, so a retry can succeed: transient, not permanent.
+    CHECK_FALSE(scope_abort_is_permanent(Kind::ResultSetUnusable));
+    // A failed set, or an incomplete one where a missing member would match (for example under
+    // NOT, LEN or STARTSWITH), does not change by retrying: permanent, with the same wire reason.
+    CHECK(std::string(to_string(Kind::ResultSetUnusablePermanent)) ==
+          to_string(to_abort_reason(Kind::ResultSetUnusablePermanent)));
+    CHECK(std::string(to_string(Kind::ResultSetUnusablePermanent)) == "result_set_unusable");
+    CHECK(to_abort_reason(Kind::ResultSetUnusablePermanent) ==
+          ScopeAbortReason::ResultSetUnusablePermanent);
+    CHECK(scope_abort_is_permanent(Kind::ResultSetUnusablePermanent));
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -848,6 +882,7 @@ TEST_CASE("wire_and_dispatch_confined: the Ids arm intersects exec_visible again
 // ═══════════════════════════════════════════════════════════════════════════
 
 #include "test_execution_tracker_pg_helper.hpp"
+#include "pg/pg_exec.hpp"
 
 TEST_CASE("wire_and_dispatch_confined: concurrency_mode=\"per-device\" with a live "
           "ExecutionTracker excludes an already-claimed agent",
@@ -932,6 +967,145 @@ TEST_CASE("wire_and_dispatch_confined: a non-\"per-device\" concurrency_mode lea
             /*concurrency_mode=*/"unlimited");
         CHECK(outcome.sent == 1);
     }
+}
+
+TEST_CASE("wire_and_dispatch_confined: a send that resolves nobody does not stop a later "
+          "re-drive from succeeding",
+          "[server][dispatch][scope][integration][pg][coverage]") {
+    yuzu::test::ExecutionTrackerPg tracker_bundle;
+    yuzu::server::ExecutionTracker& tracker = *tracker_bundle;
+
+    EventBus bus;
+    yuzu::MetricsRegistry metrics;
+    AgentRegistry registry(bus, metrics);
+    (void)registry.register_agent(make_wiring_test_info("dev-A"));
+    REQUIRE(registry.set_gateway_route(
+        "dev-A", /*session_id=*/{}, "test-gateway",
+        {std::string(yuzu::server::detail::kGatewayWireCapabilityDispatchTagV1)}));
+
+    yuzu::agent::v1::CommandRequest cmd;
+    cmd.set_command_id("wiring-redrive-cmd");
+    cmd.set_plugin("os_info");
+    cmd.set_action("version");
+    cmd.set_dispatch_tag("v1|ro|none|0123456789abcdef0123456789abcdef");
+    auto classified = ClassifiedCommandTestAccess::make(cmd);
+
+    auto noop_audit = [](const std::string&, const std::string&, const std::string&,
+                         const std::string&) {};
+    std::vector<std::string> agent_ids{"dev-A"};
+
+    yuzu::server::Execution exec;
+    exec.definition_id = "def-redrive-test";
+    exec.dispatched_by = "admin";
+    exec.status = "running";
+    exec.expects_targets = true;
+    const auto id = tracker.create_execution(exec);
+    REQUIRE(id.has_value());
+
+    const auto dispatch = [&](yuzu::server::authz::VisibleSet visible) {
+        return yuzu::server::wire_and_dispatch_confined(
+            registry, nullptr, nullptr, nullptr, nullptr, &tracker, noop_audit, noop_audit,
+            "wiring-redrive-cmd-1", *id, /*principal_role=*/"", agent_ids, /*scope_expr=*/"",
+            visible, /*broadcast_on_none=*/false, kNoContainment, classified);
+    };
+
+    // Nobody is visible: nothing intended, nothing sent.
+    const auto first = dispatch(
+        yuzu::server::authz::VisibleSet{std::unordered_set<std::string>{}});
+    REQUIRE(first.sent == 0);
+    REQUIRE(first.intended.empty());
+
+    const auto second = dispatch(yuzu::server::authz::VisibleSet{std::nullopt});
+    REQUIRE(second.sent == 1);
+    REQUIRE(tracker.set_agents_targeted(*id, 1));
+    yuzu::server::AgentExecStatus reply;
+    reply.agent_id = "dev-A";
+    reply.status = "success";
+    reply.completed_at = 1;
+    REQUIRE(tracker.update_agent_status(*id, reply));
+
+    const auto done = tracker.get_execution(*id);
+    REQUIRE(done.has_value());
+    CHECK(done->status == "succeeded");
+}
+
+TEST_CASE("wire_and_dispatch_confined: a send that could not announce itself neither closes an "
+          "earlier open send nor saves a complete list over it",
+          "[server][dispatch][scope][integration][pg][coverage]") {
+    yuzu::test::ExecutionTrackerPg tracker_bundle;
+    yuzu::server::ExecutionTracker& tracker = *tracker_bundle;
+
+    EventBus bus;
+    yuzu::MetricsRegistry metrics;
+    AgentRegistry registry(bus, metrics);
+    (void)registry.register_agent(make_wiring_test_info("dev-A"));
+    REQUIRE(registry.set_gateway_route(
+        "dev-A", /*session_id=*/{}, "test-gateway",
+        {std::string(yuzu::server::detail::kGatewayWireCapabilityDispatchTagV1)}));
+
+    yuzu::agent::v1::CommandRequest cmd;
+    cmd.set_command_id("wiring-unannounced-cmd");
+    cmd.set_plugin("os_info");
+    cmd.set_action("version");
+    cmd.set_dispatch_tag("v1|ro|none|0123456789abcdef0123456789abcdef");
+    auto classified = ClassifiedCommandTestAccess::make(cmd);
+
+    auto noop_audit = [](const std::string&, const std::string&, const std::string&,
+                         const std::string&) {};
+    std::vector<std::string> agent_ids{"dev-A"};
+
+    yuzu::server::Execution exec;
+    exec.definition_id = "def-unannounced-test";
+    exec.dispatched_by = "admin";
+    exec.status = "running";
+    exec.expects_targets = true;
+    const auto id = tracker.create_execution(exec);
+    REQUIRE(id.has_value());
+    REQUIRE(tracker.mark_targets_expected(*id)); // an earlier send that never saved its list
+
+    // Refuse exactly the next announcement: the one that would mark the run incomplete while
+    // leaving the send open.
+    const auto sql = [&](const std::string& statement) {
+        auto conn = tracker_bundle.pool().acquire();
+        REQUIRE(conn);
+        auto res =
+            yuzu::server::pg::exec_params(conn.get(), statement.c_str(), std::vector<std::string>{});
+        INFO(PQresultErrorMessage(res.get()));
+        REQUIRE(res.status() == PGRES_COMMAND_OK);
+    };
+    sql("CREATE FUNCTION public.yuzu_test_refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "
+        "RAISE EXCEPTION 'refused'; END $$");
+    sql("CREATE TRIGGER yuzu_test_refuse BEFORE UPDATE ON execution_tracker.executions "
+        "FOR EACH ROW WHEN (OLD.attempt_open AND NEW.attempt_open AND NEW.targets_incomplete "
+        "AND NOT OLD.targets_incomplete) EXECUTE FUNCTION public.yuzu_test_refuse()");
+
+    const auto flag = [&](const char* column) {
+        auto conn = tracker_bundle.pool().acquire();
+        REQUIRE(conn);
+        const std::string query = std::string("SELECT ") + column +
+                                  " FROM execution_tracker.executions WHERE id = $1";
+        auto res = yuzu::server::pg::exec_params(conn.get(), query.c_str(),
+                                                 std::vector<std::string>{*id});
+        REQUIRE(res.status() == PGRES_TUPLES_OK);
+        REQUIRE(PQntuples(res.get()) == 1);
+        return std::string(PQgetvalue(res.get(), 0, 0)) == "t";
+    };
+    const auto dispatch = [&](yuzu::server::authz::VisibleSet visible) {
+        return yuzu::server::wire_and_dispatch_confined(
+            registry, nullptr, nullptr, nullptr, nullptr, &tracker, noop_audit, noop_audit,
+            "wiring-unannounced-cmd-1", *id, /*principal_role=*/"", agent_ids, /*scope_expr=*/"",
+            visible, /*broadcast_on_none=*/false, kNoContainment, classified);
+    };
+
+    const auto empty = dispatch(
+        yuzu::server::authz::VisibleSet{std::unordered_set<std::string>{}});
+    REQUIRE(empty.sent == 0);
+    CHECK(flag("attempt_open")); // not closed: the open send is somebody else's
+
+    const auto full = dispatch(yuzu::server::authz::VisibleSet{std::nullopt});
+    REQUIRE(full.sent == 1);
+    CHECK_FALSE(full.targets_record_failed);
+    CHECK(flag("targets_incomplete"));
 }
 
 // ADR-1007 fix round (PR #3784 external review, important-finding-#1, converged on
@@ -1210,11 +1384,217 @@ TEST_CASE("wire_and_dispatch_confined: a local-miss agent with a ROUTABLE direct
     CHECK(*pending[0].cluster_id == "cluster-b");
 }
 
-// Echo rename, upgrade window: a command for the echo plugin to an agent that only has a
-// directory row (no local session) carries the legacy plugin name iff the row says the agent
-// registered it. The legacy spelling `tar` is the point of this case.
-TEST_CASE("wire_and_dispatch_confined: a directory-routed echo command is written as `tar` only "
-          "for a row flagged legacy_echo_wire_name",
+// HA WS-5 #5685 hp-1: a local session that has NO delivery path here (empty `gateway_node`, no
+// Subscribe stream) is what a replica holds for an agent whose CONNECTED a different replica
+// handled — `send_to` returns false for it. That session must not shadow the directory.
+TEST_CASE("wire_and_dispatch_confined: a local session with no delivery path (empty gateway_node "
+          "and no stream) falls through to a ROUTABLE directory row (#5685 hp-1)",
+          "[pg][server][dispatch][scope][gateway_route_dispatch][ha]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, dispatch_route_fallback_tpl);
+    pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GatewayRouteStore store{pool};
+    REQUIRE(store.is_open());
+
+    EventBus bus;
+    yuzu::MetricsRegistry metrics;
+    AgentRegistry registry(bus, metrics);
+    // Registered here (this replica did the ProxyRegister) but its CONNECTED was handled by
+    // another replica, so gateway_node stays empty and no stream is attached.
+    (void)registry.register_agent(make_wiring_test_info("dev-shadowed"));
+    REQUIRE(registry.lacks_local_delivery_path("dev-shadowed"));
+
+    auto fresh = store.register_fresh("dev-shadowed", "sess-shadowed-1");
+    REQUIRE(fresh.has_value());
+    REQUIRE(fresh->won);
+    auto announced =
+        store.announce_connected("dev-shadowed", "sess-shadowed-1", "cluster-b", "node-b", 90);
+    REQUIRE(announced.has_value());
+    REQUIRE(announced->matched);
+
+    auto classified = ClassifiedCommandTestAccess::make(make_route_fallback_cmd("route-fb-shadow"));
+    auto noop_audit = [](const std::string&, const std::string&, const std::string&,
+                         const std::string&) {};
+    const auto outcome = yuzu::server::wire_and_dispatch_confined(
+        registry, nullptr, nullptr, nullptr, nullptr, nullptr, noop_audit, noop_audit,
+        /*command_id=*/"route-fb-shadow", /*execution_id=*/"", /*principal_role=*/"",
+        /*agent_ids=*/{"dev-shadowed"}, /*scope_expr=*/"", /*exec_visible=*/unfiltered(),
+        /*broadcast_on_none=*/false, kNoContainment, classified, /*definition_id=*/{},
+        /*concurrency_mode=*/{}, &store);
+
+    CHECK(outcome.sent == 1);
+    CHECK_FALSE(outcome.route_unreadable);
+    CHECK(outcome.not_sent.empty());
+    auto pending = registry.drain_gateway_pending();
+    REQUIRE(pending.size() == 1); // exact send set: one queue entry, no duplicate
+    CHECK(pending[0].agent_id == "dev-shadowed");
+    REQUIRE(pending[0].cluster_id.has_value());
+    CHECK(*pending[0].cluster_id == "cluster-b");
+}
+
+TEST_CASE("wire_and_dispatch_confined: a local session with no delivery path and NO directory "
+          "row is still a definite no-route (#5685 hp-1: no outcome that succeeded changes)",
+          "[pg][server][dispatch][scope][gateway_route_dispatch][ha]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, dispatch_route_fallback_tpl);
+    pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GatewayRouteStore store{pool};
+    REQUIRE(store.is_open());
+
+    EventBus bus;
+    yuzu::MetricsRegistry metrics;
+    AgentRegistry registry(bus, metrics);
+    (void)registry.register_agent(make_wiring_test_info("dev-nopath"));
+
+    auto classified = ClassifiedCommandTestAccess::make(make_route_fallback_cmd("route-fb-nopath"));
+    auto noop_audit = [](const std::string&, const std::string&, const std::string&,
+                         const std::string&) {};
+    const auto outcome = yuzu::server::wire_and_dispatch_confined(
+        registry, nullptr, nullptr, nullptr, nullptr, nullptr, noop_audit, noop_audit,
+        /*command_id=*/"route-fb-nopath", /*execution_id=*/"", /*principal_role=*/"",
+        /*agent_ids=*/{"dev-nopath"}, /*scope_expr=*/"", /*exec_visible=*/unfiltered(),
+        /*broadcast_on_none=*/false, kNoContainment, classified, /*definition_id=*/{},
+        /*concurrency_mode=*/{}, &store);
+
+    CHECK(outcome.sent == 0);
+    CHECK_FALSE(outcome.route_unreadable);
+    CHECK(outcome.not_sent == std::vector<std::string>{"dev-nopath"});
+    CHECK(registry.drain_gateway_pending().empty());
+}
+
+// An unfiltered fleet-wide dispatch takes `send_to_all`, which skips a session with no delivery
+// path. The fast-path gate must therefore not treat such a session as "local, reachable".
+TEST_CASE("wire_and_dispatch_confined: a Broadcast reaches a shadowed local session through the "
+          "directory and does not double-send a deliverable one (#5685 hp-1)",
+          "[pg][server][dispatch][scope][gateway_route_dispatch][ha]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, dispatch_route_fallback_tpl);
+    pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    GatewayRouteStore store{pool};
+    REQUIRE(store.is_open());
+
+    EventBus bus;
+    yuzu::MetricsRegistry metrics;
+    AgentRegistry registry(bus, metrics);
+    (void)registry.register_agent(make_wiring_test_info("dev-ok"));
+    REQUIRE(registry.set_gateway_route(
+        "dev-ok", /*session_id=*/{}, "test-gateway",
+        {std::string(yuzu::server::detail::kGatewayWireCapabilityDispatchTagV1)}));
+    // A routable decoy row for the DELIVERABLE agent: if the directory were consulted for it the
+    // command would carry cluster-c and be sent twice.
+    {
+        auto f = store.register_fresh("dev-ok", "sess-ok-1");
+        REQUIRE(f.has_value());
+        auto a = store.announce_connected("dev-ok", "sess-ok-1", "cluster-c", "node-c", 90);
+        REQUIRE(a.has_value());
+        REQUIRE(a->matched);
+    }
+    (void)registry.register_agent(make_wiring_test_info("dev-shadowed"));
+
+    auto fresh = store.register_fresh("dev-shadowed", "sess-shadowed-2");
+    REQUIRE(fresh.has_value());
+    auto announced =
+        store.announce_connected("dev-shadowed", "sess-shadowed-2", "cluster-b", "node-b", 90);
+    REQUIRE(announced.has_value());
+    REQUIRE(announced->matched);
+
+    auto classified = ClassifiedCommandTestAccess::make(make_route_fallback_cmd("route-fb-bcast"));
+    auto noop_audit = [](const std::string&, const std::string&, const std::string&,
+                         const std::string&) {};
+    const auto outcome = yuzu::server::wire_and_dispatch_confined(
+        registry, nullptr, nullptr, nullptr, nullptr, nullptr, noop_audit, noop_audit,
+        /*command_id=*/"route-fb-bcast", /*execution_id=*/"", /*principal_role=*/"",
+        /*agent_ids=*/{}, /*scope_expr=*/"", /*exec_visible=*/unfiltered(),
+        /*broadcast_on_none=*/true, kNoContainment, classified, /*definition_id=*/{},
+        /*concurrency_mode=*/{}, &store);
+
+    CHECK(outcome.sent == 2);
+    auto pending = registry.drain_gateway_pending();
+    REQUIRE(pending.size() == 2); // exact send set: one entry each
+    std::map<std::string, std::optional<std::string>> by_agent;
+    for (auto& pc : pending)
+        by_agent[pc.agent_id] = pc.cluster_id;
+    REQUIRE(by_agent.size() == 2);
+    CHECK_FALSE(by_agent.at("dev-ok").has_value()); // local gateway_node path
+    REQUIRE(by_agent.at("dev-shadowed").has_value());
+    CHECK(*by_agent.at("dev-shadowed") == "cluster-b"); // directory path
+}
+
+// The monolith guarantee behind hp-1: a DIRECT agent (live Subscribe stream, empty gateway_node)
+// is deliverable, so it is never shadowed, never sent to the directory and never widens the
+// broadcast fast path.
+TEST_CASE("a direct agent with a live stream is NOT treated as having no delivery path "
+          "(#5685 hp-1 monolith guarantee)",
+          "[server][dispatch][ha]") {
+    EventBus bus;
+    yuzu::MetricsRegistry metrics;
+    AgentRegistry registry(bus, metrics);
+    (void)registry.register_agent(make_wiring_test_info("dev-direct"));
+    auto sess = registry.get_session("dev-direct");
+    REQUIRE(sess != nullptr);
+    alignas(std::max_align_t) char stream_stand_in = 0; // never dereferenced: only null-checked
+    {
+        std::lock_guard lock(sess->stream_mu);
+        sess->stream = reinterpret_cast<decltype(sess->stream)>(&stream_stand_in);
+    }
+    CHECK_FALSE(registry.lacks_local_delivery_path("dev-direct"));
+    CHECK_FALSE(registry.needs_directory_consult("dev-direct"));
+    CHECK_FALSE(registry.has_remote_presence({"dev-direct"}));
+    {
+        std::lock_guard lock(sess->stream_mu);
+        sess->stream = nullptr; // the registry must not see the stand-in again
+    }
+    // And the opposite states, so the three predicates cannot be vacuously false.
+    CHECK(registry.lacks_local_delivery_path("dev-direct"));
+    CHECK(registry.needs_directory_consult("dev-direct"));
+    CHECK(registry.needs_directory_consult("dev-never-registered"));
+    CHECK(registry.has_remote_presence({"dev-direct"}));
+}
+
+// The directory decision is made once per dispatch (prepare); the session's CONNECTED can land
+// before the per-id send. Then send_via_directory must hand the id to send_to, which stamps the
+// local placement and applies the dispatch-tag capability check, instead of queueing it under a
+// stale directory cluster with neither.
+TEST_CASE("send_via_directory sends a session that gained a delivery path through send_to "
+          "and so keeps its capability check (#5685 hp-1)",
+          "[server][dispatch][ha]") {
+    EventBus bus;
+    yuzu::MetricsRegistry metrics;
+    AgentRegistry registry(bus, metrics);
+    auto classified = ClassifiedCommandTestAccess::make(make_route_fallback_cmd("late-connected"));
+
+    (void)registry.register_agent(make_wiring_test_info("dev-late"));
+    REQUIRE(registry.needs_directory_consult("dev-late")); // the decision prepare() would make
+    REQUIRE(registry.set_gateway_route(
+        "dev-late", /*session_id=*/{}, "test-gateway",
+        {std::string(yuzu::server::detail::kGatewayWireCapabilityDispatchTagV1)}));
+    CHECK(registry.send_via_directory("dev-late", classified, "cluster-stale"));
+    auto pending = registry.drain_gateway_pending();
+    REQUIRE(pending.size() == 1);
+    CHECK(pending[0].agent_id == "dev-late");
+    CHECK_FALSE(pending[0].cluster_id.has_value()); // send_to's local stamp, not the stale cluster
+
+    // A gateway that never advertised the dispatch tag: send_to refuses and counts it; the stale
+    // directory path must not bypass that.
+    (void)registry.register_agent(make_wiring_test_info("dev-nocap"));
+    REQUIRE(registry.set_gateway_route("dev-nocap", /*session_id=*/{}, "test-gateway", {}));
+    CHECK_FALSE(registry.send_via_directory("dev-nocap", classified, "cluster-stale"));
+    CHECK(registry.drain_gateway_pending().empty());
+    CHECK(metrics
+              .counter("yuzu_server_gateway_capability_denied_total",
+                       {{"capability", std::string(
+                             yuzu::server::detail::kGatewayWireCapabilityDispatchTagV1)}})
+              .value() == 1.0);
+
+    // A session that still has no delivery path is queued under the directory cluster.
+    (void)registry.register_agent(make_wiring_test_info("dev-still-shadowed"));
+    CHECK(registry.send_via_directory("dev-still-shadowed", classified, "cluster-b"));
+    pending = registry.drain_gateway_pending();
+    REQUIRE(pending.size() == 1);
+    REQUIRE(pending[0].cluster_id.has_value());
+    CHECK(*pending[0].cluster_id == "cluster-b");
+}
+
+// A command for the echo plugin to an agent that only has a directory row (no local session) is
+// queued under its own plugin name.
+TEST_CASE("wire_and_dispatch_confined: a directory-routed echo command is written as `echo`",
           "[pg][server][dispatch][scope][gateway_route_dispatch][echo_rename]") {
     YUZU_REQUIRE_PG_DB_TPL(db, dispatch_route_fallback_tpl);
     pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
@@ -1225,13 +1605,12 @@ TEST_CASE("wire_and_dispatch_confined: a directory-routed echo command is writte
     yuzu::MetricsRegistry metrics;
     AgentRegistry registry(bus, metrics);
 
-    for (const auto& [id, session, legacy] :
-         {std::tuple{"dev-remote-legacy", "sess-legacy", true},
-          std::tuple{"dev-remote-current", "sess-current", false}}) {
-        auto fresh = store.register_fresh(id, session, legacy);
+    {
+        auto fresh = store.register_fresh("dev-remote-echo", "sess-echo");
         REQUIRE(fresh.has_value());
         REQUIRE(fresh->won);
-        auto announced = store.announce_connected(id, session, "cluster-b", "node-b", 90);
+        auto announced = store.announce_connected("dev-remote-echo", "sess-echo", "cluster-b",
+                                                  "node-b", 90);
         REQUIRE(announced.has_value());
         REQUIRE(announced->matched);
     }
@@ -1247,19 +1626,16 @@ TEST_CASE("wire_and_dispatch_confined: a directory-routed echo command is writte
         /*tag_store=*/nullptr, /*custom_properties_store=*/nullptr,
         /*execution_tracker=*/nullptr, noop_audit, noop_audit,
         /*command_id=*/"route-fb-echo", /*execution_id=*/"", /*principal_role=*/"",
-        /*agent_ids=*/{"dev-remote-legacy", "dev-remote-current"}, /*scope_expr=*/"",
+        /*agent_ids=*/{"dev-remote-echo"}, /*scope_expr=*/"",
         /*exec_visible=*/unfiltered(), /*broadcast_on_none=*/false, kNoContainment, classified,
         /*definition_id=*/{}, /*concurrency_mode=*/{}, &store);
 
-    CHECK(outcome.sent == 2);
+    CHECK(outcome.sent == 1);
     auto pending = registry.drain_gateway_pending();
-    REQUIRE(pending.size() == 2);
-    for (const auto& p : pending) {
-        INFO(p.agent_id);
-        CHECK(p.cmd.plugin() == (p.agent_id == "dev-remote-legacy" ? "tar" : "echo"));
-        REQUIRE(p.cluster_id.has_value());
-        CHECK(*p.cluster_id == "cluster-b");
-    }
+    REQUIRE(pending.size() == 1);
+    CHECK(pending[0].cmd.plugin() == "echo");
+    REQUIRE(pending[0].cluster_id.has_value());
+    CHECK(*pending[0].cluster_id == "cluster-b");
 }
 
 TEST_CASE("wire_and_dispatch_confined: a local-miss agent ABSENT from the directory is a "
@@ -1486,4 +1862,178 @@ TEST_CASE("resolve_scope_targets: a result set deleted between gate_scope_dispat
 
     // Re-create under the SAME id is astronomically unlikely (random suffix,
     // see ResultSetStore::generate_id) so no re-fetch/cleanup is needed here.
+}
+
+// SAM-39: the fifth internal push. The label switch has no default, so a missing case fails to
+// compile; this pins the label (the boot pre-seed and the capability row use the same string) and
+// that the pre-seed array lists every enumerator.
+TEST_CASE("kSystemReservedPushes lists the five internal pushes, labelled",
+          "[server][dispatch][system_reserved]") {
+    using yuzu::server::kSystemReservedPushes;
+    using yuzu::server::SystemReservedPush;
+    using yuzu::server::system_reserved_push_label;
+
+    STATIC_REQUIRE(kSystemReservedPushes.size() == 5);
+    CHECK(system_reserved_push_label(SystemReservedPush::inventory_settings_push) ==
+          "__sync__.settings");
+    CHECK(system_reserved_push_label(SystemReservedPush::inventory_sync_now) == "__sync__.now");
+
+    std::unordered_set<std::string_view> labels;
+    for (const auto push : kSystemReservedPushes)
+        labels.insert(system_reserved_push_label(push));
+    CHECK(labels.size() == 5);
+    CHECK_FALSE(labels.contains("unknown"));
+    CHECK(std::ranges::find(kSystemReservedPushes, SystemReservedPush::inventory_settings_push) !=
+          kSystemReservedPushes.end());
+}
+
+// ── #2673: target-set collection ─────────────────────────────────────────────
+
+TEST_CASE("resolve_and_dispatch_confined: collected targets name the visible set, who was "
+          "contacted and who was withheld",
+          "[server][dispatch][scope][coverage]") {
+    RecordingSink sink;
+    const auto gate = ContainmentGate::enforcing(/*fail_closed=*/false, {"dev-B"});
+    const auto outcome = resolve_and_dispatch_confined(
+        {"dev-A", "dev-B", "dev-C", "dev-hidden"}, "", only({"dev-A", "dev-B"}),
+        /*broadcast_on_none=*/false, gate, no_group_no_scope_resolvers(), sink.make(),
+        /*claim_fn=*/nullptr, {}, {}, /*collect_targets=*/true);
+    CHECK(outcome.intended_count == 2u);
+    CHECK(outcome.intended == std::vector<std::string>{"dev-A", "dev-B"});
+    CHECK(outcome.contacted == std::vector<std::string>{"dev-A"});
+
+    const auto targets = yuzu::server::build_dispatch_targets(outcome, {});
+    REQUIRE(targets.size() == 2);
+    CHECK(targets[0].disposition == yuzu::server::TargetDisposition::Contacted);
+    CHECK(targets[1].disposition == yuzu::server::TargetDisposition::Quarantined);
+}
+
+TEST_CASE("resolve_and_dispatch_confined: a fail-closed gate leaves every target withheld",
+          "[server][dispatch][scope][coverage]") {
+    RecordingSink sink;
+    const auto gate = ContainmentGate::enforcing(/*fail_closed=*/true, {});
+    const auto outcome = resolve_and_dispatch_confined(
+        {"dev-A"}, "", unfiltered(), false, gate, no_group_no_scope_resolvers(), sink.make(),
+        nullptr, {}, {}, /*collect_targets=*/true);
+    const auto targets = yuzu::server::build_dispatch_targets(outcome, {});
+    REQUIRE(targets.size() == 1);
+    CHECK(targets[0].disposition == yuzu::server::TargetDisposition::Withheld);
+}
+
+TEST_CASE("resolve_and_dispatch_confined: a collecting broadcast names every candidate",
+          "[server][dispatch][scope][coverage]") {
+    RecordingSink sink;
+    const auto outcome = resolve_and_dispatch_confined(
+        {}, "__all__", unfiltered(), true, kNoContainment, no_group_no_scope_resolvers(),
+        sink.make(), nullptr, {}, {}, /*collect_targets=*/true);
+    CHECK_FALSE(sink.unfiltered_broadcast_used); // the fast path names no ids
+    CHECK(outcome.contacted.size() == 3);
+    CHECK(outcome.intended_count == 3u);
+}
+
+TEST_CASE("resolve_and_dispatch_confined: a concurrency claim keeps the skipped target intended",
+          "[server][dispatch][scope][coverage]") {
+    RecordingSink sink;
+    const auto outcome = resolve_and_dispatch_confined(
+        {"dev-A", "dev-B"}, "", unfiltered(), false, kNoContainment,
+        no_group_no_scope_resolvers(), sink.make(),
+        [](const std::vector<std::string>&) { return std::vector<std::string>{"dev-A"}; }, {}, {},
+        /*collect_targets=*/true);
+    CHECK(outcome.intended_count == 2u);
+    CHECK(outcome.concurrency_skipped == std::vector<std::string>{"dev-B"});
+    const auto targets = yuzu::server::build_dispatch_targets(outcome, {});
+    REQUIRE(targets.size() == 2);
+    CHECK(targets[1].disposition == yuzu::server::TargetDisposition::ConcurrencySkipped);
+}
+
+TEST_CASE("resolve_and_dispatch_confined: a present-empty visible set never counts as no "
+          "targets",
+          "[server][dispatch][scope][coverage][security]") {
+    // Deny-all is also what a failed or unwired visibility derivation yields.
+    RecordingSink sink;
+    const auto outcome = resolve_and_dispatch_confined(
+        {"dev-A"}, "", only({}), false, kNoContainment, no_group_no_scope_resolvers(), sink.make());
+    CHECK(outcome.sent == 0);
+    CHECK_FALSE(outcome.intended_count.has_value());
+
+    // A caller who can see devices, targeting one they cannot, did resolve to nothing.
+    const auto hidden = resolve_and_dispatch_confined(
+        {"dev-A"}, "", only({"dev-B"}), false, kNoContainment, no_group_no_scope_resolvers(),
+        sink.make());
+    CHECK(hidden.intended_count == 0u);
+}
+
+TEST_CASE("resolve_and_dispatch_confined: an unreadable group is a failed resolution, an empty "
+          "group is zero targets",
+          "[server][dispatch][scope][coverage]") {
+    RecordingSink sink;
+    DispatchResolvers resolvers;
+    resolvers.group_members_fn = [](const std::string&) -> std::optional<std::vector<std::string>> {
+        return std::nullopt;
+    };
+    auto failed = resolve_and_dispatch_confined({}, "group:eng", unfiltered(), false,
+                                                kNoContainment, resolvers, sink.make());
+    CHECK(failed.resolution_failed);
+    CHECK_FALSE(failed.intended_count.has_value());
+
+    resolvers.group_members_fn = [](const std::string&) -> std::optional<std::vector<std::string>> {
+        return std::vector<std::string>{};
+    };
+    auto empty = resolve_and_dispatch_confined({}, "group:eng", unfiltered(), false,
+                                               kNoContainment, resolvers, sink.make());
+    CHECK_FALSE(empty.resolution_failed);
+    CHECK(empty.intended_count == 0u);
+    CHECK(sink.reached.empty());
+}
+
+TEST_CASE("resolve_and_dispatch_confined: an id named twice is sent to and counted once",
+          "[server][dispatch][scope][coverage]") {
+    RecordingSink sink;
+    const auto out = resolve_and_dispatch_confined(
+        {"dev-A", "dev-A", "dev-B"}, "", unfiltered(), false, kNoContainment,
+        no_group_no_scope_resolvers(), sink.make(), nullptr, {}, {}, /*collect_targets=*/true);
+    CHECK(sink.reached.size() == 2);
+    CHECK(out.sent == 2);
+    CHECK(out.intended_count == 2u);
+    CHECK(out.intended.size() == 2);
+    CHECK(out.contacted.size() == 2);
+}
+
+TEST_CASE("resolve_and_dispatch_confined: a broadcast list that may be incomplete is never zero "
+          "targets",
+          "[server][dispatch][scope][coverage]") {
+    RecordingSink sink;
+    sink.fleet.clear();
+    auto raw = sink.make();
+    raw.membership_degraded = [] { return true; };
+    const auto none = resolve_and_dispatch_confined({}, "__all__", unfiltered(), false,
+                                                    kNoContainment, no_group_no_scope_resolvers(),
+                                                    raw);
+    CHECK(none.membership_partial);
+    CHECK(none.resolution_failed);
+    CHECK_FALSE(none.intended_count.has_value());
+
+    sink.fleet = {"dev-A"};
+    const auto some = resolve_and_dispatch_confined({}, "__all__", unfiltered(), false,
+                                                    kNoContainment, no_group_no_scope_resolvers(),
+                                                    raw);
+    CHECK(some.membership_partial);
+    CHECK_FALSE(some.resolution_failed);
+    CHECK(some.sent == 1);
+}
+
+// The per-device live read names one id, so it takes the Ids arm: a degraded membership read never
+// marks it partial and never makes it a failed resolution (target_resolution_failed is not expected
+// from that route; docs and the OpenAPI text say so, and this pins it).
+TEST_CASE("resolve_and_dispatch_confined: a named id is never a failed resolution, even when the "
+          "membership read is degraded",
+          "[server][dispatch][scope][coverage]") {
+    RecordingSink sink;
+    sink.fleet.clear();
+    auto raw = sink.make();
+    raw.membership_degraded = [] { return true; };
+    const auto out = resolve_and_dispatch_confined({"dev-A"}, "", unfiltered(), false, kNoContainment,
+                                                   no_group_no_scope_resolvers(), raw);
+    CHECK_FALSE(out.membership_partial);
+    CHECK_FALSE(out.resolution_failed);
 }

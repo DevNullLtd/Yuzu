@@ -41,7 +41,7 @@
  * SparkDetachedLane is constructed with a shared `f3_counter` (agent-
  * lifetime-scoped, NOT lane- or SparkEngine-scoped - see agent.cpp's
  * spark_detached_workers_ member and its own doc comment for why it must
- * never be read through spark_engine_/spark_boot_done_). The counter is
+ * never be read through spark_engine_/boot_done_). The counter is
  * incremented at admission and decremented ONLY when the worker's own
  * closure (Payload<T, DFn>, below) is fully destroyed - which, by
  * construction (see "Ticketing" below), is strictly after every piece of
@@ -630,8 +630,8 @@ struct DetachedLaunchResult {
 /// worker is still parked does not stop that worker from being counted -
 /// see this file's header comment on F3). A mechanism owns one
 /// SparkDetachedLane per detached-call concern (PR-B: one per mechanism, or
-/// two for Registry's separate probe/drain lanes) - the lane itself IS the
-/// per-concern bulkhead; see "Versus GuardianIoExecutor::run" above for why
+/// three for Registry's separate probe/verification/drain lanes) - the lane
+/// itself IS the per-concern bulkhead; see "Versus GuardianIoExecutor::run" above for why
 /// no separate quota/keying layer is added on top.
 class SparkDetachedLane {
 public:

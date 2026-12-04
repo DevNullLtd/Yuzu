@@ -35,21 +35,26 @@
 // rule that is never evaluated while hung. The File mechanism is a fake: the real one is Windows-only.
 
 #include <yuzu/agent/guardian_engine.hpp>
+#include <yuzu/agent/guardian_rebuild_tally.hpp>
 #include <yuzu/agent/kv_store.hpp>
 #include <yuzu/agent/plugin_loader.hpp> // sha256_file
 
 #include "guaranteed_state.pb.h"
 #include "guardian_arm_ack.hpp" // kWedgeSuppressMaxDecisions
 #include "guardian_arm_heartbeat.hpp"
+#include "guardian_convergence_scheduler.hpp" // sweep_lane (#5718 S6)
 #include "guardian_baseline_persister.hpp"
 #include "guardian_outbox.hpp"
+#include "guardian_spark_bridge.hpp" // spark_spec_from_rule / rule_assertion_from_rule (#5718 A3.7)
 #include "guardian_spark_runtime.hpp"
 #include "spark_engine.hpp"
 #include "spark_mechanism.hpp"
 
 #include "test_helpers.hpp"
+#include "test_log_capture.hpp" // LogCapture (the probe-guarded emission test)
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <nlohmann/json.hpp>
 #include <sqlite3.h> // the KV write-effect probe (a second connection with row triggers)
 
@@ -62,6 +67,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <initializer_list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -71,6 +77,7 @@
 #include <string>
 #include <system_error>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #ifndef _WIN32
@@ -304,10 +311,11 @@ gpb::GuaranteedStateRule service_rule(const std::string& id, const std::string& 
 /// Serialised ONCE and re-sent byte-for-byte, so an "identical re-push" is genuinely identical
 /// (the same content id), never a rebuilt proto that merely compares equal.
 std::string push_bytes(const std::vector<gpb::GuaranteedStateRule>& rules, std::uint64_t generation,
-                       bool full_sync = true) {
+                       bool full_sync = true, bool emit_verdicts = false) {
     gpb::GuaranteedStatePush p;
     p.set_full_sync(full_sync);
     p.set_policy_generation(generation);
+    p.set_emit_verdicts(emit_verdicts); // #5718: false (the proto3 default) is not serialised
     for (const auto& r : rules)
         *p.add_rules() = r;
     return p.SerializeAsString();
@@ -349,6 +357,17 @@ struct Rig {
     std::mutex sent_mu;
     std::vector<OutboxEntry> sent;
     bool prefer_spark{true}; ///< false = the production configuration (legacy guards detect)
+    /// #5718: while set, the send sink answers Retain and records nothing, so the Spark outbox
+    /// holds what it is given (the drain worker stops at the first Retain).
+    std::atomic<bool> hold_sink{false};
+    /// #5718: the boot epoch handed to the engine (UP-14). 0, the default, sends no ordering pair;
+    /// the #5718 cases set a non-zero value so a verdict's (boot_epoch, seq) pair can be asserted.
+    std::uint64_t boot_epoch{0};
+    /// #5718: 0 keeps the production outbox capacity; otherwise applied before wire_spark_engine.
+    std::size_t spark_outbox_capacity{0};
+    /// #5718: 0 keeps the drain worker's production backstop; otherwise a shorter one, so a
+    /// released sink drains promptly. Applied before wire_spark_engine.
+    std::uint64_t drain_periodic_ms{0};
 
     Rig() {
         fs::create_directories(dir.path);
@@ -360,7 +379,10 @@ struct Rig {
 
     /// One engine incarnation in the PRODUCTION boot order (wire_spark_engine before start_local).
     /// A claim deadline of an hour means only the synthetic clock ever expires a claim.
-    void open(std::function<void(const std::string&)> rearm_hook = nullptr) {
+    /// `before_start_local` (#5718) runs after wire_spark_engine and before start_local, so a case
+    /// can attach rules directly to the runtime ahead of the boot re-arm walk.
+    void open(std::function<void(const std::string&)> rearm_hook = nullptr,
+              std::function<void(Rig&)> before_start_local = nullptr) {
         auto opened = KvStore::open(db.path);
         REQUIRE(opened.has_value());
         kv = std::make_unique<KvStore>(std::move(*opened));
@@ -378,16 +400,24 @@ struct Rig {
             std::lock_guard<std::mutex> lk{sent_mu};
             sent.clear();
         }
-        engine = std::make_unique<GuardianEngine>(kv.get(), "agent-4415", prefer_spark);
+        engine = std::make_unique<GuardianEngine>(kv.get(), "agent-4415", prefer_spark, boot_epoch);
         engine->set_spark_backend_op_deadline_for_test(std::chrono::hours(1));
+        if (spark_outbox_capacity != 0)
+            engine->set_spark_outbox_capacity_for_test(spark_outbox_capacity);
+        if (drain_periodic_ms != 0)
+            engine->set_drain_worker_timing_for_test(drain_periodic_ms);
         if (rearm_hook)
             engine->set_rearm_fault_hook_for_test(std::move(rearm_hook));
         engine->wire_spark_engine(spark.get(), /*spark_disabled_by_config=*/false,
                                   [this](const OutboxEntry& e) {
+                                      if (hold_sink.load(std::memory_order_acquire))
+                                          return SendResult::Retain;
                                       std::lock_guard<std::mutex> lk{sent_mu};
                                       sent.push_back(e);
                                       return SendResult::Sent;
                                   });
+        if (before_start_local)
+            before_start_local(*this);
         REQUIRE(engine->start_local().has_value());
         if (prefer_spark)
             REQUIRE(engine->spark_availability() == GuardianEngine::SparkAvailability::Available);
@@ -871,6 +901,15 @@ TEST_CASE("#4415 PR-A (3): a one-rule content change rebuilds only that rule (sa
     const std::string moved_key = file_key(moved);
     r.dispatch(build("renamed-r2", moved));
     CHECK(r.settle());
+    // The rebuild line labels a retarget first_attach: the rule has a committed arm, but on its
+    // OLD key, so reuse_existing_locked finds no entry for its new target key (not a lost arm).
+    {
+        const auto line = r.engine->last_full_sync_rebuild_line_for_test();
+        CHECK(line.find("path=spark") != std::string::npos);
+        CHECK(line.find("rebuilt 1 rule(s)") != std::string::npos);
+        CHECK(line.find("first_attach=1") != std::string::npos);
+        CHECK(line.find("content_changed=0") != std::string::npos);
+    }
     CHECK(r.fm->watch_calls(moved_key) == 1);
     CHECK(r.fm->unwatch_calls(keys[2]) == 2); // phase 1's teardown plus this one
     for (int i : {0, 1, 3})
@@ -1479,11 +1518,16 @@ public:
             st.reset(raw); // owned even when prepare reports an error
             REQUIRE(rc == SQLITE_OK);
         }
-        while (sqlite3_step(st.get()) == SQLITE_ROW) {
+        int rc;
+        while ((rc = sqlite3_step(st.get())) == SQLITE_ROW) {
             const auto* o = sqlite3_column_text(st.get(), 0);
             const auto* k = sqlite3_column_text(st.get(), 1);
             out.push_back({static_cast<char>(o ? o[0] : '?'),
                            k ? reinterpret_cast<const char*>(k) : ""});
+        }
+        if (rc != SQLITE_DONE) {
+            throw std::runtime_error("KV probe read failed (" + std::to_string(rc) +
+                                     "): " + sqlite3_errmsg(db_));
         }
         return out;
     }
@@ -1563,6 +1607,39 @@ void first_push(KvRig& k, const KvRules& s, const std::string& bytes) {
 }
 
 } // namespace
+
+TEST_CASE("KV effect probe rejects failed reads instead of reporting no mutations",
+          "[spark][guardian][reconcile][4415kv][kv-probe]") {
+    yuzu::test::TempDbFile db{"yuzu_test_kv_probe_"};
+    auto kv = KvStore::open(db.path);
+    REQUIRE(kv.has_value());
+    KvProbe probe;
+    probe.install(db.path);
+    REQUIRE(probe.ops().empty()); // a successful empty read remains a useful oracle
+    REQUIRE(kv->set(kKvNs, "rule:first", "first"));
+    REQUIRE(kv->set(kKvNs, "rule:second", "second"));
+    REQUIRE(probe.writes() == std::vector<std::string>{"rule:first", "rule:second"});
+
+    probe.exec("ALTER TABLE yuzu_test_kvlog RENAME TO yuzu_test_kvlog_saved");
+    // abs(INT64_MIN) prepares successfully and fails when SQLite evaluates a
+    // row. Cover both failure before any evidence and after a valid prefix.
+    SECTION("first row fails") {
+        probe.exec("CREATE VIEW yuzu_test_kvlog AS SELECT seq, abs(-9223372036854775808) AS op, k "
+                   "FROM yuzu_test_kvlog_saved");
+    }
+    SECTION("a later row fails") {
+        probe.exec("CREATE VIEW yuzu_test_kvlog AS SELECT seq, "
+                   "CASE WHEN k='rule:second' THEN abs(-9223372036854775808) ELSE op END AS op, k "
+                   "FROM yuzu_test_kvlog_saved");
+    }
+    REQUIRE_THROWS_AS(probe.ops(), std::runtime_error);
+    REQUIRE_THROWS_AS(probe.deletes(), std::runtime_error);
+    probe.exec("DROP VIEW yuzu_test_kvlog");
+    probe.exec("ALTER TABLE yuzu_test_kvlog_saved RENAME TO yuzu_test_kvlog");
+    CHECK(probe.writes() == std::vector<std::string>{"rule:first", "rule:second"});
+    probe.clear();
+    CHECK(probe.ops().empty());
+}
 
 // -------------------------------------------------------------------------------------------------
 // KV-1. An identical full_sync re-push of R rules: ZERO rule-row deletes and ZERO rule-row writes.
@@ -2148,6 +2225,211 @@ TEST_CASE("#4415 PR-A (10b): the preserved tally is bounded and sanitised - ids 
     CHECK(hostile.find('\n') == std::string::npos);
     CHECK(t.ids().size() == 1);
     CHECK(t.ids()[0].find_first_of(" \n=,") == std::string::npos);
+}
+
+// -------------------------------------------------------------------------------------------------
+// #5719 (C1). GuardianRebuildTally: the pure tally behind the `full_sync rebuilt` line. No engine,
+// no runtime; these pin the counting, the shared id budget, the invariant and the golden bytes.
+// -------------------------------------------------------------------------------------------------
+namespace {
+using yuzu::agent::GuardianRebuildPath;
+using yuzu::agent::GuardianRebuildReason;
+using yuzu::agent::GuardianRebuildTally;
+
+// The tally cases that do not care which path produced the line format with the Spark path.
+constexpr GuardianRebuildPath kRebuildPath = GuardianRebuildPath::Spark;
+
+constexpr std::array<GuardianRebuildReason, 11> kAllRebuildReasons{
+    GuardianRebuildReason::KeyBusy,         GuardianRebuildReason::FirstAttach,
+    GuardianRebuildReason::KeyFaulted,      GuardianRebuildReason::KeyDead,
+    GuardianRebuildReason::HealthUnknown,   GuardianRebuildReason::SubscriptionReplaced,
+    GuardianRebuildReason::UnknownEpisode,  GuardianRebuildReason::ContentChanged,
+    GuardianRebuildReason::BaselineEmpty,   GuardianRebuildReason::BaselineDiffers,
+    GuardianRebuildReason::Other};
+
+bool is_count_only(GuardianRebuildReason r) {
+    return r == GuardianRebuildReason::FirstAttach || r == GuardianRebuildReason::ContentChanged;
+}
+
+GuardianRebuildReason reason_from_token(const std::string& tok) {
+    for (const auto r : kAllRebuildReasons)
+        if (yuzu::agent::guardian_rebuild_reason_token(r) == tok)
+            return r;
+    return GuardianRebuildReason::None;
+}
+
+std::size_t sum_of_buckets(const GuardianRebuildTally& t) {
+    std::size_t n = 0;
+    for (const auto r : kAllRebuildReasons)
+        n += t.count(r);
+    return n;
+}
+} // namespace
+
+// Mutations: make note() bump the wrong bucket (swap two cases in the index), or skip the
+// increment for any one reason; the per-reason count CHECKs go red.
+TEST_CASE("#5719 C1: the rebuild tally counts every reason in its own bucket and lists ids only for "
+          "the id-bearing groups",
+          "[spark][guardian][reconcile][4415prA][5719]") {
+    for (const auto r : kAllRebuildReasons) {
+        CAPTURE(std::string(yuzu::agent::guardian_rebuild_reason_token(r)));
+        GuardianRebuildTally t;
+        t.note("rule-a", r);
+        t.note("rule-b", r);
+        CHECK(t.count(r) == 2);
+        CHECK(t.total() == 2);
+        for (const auto other : kAllRebuildReasons)
+            if (other != r)
+                CHECK(t.count(other) == 0);
+        if (is_count_only(r)) {
+            // first_attach and content_changed are count-only: no id is ever kept or printed.
+            CHECK(t.ids(r).empty());
+            const auto line = t.format(kRebuildPath);
+            CHECK(line.find("rule-a") == std::string::npos);
+            CHECK(line.find("rule-b") == std::string::npos);
+            CHECK(line.find("ids=[") == std::string::npos);
+            CHECK(line.ends_with(" more=0"));
+        } else {
+            CHECK(t.ids(r) == std::vector<std::string>{"rule-a", "rule-b"});
+            const auto token = std::string(yuzu::agent::guardian_rebuild_reason_token(r));
+            CHECK(t.format(kRebuildPath).find(" " + token + "=2 ids=[rule-a,rule-b]") != std::string::npos);
+            CHECK(t.format(kRebuildPath).ends_with(" more=0"));
+        }
+    }
+}
+
+// Mutation: let note(None) count (delete the `i == 0` early return); every CHECK here goes red.
+TEST_CASE("#5719 C1: note(None) is a no-op, so a rule without a reason appears in no bucket",
+          "[spark][guardian][reconcile][4415prA][5719]") {
+    GuardianRebuildTally t;
+    t.note("a", GuardianRebuildReason::None);
+    CHECK(t.total() == 0);
+    CHECK(sum_of_buckets(t) == 0);
+    CHECK(t.format(kRebuildPath).find("rebuilt 0 rule(s)") != std::string::npos);
+    CHECK(t.format(kRebuildPath).find("ids=[") == std::string::npos);
+    t.note("b", GuardianRebuildReason::KeyDead);
+    t.note("c", GuardianRebuildReason::None);
+    CHECK(t.total() == 1);
+    CHECK(t.ids(GuardianRebuildReason::KeyDead) == std::vector<std::string>{"b"});
+}
+
+// Mutation: give each group its own budget (the shared listed_/id_bytes_ become per-group), or
+// compute `more` from one group only; the shared-budget and `more` CHECKs go red.
+TEST_CASE("#5719 C1: the id-bearing groups share ONE id budget and `more` counts every unlisted id",
+          "[spark][guardian][reconcile][4415prA][5719]") {
+    GuardianRebuildTally t;
+    // Count-only reasons never consume the budget.
+    for (std::size_t i = 0; i < GuardianRebuildTally::kMaxIds + 10; ++i)
+        t.note("c" + std::to_string(i), GuardianRebuildReason::FirstAttach);
+    CHECK(t.format(kRebuildPath).ends_with(" more=0"));
+
+    // kMaxIds across TWO id-bearing groups: the first fills the whole list, the second gets none.
+    const std::size_t n = GuardianRebuildTally::kMaxIds;
+    for (std::size_t i = 0; i < n; ++i)
+        t.note("f" + std::to_string(i), GuardianRebuildReason::KeyFaulted);
+    for (std::size_t i = 0; i < 5; ++i)
+        t.note("d" + std::to_string(i), GuardianRebuildReason::KeyDead);
+    CHECK(t.ids(GuardianRebuildReason::KeyFaulted).size() == n);
+    CHECK(t.ids(GuardianRebuildReason::KeyDead).empty());
+    CHECK(t.count(GuardianRebuildReason::KeyDead) == 5);
+    const auto line = t.format(kRebuildPath);
+    CHECK(line.ends_with(" more=5"));
+    CHECK(line.find(" dead_key=5 ids=[") != std::string::npos); // count > 0 prints an (empty) list
+    CHECK(line.find("d0") == std::string::npos);
+    CHECK(t.total() == GuardianRebuildTally::kMaxIds + 10 + n + 5);
+
+    // The byte budget is shared too: maximum-length ids stop the list well short of kMaxIds.
+    t.reset();
+    const std::string longid(yuzu::kGuardianLogIdMaxBytes, 'x');
+    for (int i = 0; i < 20; ++i)
+        t.note(longid, (i % 2) ? GuardianRebuildReason::HealthUnknown : GuardianRebuildReason::Other);
+    const std::size_t listed = t.ids(GuardianRebuildReason::HealthUnknown).size() +
+                               t.ids(GuardianRebuildReason::Other).size();
+    CHECK(listed < 20);
+    CHECK(listed * yuzu::kGuardianLogIdMaxBytes <= GuardianRebuildTally::kMaxIdBytes);
+    CHECK(t.total() == 20);
+    CHECK(t.format(kRebuildPath).ends_with(" more=" + std::to_string(20 - listed)));
+
+    // reset() returns the budget.
+    t.reset();
+    CHECK(t.total() == 0);
+    t.note("z", GuardianRebuildReason::KeyBusy);
+    CHECK(t.ids(GuardianRebuildReason::KeyBusy) == std::vector<std::string>{"z"});
+    CHECK(t.format(kRebuildPath).ends_with(" more=0"));
+}
+
+// Mutation: let ids through unsanitised (drop log_id_token), or print a count-only group's ids.
+TEST_CASE("#5719 C1: a hostile rule id cannot forge a field or a line in the rebuild tally",
+          "[spark][guardian][reconcile][4415prA][5719]") {
+    GuardianRebuildTally t;
+    t.note("a b\nGuardian: x=1,y]", GuardianRebuildReason::KeyFaulted);
+    const auto line = t.format(kRebuildPath);
+    CHECK(line.find('\n') == std::string::npos);
+    REQUIRE(t.ids(GuardianRebuildReason::KeyFaulted).size() == 1);
+    CHECK(t.ids(GuardianRebuildReason::KeyFaulted)[0].find_first_of(" \n=,") == std::string::npos);
+    // log_id_token leaves ']' alone (same as the preserved tally), so it is not asserted here.
+}
+
+// INVARIANT: total() equals the sum of the eleven bucket counts, whatever was noted.
+// Mutation: make total() a separate counter that note() forgets to bump for one reason, or have
+// note(None) bump it.
+TEST_CASE("#5719 C1: INVARIANT - total() equals the sum of the bucket counts",
+          "[spark][guardian][reconcile][4415prA][5719]") {
+    GuardianRebuildTally t;
+    CHECK(t.total() == sum_of_buckets(t));
+    std::size_t k = 0;
+    for (int round = 0; round < 3; ++round)
+        for (const auto r : kAllRebuildReasons) {
+            for (std::size_t j = 0; j <= k % 4; ++j)
+                t.note("r" + std::to_string(k) + "-" + std::to_string(j), r);
+            ++k;
+            t.note("none", GuardianRebuildReason::None);
+            CHECK(t.total() == sum_of_buckets(t));
+        }
+    CHECK(t.total() > 0);
+    // The N printed on the line is the same figure.
+    CHECK(t.format(kRebuildPath).find("rebuilt " + std::to_string(sum_of_buckets(t)) + " rule(s)") !=
+          std::string::npos);
+}
+
+// Mutation: reorder the printed groups, change a literal in the header, or drop the stable
+// zero-count tokens; the byte-for-byte comparison goes red. The fixture is the shared golden.
+TEST_CASE("#5719 C1: format() equals the golden fixture byte for byte",
+          "[spark][guardian][reconcile][4415prA][5719]") {
+    const auto path = fs::path{YUZU_TEST_FIXTURE_DIR} / "spark" / "rebuild_line.json";
+    std::ifstream f(path);
+    REQUIRE(f.good());
+    const auto fixture = nlohmann::json::parse(f);
+    REQUIRE(fixture.at("cases").size() >= 3);
+    for (const auto& c : fixture.at("cases")) {
+        CAPTURE(c.at("name").get<std::string>());
+        GuardianRebuildTally t;
+        for (const auto& n : c.at("notes")) {
+            const auto why = reason_from_token(n.at("reason").get<std::string>());
+            REQUIRE(why != GuardianRebuildReason::None);
+            t.note(n.at("rule_id").get<std::string>(), why);
+        }
+        const auto path_name = c.at("path").get<std::string>();
+        REQUIRE((path_name == "legacy" || path_name == "spark"));
+        CHECK(t.format(path_name == "spark" ? GuardianRebuildPath::Spark : GuardianRebuildPath::Legacy) ==
+              c.at("expected_line").get<std::string>());
+    }
+}
+
+// Mutation: give two reasons one token, or let a token carry a space, comma or bracket.
+TEST_CASE("#5719 C1: rebuild reason tokens are unique and free of space, comma and bracket",
+          "[spark][guardian][reconcile][4415prA][5719]") {
+    std::set<std::string> seen;
+    for (const auto r : kAllRebuildReasons) {
+        const std::string tok{yuzu::agent::guardian_rebuild_reason_token(r)};
+        CAPTURE(tok);
+        CHECK_FALSE(tok.empty());
+        CHECK(tok.find_first_of(" ,[]=\n") == std::string::npos);
+        CHECK(tok != "none");
+        CHECK(seen.insert(tok).second);
+    }
+    CHECK(seen.size() == 11);
+    CHECK(yuzu::agent::guardian_rebuild_reason_token(GuardianRebuildReason::None) == "none");
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -2799,8 +3081,1721 @@ TEST_CASE("#5547: an inherited latch survives a full_sync that fails to reconcil
     CHECK(r.persisted_generation().value_or(0) == kGen);
 
     // Step 4: a clean full_sync discharges the debt and acknowledges in that same call.
+    //
+    // Settle any arm the earlier steps left pending BEFORE this dispatch. The ledger advances the
+    // generation only when nothing is pending (`can_advance`), and a receipt from step 2 or 3 can
+    // still be in the ledger on a loaded runner, so the read below could see the old generation
+    // (seen once on the nightly coverage leg: `policy_generation() == kNext` failed). That reading
+    // of the failure is inferred from the code, not reproduced. Draining here keeps the
+    // property this step pins intact: the DISPATCH itself, with no maintenance tick after it,
+    // is what acknowledges. Draining after it would mask a regression that only acknowledged
+    // on a tick.
+    drain_until_idle(r);
     r.dispatch(push_bytes({x, a}, kNext));
     CHECK(r.engine->policy_generation() == kNext); // no tick between the dispatch and this read
     REQUIRE(r.persisted_generation().has_value());
     CHECK(*r.persisted_generation() == kNext);
+}
+
+// -------------------------------------------------------------------------------------------------
+// #5719 (C2b). The ENGINE half of the `full_sync rebuilt` line: what apply_rules reports, per push,
+// for the rules a full_sync carried and rebuilt. RED-FIRST: these cases are intentionally red until
+// the engine wiring (C5) lands. The expectations are built with GuardianRebuildTally::format() so a
+// line is compared byte for byte; the tally's own format is pinned against the golden fixture by the
+// C1 cases above, and the dormancy case reads the all-zero golden straight from that fixture.
+//
+// The Rig's mechanisms are io-class, so a forced disarm leaves its claim queued and the async
+// KeyBusy branch is what a forced rebuild shows at the RUNTIME level; at ENGINE level the reported
+// reason must still be the FORCED one (faulted_key), never key_busy or first_attach. The inline
+// FirstAttach race branch of that same window (an inline SparkType, or a disarm that already
+// completed) is not reachable from this Rig, whose File and Service mechanisms are both io-class;
+// it is pinned at the runtime level only if the FakeBackend there supports an inline type.
+// -------------------------------------------------------------------------------------------------
+namespace {
+
+std::string expected_rebuild_line(
+    std::initializer_list<std::pair<std::string, GuardianRebuildReason>> notes,
+    GuardianRebuildPath path = GuardianRebuildPath::Spark) {
+    GuardianRebuildTally t;
+    for (const auto& [id, why] : notes)
+        t.note(id, why);
+    return t.format(path);
+}
+
+std::string preserved_line(const std::string& n, const std::string& ids) {
+    return "Guardian: full_sync preserved " + n + " rule(s) (skipped re-arm) ids=[" + ids + "] more=0";
+}
+
+/// A named golden line from the shared fixture: `all_zero` is the legacy-path (production) line,
+/// `spark_all_zero` the Spark-path line of a push that rebuilt nothing.
+std::string golden_rebuild_line(const std::string& name) {
+    std::ifstream f(fs::path{YUZU_TEST_FIXTURE_DIR} / "spark" / "rebuild_line.json");
+    REQUIRE(f.good());
+    const auto fixture = nlohmann::json::parse(f);
+    for (const auto& c : fixture.at("cases"))
+        if (c.at("name").get<std::string>() == name)
+            return c.at("expected_line").get<std::string>();
+    FAIL("rebuild_line.json has no " << name << " case");
+    return {};
+}
+
+std::string golden_all_zero_rebuild_line() { return golden_rebuild_line("all_zero"); }
+
+std::size_t count_of(const std::string& haystack, const std::string& needle) {
+    std::size_t n = 0;
+    for (auto at = haystack.find(needle); at != std::string::npos; at = haystack.find(needle, at + 1))
+        ++n;
+    return n;
+}
+std::string golden_spark_all_zero_rebuild_line() { return golden_rebuild_line("spark_all_zero"); }
+
+} // namespace
+
+// (a) The line across pushes: first_attach=R on the first push, `rebuilt 0` on an identical re-push,
+// content_changed=1 after a rename, and a DELTA push logs nothing, so the stored line is the last
+// full_sync's. The preserved line is re-asserted with the PR-A (10) literals, byte for byte, in the
+// same run: this change must not move it. (The `detach_all complete` line is runtime spdlog output
+// that an engine-level test cannot capture, #3355; its shape is pinned by test_log_handoff.cpp and
+// the lockstep test, and this change does not touch its call site.)
+// Mutations: never note() a first attach (the first line reads first_attach=0); note an identical
+// skip as a rebuild (the second line is not `rebuilt 0`); report content_changed under any other
+// token; log the line from a delta push or leave the tally unreset (the delta/identical step
+// goes red); drop the rebuild line (every CHECK on it goes red).
+TEST_CASE("#5719 engine: the full_sync rebuild line reports first_attach, then rebuilt 0, then "
+          "content_changed, and a delta push leaves the stored line alone",
+          "[spark][guardian][reconcile][4415prA][5719]") {
+    constexpr int R = 4;
+    Rig r;
+    r.open();
+    std::vector<fs::path> paths;
+    std::vector<std::string> ids;
+    for (int i = 0; i < R; ++i) {
+        paths.push_back(r.make_file("t" + std::to_string(i)));
+        ids.push_back("r" + std::to_string(i));
+    }
+    // names[i] empty = the rule's default name (its id); a non-empty name changes its content.
+    const auto build = [&](const std::array<std::string, R>& names, std::uint64_t gen = kGen) {
+        std::vector<gpb::GuaranteedStateRule> v;
+        for (int i = 0; i < R; ++i)
+            v.push_back(file_rule(ids[static_cast<std::size_t>(i)], paths[static_cast<std::size_t>(i)],
+                                  names[static_cast<std::size_t>(i)]));
+        return push_bytes(v, gen);
+    };
+
+    CHECK(r.engine->last_full_sync_rebuild_line_for_test().empty()); // nothing emitted yet
+
+    // First push: every rule is built for the first time.
+    r.dispatch(build({}));
+    REQUIRE(r.wait_armed(R));
+    REQUIRE(r.wait_compliant(ids));
+    REQUIRE(r.wait_generation(kGen));
+    REQUIRE(r.settle());
+    CHECK(r.engine->last_full_sync_rebuild_line_for_test() ==
+          expected_rebuild_line({{"r0", GuardianRebuildReason::FirstAttach},
+                                 {"r1", GuardianRebuildReason::FirstAttach},
+                                 {"r2", GuardianRebuildReason::FirstAttach},
+                                 {"r3", GuardianRebuildReason::FirstAttach}}));
+    CHECK(r.engine->last_full_sync_rebuild_line_for_test().find("first_attach=4") != std::string::npos);
+    CHECK(r.engine->last_full_sync_preserved_line_for_test() ==
+          "Guardian: full_sync preserved 0 rule(s) (skipped re-arm) ids=[] more=0"); // as PR-A (10)
+
+    // Identical re-push: nothing is rebuilt.
+    r.dispatch(build({}));
+    REQUIRE(r.settle());
+    CHECK(r.engine->last_full_sync_rebuild_line_for_test() == golden_spark_all_zero_rebuild_line());
+    CHECK(r.engine->last_full_sync_rebuild_line_for_test().find("rebuilt 0 rule(s)") != std::string::npos);
+    CHECK(r.engine->last_full_sync_preserved_line_for_test() ==
+          "Guardian: full_sync preserved 4 rule(s) (skipped re-arm) ids=[r0,r1,r2,r3] more=0");
+
+    // A rename of r2: its content changed, so it is rebuilt (count-only, no id) and not preserved.
+    r.dispatch(build({"", "", "renamed-r2", ""}));
+    REQUIRE(r.settle());
+    const std::string renamed_line = expected_rebuild_line({{"r2", GuardianRebuildReason::ContentChanged}});
+    CHECK(r.engine->last_full_sync_rebuild_line_for_test() == renamed_line);
+    CHECK(r.engine->last_full_sync_rebuild_line_for_test().find("content_changed=1") != std::string::npos);
+    CHECK(r.engine->last_full_sync_preserved_line_for_test() ==
+          "Guardian: full_sync preserved 3 rule(s) (skipped re-arm) ids=[r0,r1,r3] more=0");
+
+    // A DELTA that renames r1 rebuilds it, but a delta logs no line: both stored lines stay.
+    {
+        std::vector<gpb::GuaranteedStateRule> v{file_rule("r1", paths[1], "renamed-r1")};
+        r.dispatch(push_bytes(v, kGen + 1, /*full_sync=*/false));
+        REQUIRE(r.settle());
+        CHECK(r.engine->last_full_sync_rebuild_line_for_test() == renamed_line);
+        CHECK(r.engine->last_full_sync_preserved_line_for_test() ==
+              "Guardian: full_sync preserved 3 rule(s) (skipped re-arm) ids=[r0,r1,r3] more=0");
+    }
+
+    // A full_sync that matches the state the delta left: nothing is rebuilt, and the delta's own
+    // rebuild did not leak into this push's tally.
+    r.dispatch(build({"", "renamed-r1", "renamed-r2", ""}, kGen + 1));
+    REQUIRE(r.settle());
+    CHECK(r.engine->last_full_sync_rebuild_line_for_test() == golden_spark_all_zero_rebuild_line());
+    CHECK(r.engine->last_full_sync_preserved_line_for_test() ==
+          "Guardian: full_sync preserved 4 rule(s) (skipped re-arm) ids=[r0,r1,r2,r3] more=0");
+}
+
+// (b) A kept rule on a faulted key that stays on that key, torn down by the full_sync's scoped
+// detach, is reported with the FORCED cause (faulted_key, with its id), never key_busy and never
+// first_attach, even though the
+// attach path itself sees one of those after the teardown. A shared key reports BOTH siblings.
+// Mutations: drop forced_rebuilds_ (the rule shows key_busy or first_attach: red); consult
+// forced_rebuilds_ only for a first_attach (the io-class key_busy shows: red); record the forced
+// reason for one sibling of a shared key only (the shared case lists one id: red).
+// Third and fourth sections: drop the key match when the forced cause is applied (the retargeted
+// rule shows faulted_key instead of first_attach: red).
+TEST_CASE("#5719 engine: a kept rule on a faulted key is reported faulted_key with its id, never "
+          "key_busy or first_attach",
+          "[spark][guardian][reconcile][4415prA][5719]") {
+    SECTION("one faulted key") {
+        Rig r;
+        r.open();
+        const auto p0 = r.make_file("s0"), p1 = r.make_file("s1"), p2 = r.make_file("s2");
+        const std::string k0 = file_key(p0), k1 = file_key(p1), k2 = file_key(p2);
+        const std::string bytes =
+            push_bytes({file_rule("s0", p0), file_rule("s1", p1), file_rule("s2", p2)}, kGen);
+
+        r.dispatch(bytes);
+        REQUIRE(r.wait_armed(3));
+        REQUIRE(r.wait_compliant({"s0", "s1", "s2"}));
+        REQUIRE(r.wait_generation(kGen));
+        REQUIRE(r.settle());
+
+        r.fm->fire_fault(k1, true, "handle went deaf");
+        REQUIRE(yuzu::test::spin_until([&] { return r.health_events("s1", /*healthy=*/false) >= 1; }, 15s));
+        r.dispatch(bytes);
+        CHECK(r.settle());
+        const auto line = r.engine->last_full_sync_rebuild_line_for_test();
+        CHECK(line == expected_rebuild_line({{"s1", GuardianRebuildReason::KeyFaulted}}));
+        CHECK(line.find("faulted_key=1 ids=[s1]") != std::string::npos);
+        CHECK(line.find("key_busy=0") != std::string::npos);
+        CHECK(line.find("first_attach=0") != std::string::npos);
+        CHECK(r.engine->last_full_sync_preserved_line_for_test() == preserved_line("2", "s0,s2"));
+        check_rebuilt_once(*r.fm, "s1 (faulted subscription)", k1); // premise, green today
+        check_untouched(*r.fm, "s0", k0);
+        check_untouched(*r.fm, "s2", k2);
+    }
+    SECTION("two rules sharing one faulted key report both siblings") {
+        Rig r;
+        r.open();
+        const auto shared = r.make_file("shared"), other = r.make_file("other");
+        const std::string ks = file_key(shared), ko = file_key(other);
+        const std::string bytes = push_bytes(
+            {file_rule("a", shared), file_rule("b", shared), file_rule("s", other)}, kGen);
+
+        r.dispatch(bytes);
+        REQUIRE(r.wait_armed(3));
+        REQUIRE(r.wait_compliant({"a", "b", "s"}));
+        REQUIRE(r.wait_generation(kGen));
+        REQUIRE(r.settle());
+        REQUIRE(r.fm->watch_calls(ks) == 1);
+
+        r.fm->fire_fault(ks, true, "handle went deaf");
+        REQUIRE(yuzu::test::spin_until(
+            [&] { return r.health_events("a", false) >= 1 && r.health_events("b", false) >= 1; }, 15s));
+        r.dispatch(bytes);
+        CHECK(r.settle());
+        const auto line = r.engine->last_full_sync_rebuild_line_for_test();
+        CHECK(line == expected_rebuild_line({{"a", GuardianRebuildReason::KeyFaulted},
+                                             {"b", GuardianRebuildReason::KeyFaulted}}));
+        CHECK(line.find("faulted_key=2 ids=[a,b]") != std::string::npos);
+        CHECK(line.find("key_busy=0") != std::string::npos);
+        CHECK(line.find("first_attach=0") != std::string::npos);
+        CHECK(r.engine->last_full_sync_preserved_line_for_test() == preserved_line("1", "s"));
+        check_untouched(*r.fm, "s (healthy sibling)", ko);
+    }
+    SECTION("a rule retargeted off its faulted key in the same push is a first attach of the new key") {
+        Rig r;
+        r.open();
+        const auto p0 = r.make_file("s0"), p1 = r.make_file("s1"), p3 = r.make_file("s3");
+        const std::string k0 = file_key(p0), k1 = file_key(p1);
+        REQUIRE(file_key(p3) != k1);
+        r.dispatch(push_bytes({file_rule("s0", p0), file_rule("s1", p1)}, kGen));
+        REQUIRE(r.wait_armed(2));
+        REQUIRE(r.wait_compliant({"s0", "s1"}));
+        REQUIRE(r.wait_generation(kGen));
+        REQUIRE(r.settle());
+
+        r.fm->fire_fault(k1, true, "handle went deaf");
+        REQUIRE(yuzu::test::spin_until([&] { return r.health_events("s1", /*healthy=*/false) >= 1; }, 15s));
+        // The same full push keeps s1 but moves it to p3: its old key is faulted, its new key is not.
+        r.dispatch(push_bytes({file_rule("s0", p0), file_rule("s1", p3)}, kGen));
+        CHECK(r.settle());
+        const auto line = r.engine->last_full_sync_rebuild_line_for_test();
+        CHECK(line == expected_rebuild_line({{"s1", GuardianRebuildReason::FirstAttach}}));
+        CHECK(line.find("first_attach=1 ") != std::string::npos);
+        CHECK(line.find("faulted_key=0") != std::string::npos);
+        // Premises: the scoped detach tore the faulted key down once, and s1 armed on its new key
+        // once; without them the line above could read first_attach with or without the key match.
+        // The arm and disarm complete on mechanism threads, after settle(): wait, never sleep.
+        CHECK(yuzu::test::spin_until([&] { return r.fm->unwatch_calls(k1) == 1; }, 15s));
+        CHECK(yuzu::test::spin_until([&] { return r.fm->watch_calls(file_key(p3)) == 1; }, 15s));
+        check_untouched(*r.fm, "s0", k0);
+    }
+    SECTION("two rules share a faulted key, one is retargeted: each is reported by its key") {
+        Rig r;
+        r.open();
+        const auto shared = r.make_file("shared"), other = r.make_file("other");
+        const auto moved = r.make_file("moved");
+        const std::string ks = file_key(shared), ko = file_key(other);
+        REQUIRE(file_key(moved) != ks);
+        r.dispatch(
+            push_bytes({file_rule("a", shared), file_rule("b", shared), file_rule("s", other)}, kGen));
+        REQUIRE(r.wait_armed(3));
+        REQUIRE(r.wait_compliant({"a", "b", "s"}));
+        REQUIRE(r.wait_generation(kGen));
+        REQUIRE(r.settle());
+
+        r.fm->fire_fault(ks, true, "handle went deaf");
+        REQUIRE(yuzu::test::spin_until(
+            [&] { return r.health_events("a", false) >= 1 && r.health_events("b", false) >= 1; },
+            15s));
+        // a moves to its own file in the same full push; b stays on the faulted shared key.
+        r.dispatch(
+            push_bytes({file_rule("a", moved), file_rule("b", shared), file_rule("s", other)}, kGen));
+        CHECK(r.settle());
+        const auto line = r.engine->last_full_sync_rebuild_line_for_test();
+        CHECK(line == expected_rebuild_line({{"a", GuardianRebuildReason::FirstAttach},
+                                             {"b", GuardianRebuildReason::KeyFaulted}}));
+        CHECK(line.find("first_attach=1 ") != std::string::npos);
+        CHECK(line.find("faulted_key=1 ids=[b]") != std::string::npos);
+        CHECK(yuzu::test::spin_until([&] { return r.fm->watch_calls(file_key(moved)) == 1; }, 15s));
+        check_untouched(*r.fm, "s (healthy sibling)", ko);
+    }
+}
+
+// (c) An Unknown-eval episode and an empty persisted baseline are reported under their own tokens,
+// with the id, and the healthy siblings are preserved (recipes 5a and 4b).
+// Mutations: map UnknownEpisode or BaselineEmpty to Other, or to another token in the runtime's
+// reuse_existing_locked (the token CHECK goes red); never note() a non-skipped Armed outcome
+// (both lines stay `rebuilt 0`).
+TEST_CASE("#5719 engine: an Unknown-episode rule and an empty-baseline rule are reported under "
+          "unknown_episode and baseline_empty",
+          "[spark][guardian][reconcile][4415prA][5719]") {
+    SECTION("Unknown episode") {
+        Rig r;
+        r.open();
+        const fs::path a = r.dir.path / "loop_a", b = r.dir.path / "loop_b";
+        std::error_code link_ec;
+        fs::create_symlink("loop_b", a, link_ec);
+        if (!link_ec)
+            fs::create_symlink("loop_a", b, link_ec);
+        if (link_ec)
+            SKIP("symlinks are unavailable here (" << link_ec.message() << "): the Unknown-read premise needs a loop");
+        const auto p0 = r.make_file("s0"), p1 = r.make_file("s1");
+        const std::string bytes =
+            push_bytes({file_rule("u1", a), file_rule("s0", p0), file_rule("s1", p1)}, kGen);
+
+        r.dispatch(bytes);
+        REQUIRE(r.wait_armed(3));
+        REQUIRE(r.wait_compliant({"s0", "s1"}));
+        REQUIRE(yuzu::test::spin_until(
+            [&] {
+                const auto st = r.rt().status_for_rule("u1");
+                return st.has_value() && st->in_unknown;
+            },
+            15s));
+        REQUIRE(r.wait_generation(kGen));
+        REQUIRE(r.settle());
+
+        r.dispatch(bytes);
+        CHECK(r.settle());
+        const auto line = r.engine->last_full_sync_rebuild_line_for_test();
+        CHECK(line == expected_rebuild_line({{"u1", GuardianRebuildReason::UnknownEpisode}}));
+        CHECK(line.find("unknown_episode=1 ids=[u1]") != std::string::npos);
+        CHECK(r.engine->last_full_sync_preserved_line_for_test() == preserved_line("2", "s0,s1"));
+    }
+    SECTION("empty persisted baseline") {
+        BaselineRig b;
+        b.build();
+        auto& r = b.r;
+        REQUIRE(r.kv->del(GuardianEngine::kv_namespace(), "baseline:hr"));
+        REQUIRE_FALSE(b.baseline_hash().has_value());
+
+        r.dispatch(b.bytes);
+        CHECK(r.settle());
+        const auto line = r.engine->last_full_sync_rebuild_line_for_test();
+        CHECK(line == expected_rebuild_line({{"hr", GuardianRebuildReason::BaselineEmpty}}));
+        CHECK(line.find("baseline_empty=1 ids=[hr]") != std::string::npos);
+        CHECK(r.engine->last_full_sync_preserved_line_for_test() == preserved_line("2", "s0,s1"));
+    }
+}
+
+// (d) A wedge re-observation (the retained wedged arm of rule h, seen again by a forced Reapply)
+// carries no rebuild reason, so it appears in NEITHER the rebuild line nor the preserved line. The
+// first push's line also pins that an in-flight (Accepted) arm counts as a rebuild attempt: the
+// "rebuild attempted" wording of the line. Recipe: PR-A (6).
+// Mutations: give the retained-wedge pre-check Reobserved return a reason (h appears in the
+// rebuild line: red); note an outcome whose reason is None (the same); preserve the wedge (h
+// appears in the preserved line: red).
+TEST_CASE("#5719 engine: a wedge re-observation appears in neither the rebuild line nor the "
+          "preserved line",
+          "[spark][guardian][reconcile][4415prA][5719]") {
+    Rig r;
+    r.open();
+    const auto p0 = r.make_file("s0"), p1 = r.make_file("s1");
+    const std::string ksvc = service_key("yuzu-4415-hung");
+    const std::string bytes = push_bytes(
+        {service_rule("h", "yuzu-4415-hung"), file_rule("s0", p0), file_rule("s1", p1)}, kGen);
+
+    r.sm->hang_next_watch();
+    r.dispatch(bytes);
+    const std::string hk = park_and_wedge(r, *r.sm, /*expected_armed=*/2);
+    REQUIRE(hk == ksvc);
+    REQUIRE(r.wait_compliant({"s0", "s1"}));
+    // The first push attempted all three arms, the hung one included (it is Accepted, not armed).
+    CHECK(r.engine->last_full_sync_rebuild_line_for_test() ==
+          expected_rebuild_line({{"h", GuardianRebuildReason::FirstAttach},
+                                 {"s0", GuardianRebuildReason::FirstAttach},
+                                 {"s1", GuardianRebuildReason::FirstAttach}}));
+    suppressed_repushes(r, bytes, hk, kValve); // spend the safety valve with pure holds
+
+    r.dispatch(bytes); // the forced Reapply: h's wedge is re-observed, the siblings are skipped
+    CHECK(r.settle());
+    CHECK(r.sm->watch_calls(hk) == 1); // premise: re-observed, never re-armed
+    const auto rebuild = r.engine->last_full_sync_rebuild_line_for_test();
+    const auto preserved = r.engine->last_full_sync_preserved_line_for_test();
+    CHECK(rebuild == golden_spark_all_zero_rebuild_line());
+    CHECK(rebuild.find("ids=[") == std::string::npos);
+    CHECK(preserved == preserved_line("2", "s0,s1"));
+    CHECK(preserved.find("[h") == std::string::npos);
+    CHECK(preserved.find(",h") == std::string::npos);
+    CHECK(preserved.find("pending_reused") == std::string::npos);
+}
+
+// (e) DORMANCY. With prefer_spark=false (the production configuration, KV-9's precedent) the line is
+// absent before the first full_sync and is the all-zero golden after it, byte for byte, however many
+// rules the push carried: the attach path is never reached, so no reason is ever recorded.
+// Mutations: log the line only when prefer_spark_ is true (it stays empty: red); note a rule on the
+// legacy path (the line stops being all-zero: red); print a different zero line (golden mismatch).
+TEST_CASE("#5719 engine: on the legacy path (prefer_spark=false) the rebuild line is empty before "
+          "the first full_sync and the all-zero golden after it",
+          "[spark][guardian][reconcile][4415prA][5719]") {
+    Rig r;
+    r.prefer_spark = false;
+    r.open();
+    const auto p0 = r.make_file("d0"), p1 = r.make_file("d1"), p2 = r.make_file("d2");
+    const std::string bytes =
+        push_bytes({file_rule("d0", p0), file_rule("d1", p1), file_rule("d2", p2)}, kGen);
+
+    CHECK(r.engine->last_full_sync_rebuild_line_for_test().empty());
+    r.dispatch(bytes);
+    REQUIRE(r.wait_generation(kGen));
+    CHECK(r.engine->last_full_sync_rebuild_line_for_test() == golden_all_zero_rebuild_line());
+    CHECK(r.engine->spark_armed_rule_count() == 0); // premise: nothing armed on the Spark path
+
+    r.dispatch(bytes); // an identical re-push: still all zero
+    CHECK(r.engine->last_full_sync_rebuild_line_for_test() == golden_all_zero_rebuild_line());
+}
+
+// (f) THE PATH MARKER. The line says which arm path the push took, so `rebuilt 0` is never read as
+// "nothing was rebuilt" on the legacy path, where every carried rule that has a legacy guard is
+// stopped and re-armed on each full_sync. The marker is computed with the expression
+// reconcile_rule_locked uses to pick the path.
+// Mutations caught here: hard-code either token; swap the two tokens (both SECTIONs go red).
+// Mutation NOT caught here: compute the path from prefer_spark_ alone (availability is Available
+// in this Rig); the case below, with Spark unwired or failed, catches it.
+TEST_CASE("#5719 engine: the rebuild line names the arm path (path=spark with prefer_spark, "
+          "path=legacy without)",
+          "[spark][guardian][reconcile][4415prA][5719]") {
+    const auto p_of = [](Rig& r) { return r.make_file("pm"); };
+    SECTION("prefer_spark true: path=spark") {
+        Rig r;
+        r.open();
+        const auto p = p_of(r);
+        r.dispatch(push_bytes({file_rule("pm", p)}, kGen));
+        REQUIRE(r.wait_armed(1));
+        REQUIRE(r.wait_generation(kGen));
+        REQUIRE(r.settle());
+        const auto line = r.engine->last_full_sync_rebuild_line_for_test();
+        CHECK(line == expected_rebuild_line({{"pm", GuardianRebuildReason::FirstAttach}},
+                                            GuardianRebuildPath::Spark));
+        CHECK(line.find("(rebuild attempted): path=spark first_attach=1 ") != std::string::npos);
+        CHECK(line.find("path=legacy") == std::string::npos);
+    }
+    SECTION("prefer_spark false: path=legacy, and zero rebuilt even though the rule was re-armed") {
+        Rig r;
+        r.prefer_spark = false;
+        r.open();
+        const auto p = p_of(r);
+        r.dispatch(push_bytes({file_rule("pm", p)}, kGen));
+        REQUIRE(r.wait_generation(kGen));
+        const auto line = r.engine->last_full_sync_rebuild_line_for_test();
+        CHECK(line == golden_all_zero_rebuild_line());
+        CHECK(line.find("(rebuild attempted): path=legacy first_attach=0 ") != std::string::npos);
+        CHECK(line.find("path=spark") == std::string::npos);
+    }
+}
+
+// (f2) THE PATH MARKER WHEN SPARK IS PREFERRED BUT NOT AVAILABLE. With prefer_spark_ true and Spark
+// never wired (Unwired), or wired with a null engine (SparkFailed), reconcile_rule_locked returns
+// Inert for every rule before it reaches the Spark attach path (the SparkFailed/Unwired branch), so
+// the tally is never fed and the line must read `path=legacy` with `rebuilt 0`, although NO rule is
+// armed on either backend. The marker is therefore not a function of prefer_spark_ alone.
+// Mutations: compute the path from prefer_spark_ alone (both SECTIONs read path=spark: red).
+TEST_CASE("#5719 engine: with prefer_spark but Spark unwired or failed, the rebuild line reads "
+          "path=legacy and rebuilt 0",
+          "[spark][guardian][reconcile][4415prA][5719]") {
+    yuzu::test::TempDbFile db{unique_kv_path()};
+    yuzu::test::TempDir dir{"yuzu_test_4415pra_"};
+    fs::create_directories(dir.path);
+    fs::create_directories(db.path.parent_path());
+    auto opened = KvStore::open(db.path);
+    REQUIRE(opened.has_value());
+    KvStore kv = std::move(*opened);
+
+    const fs::path target = dir.path / "pm";
+    {
+        std::ofstream o(target, std::ios::binary | std::ios::trunc);
+        o << "x";
+        REQUIRE(o.good());
+    }
+    const std::string bytes = push_bytes({file_rule("pm", target), file_rule("pn", target)}, kGen);
+
+    GuardianEngine engine{&kv, "agent-4415", /*prefer_spark=*/true};
+    GuardianEngine::SparkAvailability expected = GuardianEngine::SparkAvailability::Unwired;
+    SECTION("Unwired: wire_spark_engine is never called") {
+        // expected stays Unwired
+    }
+    SECTION("SparkFailed: wire_spark_engine is given a null engine") {
+        expected = GuardianEngine::SparkAvailability::SparkFailed;
+        engine.wire_spark_engine(nullptr, /*spark_disabled_by_config=*/false,
+                                 [](const OutboxEntry&) { return SendResult::Sent; });
+    }
+    REQUIRE(engine.start_local().has_value());
+    REQUIRE(engine.spark_availability() == expected); // premise: the state this case names
+
+    const auto dr = yuzu::agent::guardian_dispatch_push_bytes_for_test(engine, bytes);
+    REQUIRE(dr.exit_code == 0);
+    const auto line = engine.last_full_sync_rebuild_line_for_test();
+    CHECK(line.find("path=legacy") != std::string::npos);
+    CHECK(line.find("rebuilt 0 rule(s)") != std::string::npos);
+    CHECK(line.find("path=spark") == std::string::npos);
+    CHECK(engine.spark_armed_rule_count() == 0); // premise: nothing is armed on the Spark side
+}
+
+// (g) THE EMITTED LINE. Every case above reads the test accessor, which is assigned AFTER the
+// spdlog call, so deleting `spdlog::info("{}", line)` kept them green (mutant M7). This case reads
+// what was actually logged. A LogCapture swap does not reach code in a separate shared library on
+// every toolchain (test_log_capture.hpp, #3355), so the case is guarded by an in-band probe: the
+// engine's PRESERVED line is logged through the same call shape from the same function, and if it
+// is absent from the capture the capture cannot see the library and the case SKIPs instead of
+// passing vacuously. Where the probe is present (Linux), the rebuild line must be there exactly once.
+// Mutations: delete the spdlog::info of the rebuild line (red); log it twice (red); log a line
+// other than the one stored for the accessor (red).
+TEST_CASE("#5719 engine: the rebuild line is actually logged, exactly once, equal to the stored line",
+          "[spark][guardian][reconcile][4415prA][5719]") {
+    yuzu::test::LogCapture cap;
+    std::string stored_rebuild, stored_preserved;
+    {
+        Rig r;
+        r.open();
+        const auto p0 = r.make_file("lg0"), p1 = r.make_file("lg1");
+        r.dispatch(push_bytes({file_rule("lg0", p0), file_rule("lg1", p1)}, kGen));
+        REQUIRE(r.wait_armed(2));
+        REQUIRE(r.wait_generation(kGen));
+        REQUIRE(r.settle());
+        stored_rebuild = r.engine->last_full_sync_rebuild_line_for_test();
+        stored_preserved = r.engine->last_full_sync_preserved_line_for_test();
+    } // the Rig (engine, spark engine, workers) is gone: nothing logs through the capture any more
+    cap.stop();
+    const std::string logged = cap.text();
+    REQUIRE_FALSE(stored_rebuild.empty());
+    REQUIRE_FALSE(stored_preserved.empty());
+    if (count_of(logged, stored_preserved) == 0)
+        SKIP("the log capture does not reach the agent library's spdlog registry on this toolchain "
+             "(#3355): the preserved-line probe is absent");
+    CHECK(count_of(logged, stored_rebuild) == 1);
+    CHECK(count_of(logged, "Guardian: full_sync rebuilt ") == 1);
+}
+
+// (h) A rule id with every valid special character reaches the id-bearing part of the line intact.
+// first_attach and content_changed are count-only, so the id is carried by a faulted key.
+// Mutations: sanitise '.', '_' or '-' away in log_id_token for this path (the id check goes red).
+TEST_CASE("#5719 engine: a rule id with the valid special characters is listed verbatim",
+          "[spark][guardian][reconcile][4415prA][5719]") {
+    constexpr const char* kId = "a.b_c-1";
+    Rig r;
+    r.open();
+    const auto p0 = r.make_file("sp0"), p1 = r.make_file("sp1");
+    const std::string k1 = file_key(p1);
+    const std::string bytes = push_bytes({file_rule("sp0", p0), file_rule(kId, p1)}, kGen);
+
+    r.dispatch(bytes);
+    REQUIRE(r.wait_armed(2));
+    REQUIRE(r.wait_compliant({"sp0", kId}));
+    REQUIRE(r.wait_generation(kGen));
+    REQUIRE(r.settle());
+
+    r.fm->fire_fault(k1, true, "handle went deaf");
+    REQUIRE(yuzu::test::spin_until([&] { return r.health_events(kId, /*healthy=*/false) >= 1; }, 15s));
+    r.dispatch(bytes);
+    CHECK(r.settle());
+    const auto line = r.engine->last_full_sync_rebuild_line_for_test();
+    CHECK(line == expected_rebuild_line({{kId, GuardianRebuildReason::KeyFaulted}}));
+    CHECK(line.find("faulted_key=1 ids=[a.b_c-1] ") != std::string::npos);
+}
+
+// (i) A wedge re-observation carries NO reason, and the engine consults the forced-rebuild record
+// only for an outcome that reported one. The forced entry is seeded from the post-attach hook (the
+// apply thread, under mtx_), after the push's scoped detach installed its own: no runtime state the
+// Rig can build pairs a forced entry with the retained-wedge pre-check return, so this pins the
+// ENGINE's decision, not the runtime's reachability of that pairing. The entry carries the rule's
+// own target key, so the key match passes and only the reason check stands between it and the line.
+// Mutation: consult forced_rebuilds_ before (or without) checking res->rebuild_reason (the rule
+// id h appears under faulted_key in the rebuild line: red).
+TEST_CASE("#5719 engine: a forced-rebuild entry never turns a wedge re-observation into a rebuild",
+          "[spark][guardian][reconcile][4415prA][5719]") {
+    Rig r;
+    r.open();
+    const auto p0 = r.make_file("s0"), p1 = r.make_file("s1");
+    const std::string ksvc = service_key("yuzu-4415-hung");
+    const std::string bytes = push_bytes(
+        {service_rule("h", "yuzu-4415-hung"), file_rule("s0", p0), file_rule("s1", p1)}, kGen);
+
+    r.sm->hang_next_watch();
+    r.dispatch(bytes);
+    const std::string hk = park_and_wedge(r, *r.sm, /*expected_armed=*/2);
+    REQUIRE(hk == ksvc);
+    REQUIRE(r.wait_compliant({"s0", "s1"}));
+    suppressed_repushes(r, bytes, hk, kValve);
+
+    r.engine->set_post_attach_hook_for_test([&r, ksvc](const std::string& id) {
+        if (id == "h")
+            r.engine->force_rebuild_reason_unlocked_for_test("h", GuardianRebuildReason::KeyFaulted,
+                                                             ksvc);
+    });
+    r.dispatch(bytes); // the forced Reapply: h's wedge is re-observed
+    CHECK(r.settle());
+    CHECK(r.sm->watch_calls(hk) == 1); // premise: re-observed, never re-armed
+    const auto rebuild = r.engine->last_full_sync_rebuild_line_for_test();
+    CHECK(rebuild == golden_spark_all_zero_rebuild_line());
+    CHECK(rebuild.find("faulted_key=0") != std::string::npos);
+    CHECK(r.engine->last_full_sync_preserved_line_for_test() == preserved_line("2", "s0,s1"));
+}
+
+// =================================================================================================
+// #5718 A3: the engine half of the census resync (`emit_verdicts` on the operator push).
+//
+// What this pins. A push that carries emit_verdicts bypasses decide_retry's duplicate-retry
+// suppression, passes VerdictResync::Yes to attach_rule from reconcile_rule_locked, and logs one
+// `Guardian: census resync requested (marked=N, full_sync=B, path=P)` line per push that reaches
+// the end of the rule loop. A healthy unchanged committed rule is marked at the Armed skip, never
+// rebuilt, and its next evaluation emits a fresh stamped verdict. Every case here is Spark
+// (prefer_spark=true, Available) except where it says otherwise, and each asserts that at its top,
+// so a silent fall back to the legacy path fails rather than passing on the wrong backend.
+//
+// Verdicts are counted from the Rig's send sink with their payload (a NEW event_id, a higher emit
+// seq, a non-zero boot epoch), never as a bare count: a count alone passes against the stale first
+// edge. Backend effects (watch/unwatch per key, the claim queue depth, the attach probe) are
+// asserted after EACH push of a storm case, not only at its end.
+// =================================================================================================
+namespace {
+
+struct Fleet5718 {
+    std::vector<gpb::GuaranteedStateRule> rules;
+    std::vector<std::string> ids, keys;
+};
+
+Fleet5718 make_fleet_5718(Rig& r, int n, const std::string& prefix = "h") {
+    Fleet5718 f;
+    for (int i = 0; i < n; ++i) {
+        const auto p = r.make_file(prefix + "_f" + std::to_string(i));
+        f.ids.push_back(prefix + std::to_string(i));
+        f.keys.push_back(file_key(p));
+        f.rules.push_back(file_rule(f.ids.back(), p));
+    }
+    return f;
+}
+
+std::string fleet_push_5718(const Fleet5718& f, bool full_sync, bool emit_verdicts,
+                            std::uint64_t generation = kGen) {
+    return push_bytes(f.rules, generation, full_sync, emit_verdicts);
+}
+
+/// Opens the Rig with a non-zero boot epoch, so every verdict carries an ordering pair.
+void open_5718(Rig& r) {
+    r.boot_epoch = 1'700'000'000ULL;
+    r.open();
+}
+
+/// The top-of-case premise: the engine is on the Spark path. A silent legacy fallback would make
+/// every Spark assertion below vacuous.
+void require_spark_5718(Rig& r) {
+    REQUIRE(r.engine->prefer_spark());
+    REQUIRE(r.engine->spark_availability() == GuardianEngine::SparkAvailability::Available);
+}
+
+std::vector<OutboxEntry> compliance_5718(Rig& r, const std::string& id) {
+    std::lock_guard<std::mutex> lk{r.sent_mu};
+    std::vector<OutboxEntry> out;
+    for (const auto& e : r.sent)
+        if (e.domain == OutboxDomain::Compliance && e.rule_id == id)
+            out.push_back(e);
+    return out;
+}
+
+bool wait_compliance_count_5718(Rig& r, const std::string& id, std::size_t n,
+                                std::chrono::milliseconds t = 15s) {
+    return yuzu::test::spin_until([&] { return compliance_5718(r, id).size() >= n; }, t);
+}
+
+/// The new entry is a fresh, stamped, compliant verdict: not the stale earlier edge.
+void check_fresh_verdict_5718(const OutboxEntry& prev, const OutboxEntry& now) {
+    CHECK(now.drift.compliant);
+    CHECK(now.event_id != prev.event_id);
+    CHECK(now.seq > prev.seq);
+    CHECK(now.boot_epoch != 0);
+}
+
+/// Unflagged full push, then every rule armed, verdict drained, generation held and the engine
+/// quiet. Each rule ends with EXACTLY one compliance entry and no owed initial verdict.
+void bring_up_5718(Rig& r, const Fleet5718& f) {
+    r.dispatch(fleet_push_5718(f, true, false));
+    REQUIRE(r.wait_armed(f.ids.size()));
+    REQUIRE(r.wait_compliant(f.ids));
+    REQUIRE(r.wait_generation(kGen));
+    REQUIRE(r.settle());
+    auto& rt = r.rt();
+    for (std::size_t i = 0; i < f.ids.size(); ++i) {
+        REQUIRE(rt.pending_initial(f.keys[i]).empty()); // no owed first verdict at the flagged step
+        REQUIRE(compliance_5718(r, f.ids[i]).size() == 1);
+        REQUIRE(r.fm->watch_calls(f.keys[i]) == 1);
+    }
+}
+
+/// Like Rig::settle but WITHOUT journal_maintenance_tick: a tick drains the ack ledger, which
+/// destroys the Committed-undrained state the suppression case needs.
+bool quiet_no_tick_5718(Rig& r, int stable = 10, std::chrono::milliseconds t = 10s) {
+    using Sig = std::array<std::uint64_t, 7>;
+    const auto sig = [&]() -> Sig {
+        std::uint64_t sent_n = 0;
+        {
+            std::lock_guard<std::mutex> lk{r.sent_mu};
+            sent_n = r.sent.size();
+        }
+        return {static_cast<std::uint64_t>(r.fm->total_watch()),
+                static_cast<std::uint64_t>(r.fm->total_unwatch()),
+                static_cast<std::uint64_t>(r.sm->total_watch()),
+                static_cast<std::uint64_t>(r.sm->total_unwatch()),
+                sent_n,
+                r.engine->active_io_workers(),
+                r.engine->spark_armed_rule_count()};
+    };
+    Sig last = sig();
+    int same = 0;
+    return yuzu::test::spin_until(
+        [&] {
+            const Sig now = sig();
+            if (now == last)
+                ++same;
+            else {
+                same = 0;
+                last = now;
+            }
+            return same >= stable;
+        },
+        t);
+}
+
+std::string resync_line_5718(std::size_t marked, bool full_sync, const char* path) {
+    return "Guardian: census resync requested (marked=" + std::to_string(marked) +
+           ", full_sync=" + (full_sync ? "true" : "false") + ", path=" + path + ")";
+}
+
+std::string preserved_line_5718(const std::vector<std::string>& ids) {
+    std::string joined;
+    for (const auto& id : ids)
+        joined += (joined.empty() ? "" : ",") + id;
+    return "Guardian: full_sync preserved " + std::to_string(ids.size()) +
+           " rule(s) (skipped re-arm) ids=[" + joined + "] more=0";
+}
+
+} // namespace
+
+// A3.1. A flagged FULL push on a healthy fleet: one fresh verdict per rule, nothing rebuilt, the
+// preserved line still names every rule, the rebuild line is the all-zero Spark line, and the
+// resync line reports every rule marked.
+TEST_CASE("#5718 A3.1: a flagged full push emits one fresh verdict per healthy rule, rebuilds "
+          "nothing and logs the resync line",
+          "[spark][guardian][reconcile][4415prA][5718]") {
+    constexpr int R = 3;
+    Rig r;
+    open_5718(r);
+    require_spark_5718(r);
+    const auto f = make_fleet_5718(r, R);
+    bring_up_5718(r, f);
+    auto probe = install_attach_probe(r);
+    CHECK(r.engine->census_resync_line_count_for_test() == 0);
+    CHECK(r.engine->last_census_resync_line_for_test().empty());
+    std::vector<OutboxEntry> before;
+    for (const auto& id : f.ids)
+        before.push_back(compliance_5718(r, id).back());
+    const auto lifecycle_before = r.lifecycle();
+
+    r.dispatch(fleet_push_5718(f, true, true)); // identical content, flag set
+    for (const auto& id : f.ids)
+        REQUIRE(wait_compliance_count_5718(r, id, 2));
+    CHECK(r.settle());
+
+    for (std::size_t i = 0; i < f.ids.size(); ++i) {
+        CAPTURE(f.ids[i]);
+        const auto es = compliance_5718(r, f.ids[i]);
+        REQUIRE(es.size() == 2); // exactly one per push, not zero and not two
+        check_fresh_verdict_5718(before[i], es.back());
+        CHECK(probe->count(f.ids[i]) == 1); // the rule loop WAS reached (not Suppressed)
+        check_untouched(*r.fm, f.ids[i], f.keys[i]);
+        CHECK(r.lifecycle(f.ids[i], "disarmed") == 0);
+        CHECK(r.rt().pending_initial(f.keys[i]).empty());
+        if (const auto st = r.rt().force_verdict_state_for_test(f.ids[i])) {
+            CHECK_FALSE(st->forced); // consumed by the pass
+            CHECK_FALSE(st->deferred);
+        }
+    }
+    CHECK(r.fm->total_watch() == R);
+    CHECK(r.fm->total_unwatch() == 0);
+    CHECK(r.lifecycle() == lifecycle_before);
+    CHECK(r.engine->last_full_sync_rebuild_line_for_test() == golden_spark_all_zero_rebuild_line());
+    CHECK(r.engine->last_full_sync_preserved_line_for_test() == preserved_line_5718(f.ids));
+    CHECK(r.engine->last_verdict_resync_marked_for_test() == static_cast<std::size_t>(R));
+    CHECK(r.engine->census_resync_line_count_for_test() == 1);
+    CHECK(r.engine->last_census_resync_line_for_test() == resync_line_5718(R, true, "spark"));
+    CHECK(r.engine->policy_generation() == kGen);
+}
+
+// A3.2. A flagged DELTA: the same verdicts and the same resync line with full_sync=false, and NO
+// preserved or rebuild line (those two are full_sync only), so the stored copies do not move.
+TEST_CASE("#5718 A3.2: a flagged delta emits the same verdicts, logs full_sync=false and logs no "
+          "preserved or rebuild line",
+          "[spark][guardian][reconcile][4415prA][5718]") {
+    constexpr int R = 3;
+    Rig r;
+    open_5718(r);
+    require_spark_5718(r);
+    const auto f = make_fleet_5718(r, R);
+    bring_up_5718(r, f);
+    const auto rebuild_before = r.engine->last_full_sync_rebuild_line_for_test();
+    const auto preserved_before = r.engine->last_full_sync_preserved_line_for_test();
+    std::vector<OutboxEntry> before;
+    for (const auto& id : f.ids)
+        before.push_back(compliance_5718(r, id).back());
+
+    r.dispatch(fleet_push_5718(f, false, true));
+    for (const auto& id : f.ids)
+        REQUIRE(wait_compliance_count_5718(r, id, 2));
+    CHECK(r.settle());
+
+    for (std::size_t i = 0; i < f.ids.size(); ++i) {
+        CAPTURE(f.ids[i]);
+        const auto es = compliance_5718(r, f.ids[i]);
+        REQUIRE(es.size() == 2);
+        check_fresh_verdict_5718(before[i], es.back());
+        check_untouched(*r.fm, f.ids[i], f.keys[i]);
+    }
+    CHECK(r.engine->last_full_sync_rebuild_line_for_test() == rebuild_before); // delta logs none
+    CHECK(r.engine->last_full_sync_preserved_line_for_test() == preserved_before);
+    CHECK(r.engine->last_verdict_resync_marked_for_test() == static_cast<std::size_t>(R));
+    CHECK(r.engine->census_resync_line_count_for_test() == 1);
+    CHECK(r.engine->last_census_resync_line_for_test() == resync_line_5718(R, false, "spark"));
+}
+
+// A3.3. The control: an identical UNFLAGGED push (full and delta) emits no verdict and no resync
+// line, and marks nothing.
+TEST_CASE("#5718 A3.3: an identical unflagged push emits no verdict and no resync line",
+          "[spark][guardian][reconcile][4415prA][5718]") {
+    constexpr int R = 3;
+    Rig r;
+    open_5718(r);
+    require_spark_5718(r);
+    const auto f = make_fleet_5718(r, R);
+    bring_up_5718(r, f);
+    auto probe = install_attach_probe(r);
+
+    r.dispatch(fleet_push_5718(f, true, false));
+    r.dispatch(fleet_push_5718(f, false, false));
+    CHECK(r.settle());
+
+    for (std::size_t i = 0; i < f.ids.size(); ++i) {
+        CAPTURE(f.ids[i]);
+        CHECK(compliance_5718(r, f.ids[i]).size() == 1); // still only the first edge
+        CHECK(probe->count(f.ids[i]) == 2);              // both pushes reached the loop
+        check_untouched(*r.fm, f.ids[i], f.keys[i]);
+        if (const auto st = r.rt().force_verdict_state_for_test(f.ids[i])) {
+            CHECK_FALSE(st->forced);
+            CHECK_FALSE(st->deferred);
+        }
+    }
+    CHECK(r.engine->last_verdict_resync_marked_for_test() == 0);
+    CHECK(r.engine->census_resync_line_count_for_test() == 0);
+    CHECK(r.engine->last_census_resync_line_for_test().empty());
+    CHECK(r.rt().keys_with_forced_verdict().empty());
+}
+
+// A3.4. The suppression schedule. The hazard: a Committed-but-undrained receipt keeps the open
+// application's `pending` non-empty, so an identical push is Suppressed and never reaches the
+// rule loop, and the flag cannot act. The bypass runs the loop for a flagged push. The content id
+// does not cover emit_verdicts (guardian_push_content_id hashes full_sync and the rules only), so
+// the flagged and unflagged pushes are identical to the ledger. NO maintenance tick runs between
+// the arm and the pushes (a tick drains the receipt and destroys the premise).
+TEST_CASE("#5718 A3.4: the flag bypasses duplicate-retry suppression that an unflagged identical "
+          "push hits, and the next unflagged push is a Reapply that rebuilds and emits nothing",
+          "[spark][guardian][reconcile][4415prA][5718]") {
+    Rig r;
+    open_5718(r);
+    require_spark_5718(r);
+    const auto p = r.make_file("sup");
+    const std::string key = file_key(p);
+    auto probe = install_attach_probe(r);
+    const std::string unflagged = push_bytes({file_rule("a", p)}, kGen, true, false);
+    const std::string flagged = push_bytes({file_rule("a", p)}, kGen, true, true);
+
+    r.dispatch(unflagged);
+    REQUIRE(yuzu::test::spin_until([&] { return r.engine->spark_armed_rule_count() == 1; }, 15s));
+    REQUIRE(yuzu::test::spin_until([&] { return r.compliant_events("a") >= 1; }, 15s));
+    REQUIRE(yuzu::test::spin_until([&] { return r.rt().pending_initial(key).empty(); }, 15s));
+    REQUIRE(quiet_no_tick_5718(r));
+    // The premise: the arm committed, its receipt is still in the open application.
+    REQUIRE(r.engine->ack_pending_count_for_test() == 1);
+    REQUIRE(probe->count("a") == 1);
+    const auto first = compliance_5718(r, "a");
+    REQUIRE(first.size() == 1);
+
+    // (ii) control: an identical UNFLAGGED push is Suppressed; the rule loop is not reached.
+    r.dispatch(unflagged);
+    CHECK(quiet_no_tick_5718(r));
+    CHECK(probe->count("a") == 1);
+    CHECK(compliance_5718(r, "a").size() == 1);
+    CHECK(r.engine->ack_pending_count_for_test() == 1); // the application was left alone
+    CHECK(r.engine->census_resync_line_count_for_test() == 0);
+
+    // (iii) the flagged push reaches the loop and emits a NEW verdict.
+    r.dispatch(flagged);
+    REQUIRE(wait_compliance_count_5718(r, "a", 2));
+    CHECK(quiet_no_tick_5718(r));
+    CHECK(probe->count("a") == 2);
+    const auto after_flag = compliance_5718(r, "a");
+    REQUIRE(after_flag.size() == 2);
+    check_fresh_verdict_5718(first.back(), after_flag.back());
+    CHECK(r.engine->last_census_resync_line_for_test() == resync_line_5718(1, true, "spark"));
+    CHECK(r.engine->census_resync_line_count_for_test() == 1);
+    check_untouched(*r.fm, "a", key);
+
+    // (iv) the flagged application has an empty `pending` (the skipped rule is Armed, no receipt),
+    // so decide_retry ends `pending.empty() ? Reapply : Suppress`: the next unflagged identical
+    // push runs the loop, rebuilds nothing and emits nothing.
+    r.dispatch(unflagged);
+    CHECK(quiet_no_tick_5718(r));
+    CHECK(probe->count("a") == 3);
+    CHECK(compliance_5718(r, "a").size() == 2);
+    check_untouched(*r.fm, "a", key);
+    CHECK(r.engine->census_resync_line_count_for_test() == 1); // no new line
+}
+
+// A3.5. A flagged full push BELOW the held generation is refused by the #5611 gate before the
+// suppression check: nothing is emitted, the refusal counter moves and no resync line is logged.
+TEST_CASE("#5718 A3.5: a flagged full push below the held generation is refused, emits nothing "
+          "and logs no resync line",
+          "[spark][guardian][reconcile][4415prA][5718]") {
+    Rig r;
+    open_5718(r);
+    require_spark_5718(r);
+    const auto f = make_fleet_5718(r, 2);
+    bring_up_5718(r, f);
+    REQUIRE(r.engine->policy_generation() == kGen);
+    const auto refusals = r.engine->lower_generation_refusals();
+    auto probe = install_attach_probe(r);
+
+    const auto dr = yuzu::agent::guardian_dispatch_push_bytes_for_test(
+        *r.engine, fleet_push_5718(f, true, true, kGen - 1));
+    CHECK(dr.exit_code != 0);
+    CHECK(r.engine->lower_generation_refusals() == refusals + 1);
+    CHECK(r.settle());
+    for (std::size_t i = 0; i < f.ids.size(); ++i) {
+        CHECK(compliance_5718(r, f.ids[i]).size() == 1);
+        CHECK(probe->count(f.ids[i]) == 0);
+        check_untouched(*r.fm, f.ids[i], f.keys[i]);
+    }
+    CHECK(r.engine->census_resync_line_count_for_test() == 0);
+    CHECK(r.engine->last_census_resync_line_for_test().empty());
+    CHECK(r.engine->policy_generation() == kGen);
+}
+
+// A3.6. ENGINE PIN, NOT A SUPPORTED RESTORE ROUTE. A delta below the held generation is not covered
+// by the #5611 refusal, so it applies (and a flagged one emits verdicts), but the held generation
+// never moves backwards: the tail only advances on a HIGHER label. A server that lost its
+// generation state is recovered by a full_sync above the held value, not by this.
+TEST_CASE("#5718 A3.6: a flagged delta below the held generation applies and emits but leaves the "
+          "held generation unchanged (engine pin, NOT a supported restore route)",
+          "[spark][guardian][reconcile][4415prA][5718]") {
+    Rig r;
+    open_5718(r);
+    require_spark_5718(r);
+    const auto f = make_fleet_5718(r, 2);
+    bring_up_5718(r, f);
+    REQUIRE(r.engine->policy_generation() == kGen);
+    std::vector<OutboxEntry> before;
+    for (const auto& id : f.ids)
+        before.push_back(compliance_5718(r, id).back());
+
+    r.dispatch(fleet_push_5718(f, false, true, kGen - 1));
+    for (const auto& id : f.ids)
+        REQUIRE(wait_compliance_count_5718(r, id, 2));
+    CHECK(r.settle());
+    for (std::size_t i = 0; i < f.ids.size(); ++i)
+        check_fresh_verdict_5718(before[i], compliance_5718(r, f.ids[i]).back());
+    CHECK(r.engine->policy_generation() == kGen);
+    REQUIRE(r.persisted_generation().has_value());
+    CHECK(*r.persisted_generation() == kGen);
+    CHECK(r.engine->last_census_resync_line_for_test() == resync_line_5718(2, false, "spark"));
+}
+
+// A3.7. The boot re-arm walk never forces. REASONED characterisation, with the premise made real:
+// a fresh runtime sees only first attaches, which no Armed skip can mark whatever the walk passes,
+// so the rules are attached to the runtime BEFORE start_local() and committed. The walk then meets
+// an identical healthy Armed rule for each (a skip), the one situation in which a `true` passed by
+// the walk would set a bit. The skip is REQUIRED (one watch per key), so the case cannot pass
+// vacuously.
+TEST_CASE("#5718 A3.7: the boot re-arm walk skips an armed rule without marking it or emitting",
+          "[spark][guardian][reconcile][4415prA][5718]") {
+    Rig r;
+    open_5718(r);
+    require_spark_5718(r);
+    const auto f = make_fleet_5718(r, 2);
+    bring_up_5718(r, f); // persists the rules (KV rows) for the second incarnation
+    r.close();
+
+    r.boot_epoch = 1'700'000'000ULL;
+    r.open(nullptr, [&f](Rig& rg) {
+        auto& rt = rg.rt();
+        for (const auto& rule : f.rules) {
+            auto spec = yuzu::agent::spark_spec_from_rule(rule);
+            auto assertion = yuzu::agent::rule_assertion_from_rule(rule);
+            REQUIRE(static_cast<bool>(spec));
+            REQUIRE(static_cast<bool>(assertion));
+            auto res = rt.attach_rule(yuzu::agent::GuardianSparkRuntime::NonWaiting{}, rule.rule_id(),
+                                      std::move(*spec), std::move(*assertion),
+                                      /*emit_compliant_edge=*/true);
+            REQUIRE(res.has_value());
+        }
+        // Committed: the key's claim queue is empty and the mechanism was armed once.
+        REQUIRE(yuzu::test::spin_until(
+            [&] {
+                for (const auto& k : f.keys)
+                    if (rg.fm->watch_calls(k) != 1 || rt.claim_queue_depth_for_test(k) != 0)
+                        return false;
+                return true;
+            },
+            15s));
+        REQUIRE(rg.wait_compliant(f.ids)); // each rule's first verdict is out before the walk
+    });
+    require_spark_5718(r);
+
+    auto& rt = r.rt();
+    for (std::size_t i = 0; i < f.ids.size(); ++i) {
+        CAPTURE(f.ids[i]);
+        CHECK(r.fm->watch_calls(f.keys[i]) == 1); // the walk SKIPPED (premise of the whole case)
+        CHECK(r.fm->unwatch_calls(f.keys[i]) == 0);
+        if (const auto st = rt.force_verdict_state_for_test(f.ids[i])) {
+            CHECK_FALSE(st->forced);
+            CHECK_FALSE(st->deferred);
+        }
+    }
+    CHECK(rt.keys_with_forced_verdict().empty());
+    CHECK(r.engine->last_verdict_resync_marked_for_test() == 0);
+    CHECK(r.engine->census_resync_line_count_for_test() == 0);
+    CHECK(quiet_no_tick_5718(r));
+    for (const auto& id : f.ids)
+        CHECK(compliance_5718(r, id).size() == 1); // only the pre-attach verdict, none forced
+}
+
+// A3.8. A flagged push to an engine that prefers Spark but has no usable Spark (never wired, or
+// wired with a null engine): no emission, no crash, nothing armed, and the line reads marked=0 with
+// path=legacy (the same expression the rebuild line uses).
+TEST_CASE("#5718 A3.8: a flagged push with Spark unwired or failed emits nothing and logs "
+          "marked=0 path=legacy",
+          "[spark][guardian][reconcile][4415prA][5718]") {
+    yuzu::test::TempDbFile db{unique_kv_path()};
+    yuzu::test::TempDir dir{"yuzu_test_4415pra_"};
+    fs::create_directories(dir.path);
+    fs::create_directories(db.path.parent_path());
+    auto opened = KvStore::open(db.path);
+    REQUIRE(opened.has_value());
+    KvStore kv = std::move(*opened);
+
+    const fs::path target = dir.path / "pm";
+    {
+        std::ofstream o(target, std::ios::binary | std::ios::trunc);
+        o << "x";
+        REQUIRE(o.good());
+    }
+    const std::vector<gpb::GuaranteedStateRule> rules{file_rule("pm", target), file_rule("pn", target)};
+
+    std::mutex sent_mu;
+    std::size_t sent = 0;
+    GuardianEngine engine{&kv, "agent-5718", /*prefer_spark=*/true};
+    GuardianEngine::SparkAvailability expected = GuardianEngine::SparkAvailability::Unwired;
+    SECTION("Unwired: wire_spark_engine is never called") {
+        // expected stays Unwired
+    }
+    SECTION("SparkFailed: wire_spark_engine is given a null engine") {
+        expected = GuardianEngine::SparkAvailability::SparkFailed;
+        engine.wire_spark_engine(nullptr, /*spark_disabled_by_config=*/false,
+                                 [&](const OutboxEntry&) {
+                                     std::lock_guard<std::mutex> lk{sent_mu};
+                                     ++sent;
+                                     return SendResult::Sent;
+                                 });
+    }
+    REQUIRE(engine.start_local().has_value());
+    REQUIRE(engine.prefer_spark());
+    REQUIRE(engine.spark_availability() == expected);
+
+    for (const bool full_sync : {true, false}) {
+        CAPTURE(full_sync);
+        const auto dr = yuzu::agent::guardian_dispatch_push_bytes_for_test(
+            engine, push_bytes(rules, kGen, full_sync, /*emit_verdicts=*/true));
+        REQUIRE(dr.exit_code == 0);
+        CHECK(engine.last_verdict_resync_marked_for_test() == 0);
+        CHECK(engine.last_census_resync_line_for_test() == resync_line_5718(0, full_sync, "legacy"));
+    }
+    CHECK(engine.census_resync_line_count_for_test() == 2);
+    CHECK(engine.spark_armed_rule_count() == 0);
+    {
+        std::lock_guard<std::mutex> lk{sent_mu};
+        CHECK(sent == 0);
+    }
+}
+
+// =================================================================================================
+// #5718 storm cases S1 to S7. Each sends the flagged push THREE times in a row, in both shapes
+// (full and delta), and asserts after EACH push on backend call counts and the claim queue, not
+// only on events. The STOP condition recorded in the plan: repeated teardown of an unchanged
+// in-flight, wedged or healthy rule, or a recovery postponed with no bound. Expectations for S2 to
+// S4 are REASONED from the code (decide_retry, the wedge sweep, the compensation path) and encode
+// what the code does; a failure there is evidence, not a value to adjust. The claim OBJECT itself
+// has no accessor at engine level: "the same claim stays the head" is evidenced by watch == 1,
+// unwatch == 0, claim_queue_depth == 1 and the detach epoch not moving.
+// =================================================================================================
+
+// S1. A pending arm (Accepted, in flight): a flagged push re-observes it. No second arm dispatch,
+// the claim stays the head of its key, no bit is set for the rule, and exactly one verdict follows
+// the commit.
+TEST_CASE("#5718 S1: three flagged pushes over an in-flight arm dispatch no second arm, set no bit "
+          "and leave exactly one verdict after the commit",
+          "[spark][guardian][reconcile][4415prA][5718]") {
+    const bool full_sync = GENERATE(true, false);
+    CAPTURE(full_sync);
+    Rig r;
+    open_5718(r);
+    require_spark_5718(r);
+    const auto p = r.make_file("s1");
+    const std::string hk = file_key(p);
+    const auto rule = file_rule("h", p);
+    auto probe = install_attach_probe(r);
+
+    r.fm->hang_next_watch();
+    r.dispatch(push_bytes({rule}, kGen, true, false));
+    REQUIRE(r.fm->wait_entered_hang(30s));
+    auto& rt = r.rt();
+    REQUIRE(rt.claim_queue_depth_for_test(hk) == 1);
+    const auto epoch = rt.application_fence_for_test().first;
+    const int attaches = probe->count("h");
+
+    for (int k = 1; k <= 3; ++k) {
+        CAPTURE(k);
+        r.dispatch(push_bytes({rule}, kGen, full_sync, true));
+        CHECK(probe->count("h") == attaches + k); // the loop ran for every flagged push
+        CHECK(r.fm->watch_calls(hk) == 1);        // no additional arm dispatch
+        CHECK(r.fm->unwatch_calls(hk) == 0);
+        CHECK(rt.claim_queue_depth_for_test(hk) == 1); // the in-flight claim is still the only one
+        // Every full_sync advances the detach epoch by one whatever it detaches (the log line reads
+        // detached_rules=0, withdrawn_claims=0 for these); a delta never moves it.
+        CHECK(rt.application_fence_for_test().first == epoch + (full_sync ? k : 0));
+        CHECK(rt.keys_with_forced_verdict().empty());
+        if (const auto st = rt.force_verdict_state_for_test("h")) {
+            CHECK_FALSE(st->forced);
+            CHECK_FALSE(st->deferred);
+        }
+        CHECK(r.engine->last_verdict_resync_marked_for_test() == 0); // Reobserved sets no bit
+        CHECK(r.engine->last_census_resync_line_for_test() == resync_line_5718(0, full_sync, "spark"));
+    }
+    CHECK(compliance_5718(r, "h").empty()); // no verdict while the arm is still in flight
+
+    r.fm->release_hang();
+    REQUIRE(r.wait_armed(1));
+    REQUIRE(wait_compliance_count_5718(r, "h", 1));
+    CHECK(r.settle());
+    CHECK(compliance_5718(r, "h").size() == 1); // exactly one verdict after the commit
+    CHECK(r.fm->watch_calls(hk) == 1);
+    CHECK(r.fm->unwatch_calls(hk) == 0);
+    CHECK(rt.keys_with_forced_verdict().empty());
+}
+
+// S2. A retained wedge (a hung Service arm outlived by the synthetic clock) beside healthy File
+// siblings: every flagged push re-observes the wedge (wedged_reobservations rises), never arms or
+// disarms it, and each healthy sibling emits one fresh verdict per push. When the hung call later
+// succeeds, the held generation is acknowledged by maintenance: recovery is not postponed.
+TEST_CASE("#5718 S2: three flagged pushes over a retained wedge re-observe it without a new arm or "
+          "a disarm, emit once per healthy sibling per push, and leave recovery intact",
+          "[spark][guardian][reconcile][4415prA][5718]") {
+    const bool full_sync = GENERATE(true, false);
+    CAPTURE(full_sync);
+    Rig r;
+    open_5718(r);
+    require_spark_5718(r);
+    const auto p0 = r.make_file("s0"), p1 = r.make_file("s1");
+    const std::string k0 = file_key(p0), k1 = file_key(p1), ksvc = service_key("yuzu-5718-s2");
+    const std::vector<gpb::GuaranteedStateRule> rules{service_rule("h", "yuzu-5718-s2"),
+                                                      file_rule("s0", p0), file_rule("s1", p1)};
+    r.sm->hang_next_watch();
+    r.dispatch(push_bytes(rules, kGen));
+    const std::string hk = park_and_wedge(r, *r.sm, /*expected_armed=*/2);
+    REQUIRE(hk == ksvc);
+    REQUIRE(r.wait_compliant({"s0", "s1"}));
+    auto& rt = r.rt();
+    REQUIRE(rt.pending_initial(k0).empty());
+    REQUIRE(rt.pending_initial(k1).empty());
+    auto probe = install_attach_probe(r);
+    std::uint64_t reobs = rt.wedged_reobservations();
+
+    for (int k = 1; k <= 3; ++k) {
+        CAPTURE(k);
+        std::vector<OutboxEntry> before;
+        for (const auto* id : {"s0", "s1"})
+            before.push_back(compliance_5718(r, id).back());
+        r.dispatch(push_bytes(rules, kGen, full_sync, true));
+        for (const auto* id : {"s0", "s1"})
+            REQUIRE(wait_compliance_count_5718(r, id, static_cast<std::size_t>(1 + k)));
+        CHECK(r.settle());
+        CHECK(probe->count("h") == k);
+        CHECK(rt.wedged_reobservations() > reobs); // the wedge was re-observed, not re-armed
+        reobs = rt.wedged_reobservations();
+        CHECK(r.sm->watch_calls(hk) == 1);
+        CHECK(r.sm->unwatch_calls(hk) == 0); // the wedge is never disarmed
+        CHECK(rt.claim_queue_depth_for_test(hk) == 1);
+        check_untouched(*r.fm, "s0", k0);
+        check_untouched(*r.fm, "s1", k1);
+        CHECK(compliance_5718(r, "s0").size() == static_cast<std::size_t>(1 + k));
+        CHECK(compliance_5718(r, "s1").size() == static_cast<std::size_t>(1 + k));
+        check_fresh_verdict_5718(before[0], compliance_5718(r, "s0").back());
+        check_fresh_verdict_5718(before[1], compliance_5718(r, "s1").back());
+        CHECK(r.lifecycle("s0", "disarmed") == 0);
+        CHECK(r.lifecycle("s1", "disarmed") == 0);
+        r.require_generation_held();
+    }
+
+    // Recovery is bounded: the late success is adopted and maintenance acknowledges the generation.
+    r.sm->release_hang();
+    await_late_result_landed(r, hk);
+    CHECK(r.wait_generation(kGen));
+    CHECK(r.sm->unwatch_calls(hk) == 0); // adopted, never torn down
+}
+
+// S3. Compensation pending (the wedged rule was withdrawn, its arm returned late and its
+// compensating teardown parks): flagged pushes that omit the rule must neither restart nor
+// duplicate that teardown. A delta carries the retained wedge, so the generation stays held. A
+// flagged FULL push is a different application that omits the rule altogether: REASONED, it
+// acknowledges the generation at once (the rule is no longer desired; the 5547 case ends the same
+// way with an unflagged full_sync that is not suppressed). That acknowledgement while the parked
+// teardown is still outstanding is an OBSERVATION recorded here, not a defect pinned as correct.
+TEST_CASE("#5718 S3: three flagged pushes during a pending compensation neither restart nor "
+          "duplicate the compensating disarm",
+          "[spark][guardian][reconcile][4415prA][5718]") {
+    const bool full_sync = GENERATE(true, false);
+    CAPTURE(full_sync);
+    Rig r;
+    open_5718(r);
+    require_spark_5718(r);
+    const auto p0 = r.make_file("s0");
+    const std::string svc = "yuzu-5718-s3";
+    const std::string hk = service_key(svc);
+    const auto s0 = file_rule("s0", p0);
+    const std::string k0 = file_key(p0);
+    auto probe = install_attach_probe(r);
+
+    r.sm->hang_next_watch();
+    r.dispatch(push_bytes({service_rule("h", svc), s0}, kGen));
+    REQUIRE(park_and_wedge(r, *r.sm, /*expected_armed=*/1) == hk);
+    REQUIRE(r.wait_compliant({"s0"}));
+    r.dispatch(push_bytes({s0}, kGen, /*full_sync=*/false)); // omits h: the retained wedge is carried
+    REQUIRE(r.engine->ack_failed_receipt_count_for_test() == 1);
+
+    r.sm->hang_next_unwatch();
+    r.rt().detach_rule("h");
+    r.sm->release_hang();
+    REQUIRE(r.sm->wait_entered_unwatch(10s)); // the compensating disarm is parked in unwatch()
+    tick_n(r);
+    REQUIRE(r.engine->ack_failed_receipt_count_for_test() == 1);
+    r.require_generation_held();
+    auto& rt = r.rt();
+    const int s0_attaches = probe->count("s0"); // the earlier pushes also reached the loop
+    const int unwatches = r.sm->unwatch_calls(hk);
+    const int watches = r.sm->watch_calls(hk);
+    const std::size_t depth = rt.claim_queue_depth_for_test(hk);
+    REQUIRE(unwatches == 1);
+
+    for (int k = 1; k <= 3; ++k) {
+        CAPTURE(k);
+        r.dispatch(push_bytes({s0}, kGen, full_sync, true));
+        REQUIRE(wait_compliance_count_5718(r, "s0", static_cast<std::size_t>(1 + k)));
+        CHECK(probe->count("s0") == s0_attaches + k);
+        CHECK(r.sm->unwatch_calls(hk) == unwatches); // not restarted, not duplicated
+        CHECK(r.sm->watch_calls(hk) == watches);
+        CHECK(rt.claim_queue_depth_for_test(hk) == depth); // the queue does not grow per push
+        CHECK(r.fm->watch_calls(k0) == 1);
+        CHECK(r.fm->unwatch_calls(k0) == 0);
+        if (full_sync) {
+            // REASONED: the fresh application carries no failure, so it acknowledges inline.
+            CHECK(r.engine->policy_generation() == kGen);
+        } else {
+            CHECK(r.engine->ack_failed_receipt_count_for_test() == 1);
+            r.require_generation_held();
+        }
+    }
+    CHECK(compliance_5718(r, "s0").size() == 4);
+
+    // The teardown finishes exactly once.
+    r.sm->release_unwatch();
+    REQUIRE(yuzu::test::spin_until([&] { return rt.claim_queue_depth_for_test(hk) == 0; }, 10s));
+    CHECK(r.sm->unwatch_calls(hk) == unwatches);
+}
+
+// S4. A recovered-but-undrained failed receipt: a hung File arm wedged and then ADOPTED after its
+// late success, with no maintenance tick since. Without the flag an identical push is Suppressed
+// (the recovered wedge counts as outstanding, the safety valve is not spent), recorded here as the
+// control. Flagged pushes bypass that, so each runs the loop: they must not tear the recovered
+// rule down, and the generation is acknowledged inline by the first of them (the fresh application
+// has no receipt), well inside the plan's bound of one maintenance tick after the last push.
+TEST_CASE("#5718 S4: flagged pushes over a recovered-undrained wedge never tear the recovered rule "
+          "down and do not postpone its acknowledgement",
+          "[spark][guardian][reconcile][4415prA][5718]") {
+    const bool flagged = GENERATE(false, true); // false = the unflagged control
+    const bool full_sync = GENERATE(true, false);
+    CAPTURE(flagged, full_sync);
+    Rig r;
+    open_5718(r);
+    require_spark_5718(r);
+    const auto p = r.make_file("s4");
+    const std::string kh = file_key(p);
+    const auto rule = file_rule("h", p);
+    auto probe = install_attach_probe(r);
+
+    r.fm->hang_next_watch();
+    // The first push has the SHAPE of the pushes that follow: decide_retry compares the content id,
+    // which includes full_sync, so a delta only meets a Suppress against a delta application.
+    r.dispatch(push_bytes({rule}, kGen, full_sync));
+    const std::string hk = park_and_wedge(r, *r.fm, /*expected_armed=*/0);
+    REQUIRE(hk == kh);
+    r.fm->release_hang();
+    await_late_result_landed(r, hk);
+    REQUIRE(yuzu::test::spin_until([&] { return r.engine->spark_armed_rule_count() == 1; }, 15s));
+    REQUIRE(wait_compliance_count_5718(r, "h", 1)); // the first Known verdict is out
+    REQUIRE(r.rt().pending_initial(kh).empty());
+    REQUIRE(quiet_no_tick_5718(r));
+    r.require_generation_held(); // NO tick has run since the adoption: undrained
+    const int attaches = probe->count("h");
+
+    for (int k = 1; k <= 3; ++k) {
+        CAPTURE(k);
+        r.dispatch(push_bytes({rule}, kGen, full_sync, flagged));
+        if (flagged) {
+            REQUIRE(wait_compliance_count_5718(r, "h", static_cast<std::size_t>(1 + k)));
+            CHECK(probe->count("h") == attaches + k); // the loop ran for every flagged push
+            CHECK(r.engine->policy_generation() == kGen); // acknowledged inline, from the first push
+        } else {
+            CHECK(quiet_no_tick_5718(r));
+            // Control: Suppressed (the loop is not reached) until the valve spends its budget. The
+            // budget is kWedgeSuppressMaxDecisions, so only the first push is asserted as such.
+            if (k == 1) {
+                CHECK(probe->count("h") == attaches);
+                r.require_generation_held();
+            }
+        }
+        CHECK(r.fm->watch_calls(kh) == 1); // the recovered rule is never torn down or re-armed
+        CHECK(r.fm->unwatch_calls(kh) == 0);
+        CHECK(r.fm->watched_snapshot() == std::set<std::string>{kh});
+        CHECK(r.lifecycle("h", "disarmed") == 0);
+    }
+    tick_n(r, 5); // the plan's bound: acknowledged by the first tick after the last push at the latest
+    CHECK(r.engine->policy_generation() == kGen);
+    CHECK(compliance_5718(r, "h").size() == (flagged ? 4u : 1u));
+}
+
+namespace {
+
+/// What S5 compares between the flagged run and its no-flag control.
+struct S5Result {
+    int s0_watch{0}, s0_unwatch{0}, s1_watch{0}, s1_unwatch{0}, s2_watch{0}, s2_unwatch{0};
+    std::size_t s0_verdicts{0}, s1_verdicts{0}, s2_verdicts{0};
+    std::vector<int> s1_attaches_per_push;
+};
+
+/// Three rounds of: s1's handle goes deaf, then ONE push (flagged or not) of the whole fleet, then
+/// settle. The unflagged pushes are not Suppressed (the application is drained and has no pending
+/// receipt), so the control is a genuine non-suppressed schedule of the same shape.
+S5Result run_s5_5718(bool flagged, bool full_sync) {
+    S5Result out;
+    Rig r;
+    open_5718(r);
+    require_spark_5718(r);
+    const auto p0 = r.make_file("s0"), p1 = r.make_file("s1"), p2 = r.make_file("s2");
+    const std::string k0 = file_key(p0), k1 = file_key(p1), k2 = file_key(p2);
+    const std::vector<gpb::GuaranteedStateRule> rules{file_rule("s0", p0), file_rule("s1", p1),
+                                                      file_rule("s2", p2)};
+    r.dispatch(push_bytes(rules, kGen));
+    REQUIRE(r.wait_armed(3));
+    REQUIRE(r.wait_compliant({"s0", "s1", "s2"}));
+    REQUIRE(r.wait_generation(kGen));
+    REQUIRE(r.settle());
+    auto probe = install_attach_probe(r);
+
+    for (int round = 1; round <= 3; ++round) {
+        CAPTURE(flagged, full_sync, round);
+        r.fm->fire_fault(k1, true, "handle went deaf");
+        REQUIRE(yuzu::test::spin_until(
+            [&] { return r.health_events("s1", /*healthy=*/false) >= static_cast<std::size_t>(round); },
+            15s));
+        r.dispatch(push_bytes(rules, kGen, full_sync, flagged));
+        REQUIRE(wait_compliance_count_5718(r, "s1", static_cast<std::size_t>(1 + round)));
+        if (flagged)
+            REQUIRE(wait_compliance_count_5718(r, "s0", static_cast<std::size_t>(1 + round)));
+        REQUIRE(r.settle());
+        out.s1_attaches_per_push.push_back(probe->count("s1"));
+        // The unhealthy rule is rebuilt by EVERY push (a fresh fault each round); healthy rules
+        // never are.
+        CHECK(r.fm->watch_calls(k1) == 1 + round);
+        CHECK(r.fm->unwatch_calls(k1) == round);
+        check_untouched(*r.fm, "s0", k0);
+        check_untouched(*r.fm, "s2", k2);
+    }
+    out.s0_watch = r.fm->watch_calls(k0);
+    out.s0_unwatch = r.fm->unwatch_calls(k0);
+    out.s1_watch = r.fm->watch_calls(k1);
+    out.s1_unwatch = r.fm->unwatch_calls(k1);
+    out.s2_watch = r.fm->watch_calls(k2);
+    out.s2_unwatch = r.fm->unwatch_calls(k2);
+    out.s0_verdicts = compliance_5718(r, "s0").size();
+    out.s1_verdicts = compliance_5718(r, "s1").size();
+    out.s2_verdicts = compliance_5718(r, "s2").size();
+    return out;
+}
+
+} // namespace
+
+// S5. An unhealthy sibling (a faulted key): the flagged push rebuilds it exactly as any
+// non-suppressed push does (equal to the no-flag control), and never rebuilds a healthy rule.
+// The healthy rules emit one verdict per flagged push; the control emits none for them.
+TEST_CASE("#5718 S5: flagged pushes rebuild an unhealthy sibling exactly as unflagged pushes do "
+          "and never rebuild a healthy rule",
+          "[spark][guardian][reconcile][4415prA][5718]") {
+    const bool full_sync = GENERATE(true, false);
+    CAPTURE(full_sync);
+    const S5Result flagged = run_s5_5718(/*flagged=*/true, full_sync);
+    const S5Result control = run_s5_5718(/*flagged=*/false, full_sync);
+    CHECK(flagged.s1_watch == control.s1_watch); // the SAME rebuild count as three unflagged pushes
+    CHECK(flagged.s1_unwatch == control.s1_unwatch);
+    CHECK(flagged.s1_watch == 4);
+    CHECK(flagged.s1_unwatch == 3);
+    CHECK(flagged.s1_attaches_per_push == control.s1_attaches_per_push);
+    CHECK(flagged.s1_verdicts == control.s1_verdicts); // a rebuilt rule's own first verdict, no extra
+    for (const auto& res : {flagged, control}) {
+        CHECK(res.s0_watch == 1);
+        CHECK(res.s0_unwatch == 0);
+        CHECK(res.s2_watch == 1);
+        CHECK(res.s2_unwatch == 0);
+    }
+    CHECK(flagged.s0_verdicts == 4); // initial + one per flagged push
+    CHECK(flagged.s2_verdicts == 4);
+    CHECK(control.s0_verdicts == 1); // the control forces nothing
+    CHECK(control.s2_verdicts == 1);
+}
+
+namespace {
+
+struct S6Result {
+    std::uint64_t drops_delta{0};
+    std::size_t a_verdicts_while_full{0}, b_verdicts_while_full{0};
+    std::size_t a_verdicts_after{0}, b_verdicts_after{0};
+    bool bits_kept_after_pushes{false};
+    bool bits_clear_after_space{false};
+};
+
+S6Result run_s6_5718(bool flagged, bool full_sync) {
+    S6Result out;
+    Rig r;
+    r.spark_outbox_capacity = 2;
+    r.drain_periodic_ms = 200;
+    open_5718(r);
+    require_spark_5718(r);
+    const auto ab = make_fleet_5718(r, 2, "ab");
+    const auto xy = make_fleet_5718(r, 2, "xy");
+    bring_up_5718(r, ab);
+    auto& rt = r.rt();
+    auto probe = install_attach_probe(r);
+
+    // Fill the (capacity 2) outbox with OTHER rules' verdicts: a coalesce over the forced rule's own
+    // entry would always succeed, so the rejection needs those entries absent and the buffer full.
+    r.hold_sink.store(true, std::memory_order_release);
+    r.dispatch(push_bytes(xy.rules, kGen, /*full_sync=*/false));
+    REQUIRE(yuzu::test::spin_until([&] { return rt.outbox_size() == 2; }, 15s));
+    const std::uint64_t drops_before = rt.outbox_backpressure_drops();
+    std::vector<gpb::GuaranteedStateRule> all = ab.rules;
+    all.insert(all.end(), xy.rules.begin(), xy.rules.end());
+    const std::vector<gpb::GuaranteedStateRule>& pushed = full_sync ? all : ab.rules;
+
+    for (int k = 1; k <= 3; ++k) {
+        CAPTURE(flagged, full_sync, k);
+        r.dispatch(push_bytes(pushed, kGen, full_sync, flagged));
+        if (flagged) {
+            // The one priority-lane attempt of this request: rejected at the outbox, bit kept,
+            // deferral recorded.
+            REQUIRE(yuzu::test::spin_until(
+                [&] {
+                    const auto a = rt.force_verdict_state_for_test("ab0");
+                    const auto b = rt.force_verdict_state_for_test("ab1");
+                    return a && b && a->deferred && b->deferred;
+                },
+                15s));
+            // Reads per key <= one per request. The engine has no read counter; each rejected
+            // forced pass is one outbox backpressure drop (A2 case 7's proxy), so this bounds the
+            // priority-lane evaluations of the two forced keys at one each per push.
+            CHECK(rt.outbox_backpressure_drops() - drops_before <= static_cast<std::uint64_t>(2 * k));
+        }
+        CHECK(r.settle());
+        CHECK(probe->count("ab0") == k);
+        check_untouched(*r.fm, "ab0", ab.keys[0]);
+        check_untouched(*r.fm, "ab1", ab.keys[1]);
+    }
+    // The bound is per REQUEST, not per sweep: with the outbox still full, three further priority
+    // sweeps (each also reads keys_with_forced_verdict) must not read the deferred keys again, so
+    // the drop count stays exactly where the third push left it.
+    {
+        auto* sched = r.engine->convergence_scheduler_for_test();
+        REQUIRE(sched != nullptr);
+        const std::uint64_t drops_now = rt.outbox_backpressure_drops();
+        for (int i = 0; i < 3; ++i)
+            sched->sweep_pending_initial();
+        CHECK(rt.outbox_backpressure_drops() == drops_now);
+    }
+    out.drops_delta = rt.outbox_backpressure_drops() - drops_before;
+    out.a_verdicts_while_full = compliance_5718(r, "ab0").size();
+    out.b_verdicts_while_full = compliance_5718(r, "ab1").size();
+    if (flagged) {
+        const auto a = rt.force_verdict_state_for_test("ab0");
+        const auto b = rt.force_verdict_state_for_test("ab1");
+        out.bits_kept_after_pushes = a && b && a->forced && b->forced && a->deferred && b->deferred;
+    }
+
+    // Space is made: release the sink, wait for the drain, then run ONE lane pass (the pass that
+    // runs for another reason). Each forced rule emits exactly one verdict and its bits clear.
+    r.hold_sink.store(false, std::memory_order_release);
+    REQUIRE(yuzu::test::spin_until([&] { return rt.outbox_size() == 0; }, 15s));
+    auto* sched = r.engine->convergence_scheduler_for_test();
+    REQUIRE(sched != nullptr);
+    sched->sweep_lane(yuzu::agent::SparkType::File);
+    REQUIRE(yuzu::test::spin_until([&] { return rt.outbox_size() == 0; }, 15s));
+    CHECK(r.settle());
+    out.a_verdicts_after = compliance_5718(r, "ab0").size();
+    out.b_verdicts_after = compliance_5718(r, "ab1").size();
+    const auto a = rt.force_verdict_state_for_test("ab0");
+    const auto b = rt.force_verdict_state_for_test("ab1");
+    out.bits_clear_after_space = a && b && !a->forced && !a->deferred && !b->forced && !b->deferred;
+    return out;
+}
+
+} // namespace
+
+// S6. The outbox is full across all three pushes. The rule gets ONE priority-lane attempt per
+// request (A2's one-attempt rule), so evaluations per forced key are bounded by the push count,
+// never one per 5 s sweep; the bits are kept; and once space exists, one lane pass emits exactly one
+// verdict per rule. The control runs the same schedule without the flag: no bit, no rejection.
+TEST_CASE("#5718 S6: with the outbox full across three flagged pushes the forced rules are read at "
+          "most once per push, keep their bits and emit once after space is made",
+          "[spark][guardian][reconcile][4415prA][5718]") {
+    const bool full_sync = GENERATE(true, false);
+    CAPTURE(full_sync);
+    const S6Result f = run_s6_5718(/*flagged=*/true, full_sync);
+    const S6Result c = run_s6_5718(/*flagged=*/false, full_sync);
+    CHECK(f.drops_delta == 6); // 2 forced keys x 3 requests, one rejected attempt each
+    CHECK(f.bits_kept_after_pushes);
+    CHECK(f.a_verdicts_while_full == 1); // nothing leaves while the outbox is full
+    CHECK(f.b_verdicts_while_full == 1);
+    CHECK(f.a_verdicts_after == 2); // one verdict per rule after space, not one per push
+    CHECK(f.b_verdicts_after == 2);
+    CHECK(f.bits_clear_after_space);
+    CHECK(c.drops_delta == 0); // the control sets no bit and reads nothing
+    CHECK(c.a_verdicts_after == 1);
+    CHECK(c.b_verdicts_after == 1);
+}
+
+// S7. A flagged push arriving while the previous forced pass may still be in flight. The overlap
+// cannot be forced deterministically at engine level (the read gate is a runtime seam; A2 case 9
+// owns the deterministic overlap), so three back-to-back dispatches with no settle between are
+// used. Whatever the interleaving, a rule gets between one and three fresh verdicts (a bit set
+// while its pass is in flight coalesces), never zero, and nothing is rebuilt. The control runs the
+// same unsettled schedule without the flag: exactly the initial verdict, still no rebuild.
+TEST_CASE("#5718 S7: flagged pushes in quick succession coalesce to a bounded number of verdicts "
+          "per rule, never zero and never a rebuild",
+          "[spark][guardian][reconcile][4415prA][5718]") {
+    const bool full_sync = GENERATE(true, false);
+    const bool flagged = GENERATE(true, false);
+    CAPTURE(full_sync, flagged);
+    constexpr int R = 3;
+    Rig r;
+    open_5718(r);
+    require_spark_5718(r);
+    const auto f = make_fleet_5718(r, R);
+    bring_up_5718(r, f);
+    auto probe = install_attach_probe(r);
+    std::vector<OutboxEntry> before;
+    for (const auto& id : f.ids)
+        before.push_back(compliance_5718(r, id).back());
+
+    for (int k = 0; k < 3; ++k)
+        r.dispatch(fleet_push_5718(f, full_sync, flagged));
+    if (flagged)
+        for (const auto& id : f.ids)
+            REQUIRE(wait_compliance_count_5718(r, id, 2)); // never zero
+    REQUIRE(yuzu::test::spin_until(
+        [&] { return r.rt().keys_with_forced_verdict().empty(); }, 15s)); // every bit consumed
+    CHECK(r.settle());
+
+    for (std::size_t i = 0; i < f.ids.size(); ++i) {
+        CAPTURE(f.ids[i]);
+        const auto es = compliance_5718(r, f.ids[i]);
+        if (flagged) {
+            CHECK(es.size() >= 2);
+            CHECK(es.size() <= 4);
+            check_fresh_verdict_5718(before[i], es.back());
+        } else {
+            CHECK(es.size() == 1);
+        }
+        CHECK(probe->count(f.ids[i]) == 3);
+        check_untouched(*r.fm, f.ids[i], f.keys[i]); // never a rebuild
+        CHECK(r.lifecycle(f.ids[i], "disarmed") == 0);
+        if (const auto st = r.rt().force_verdict_state_for_test(f.ids[i])) {
+            CHECK_FALSE(st->forced);
+            CHECK_FALSE(st->deferred);
+        }
+    }
+    CHECK(r.fm->total_watch() == R);
+    CHECK(r.fm->total_unwatch() == 0);
+}
+
+// #5718 C1 (g8-q-F5). A flagged push races the heartbeat sweep and stop(). One thread sends
+// flagged pushes (alternating full and delta, every one with emit_verdicts set) as fast as the
+// engine accepts them, one thread runs the maintenance sweep (journal_maintenance_tick, which the
+// heartbeat drives) and polls the placement counters, and the case thread calls stop() in the
+// middle. What this pins is what must hold under ANY interleaving, never a timing or a verdict
+// count: no deadlock and no crash (the two waits below are bounded; a worker that deadlocked
+// would instead show as a ctest timeout), a rule is never armed on both backends at once, a push
+// accepted before stop() is logged as a census resync request exactly once, stop() is sticky (a
+// push after it is refused and changes nothing), and the engine never holds more Spark arms than
+// rules nor any legacy guard. stop() does not empty the runtime's rule table (it only refuses
+// new work), so the case does not expect a zero count. The worker-thread mutex guard
+// (YUZU_WORKER_MUTEX_GUARD, on in debug and sanitizer builds) aborts the process if a joined or
+// detached worker takes mtx_, so a TSan or debug run of this case also covers that role.
+// Catch2 assertions stay on the case thread: the worker threads only count. A scope guard joins
+// both workers on any exit from the case, so an exception cannot destroy a joinable thread.
+TEST_CASE("#5718 C1: flagged pushes racing the maintenance sweep and stop() never arm a rule on "
+          "both backends, log each accepted push once and refuse every push after stop()",
+          "[spark][guardian][reconcile][4415prA][5718][concurrency]") {
+    constexpr int R = 3;
+    Rig r;
+    open_5718(r);
+    require_spark_5718(r);
+    const auto f = make_fleet_5718(r, R);
+    bring_up_5718(r, f);
+    REQUIRE(r.engine->census_resync_line_count_for_test() == 0); // the bring-up was unflagged
+
+    const std::string full = fleet_push_5718(f, /*full_sync=*/true, /*emit_verdicts=*/true);
+    const std::string delta = fleet_push_5718(f, /*full_sync=*/false, /*emit_verdicts=*/true);
+
+    std::atomic<bool> quit{false};
+    std::atomic<bool> stopped{false};         // set by the case thread right AFTER stop() returns
+    std::atomic<std::uint64_t> attempts{0};   // pushes the sender finished (any outcome)
+    std::atomic<std::uint64_t> accepted{0};   // exit_code == 0
+    std::atomic<std::uint64_t> refused_after_stop{0};
+    std::atomic<std::uint64_t> accepted_after_stop{0};
+    std::atomic<std::uint64_t> ticks{0};
+    std::atomic<std::uint64_t> double_armed{0}; // legacy guards seen while Spark owns every rule
+    std::atomic<std::uint64_t> over_armed{0};   // more Spark arms than rules
+
+    // Declared before the workers start and joining them on every exit path: an exception between
+    // here and the explicit joins below (a failed allocation in spin_until, or in the second
+    // thread's construction while the first is running) must not destroy a joinable std::thread.
+    std::thread sender;
+    std::thread sweeper;
+    const yuzu::test::ScopeExit join_workers([&] {
+        quit.store(true, std::memory_order_release);
+        if (sender.joinable())
+            sender.join();
+        if (sweeper.joinable())
+            sweeper.join();
+    });
+
+    sender = std::thread([&] {
+        // Unbounded: quit is always set (explicitly below, or by the scope guard on unwind).
+        for (std::uint64_t i = 0; !quit.load(std::memory_order_acquire); ++i) {
+            // Read BEFORE the push: if stop() had already returned, this push cannot be accepted.
+            const bool was_stopped = stopped.load(std::memory_order_acquire);
+            const auto dr = yuzu::agent::guardian_dispatch_push_bytes_for_test(
+                *r.engine, (i % 2 == 0) ? full : delta);
+            if (dr.exit_code == 0) {
+                accepted.fetch_add(1, std::memory_order_relaxed);
+                if (was_stopped)
+                    accepted_after_stop.fetch_add(1, std::memory_order_relaxed);
+            } else if (was_stopped) {
+                refused_after_stop.fetch_add(1, std::memory_order_relaxed);
+            }
+            attempts.fetch_add(1, std::memory_order_release);
+        }
+    });
+    sweeper = std::thread([&] {
+        while (!quit.load(std::memory_order_acquire)) {
+            r.engine->journal_maintenance_tick();
+            if (r.engine->armed_guard_count() != 0) // prefer_spark: every rule is Spark-armed
+                double_armed.fetch_add(1, std::memory_order_relaxed);
+            if (r.engine->spark_armed_rule_count() > static_cast<std::size_t>(R))
+                over_armed.fetch_add(1, std::memory_order_relaxed);
+            ticks.fetch_add(1, std::memory_order_release);
+            std::this_thread::yield(); // a tight lock-and-unlock loop must not starve the sender
+        }
+    });
+
+    // Let both threads overlap for a bounded number of events, then stop in the middle.
+    const bool overlapped = yuzu::test::spin_until(
+        [&] { return attempts.load(std::memory_order_acquire) >= 8 &&
+                     ticks.load(std::memory_order_acquire) >= 8; },
+        30s);
+    r.engine->stop();
+    stopped.store(true, std::memory_order_release);
+    // Keep the race going until the sender has been refused a few times after stop().
+    const bool refused_seen = yuzu::test::spin_until(
+        [&] { return refused_after_stop.load(std::memory_order_acquire) >= 3; }, 30s);
+    quit.store(true, std::memory_order_release);
+    sender.join();
+    sweeper.join();
+
+    REQUIRE(overlapped);
+    CHECK(refused_seen);
+    CHECK(double_armed.load() == 0);
+    CHECK(over_armed.load() == 0);
+    CHECK(accepted_after_stop.load() == 0); // stop() is sticky
+    CHECK(refused_after_stop.load() >= 3);
+    CHECK(accepted.load() >= 1);
+    // One census line per accepted flagged push: none lost to the race, none doubled.
+    CHECK(r.engine->census_resync_line_count_for_test() == accepted.load());
+    CHECK(r.engine->last_census_resync_line_for_test().rfind(
+              "Guardian: census resync requested (marked=", 0) == 0);
+    // The engine ends with no legacy guard and no more Spark arms than rules.
+    const auto armed_at_join = r.engine->spark_armed_rule_count();
+    CHECK(armed_at_join <= static_cast<std::size_t>(R));
+    CHECK(r.engine->armed_guard_count() == 0);
+    // A push after the join is still refused (sticky) and changes neither the arms nor the log.
+    const auto lines_at_join = r.engine->census_resync_line_count_for_test();
+    const auto late = yuzu::agent::guardian_dispatch_push_bytes_for_test(*r.engine, full);
+    CHECK(late.exit_code != 0);
+    CHECK(r.engine->spark_armed_rule_count() == armed_at_join);
+    CHECK(r.engine->census_resync_line_count_for_test() == lines_at_join);
 }

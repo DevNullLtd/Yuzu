@@ -1,0 +1,335 @@
+#pragma once
+
+/// @file outbound_destination_guard.hpp
+/// Destination-ADDRESS guard for the operator-supplied URLs the server delivers to (webhooks and
+/// offload targets; #4816 / #3870, from the 2026-11-17 security scan). The URL-text policy lives in
+/// outbound_url_policy.hpp; this file adds the resolved-address half, built on the address
+/// classifier the OIDC egress policy already owns (oidc_egress_policy.hpp) and the bounded
+/// resolver (bounded_resolver.hpp). EXTEND those, never fork a second classifier.
+///
+/// SCOPE (owner ruling, WP10 first slice). Refused at delivery, on EVERY resolved address:
+/// unspecified (0.0.0.0/8, ::), link-local (169.254.0.0/16 incl. the 169.254.169.254 cloud
+/// metadata address, fe80::/10), the other cloud-metadata addresses, multicast and the reserved
+/// 240.0.0.0/4 block, with IPv4-mapped / NAT64 / 6to4 forms judged by the embedded address. These
+/// are `egress::decision(c, /*allow_private=*/true) == Refuse`: the tier no switch ever opens.
+/// Loopback and RFC 1918 / unique-local / carrier-grade-NAT destinations are NOT refused by the
+/// webhook and offload-target deliveries: an on-prem receiver on a private address is routine, and
+/// the opt-in policy for them is the separate `security.offload_url_policy` setting (#4816), which
+/// stays open. Do not widen those two callers to loopback or private ranges without that setting.
+///
+/// DESTINATION POLICY. Every delivery-time judgement takes a `DestinationPolicy`, a REQUIRED
+/// argument with no default: a caller states which address tier it accepts, so a new outbound
+/// caller cannot inherit another caller's behaviour by omission. There is one tier today,
+/// `legacy_delivery()`, the behaviour described under SCOPE: it refuses only the never-allowed tier
+/// and accepts loopback, RFC 1918, carrier-grade NAT, unique-local and the other non-global
+/// classes. An opt-in stricter policy is a separate setting (`security.offload_url_policy`, #4816,
+/// still open), not part of this tier. A further tier must be an additional factory on
+/// `DestinationPolicy`, added and reviewed together with its first caller. A delivery-time
+/// judgement applies ONE rule to a literal host and to every resolved answer
+/// (`detail::judge_address`). What it judges is the address AS THE SERVER SEES IT: see the KNOWN
+/// LIMIT in oidc_egress_policy.hpp for a translator or proxy (DNS64, a NAT64 prefix, Teredo) the
+/// classifier cannot know about.
+///
+/// RESOLVE ONCE, CONNECT PINNED. The delivery path resolves a NAME exactly once, vets every
+/// answer, and connects to the vetted address (httplib `set_hostname_addr_map`, which keeps the
+/// Host header and TLS name verification on the name), so an answer that changes between check and
+/// connect (DNS rebinding) cannot reach a refused address. A literal address needs no lookup. An
+/// unresolvable name fails CLOSED (`unresolved`), never "connect and see".
+///
+/// Create time can only judge a host that needs no DNS: a canonical literal, or a numeric spelling
+/// the OS resolver would read as an address (`http://2852039166/`, `0xa9fea9fe`,
+/// `0251.0376.0251.0376`, `http://0/`), which `url_literal_destination_refused` refuses (a
+/// spelling that parses as an address but not as a canonical one fails closed). Delivery-time
+/// vetting is the one that covers real names and rows that bypassed create.
+///
+/// DUAL-STACK. A host that answers both families keeps its connect fallback: the vetted answers are
+/// returned in connect order (IPv4 first) and the delivery tries each in turn, every one of which
+/// was judged; a delivery never connects to an address that was not vetted.
+///
+/// OWN RESOLVER POOL. Delivery resolves through a pool of its own (`delivery_resolver_pool()`), never
+/// the process pool CRL source registration uses (bounded_resolver.hpp: a consumer that must not be
+/// starved needs its own pool, the OIDC precedent), so slow DNS for a webhook host cannot make CRL
+/// registration answer busy, and the reverse.
+
+#include "bounded_resolver.hpp"
+#include "oidc_egress_policy.hpp"
+#include "outbound_url_policy.hpp"
+#include "refusal_throttle.hpp"
+
+#include <array>
+#include <chrono>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+#ifdef _WIN32
+#include <ws2tcpip.h>
+#else
+#include <netdb.h>
+#include <sys/socket.h>
+#endif
+
+namespace yuzu::server {
+
+enum class DestinationVerdict : std::uint8_t {
+    Allow,
+    Refused,    ///< an address of the never-allowed tier (refused under every DestinationPolicy)
+    Unresolved, ///< the name did not resolve (or the lookup timed out): fail closed
+    ResolverBusy, ///< the delivery resolver pool was full or a worker could not start: a transient
+                  ///< condition of THIS server, not a statement about the destination
+};
+
+struct VettedDestination {
+    DestinationVerdict verdict{DestinationVerdict::Unresolved};
+    /// Set only for an Allow on a resolved NAME: the vetted numeric addresses in connect order
+    /// (IPv4 first). Empty for a literal host (nothing to pin).
+    std::vector<std::string> pinned_ips;
+    /// The host as httplib knows it (userinfo/port/brackets removed): the addr-map key.
+    std::string host;
+    /// Fixed class label of the refused address (egress::class_name), never the address itself.
+    const char* refused_class{""};
+};
+
+/// The resolver pool webhook and offload-target delivery use (see the file banner). A leaked
+/// function-local static, like `detail::process_pool()`: a delivery worker can reach it while
+/// statics are being destroyed at exit and the 15 s gauge read can run during shutdown.
+[[nodiscard]] inline const std::shared_ptr<net::ResolverPool>& delivery_resolver_pool() {
+    static const std::shared_ptr<net::ResolverPool>& p =
+        *new std::shared_ptr<net::ResolverPool>(std::make_shared<net::ResolverPool>());
+    return p;
+}
+[[nodiscard]] inline int delivery_resolver_in_flight() {
+    return delivery_resolver_pool()->in_flight.load();
+}
+[[nodiscard]] inline int delivery_resolver_pool_capacity() { return delivery_resolver_pool()->cap; }
+[[nodiscard]] inline std::array<std::uint64_t, net::kResolveStatusCount>
+delivery_resolver_outcome_counts() {
+    return delivery_resolver_pool()->outcome_counts();
+}
+
+/// Which addresses a caller accepts as a destination (see the file banner). Required by every
+/// judgement, no default; default-unconstructible and not implicitly convertible from a duration, a
+/// bool or the tier enum, so a policy is always one of the named factories. Plain value type: pass by
+/// const reference.
+class DestinationPolicy {
+  public:
+    enum class AddressTier : std::uint8_t { LegacyDelivery };
+
+    [[nodiscard]] static constexpr DestinationPolicy legacy_delivery() noexcept {
+        return DestinationPolicy{AddressTier::LegacyDelivery};
+    }
+
+    [[nodiscard]] constexpr AddressTier tier() const noexcept { return tier_; }
+
+  private:
+    constexpr explicit DestinationPolicy(AddressTier t) noexcept : tier_(t) {}
+
+    AddressTier tier_;
+};
+
+namespace detail {
+
+/// `host[:port]` or `[v6][:port]` -> bare host (brackets and port removed). Empty when malformed.
+[[nodiscard]] inline std::string bare_host(std::string_view host_port) {
+    if (host_port.empty())
+        return {};
+    if (host_port.front() == '[') {
+        const auto close = host_port.find(']');
+        if (close == std::string_view::npos || close == 1)
+            return {};
+        return std::string(host_port.substr(1, close - 1));
+    }
+    const auto colon = host_port.rfind(':');
+    return std::string(host_port.substr(0, colon == std::string_view::npos ? host_port.size()
+                                                                           : colon));
+}
+
+/// True when `c` is in the tier no operator switch opens (see the file banner).
+[[nodiscard]] constexpr bool destination_class_never_allowed(oidc::egress::AddressClass c) noexcept {
+    return oidc::egress::decision(c, /*allow_private=*/true) == oidc::egress::Verdict::Refuse;
+}
+
+enum class ClassRuling : std::uint8_t { Allow, Refuse };
+
+/// What `tier` rules for an address of class `c`. The never-allowed tier is refused first, under
+/// every tier; the legacy tier allows everything else (loopback and private included). A tier value
+/// with no ruling here is refused (fail closed).
+[[nodiscard]] constexpr ClassRuling class_ruling(DestinationPolicy::AddressTier tier,
+                                                  oidc::egress::AddressClass c) noexcept {
+    if (destination_class_never_allowed(c))
+        return ClassRuling::Refuse;
+    switch (tier) {
+    case DestinationPolicy::AddressTier::LegacyDelivery:
+        return ClassRuling::Allow;
+    }
+    return ClassRuling::Refuse;
+}
+
+/// The legacy ruling agrees with `oidc::egress::decision(c, true)`, and the never-allowed tier is
+/// refused, for every underlying value in [first, last). The sweep is split over several
+/// `static_assert`s below because a compiler's constexpr step limit applies to each constant
+/// evaluation separately, and one 256-value evaluation could exceed it.
+[[nodiscard]] constexpr bool class_rulings_hold(unsigned first, unsigned last) noexcept {
+    using oidc::egress::AddressClass;
+    using oidc::egress::Verdict;
+    using Tier = DestinationPolicy::AddressTier;
+    for (unsigned v = first; v < last; ++v) {
+        const auto c = static_cast<AddressClass>(v);
+        const bool legacy_ok = (class_ruling(Tier::LegacyDelivery, c) == ClassRuling::Allow) ==
+                               (oidc::egress::decision(c, true) == Verdict::Allow);
+        const bool never_ok = !destination_class_never_allowed(c) ||
+                              class_ruling(Tier::LegacyDelivery, c) == ClassRuling::Refuse;
+        if (!legacy_ok || !never_ok)
+            return false;
+    }
+    return true;
+}
+static_assert(class_rulings_hold(0, 32), "the legacy tier must track oidc::egress::decision");
+static_assert(class_rulings_hold(32, 64), "the legacy tier must track oidc::egress::decision");
+static_assert(class_rulings_hold(64, 96), "the legacy tier must track oidc::egress::decision");
+static_assert(class_rulings_hold(96, 128), "the legacy tier must track oidc::egress::decision");
+static_assert(class_rulings_hold(128, 160), "the legacy tier must track oidc::egress::decision");
+static_assert(class_rulings_hold(160, 192), "the legacy tier must track oidc::egress::decision");
+static_assert(class_rulings_hold(192, 224), "the legacy tier must track oidc::egress::decision");
+static_assert(class_rulings_hold(224, 256), "the legacy tier must track oidc::egress::decision");
+
+struct AddressJudgement {
+    bool allowed{false};
+    oidc::egress::AddressClass cls{oidc::egress::AddressClass::Public};
+};
+
+/// The ONE per-address rule: nullopt when `text` is not a canonical address literal (the caller
+/// resolves it or fails closed); otherwise the class and whether `policy` accepts it.
+[[nodiscard]] constexpr std::optional<AddressJudgement> judge_address(const DestinationPolicy& policy,
+                                                                      std::string_view text) {
+    const auto cls = oidc::egress::classify_literal(text);
+    if (!cls)
+        return std::nullopt;
+    return AddressJudgement{class_ruling(policy.tier(), *cls) == ClassRuling::Allow, *cls};
+}
+
+/// True when the OS resolver would read `host` as a NUMERIC address by itself (no DNS): dotted
+/// forms with octal/hex/short parts, a bare decimal or hex integer, IPv6 text. Judged with the
+/// resolver's own parser (AI_NUMERICHOST) so the create check and the delivery connect agree.
+[[nodiscard]] inline bool resolver_reads_as_numeric_host(const std::string& host) {
+    struct addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_NUMERICHOST;
+    struct addrinfo* raw = nullptr;
+    const int rc = ::getaddrinfo(host.c_str(), nullptr, &hints, &raw);
+    // Owned from the moment getaddrinfo returns: freed exactly once on every path.
+    const std::unique_ptr<struct addrinfo, decltype(&::freeaddrinfo)> list(raw, &::freeaddrinfo);
+    return rc == 0;
+}
+
+} // namespace detail
+
+/// The closed `cause` label set of the delivery-refused counter and the delivery-log error text.
+[[nodiscard]] constexpr const char* destination_cause(DestinationVerdict v) noexcept {
+    switch (v) {
+    case DestinationVerdict::Refused:
+        return "destination_refused";
+    case DestinationVerdict::ResolverBusy:
+        return "destination_resolver_busy";
+    case DestinationVerdict::Allow: // not a declined delivery; never labelled
+    case DestinationVerdict::Unresolved:
+        break;
+    }
+    return "destination_unresolved";
+}
+
+/// Create-time check: true when the URL's host needs no DNS and is not acceptable: a CANONICAL
+/// literal in the never-allowed tier (`http://169.254.169.254/`, `http://[fe80::1]/`,
+/// `http://0.0.0.0/`), or a numeric SPELLING the resolver accepts but the canonical parser does not
+/// (`2852039166`, `0xa9fea9fe`, `0251.0376.0251.0376`, `0`): such a spelling is refused outright,
+/// because delivery would classify the address the resolver returns (a metadata address among
+/// them) and decline it, so accepting it at create only stores a target that can never deliver.
+/// Real names are not judged here.
+///
+/// Create-time, legacy-only and policy-blind: it judges the never-allowed tier and takes no
+/// `DestinationPolicy`. Delivery-time vetting (`vet_delivery_destination`, with its explicit policy)
+/// is authoritative.
+[[nodiscard]] inline bool url_literal_destination_refused(std::string_view url) {
+    const auto parts = url_delivery_parts(url);
+    const auto host = detail::bare_host(parts.host_port);
+    if (host.empty())
+        return false;
+    if (const auto cls = oidc::egress::classify_literal(host))
+        return detail::destination_class_never_allowed(*cls);
+    return detail::resolver_reads_as_numeric_host(host);
+}
+
+/// Judge every address of one resolver answer against `policy` (pure). Any refused address
+/// refuses the whole answer: the caller does not control which one a connect would pick.
+[[nodiscard]] inline VettedDestination vet_resolved_addresses(const std::string& host,
+                                                              const DestinationPolicy& policy,
+                                                              const std::vector<std::string>& addrs) {
+    VettedDestination out;
+    out.host = host;
+    if (addrs.empty())
+        return out; // Unresolved
+    for (const auto& a : addrs) {
+        const auto judged = detail::judge_address(policy, a);
+        if (!judged) { // the resolver returned text that is not a canonical address: fail closed
+            out.verdict = DestinationVerdict::Unresolved;
+            return out;
+        }
+        if (!judged->allowed) {
+            out.verdict = DestinationVerdict::Refused;
+            out.refused_class = oidc::egress::class_name(judged->cls);
+            return out;
+        }
+    }
+    out.verdict = DestinationVerdict::Allow;
+    // Connect order: IPv4 first, then IPv6, each in resolver order. Every entry was judged above.
+    for (const auto& a : addrs)
+        if (a.find(':') == std::string::npos)
+            out.pinned_ips.push_back(a);
+    for (const auto& a : addrs)
+        if (a.find(':') != std::string::npos)
+            out.pinned_ips.push_back(a);
+    return out;
+}
+
+/// Delivery-time vetting of `url`'s destination under `policy`: a literal is judged directly; a
+/// name is resolved ONCE through the delivery pool of the bounded resolver (`lookup` and `pool`
+/// injectable for tests) and every answer judged. The caller connects to `pinned_ips` in order when
+/// non-empty.
+[[nodiscard]] inline VettedDestination
+vet_delivery_destination(std::string_view url, const DestinationPolicy& policy,
+                         std::chrono::milliseconds resolve_timeout = std::chrono::seconds(3),
+                         net::LookupFn lookup = {},
+                         std::shared_ptr<net::ResolverPool> pool = {}) {
+    const auto parts = url_delivery_parts(url);
+    VettedDestination out;
+    out.host = detail::bare_host(parts.host_port);
+    if (out.host.empty())
+        return out; // Unresolved: not a host we can judge
+    if (const auto judged = detail::judge_address(policy, out.host)) {
+        if (!judged->allowed) {
+            out.verdict = DestinationVerdict::Refused;
+            out.refused_class = oidc::egress::class_name(judged->cls);
+        } else {
+            out.verdict = DestinationVerdict::Allow; // literal: nothing to pin
+        }
+        return out;
+    }
+    const auto resolved =
+        net::bounded_resolve(out.host, resolve_timeout, std::move(lookup),
+                             pool ? std::move(pool) : delivery_resolver_pool());
+    if (resolved.status == net::ResolveStatus::kBusy) {
+        out.verdict = DestinationVerdict::ResolverBusy;
+        return out;
+    }
+    if (resolved.status != net::ResolveStatus::kOk)
+        return out; // Unresolved
+    return vet_resolved_addresses(out.host, policy, resolved.addresses);
+}
+
+} // namespace yuzu::server

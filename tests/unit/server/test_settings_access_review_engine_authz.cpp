@@ -18,6 +18,7 @@
  * Needs YUZU_TEST_POSTGRES_DSN (SKIPs without it); run serially.
  */
 
+#include "access_review_grant_owner.hpp"
 #include "access_review_store.hpp"
 #include "api_token_store.hpp"
 #include "audit_store.hpp"
@@ -30,6 +31,7 @@
 #include "rest_api_v1.hpp"
 #include "settings_routes.hpp"
 #include "test_api_token_pg_helper.hpp"
+#include "test_auth_db_pg_helper.hpp"
 #include "test_mgmt_group_pg_helper.hpp"
 #include "test_route_sink.hpp"
 
@@ -62,7 +64,8 @@ yuzu::test::PgTestTemplate ar_engine_tpl{"rbacstore_ar_engine", [](const std::st
     RbacStore rbac{pool};
     AccessReviewStore reviews{pool};
     EnginePrincipalStore eps{pool};
-    if (!rbac.is_open() || !reviews.is_open() || !eps.is_open())
+    ManagementGroupStore groups{pool};
+    if (!rbac.is_open() || !reviews.is_open() || !eps.is_open() || !groups.is_open())
         throw std::runtime_error("access-review engine authz template: a store failed to migrate");
 }};
 
@@ -90,6 +93,10 @@ struct Rig {
     RbacStore rbac;
     EnginePrincipalStore engine_store;
     AccessReviewStore reviews;
+    // The grants fragment reads both grant tables through the owner, on the rig's ONE pool
+    // (mgmt_bundle below is a separate database, so it cannot serve the owner).
+    ManagementGroupStore groups;
+    AccessReviewGrantOwner grants;
     yuzu::test::ManagementGroupStorePg mgmt_bundle;
     yuzu::test::ApiTokenStorePg api_tokens;
     PgPool audit_pool;
@@ -112,12 +119,13 @@ struct Rig {
     /// `rbac_enabled == false` is the DEFAULT deployment (RBAC off): the permission gate decides.
     /// `wire_audit_read == false` models a deployment that wires no fail-closed audit hook.
     explicit Rig(const std::string& dsn, bool rbac_enabled = true, bool wire_audit_read = true)
-        : pool{{.conninfo = dsn, .size = 4}}, rbac{pool}, engine_store{pool}, reviews{pool},
+        : pool{{.conninfo = dsn, .size = 4}}, rbac{pool}, engine_store{pool}, reviews{pool}, groups{pool}, grants{pool},
           audit_pool{{.conninfo = dsn, .size = 2}}, audit_store{audit_pool} {
         REQUIRE(pool.valid());
         REQUIRE(rbac.is_open());
         REQUIRE(engine_store.is_open());
         REQUIRE(reviews.is_open());
+        REQUIRE(groups.is_open());
         REQUIRE(audit_store.is_open());
         cfg.auth_config_path = tmp.path / "auth.cfg";
         auth_mgr.load_config(cfg.auth_config_path);
@@ -192,6 +200,7 @@ struct Rig {
 
         settings.set_rbac_store(&rbac);
         settings.set_access_review_store(&reviews);
+        settings.set_access_review_grant_owner(&grants);
         settings.set_engine_principal_store(&engine_store);
         settings.register_routes(sink, auth_fn, admin_fn, perm_fn, settings_audit, cfg, auth_mgr,
                                  auto_approve, api_tokens.get(), &*mgmt_bundle,
@@ -387,7 +396,327 @@ TEST_CASE("access-review fragments: a human holding the same custom role is stil
 
     CHECK(r.denied_details("access_review.list").empty());
     CHECK(r.denied_details("access_review.get").empty());
-    CHECK(r.fragment_audits.empty()); // the belt writes only on a refusal
+    // The belt writes a row only on a refusal. A human reading a campaign writes the ordinary
+    // `access_review.get` success row (the two campaign views above, cookie and token; the list
+    // needs an AuthDB, so it is unavailable here and owes no row).
+    for (const auto& row : r.fragment_audits)
+        CHECK(row == "access_review.get/success/|AccessReview:" + r.campaign_id);
+    CHECK(r.fragment_audits.size() == 2);
+}
+
+TEST_CASE(
+    "access-review campaign fragment: the signed-in reviewer's own user grant shows no Attest "
+    "or Flag, another reviewer's grant does",
+    "[pg][settings][access_review][4752]") {
+    YUZU_REQUIRE_PG_DB_TPL(db_, ar_engine_tpl);
+    Rig r{db_.dsn(), /*rbac_enabled=*/false}; // the default: AccessReview:Attest is admin-only
+    auto id = r.reviews.open_campaign("Own grant", "root",
+                                      {GrantRef{"user", "root", "Administrator", "{}"},
+                                       GrantRef{"user", "alice", "Operator", "{}"},
+                                       // A GROUP sharing the viewer's name is not the viewer's
+                                       // own grant (the rule is user-typed): it keeps controls.
+                                       GrantRef{"group", "root", "Reader", "{}"}},
+                                      "disabled");
+    REQUIRE(id.has_value());
+    const auto root = r.cookie("root", auth::Role::admin);
+
+    const auto res = r.cookie_get(std::string(kGetFragment) + "?id=" + *id, root);
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    // The server refuses the self-decision either way; the page does not offer it (a courtesy,
+    // like the Access page), and says why.
+    CHECK_THAT(res->body, ContainsSubstring("Another reviewer must decide"));
+    std::size_t attest_buttons = 0;
+    for (std::size_t at = res->body.find(">Attest</button>"); at != std::string::npos;
+         at = res->body.find(">Attest</button>", at + 1))
+        ++attest_buttons;
+    CHECK(attest_buttons == 2); // alice's user row and the group row, never root's own user row
+    std::size_t inputs = 0;
+    for (std::size_t at = res->body.find("data-ar-justification"); at != std::string::npos;
+         at = res->body.find("data-ar-justification", at + 1))
+        ++inputs;
+    CHECK(inputs == 2); // the justification box is withheld from the own row too
+}
+
+TEST_CASE("access-review campaign fragment: a Scope column, and data-scope and data-scope-group-id "
+          "on BOTH decision buttons, which the script sends and names in its confirm text",
+          "[pg][settings][access_review][6969]") {
+    YUZU_REQUIRE_PG_DB_TPL(db_, ar_engine_tpl);
+    Rig r{db_.dsn(), /*rbac_enabled=*/false};
+    // Fleet row, a named group row, a group row frozen before the name key existed, and one whose
+    // id and name need escaping.
+    auto id = r.reviews.open_campaign(
+        "Scope page", "root",
+        {GrantRef{"user", "alice", "Operator", R"({"display_name":"alice"})", ""},
+         GrantRef{"user", "alice", "Operator", R"({"scope_group_name":"Ops <team>"})", "g-1"},
+         GrantRef{"user", "alice", "Viewer", R"({"display_name":"alice"})", "g-2"},
+         GrantRef{"user", "alice", "Auditor", R"({"scope_group_name":"n"})", "g\"<3>"}},
+        "disabled");
+    REQUIRE(id.has_value());
+    const auto root = r.cookie("root", auth::Role::admin);
+
+    const auto res = r.cookie_get(std::string(kGetFragment) + "?id=" + *id, root);
+    REQUIRE(res);
+    REQUIRE(res->status == 200);
+    const auto& b = res->body;
+    CHECK_THAT(b, ContainsSubstring("<th>Role</th><th>Scope</th><th>Decision</th>"));
+    CHECK_THAT(b, ContainsSubstring("<td>Fleet-wide</td>"));
+    CHECK_THAT(b, ContainsSubstring("<td title=\"g-1\">Group: Ops &lt;team&gt;</td>"));
+    CHECK_THAT(b, !ContainsSubstring("Ops <team>"));
+    CHECK_THAT(b, ContainsSubstring("<td>Group: name unavailable (g-2)</td>"));
+    CHECK_THAT(b, !ContainsSubstring("not found"));
+    CHECK_THAT(b, !ContainsSubstring("<td></td>"));
+
+    const auto count = [&](const std::string& needle) {
+        std::size_t n = 0;
+        for (auto at = b.find(needle); at != std::string::npos; at = b.find(needle, at + 1))
+            ++n;
+        return n;
+    };
+    // Four rows, two buttons each: every button carries the scope pair, fleet and group alike.
+    CHECK(count("data-decision=\"attested\" onclick=\"arAttest(this)\"") == 4);
+    CHECK(count("data-decision=\"flagged_revoke\" onclick=\"arAttest(this)\"") == 4);
+    CHECK(count("data-scope=\"fleet\" data-scope-group-id=\"\" data-decision=") == 2);
+    CHECK(count("data-scope=\"management_group\" data-scope-group-id=\"g-1\" data-decision=") == 2);
+    CHECK(count("data-scope=\"management_group\" data-scope-group-id=\"g-2\" data-decision=") == 2);
+    CHECK(count("data-scope-group-id=\"g&quot;&lt;3&gt;\" data-decision=") == 2);
+    CHECK_THAT(b, !ContainsSubstring("g\"<3>"));
+
+    // The script (in the list fragment) sends both fields and names the scope in the confirm text.
+    const auto list = r.cookie_get(kListFragment, root);
+    REQUIRE(list);
+    REQUIRE(list->status == 200);
+    CHECK_THAT(list->body, ContainsSubstring("scope: d.scope,"));
+    CHECK_THAT(list->body, ContainsSubstring("scope_group_id: d.scopeGroupId,"));
+    CHECK_THAT(list->body, ContainsSubstring("d.scope === 'management_group'"));
+    CHECK_THAT(list->body, ContainsSubstring("'\" (' + scopeText + ') for revocation? '"));
+}
+
+// The grants table of the list fragment (#6969): a fleet-wide grant and a group-scoped grant of one
+// principal are two rows, the Scope column names the group (escaped), and the tooltip carries the
+// id. The owner reads both grant tables on the rig's one pool.
+TEST_CASE("access-review list fragment: the grants table has a Scope column and a row per scope",
+          "[pg][settings][access_review][6969]") {
+    YUZU_REQUIRE_PG_DB_TPL(db_, ar_engine_tpl);
+    Rig r{db_.dsn(), /*rbac_enabled=*/false};
+    ManagementGroup g;
+    g.id = "g-ops";
+    g.name = "Ops <team>";
+    g.created_by = "test";
+    REQUIRE(r.groups.create_group(g).has_value());
+    REQUIRE(r.rbac.assign_role({"user", "alice", "Viewer"}).has_value());
+    REQUIRE(r.groups.assign_role({"g-ops", "user", "alice", "Operator"}).has_value());
+    const auto root = r.cookie("root", auth::Role::admin);
+    // The table is built from the user roster too, so the manager needs an AuthDB for this one
+    // request. Attached after the session exists and detached before the AuthDB goes away.
+    yuzu::test::AuthDbPgShared adb;
+    REQUIRE(adb->upsert_user("root", "hash", "salt", auth::Role::admin).has_value());
+    REQUIRE(adb->upsert_user("alice", "hash", "salt", auth::Role::user).has_value());
+    r.auth_mgr.set_auth_db(adb.get());
+    struct Detach {
+        auth::AuthManager& m;
+        ~Detach() { m.set_auth_db(nullptr); }
+    } detach{r.auth_mgr};
+
+    const auto res = r.cookie_get(kListFragment, root);
+    REQUIRE(res);
+    REQUIRE(res->status == 200);
+    const auto& b = res->body;
+    CHECK_THAT(b, ContainsSubstring("<th>Principal</th><th>Scope</th><th>Roles</th>"));
+    CHECK_THAT(b, ContainsSubstring("<td>Fleet-wide</td>"));
+    CHECK_THAT(b, ContainsSubstring("<td title=\"g-ops\">Group: Ops &lt;team&gt;</td>"));
+    CHECK_THAT(b, !ContainsSubstring("Ops <team>"));
+    CHECK_THAT(b, !ContainsSubstring("Access review data unavailable"));
+}
+
+TEST_CASE("access-review list fragment: the grants table writes one access_review.exported row "
+          "(format=view), and a failed read writes none",
+          "[pg][settings][access_review][audit][6969]") {
+    YUZU_REQUIRE_PG_DB_TPL(db_, ar_engine_tpl);
+    Rig r{db_.dsn(), /*rbac_enabled=*/false};
+    ManagementGroup g;
+    g.id = "g-ops";
+    g.name = "Ops";
+    g.created_by = "test";
+    REQUIRE(r.groups.create_group(g).has_value());
+    REQUIRE(r.rbac.assign_role({"user", "alice", "Viewer"}).has_value());
+    REQUIRE(r.groups.assign_role({"g-ops", "user", "alice", "Operator"}).has_value());
+    const auto root = r.cookie("root", auth::Role::admin);
+
+    SECTION("no user store: the table is unavailable and no row is written") {
+        const auto res = r.cookie_get(kListFragment, root);
+        REQUIRE(res);
+        REQUIRE(res->status == 200);
+        CHECK_THAT(res->body, ContainsSubstring("Access review data unavailable"));
+        CHECK(r.success_rows("access_review.exported") == 0);
+        CHECK(r.fragment_audits.empty());
+    }
+
+    SECTION("a served table writes the row, with the group-scoped count") {
+        yuzu::test::AuthDbPgShared adb;
+        REQUIRE(adb->upsert_user("root", "hash", "salt", auth::Role::admin).has_value());
+        REQUIRE(adb->upsert_user("alice", "hash", "salt", auth::Role::user).has_value());
+        r.auth_mgr.set_auth_db(adb.get());
+        struct Detach {
+            auth::AuthManager& m;
+            ~Detach() { m.set_auth_db(nullptr); }
+        } detach{r.auth_mgr};
+
+        const auto res = r.cookie_get(kListFragment, root);
+        REQUIRE(res);
+        REQUIRE(res->status == 200);
+        CHECK_THAT(res->body, !ContainsSubstring("Access review data unavailable"));
+        CHECK(r.success_rows("access_review.exported") == 1);
+        REQUIRE(r.fragment_audits.size() == 1);
+        const auto& row = r.fragment_audits[0];
+        CHECK_THAT(row, ContainsSubstring("access_review.exported/success/format=view rows="));
+        CHECK_THAT(row, ContainsSubstring(" rbac_enforcement="));
+        CHECK_THAT(row, ContainsSubstring(" group_scoped_rows=1 surface=settings|AccessReview:"));
+        // The row the audit store persisted carries the same detail the hook was handed, and is
+        // attributed to the caller.
+        const auto persisted = r.audit_store.query({});
+        REQUIRE(persisted.has_value());
+        int found = 0;
+        for (const auto& pr : *persisted) {
+            if (pr.action != "access_review.exported" || pr.result != "success")
+                continue;
+            ++found;
+            CHECK(pr.target_type == "AccessReview");
+            CHECK(pr.principal == "root");
+            CHECK(pr.detail.starts_with("format=view rows="));
+            CHECK_THAT(pr.detail, ContainsSubstring(" rbac_enforcement=disabled "));
+            CHECK(row.find(pr.detail) != std::string::npos);
+        }
+        CHECK(found == 1);
+    }
+
+    SECTION("a dropped audit write never turns the served table into an error") {
+        yuzu::test::AuthDbPgShared adb;
+        REQUIRE(adb->upsert_user("root", "hash", "salt", auth::Role::admin).has_value());
+        r.auth_mgr.set_auth_db(adb.get());
+        struct Detach {
+            auth::AuthManager& m;
+            ~Detach() { m.set_auth_db(nullptr); }
+        } detach{r.auth_mgr};
+        r.audit_mode = Rig::AuditMode::Drop;
+
+        const auto res = r.cookie_get(kListFragment, root);
+        REQUIRE(res);
+        CHECK(res->status == 200);
+        CHECK_THAT(res->body, ContainsSubstring("<th>Principal</th>"));
+        // The emit was attempted (a deleted call would also serve a 200), and the lost write is
+        // made visible, never silent.
+        CHECK(r.fragment_audits.size() == 1);
+        CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
+    }
+}
+
+TEST_CASE("access-review campaign view: a served campaign writes one access_review.get row; an "
+          "unknown or malformed id writes none",
+          "[pg][settings][access_review][audit][6969]") {
+    YUZU_REQUIRE_PG_DB_TPL(db_, ar_engine_tpl);
+    Rig r{db_.dsn()};
+    const auto bob = r.cookie("bob", auth::Role::user);
+
+    SECTION("the campaign sub-fragment") {
+        const auto res = r.cookie_get(r.campaign_path(), bob);
+        REQUIRE(res);
+        REQUIRE(res->status == 200);
+        CHECK_THAT(res->body, ContainsSubstring(kCampaignTitle));
+        CHECK(r.success_rows("access_review.get") == 1);
+        REQUIRE(r.fragment_audits.size() == 1);
+        // Target is the campaign, detail empty, as the Access page and the REST twin write it.
+        CHECK(r.fragment_audits[0] ==
+              "access_review.get/success/|AccessReview:" + r.campaign_id);
+    }
+    SECTION("the main fragment's ?campaign_id= deep link serves the campaign too") {
+        // The grants table is built first, so the manager needs an AuthDB for this request.
+        yuzu::test::AuthDbPgShared adb;
+        REQUIRE(adb->upsert_user("root", "hash", "salt", auth::Role::admin).has_value());
+        r.auth_mgr.set_auth_db(adb.get());
+        struct Detach {
+            auth::AuthManager& m;
+            ~Detach() { m.set_auth_db(nullptr); }
+        } detach{r.auth_mgr};
+        const auto res =
+            r.cookie_get(std::string(kListFragment) + "?campaign_id=" + r.campaign_id, bob);
+        REQUIRE(res);
+        REQUIRE(res->status == 200);
+        CHECK_THAT(res->body, ContainsSubstring(kCampaignTitle));
+        CHECK(r.success_rows("access_review.get") == 1);
+        CHECK(r.success_rows("access_review.exported") == 1);
+    }
+    SECTION("when the grants table is unavailable the deep link serves nothing and writes no get row") {
+        const auto res =
+            r.cookie_get(std::string(kListFragment) + "?campaign_id=" + r.campaign_id, bob);
+        REQUIRE(res);
+        CHECK_THAT(res->body, ContainsSubstring("Access review data unavailable"));
+        CHECK_THAT(res->body, !ContainsSubstring(kCampaignTitle));
+        CHECK(r.success_rows("access_review.get") == 0);
+    }
+    SECTION("an unknown campaign and a malformed id write no row") {
+        for (const std::string& id : {std::string("0123456789abcdef"), std::string("bad id!")}) {
+            const auto res =
+                r.cookie_get(std::string(kGetFragment) + "?id=" + id, bob);
+            REQUIRE(res);
+            CHECK_THAT(res->body, ContainsSubstring("No campaign with that id."));
+        }
+        CHECK(r.success_rows("access_review.get") == 0);
+        CHECK(r.fragment_audits.empty());
+    }
+    SECTION("a dropped audit write still serves the campaign, with Sec-Audit-Failed") {
+        r.audit_mode = Rig::AuditMode::Drop;
+        const auto res = r.cookie_get(r.campaign_path(), bob);
+        REQUIRE(res);
+        CHECK(res->status == 200);
+        CHECK_THAT(res->body, ContainsSubstring(kCampaignTitle));
+        CHECK(r.fragment_audits.size() == 1);
+        CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
+    }
+}
+
+TEST_CASE("access-review campaign fragment: an empty campaign's placeholder row spans every "
+          "column of the table, Scope included",
+          "[pg][settings][access_review][6969]") {
+    YUZU_REQUIRE_PG_DB_TPL(db_, ar_engine_tpl);
+    Rig r{db_.dsn(), /*rbac_enabled=*/false}; // the default: the admin viewer can attest
+    auto id = r.reviews.open_campaign("Empty", "root", {}, "disabled");
+    REQUIRE(id.has_value());
+    const auto root = r.cookie("root", auth::Role::admin);
+
+    const auto res = r.cookie_get(std::string(kGetFragment) + "?id=" + *id, root);
+    REQUIRE(res);
+    REQUIRE(res->status == 200);
+    const auto& b = res->body;
+    // Eight header cells for an attesting viewer: Principal, Role, Scope, Decision, Reviewer,
+    // Decided, Justification and the button column.
+    std::size_t headers = 0;
+    for (auto at = b.find("<th>"); at != std::string::npos; at = b.find("<th>", at + 1))
+        ++headers;
+    CHECK(headers == 8);
+    CHECK_THAT(b, ContainsSubstring("<td colspan=\"8\" class=\"muted\">No frozen grants in this "
+                                    "campaign</td>"));
+}
+
+TEST_CASE("access-review campaign fragment: a malformed or unknown id shows a plain notice, never "
+          "the store's classification prefix",
+          "[pg][settings][access_review][4752]") {
+    YUZU_REQUIRE_PG_DB_TPL(db_, ar_engine_tpl);
+    Rig r{db_.dsn()};
+    const auto bob = r.cookie("bob", auth::Role::user);
+    const std::string base = std::string(kGetFragment) + "?id=";
+
+    // "has space" and "a%00b" fail the shared validator; "nosuchcampaign" passes it and is unknown.
+    for (const char* id : {"has%20space", "a%00b", "nosuchcampaign"}) {
+        INFO("id=" << id);
+        const auto res = r.cookie_get(base + id, bob);
+        REQUIRE(res);
+        CHECK(res->status == 200);
+        CHECK_THAT(res->body, ContainsSubstring("No campaign with that id."));
+        CHECK_THAT(res->body, !ContainsSubstring("bad_request"));
+        CHECK_THAT(res->body, !ContainsSubstring("not_found"));
+        CHECK_THAT(res->body, !ContainsSubstring(kCampaignTitle));
+    }
 }
 
 TEST_CASE("access-review fragments: a caller without the grant and an unauthenticated caller are "
@@ -507,4 +836,40 @@ TEST_CASE("access-review fragments: the regime or the credential changing betwee
         CHECK(r.fragment_audits.empty());
         CHECK(r.denied_details("access_review.list").empty());
     }
+}
+
+// ── #6940: the grant/attestation evidence is never cached ────────────────────
+namespace {
+/// One `Cache-Control` and one `Vary`: `set_header` appends, and `get_header_value` returns the
+/// first, so a duplicate would hide from a value-only assertion.
+void check_private_no_store(const httplib::Response& res) {
+    CHECK(res.get_header_value("Cache-Control") == "no-store, private");
+    CHECK(res.get_header_value("Vary") == "Cookie");
+    CHECK(res.headers.count("Cache-Control") == 1);
+    CHECK(res.headers.count("Vary") == 1);
+}
+} // namespace
+
+TEST_CASE("access-review fragments: both GETs answer no-store, private with Vary: Cookie, once",
+          "[pg][settings][access_review][cache]") {
+    YUZU_REQUIRE_PG_DB_TPL(db_, ar_engine_tpl);
+    Rig r{db_.dsn()};
+    const auto bob = r.cookie("bob", auth::Role::user);
+
+    const auto list = r.cookie_get(kListFragment, bob);
+    REQUIRE(list);
+    REQUIRE(list->status == 200);
+    check_private_no_store(*list);
+
+    const auto get = r.cookie_get(r.campaign_path(), bob);
+    REQUIRE(get);
+    REQUIRE(get->status == 200);
+    CHECK_THAT(get->body, ContainsSubstring(kCampaignTitle)); // the evidence itself, not a note
+    check_private_no_store(*get);
+
+    // The in-page empty shell is a 200 of the same fragment: same headers.
+    const auto empty = r.cookie_get(std::string(kGetFragment) + "?id=", bob);
+    REQUIRE(empty);
+    REQUIRE(empty->status == 200);
+    check_private_no_store(*empty);
 }

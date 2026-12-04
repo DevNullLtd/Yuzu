@@ -145,6 +145,7 @@
 #include "confined_sink_scan.hpp"
 #include "source_scan.hpp"
 
+using yuzu::test::source_scan::comment_free_source;
 using yuzu::test::source_scan::line_of;
 using yuzu::test::source_scan::read_text_file;
 using yuzu::test::source_scan::strip_comments;
@@ -361,6 +362,60 @@ TEST_CASE("server.cpp: response_visible_set_fn is both defined and passed to "
     CHECK(count == 4);
 }
 
+// #9101: the ONE PostgreSQL version floor (pg/pg_server_floor.hpp) is checked on the probe lease, once,
+// before the first store is constructed, and a below-floor server refuses to start (startup_failed_)
+// instead of being left to each store. ServerImpl is not unit-constructible, so this is a source scan
+// of the same kind as the tests above (best effort: it pins the order and the refusal, not the runtime).
+TEST_CASE("server.cpp: the PostgreSQL version floor is checked before any store is constructed and refuses to start",
+          "[wiring_order][pg_server_floor]") {
+    const std::string& text = stripped_source("server.cpp");
+
+    static const std::regex check_re(R"(pg::pg_server_version_supported\(\s*pg_server_version\s*\))");
+    std::smatch check_match;
+    REQUIRE(std::regex_search(text, check_match, check_re));
+    const auto check_pos = static_cast<std::size_t>(check_match.position(0));
+    const int check_line = line_of(text, check_pos);
+
+    // The probe is the pool's first checkout, and the version is read from THAT lease.
+    const auto version_pos = text.find("PQserverVersion(probe.get())");
+    REQUIRE(version_pos != std::string::npos);
+    CHECK(version_pos < check_pos);
+
+    // The refusal: the same branch logs "Refusing to start" and sets startup_failed_ before the else arm.
+    const auto refusal_end = text.find("pg_probe_ok = true;", check_pos);
+    REQUIRE(refusal_end != std::string::npos);
+    const std::string branch = text.substr(check_pos, refusal_end - check_pos);
+    CHECK(branch.find("[PG] Refusing to start") != std::string::npos);
+    CHECK(branch.find("startup_failed_ = true;") != std::string::npos);
+
+    // The check precedes the encoding and collation checks and every store construction.
+    const auto encoding_pos = text.find("pg::report_server_encoding(");
+    REQUIRE(encoding_pos != std::string::npos);
+    CHECK(check_pos < encoding_pos);
+    const auto collation_pos = text.find("pg::check_collation_version(");
+    REQUIRE(collation_pos != std::string::npos);
+    CHECK(check_pos < collation_pos);
+
+    static const std::regex store_re(R"(device_inventory_store_\s*=\s*std::make_unique<)");
+    std::smatch store_match;
+    REQUIRE(std::regex_search(text, store_match, store_re));
+    const int store_line = line_of(text, static_cast<std::size_t>(store_match.position(0)));
+    INFO("version floor checked at server.cpp:" << check_line << ", DeviceInventoryStore built at server.cpp:"
+                                                << store_line);
+    CHECK(check_line < store_line);
+
+    // The first `= std::make_unique<` that follows the pool's own construction is after the check too.
+    const std::string pool_stmt = "pg_pool_ = std::make_unique<pg::PgPool>";
+    const auto pool_pos = text.find(pool_stmt);
+    REQUIRE(pool_pos != std::string::npos);
+    const auto first_make = text.find("_ = std::make_unique<", pool_pos + pool_stmt.size());
+    REQUIRE(first_make != std::string::npos);
+    CHECK(check_pos < first_make);
+
+    // No store checks the version itself any more: one floor, one place.
+    CHECK(text.find("kMinServerVersion") == std::string::npos);
+}
+
 // HA WS-5 governance hardening (Gate 3 quality-engineer finding, 2026-09-22):
 // `registry_.configure_presence(offline_endpoint_store_.get(), ...)` is the
 // EXACT #3261 shape (a wiring call whose safety depends on running after its
@@ -489,6 +544,90 @@ TEST_CASE("the source-scan headers and the step-up inventory do not use the regu
         INFO("the scan file must not contain \"regex\" in any case, comments included");
         CHECK(text.find("regex") == std::string::npos);
     }
+}
+
+// The MFA binding recovery bypass (#6079): `MfaBindingCheck::kBypassForRecovery` lets AuthDB and
+// SessionStore open past a missing or altered binding trigger, so a bypassed instance never vouches
+// for a binding. It exists for exactly two host recovery one-shots, both in main.cpp
+// (`--mfa-reset`, `--break-glass-arm`). Passing it anywhere a serving process builds its stores
+// would let a damaged trigger boot silently, so this pins WHERE it may appear: main.cpp exactly
+// twice, the declaring header and the two store implementations, and nowhere else under the server
+// sources (server.cpp builds the serving stores with the default). LEXICAL: it sees the token, not
+// a macro or an alias.
+TEST_CASE("kBypassForRecovery is passed only by the two recovery one-shots in main.cpp",
+          "[wiring_order]") {
+    const fs::path src = fs::path(YUZU_SERVER_SRC_DIR);
+    std::map<std::string, int> hits; // path relative to server/core -> occurrences
+    std::size_t scanned = 0;
+    for (const fs::path& root : {src, src / ".." / "include"}) {
+        REQUIRE(fs::is_directory(root));
+        for (const auto& entry : fs::recursive_directory_iterator(root)) {
+            if (!entry.is_regular_file())
+                continue;
+            const auto ext = entry.path().extension();
+            if (ext != ".cpp" && ext != ".hpp" && ext != ".h")
+                continue;
+            ++scanned;
+            const std::string text = read_text_file(entry.path());
+            int n = 0;
+            for (std::size_t at = text.find("kBypassForRecovery"); at != std::string::npos;
+                 at = text.find("kBypassForRecovery", at + 1))
+                ++n;
+            if (n > 0)
+                hits[entry.path().filename().string()] = n;
+        }
+    }
+    CHECK(scanned > 100); // not vacuous: the whole server tree was read
+    // Only these files may name it.
+    for (const auto& [file, n] : hits) {
+        INFO(file << " mentions kBypassForRecovery " << n << " time(s)");
+        CHECK((file == "main.cpp" || file == "auth_db.cpp" || file == "auth_db.hpp" ||
+               file == "session_store.cpp" || file == "session_store.hpp" ||
+               file == "mfa_binding_check.hpp"));
+    }
+    // main.cpp passes it at exactly two sites: the bootstrap AuthDB (a recovery one-shot only)
+    // and the SessionStore opened by --mfa-reset.
+    REQUIRE(hits.contains("main.cpp"));
+    CHECK(hits["main.cpp"] == 2);
+    CHECK_FALSE(hits.contains("server.cpp"));
+}
+
+// The binding-enforcement gauge (#6079) has no unit seam that sees the wiring: ServerImpl is not
+// unit-constructible, and the alert `YuzuMfaBindingNotEnforced` can fire only if the series are
+// published. Dropping either publish site (boot, or the 15 s health sweep) leaves every unit test
+// green and the alert silent, so pin that server.cpp describes the gauge and publishes it from
+// both sites, each handed the real store pair. LEXICAL: comments are stripped (a mention in a
+// comment does not count) and whitespace is ignored, but a macro or an alias is invisible.
+TEST_CASE("server.cpp describes the MFA binding gauge and publishes it at boot and in the health "
+          "sweep",
+          "[wiring_order]") {
+    std::string text = comment_free_source("server.cpp");
+    std::erase_if(text, [](unsigned char c) { return std::isspace(c) != 0; });
+    const auto count = [&](std::string_view needle) {
+        int n = 0;
+        for (auto at = text.find(needle); at != std::string::npos; at = text.find(needle, at + 1))
+            ++n;
+        return n;
+    };
+    CHECK(count("describe_mfa_binding_gauge(metrics_);") == 1);
+    // Two sites, both with the live stores (a nullptr argument publishes nothing for that label).
+    CHECK(count("publish_mfa_binding_gauges(metrics_,auth_db_.get(),session_store_.get());") == 2);
+    CHECK(count("publish_mfa_binding_gauges(") == 2);
+}
+
+// The recovery bypass selector (#6079): the bootstrap AuthDB in main.cpp opens past a damaged MFA
+// trigger only for the two host recovery one-shots, and enforces for every other mode, serving
+// included. The token-count pin above sees that `kBypassForRecovery` appears twice, not WHICH
+// predicate selects it, so a widened predicate (or the arms swapped) would pass it. This pins the
+// predicate and the ternary's shape. LEXICAL: comments stripped, whitespace ignored.
+TEST_CASE("main.cpp selects kBypassForRecovery only for --mfa-reset and --break-glass-arm",
+          "[wiring_order]") {
+    std::string text = comment_free_source("main.cpp");
+    std::erase_if(text, [](unsigned char c) { return std::isspace(c) != 0; });
+    CHECK(text.find("constboolrecovery_oneshot=!mfa_reset_user.empty()||break_glass_arm;") !=
+          std::string::npos);
+    CHECK(text.find("recovery_oneshot?yuzu::server::MfaBindingCheck::kBypassForRecovery:"
+                    "yuzu::server::MfaBindingCheck::kEnforce") != std::string::npos);
 }
 
 // The matcher against small engineered inputs, independent of whatever
@@ -774,7 +913,9 @@ TEST_CASE("server.cpp: every username-keyed resolver seam delegates to the engin
         }
         return n;
     };
-    CHECK(count("yuzu::server::visibility::dispatch_permission(") == 1);
+    // #9162: the binder is the caller-aware wrapper (it adds the service-token ceiling for a flagged
+    // caller and otherwise IS dispatch_permission), so the one server.cpp delegation names it.
+    CHECK(count("yuzu::server::visibility::dispatch_permission_for_caller(") == 1);
     CHECK(count("yuzu::server::visibility::response_agent_in_scope(") == 1);
     CHECK(count("yuzu::server::visibility::visible_agents_json(") == 1);
     CHECK(count("yuzu::server::visibility::infrastructure_visible_set(") == 1);
@@ -784,9 +925,12 @@ TEST_CASE("server.cpp: every username-keyed resolver seam delegates to the engin
         INFO("seam: dispatch_has_permission");
         CHECK(seam("dispatch_has_permission(",
                    R"(dispatch_has_permission\(\s*std::string_view principal,)"
-                   R"(\s*std::string_view securable,\s*yuzu::server::authz::Operation op\s*\)\s*const\s*\{)"
-                   R"(\s*return yuzu::server::visibility::dispatch_permission\(\s*rbac_store_\.get\(\),)"
-                   R"(\s*principal,\s*securable,\s*op\s*\);)") == 1);
+                   R"(\s*std::string_view securable,\s*yuzu::server::authz::Operation op,)"
+                   R"(\s*bool service_scoped\s*\)\s*\{)"
+                   R"(\s*const char\* degraded = nullptr;)"
+                   R"(\s*const bool admitted = yuzu::server::visibility::dispatch_permission_for_caller\()"
+                   R"(\s*rbac_store_\.get\(\),\s*principal,\s*securable,\s*op,\s*service_scoped,)"
+                   R"(\s*&degraded\s*\);)") == 1);
     }
     {
         INFO("seam: response_agent_in_scope");
@@ -833,7 +977,9 @@ TEST_CASE("server.cpp: every username-keyed resolver seam delegates to the engin
     }
     {
         INFO("use sites of dispatch_has_permission");
-        CHECK(count("return dispatch_has_permission(principal, securable, op);") == 2);
+        // Both binders pass the caller's own `service_scoped` flag (#9162): a site that dropped it
+        // would silently stop holding a service-scoped bundle step to the ceiling.
+        CHECK(count("return dispatch_has_permission(principal, securable, op, caller.service_scoped);") == 2);
     }
     // The exec-visible derivations (session-keyed and headless username-keyed) feed the composer.
     CHECK(count("facts.principal_is_engine = sess.is_engine();") == 1);
@@ -884,15 +1030,21 @@ TEST_CASE("engine_aware_visibility.hpp: each resolver reads enforcement exactly 
     for (auto pos = text.find(marker); pos != std::string::npos;
          pos = text.find(marker, pos + marker.size()))
         starts.push_back(pos);
-    REQUIRE(starts.size() == 5);
+    REQUIRE(starts.size() == 6);
     starts.push_back(text.size());
-    const char* names[] = {"dispatch_permission", "response_agent_in_scope", "visible_agents_json",
+    const char* names[] = {"dispatch_permission", "dispatch_permission_for_caller",
+                           "response_agent_in_scope", "visible_agents_json",
                            "infrastructure_visible_set", "response_visible_set"};
     for (std::size_t i = 0; i < std::size(names); ++i) {
         const std::string body = text.substr(starts[i], starts[i + 1] - starts[i]);
         INFO("resolver: " << names[i]);
         CHECK(body.find(names[i]) != std::string::npos);
-        CHECK(count_enforcement_reads(body) == 1);
+        // `dispatch_permission_for_caller` makes NO enforcement read of its own: it runs the
+        // service-token ceiling (a role-row read, not an enforcement read) and then DELEGATES to
+        // `dispatch_permission`, which takes the one snapshot, so a decision still reads it once.
+        const std::size_t expected_reads =
+            std::string_view(names[i]) == "dispatch_permission_for_caller" ? 0u : 1u;
+        CHECK(count_enforcement_reads(body) == expected_reads);
     }
 }
 
