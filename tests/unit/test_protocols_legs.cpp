@@ -921,6 +921,22 @@ TEST_CASE("protocols legs: an include that names a secret store is refused befor
     CHECK(g.end.state == CoverageState::partial);
     CHECK(g.end.reason == reason::include_path_refused);
 
+    // The other spellings of a key store: RHEL's and Libreswan's private directories, the swanctl key
+    // directories, a host key and a privkey PEM leaf (each a different layout of the same kind of file).
+    for (const char* secret : {"/etc/pki/tls/private/x.pem", "/etc/ipsec.d/private/x", "/etc/swanctl/rsa/x.pem",
+                               "/etc/swanctl/ecdsa/x.pem", "/etc/swanctl/bliss/x.pem", "/etc/swanctl/pkcs8/x.pem",
+                               "/etc/swanctl/pkcs12/x.p12", "/etc/ssh/ssh_host_ed25519_key", "/etc/ssh/ssh_host_rsa_key",
+                               "/etc/letsencrypt/live/x/privkey.pem", "/etc/letsencrypt/archive/x/privkey3.pem"})
+        CHECK(names_secret(secret, false));
+    // their look-alikes, and the public halves, are not
+    for (const char* plain : {"/etc/ssh/ssh_host_ed25519_key.pub", "/etc/ssh/ssh_host_rsa_key-cert.pub",
+                              "/etc/letsencrypt/live/x/fullchain.pem", "/etc/letsencrypt/live/x/privkey.txt",
+                              "/etc/swanctl/x509/rsa.pem", "/etc/swanctl/rsa2/x", "/etc/pki/tls/certs/x.pem",
+                              "/etc/ipsec.d/certs/x.pem", "/etc/privkey/x.conf", "/etc/ssh/ssh_host_notes"})
+        CHECK_FALSE(names_secret(plain, false));
+    CHECK(names_secret("/etc/PKI/TLS/Private/x", true));
+    CHECK_FALSE(names_secret("/etc/pki/tls/Private/x", false));
+
     // the plan's own paths and look-alikes are not refused
     CHECK_FALSE(names_secret("/etc/ssl/openssl.cnf", false));
     CHECK_FALSE(names_secret("/etc/ssl/privateer/x", false));
@@ -938,6 +954,18 @@ TEST_CASE("protocols legs: an include that names a secret store is refused befor
         const auto h = collect(find(plan_macos(), "mac.sshd"), m);
         INFO(inc);
         CHECK(m.calls == std::vector<std::string>{"read /private/etc/ssh/sshd_config"});
+        CHECK(h.end.state == CoverageState::partial);
+        CHECK(h.end.reason == reason::include_path_refused);
+    }
+
+    // The other key-store spellings, each through the leg: refused before any call.
+    for (const char* inc : {"/etc/pki/tls/private/a.pem", "/etc/ipsec.d/private/b.pem", "/etc/swanctl/rsa/c.pem",
+                            "/etc/ssh/ssh_host_ed25519_key", "/etc/letsencrypt/live/x/privkey.pem"}) {
+        Fake o;
+        o.files["/etc/ssh/sshd_config"] = std::string("Include ") + inc + "\n";
+        const auto h = collect(find(plan_linux(), "linux.sshd"), o);
+        INFO(inc);
+        CHECK(o.calls == std::vector<std::string>{"read /etc/ssh/sshd_config"});
         CHECK(h.end.state == CoverageState::partial);
         CHECK(h.end.reason == reason::include_path_refused);
     }

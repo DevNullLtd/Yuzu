@@ -219,17 +219,29 @@ struct SourceSpec {
 }
 
 /// True when any component of the path names a secret store the report never opens: `ipsec.secrets`, any
-/// `*.key` file, and a `private` directory under `swanctl` or `ssl` (so `/etc/swanctl/private`,
-/// `/etc/ssl/private` and their `/private/etc` and Homebrew forms all match). Every component is judged,
-/// not only the leaf; `fold_case` compares ASCII case-insensitively (macOS and Windows volumes).
+/// `*.key` file, a `private` directory under `swanctl`, `ssl`, `tls` or `ipsec.d` (so `/etc/swanctl/private`,
+/// `/etc/ssl/private`, `/etc/pki/tls/private`, `/etc/ipsec.d/private` and their `/private/etc` and Homebrew
+/// forms all match), the swanctl key directories (`rsa`, `ecdsa`, `bliss`, `pkcs8`, `pkcs12`), and a leaf
+/// named `ssh_host_*_key` or `privkey*.pem`. Every component is judged, not only the leaf; `fold_case`
+/// compares ASCII case-insensitively (macOS and Windows volumes).
+///
+/// This is a list of SPELLINGS, not a proof that no key is named: 8.3 short names, Unicode look-alikes and
+/// any key store kept under another name are not caught. The control is each parser's allow-list, which
+/// copies only named settings and follows no key directive, and the reader's refusals; this list only stops
+/// the report from asking for the stores whose names give them away.
 [[nodiscard]] inline bool names_secret(std::string_view path, bool fold_case) {
     std::string prev;
     std::size_t i = 0;
     while (i <= path.size()) {
         const auto j = path.find_first_of("/\\", i);
-        const auto raw = path.substr(i, j == std::string_view::npos ? std::string_view::npos : j - i);
+        const bool leaf = j == std::string_view::npos;
+        const auto raw = path.substr(i, leaf ? std::string_view::npos : j - i);
         const auto part = fold_case ? lower_ascii(raw) : std::string(raw);
-        if (part == "ipsec.secrets" || part.ends_with(".key") || (part == "private" && (prev == "swanctl" || prev == "ssl")))
+        const bool key_dir = prev == "swanctl" && (part == "rsa" || part == "ecdsa" || part == "bliss" || part == "pkcs8" || part == "pkcs12");
+        const bool private_dir = part == "private" && (prev == "swanctl" || prev == "ssl" || prev == "tls" || prev == "ipsec.d");
+        const bool key_leaf = leaf && ((part.starts_with("ssh_host_") && part.ends_with("_key")) ||
+                                       (part.starts_with("privkey") && part.ends_with(".pem")));
+        if (part == "ipsec.secrets" || part.ends_with(".key") || private_dir || key_dir || key_leaf)
             return true;
         if (!part.empty() && part != ".")
             prev = part;
