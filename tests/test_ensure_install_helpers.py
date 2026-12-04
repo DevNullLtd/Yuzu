@@ -1434,14 +1434,15 @@ class GcovrCase(SandboxCase):
         `sleep`; dash (Debian/Ubuntu's sh) CATCHES SIGINT when it runs a script and holds it while it forks a
         command and waits for it. A SIGINT landing between the flag and the fork is acted on only after that
         command ends, and the sleep forked after it never received it: the script under test then waits out the
-        whole sleep. On a loaded runner the 50 ms poll can see the flag inside that window. Once `sleep` has
+        whole sleep. On a loaded runner a poll that sees the flag may signal inside that window. Once `sleep` has
         exec'd, SIGINT has its default action there (exec resets caught signals) and kills it at once."""
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
             if flag.exists() and self._sleep_in_group(proc.pid):
                 return
             time.sleep(0.05)
-        self.fail(f"{what} never started (flag written: {flag.exists()})")
+        self.fail(f"{what} was not sleeping after 10 s: flag written={flag.exists()}, "
+                  f"sleep running in its process group={self._sleep_in_group(proc.pid)}")
 
     def communicate_or_report(self, proc, timeout=30):
         """proc.communicate(), but a timeout fails with the script's output so far, not a bare TimeoutExpired."""
