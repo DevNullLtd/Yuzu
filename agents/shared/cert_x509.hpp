@@ -445,19 +445,14 @@ namespace detail {
         const ASN1_INTEGER* serial = X509_get0_serialNumber(x.get());
         if (serial && serial->type != V_ASN1_NEG_INTEGER) {
             const auto* sf = field_value("x509.serial.raw");
-            const std::string mine = sf ? sf->value : "";
+            // the walk's text is the hex of the encoded content; its leading 00 pairs are padding, so the two
+            // agree when libcrypto's magnitude hex equals it with those dropped
+            std::string_view mine = sf ? std::string_view(sf->value) : std::string_view{};
+            while (mine.starts_with("00"))
+                mine.remove_prefix(2);
             const auto mag = sc::der::magnitude(std::span<const unsigned char>(
                 serial->data, static_cast<std::size_t>(serial->length)));
-            const auto raw_mag = [&]() {
-                std::string out;
-                for (std::size_t i = 0; i + 1 < mine.size(); i += 2)
-                    out += static_cast<char>(std::stoi(mine.substr(i, 2), nullptr, 16));
-                return out;
-            }();
-            const std::string raw_trim = std::string(raw_mag.begin() + static_cast<std::ptrdiff_t>(
-                                                         std::ranges::find_if(raw_mag, [](char c) { return c != 0; }) - raw_mag.begin()),
-                                                     raw_mag.end());
-            if (std::string(mag.begin(), mag.end()) != raw_trim)
+            if (sc::der::hex(mag) != mine)
                 agrees = false;
         }
         const auto time_matches = [&](const ASN1_TIME* t, std::string_view key) {
