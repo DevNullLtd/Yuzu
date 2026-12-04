@@ -515,22 +515,23 @@ namespace detail {
         add("x509.issuer_hash", sc::FieldType::text, buf);
     }
     constexpr std::int64_t kDay = 86400;
-    if (w.not_before_epoch && w.not_after_epoch)
-        add("x509.validity_days", sc::FieldType::integer,
-            std::to_string(detail::floor_div(*w.not_after_epoch - *w.not_before_epoch, kDay)));
-    else
-        add("x509.validity_days", sc::FieldType::text, "unknown");
+    // whole days from one epoch to another, or nothing when either time did not parse
+    const auto days = [](std::optional<std::int64_t> from, std::optional<std::int64_t> to) -> std::optional<std::int64_t> {
+        if (!from || !to)
+            return std::nullopt;
+        return detail::floor_div(*to - *from, kDay);
+    };
+    const auto number_or_unknown = [&add](const char* key, std::optional<std::int64_t> v) {
+        if (v)
+            add(key, sc::FieldType::integer, std::to_string(*v));
+        else
+            add(key, sc::FieldType::text, "unknown");
+    };
+    number_or_unknown("x509.validity_days", days(w.not_before_epoch, w.not_after_epoch));
     add("x509.self_signed", sc::FieldType::boolean, w.self_issued ? "true" : "false");
     if (as_of) {
-        if (w.not_before_epoch)
-            add("x509.age_days", sc::FieldType::integer, std::to_string(detail::floor_div(*as_of - *w.not_before_epoch, kDay)));
-        else
-            add("x509.age_days", sc::FieldType::text, "unknown");
-        if (w.not_after_epoch)
-            add("x509.expires_in_days", sc::FieldType::integer,
-                std::to_string(detail::floor_div(*w.not_after_epoch - *as_of, kDay)));
-        else
-            add("x509.expires_in_days", sc::FieldType::text, "unknown");
+        number_or_unknown("x509.age_days", days(w.not_before_epoch, as_of));
+        number_or_unknown("x509.expires_in_days", days(as_of, w.not_after_epoch));
     }
     return rec;
 }
