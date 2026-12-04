@@ -19,9 +19,11 @@
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -31,6 +33,8 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -4756,8 +4760,29 @@ TEST_CASE("jitter: concurrent notify() against a live jittered loop is race-free
 //  - Whether the traffic thread interleaves with stop() itself is recorded, not asserted; what
 //    is asserted is that it was alive on both sides of stop() (its op count rises after stop()
 //    returns).
+//  - Replay: the case prints `#5766 S1 seed=<n>` to stderr before the first iteration. Setting
+//    YUZU_TEST_S1_SEED=<n> (an unsigned decimal; unset or empty = a fresh random_device seed)
+//    reuses that seed, which fixes the sequence of per-iteration yield counts of the releaser and
+//    of stop(). It does NOT fix the thread interleaving or the traffic thread's progress, so a
+//    replay narrows a failing schedule but does not reproduce it deterministically. A value that
+//    is not an unsigned decimal fitting 32 bits fails the case instead of running a default.
 // ---------------------------------------------------------------------------
 namespace {
+
+/// The seed for S1: YUZU_TEST_S1_SEED when set and non-empty, else a fresh random_device value.
+/// Throws std::runtime_error on a malformed value, so a typo cannot silently run a random seed.
+std::uint32_t s1_seed_5766() {
+    const char* v = std::getenv("YUZU_TEST_S1_SEED");
+    if (v == nullptr || *v == '\0')
+        return std::random_device{}();
+    const std::string_view text{v};
+    std::uint32_t seed = 0;
+    const auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), seed);
+    if (ec != std::errc{} || end != text.data() + text.size())
+        throw std::runtime_error("YUZU_TEST_S1_SEED must be an unsigned decimal that fits 32 bits, got '" +
+                                 std::string{text} + "'");
+    return seed;
+}
 
 /// Outcome of one S1 iteration. Filled by the iteration body, which uses Catch2 macros only for
 /// preconditions that make the rest meaningless; the race outcomes are returned as data.
@@ -4889,7 +4914,7 @@ TEST_CASE("#5766 S1: stop() raced against the orphan probe with traffic on both 
           "leaks no send worker",
           "[spark][guardian][drain][5766][5766s1][tsan-heavy]") {
     constexpr int kIterations = 10;
-    const auto seed = std::random_device{}();
+    const auto seed = s1_seed_5766();
     INFO("seed " << seed);
     // INFO is lost when must_return_within ends the process on a hang, so print it once up front.
     std::fprintf(stderr, "#5766 S1 seed=%u\n", static_cast<unsigned>(seed));
