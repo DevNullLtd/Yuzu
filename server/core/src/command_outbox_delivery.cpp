@@ -510,9 +510,12 @@ void CommandOutboxDelivery::deliver(const OutboxCommand& c, const std::string& l
     // (`zero_reach_denial(...).retryable`, today `secret_unavailable` only) is the same kind of
     // transient: the schedule's stored parameters name a secret the creator was allowed to name
     // at arming (`schedule_arming_permitted` judges the same escalated securable), and the store
-    // being down at THIS tick says nothing about the occurrence. It is re-driven, never recorded
-    // as a missed occurrence; the redelivery horizon (#3678) bounds the retries. A permanent
-    // denial (an unknown reference, a catalogue race) stays terminal below.
+    // being down at THIS tick says nothing about the occurrence. It is re-driven with back-off
+    // until the secret can be read, never recorded as a missed occurrence. Like the other
+    // unreadable-gate causes it has no time or attempts cap (#4167): the redelivery horizon
+    // (#3678) bounds only a re-delivery after a possibly-sent attempt, and this attempt sent
+    // nothing, so the R4 clear below resets the stamp. A permanent denial (an unknown
+    // reference, a catalogue race) stays terminal below.
     const bool denial_retryable =
         outcome.denied && zero_reach_denial(outcome.denied->reason).retryable;
     if (outcome.containment_unreadable || outcome.route_unreadable ||

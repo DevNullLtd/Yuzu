@@ -134,9 +134,12 @@ follow-up, not a gap in this one.
   `schedule_arming_permitted` judges the creator under the same escalated securable
   (`PluginSecret:Read`), and the stored parameters hold only the reference. At each delivery the
   occurrence is dispatched as the stored principal through the same chokepoint, where the gate
-  and the opener run again. A transient `secret_unavailable` re-drives the occurrence, bounded
-  by the redelivery horizon; a permanent denial is recorded as a missed occurrence that names its
-  reason. Triggers and other system dispatches cannot carry one: a system caller with an
+  and the opener run again. A transient `secret_unavailable` re-drives the occurrence with
+  back-off until the secret can be read. A never-sent occurrence has no time or attempts cap
+  (#4167), like the other unreadable-gate causes; the redelivery horizon bounds only a
+  re-delivery after a possibly-sent attempt. While the fault lasts each schedule fire adds another
+  pending occurrence, and the `YuzuSecretDeliveryUnavailable` alert is the signal. A permanent
+  denial is recorded as a missed occurrence that names its reason. Triggers and other system dispatches cannot carry one: a system caller with an
   escalated securable is refused.
 - **RBAC off.** The legacy-open binder admits every human for any securable, so the
   `PluginSecret` check is not evaluated there. The floor on such an installation is the row's
