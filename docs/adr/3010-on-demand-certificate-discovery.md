@@ -83,7 +83,7 @@ content and are stored as read. Properties are bounded and never include key mat
 |---|---|---|
 | Windows | Every system store of every location the system enumerates (`CertEnumSystemStore`), opened read-only and existing-only | A profile whose hive is not loaded is one row, `win:profile:<sid>`: `not_attempted: profile_hive_not_loaded`, for its hive-backed stores and its file-backed `My` store alike. No hive is ever mounted and no file of a profile is read. A profile HKEY_USERS calls loaded that the Users location did not carry (a logon between the two reads) is one row, `partial: store_changed_during_read`, and nothing of it is read. A profile list that cannot be read says why (a cut list, an unreadable list): never a silent skip. |
 | Linux | The trust roots of `docs/crypto-slice2-certificate-design.md` and the p11-kit source directories, depth 2, links never followed, network mounts refused | A root that is a link: `not_attempted: root_is_link`. An absent root: complete, reason `absent`. |
-| macOS | System and common keychains, and every `*.keychain`, `*.keychain-db` under `/Library/Keychains`; the console user's login keychain through the existing helper hop; trust settings of the system and admin domains | Other users' login keychains and the user trust domain: `not_attempted: needs_user_session`. |
+| macOS | The keychains on the system and common domain search lists, and every `*.keychain`, `*.keychain-db` under `/Library/Keychains`; the console user's login keychain through the existing helper hop; trust settings of the system and admin domains | Other users' login keychains and the user trust domain: `not_attempted: needs_user_session`. |
 
 A source is never removed from the plan because a device lacks it; it answers its own coverage
 row.

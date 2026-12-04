@@ -381,8 +381,8 @@ metadata:
     not loaded is read (no hive is mounted and no file of the profile is opened), and each such
     profile is named in one coverage row, not_attempted with the reason profile_hive_not_loaded;
     Linux, the distribution trust directories and
-    p11-kit source files; macOS, the System and root keychains, the keychains of the search lists
-    and of /Library/Keychains, the console user's login keychain, and the trust settings of the
+    p11-kit source files; macOS, the System and root keychains, the keychains of the system and common domain
+    search lists and of /Library/Keychains, the console user's login keychain, and the trust settings of the
     system and admin domains. Filters run on the device (source_kinds, where and sixteen convenience
     parameters, all of which must hold); a filter only narrows what is reported and never what is
     read. One call is one slice of the discovery: repeat the call with the token of the cursor row
