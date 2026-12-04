@@ -304,7 +304,7 @@ SingleFlightSlot& g_trust_settings_slot = win::detail::new_slot();
     CFDictionarySetValue(query.get(), kSecClass, kSecClassKey);
     CFDictionarySetValue(query.get(), kSecAttrKeyClass, kSecAttrKeyClassPrivate);
     CFDictionarySetValue(query.get(), kSecMatchSearchList, list.get());
-    CFDictionarySetValue(query.get(), kSecMatchLimitAll, kSecMatchLimitAll);
+    CFDictionarySetValue(query.get(), kSecMatchLimit, kSecMatchLimitAll);
     CFDictionarySetValue(query.get(), kSecReturnAttributes, kCFBooleanTrue);
     CFTypeRef raw = nullptr;
     const OSStatus rc = SecItemCopyMatching(query.get(), &raw);

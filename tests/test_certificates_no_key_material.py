@@ -101,6 +101,9 @@ MAC_KEY_API = re.compile(
     r"kSecAttrAccessible\w*)\b")
 CLASS_KEY = re.compile(r"\bkSecClassKey\b")
 KEY_HASH_FN = re.compile(r"\bprivate_key_hashes\s*\([^)]*\)\s*\{")
+# kSecMatchLimitAll is a VALUE of the kSecMatchLimit key. As the dictionary key it names no match limit, the
+# query returns one item and every other certificate's key reads `none` (a wrong answer, not an unknown one).
+MATCH_LIMIT_AS_KEY = re.compile(r"\bCFDictionarySetValue\s*\(\s*[^,]*,\s*kSecMatchLimitAll\b")
 SECURITY_SUBCOMMANDS_BANNED = {
     "find-identity", "find-key", "find-generic-password", "find-internet-password", "export", "import",
     "dump-keychain", "unlock-keychain", "create-keychain", "delete-keychain", "add-generic-password",
@@ -187,6 +190,8 @@ def findings(name: str, src: str) -> list[str]:
                        f"{PROP_ID_READ}, or `id` after `{READABLE_GUARD}`")
         if "CERT_STORE_READONLY_FLAG" not in ident:
             out.append(f"{name}: the store is not opened with CERT_STORE_READONLY_FLAG")
+    for m in MATCH_LIMIT_AS_KEY.finditer(ident):
+        out.append(f"{name}: kSecMatchLimitAll is the dictionary KEY (it is the value of kSecMatchLimit)")
     # macOS: kSecClassKey once, in the attributes-only association helper
     keys = list(CLASS_KEY.finditer(ident))
     if name == KEYCHAIN:
@@ -270,6 +275,7 @@ WIN_READ_GOOD = (
 KEYCHAIN_GOOD = (
     "std::set<std::string> private_key_hashes(SecKeychainRef keychain) {\n"
     "  CFDictionarySetValue(q, kSecClass, kSecClassKey);\n"
+    "  CFDictionarySetValue(q.get(), kSecMatchLimit, kSecMatchLimitAll);\n"
     "  CFDictionarySetValue(q, kSecReturnAttributes, kCFBooleanTrue);\n"
     "}\n"
     "void other() { CFDictionarySetValue(q, kSecReturnRef, kCFBooleanTrue); }\n")
@@ -352,6 +358,8 @@ def self_check() -> list[str]:
         errs.append(f"self-check: flagged the good {KEYCHAIN} shape: {findings(KEYCHAIN, KEYCHAIN_GOOD)}")
     mac_bad = (
         KEYCHAIN_GOOD + "void more() { q(kSecClassKey); }\n",
+        KEYCHAIN_GOOD.replace("kSecMatchLimit, kSecMatchLimitAll", "kSecMatchLimitAll, kSecMatchLimitAll"),
+        KEYCHAIN_GOOD + "void again() { CFDictionarySetValue(query.get(), kSecMatchLimitAll, kSecMatchLimitAll); }\n",
         KEYCHAIN_GOOD.replace("kSecClassKey", "kSecClassCertificate"),
         KEYCHAIN_GOOD.replace("kSecReturnAttributes", "kSecReturnRef", 1).replace("  CFDictionarySetValue(q, kSecReturnRef, kCFBooleanTrue);\n}\nvoid", "}\nvoid", 1),
         KEYCHAIN_GOOD.replace("kSecReturnAttributes, kCFBooleanTrue);\n",
