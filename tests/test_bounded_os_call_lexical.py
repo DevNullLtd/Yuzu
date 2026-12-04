@@ -23,8 +23,7 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
       allowed is the HostReader default of read_host_packages_bounded in installed_apps, and a
       WIRED row keeps it to that one;
   (g) no spelling of `read_file_content_chunk` (agents/core/include/yuzu/agent/file_content_read.hpp)
-      in a plugin: the bounded file content read has no consumer yet, and its ALLOWED list is empty, so
-      the first plugin that reads a file's content has to add its file to ALLOWED in this gate, on
+      in a plugin: a file that reads a file's content is named in ALLOWED in this gate, on
       purpose, in the change that adds the consumer (the reader's confinement is the ADR-3008 row of
       .claude/routed-concerns-software-estate.md).
 
@@ -55,6 +54,10 @@ BANNED = (
 BANNED_CODES = ("FSCTL_ENUM_USN_DATA", "FSCTL_QUERY_USN_JOURNAL", "FSCTL_GET_NTFS_VOLUME_DATA")
 ALLOWED = {("firewall/src/firewall_plugin.cpp", "GetAdaptersAddresses"),
            ("installed_apps/src/installed_apps_pkgdb_read.hpp", "read_host_packages"),
+           # the consumers of the bounded content read (ADR-3010 and the protocols report): the Linux trust roots of
+           # certificates `discover` (one file at a time through fs_read::read_bounded), and the config files and
+           # directory typing byte of the certificates protocols report
+           ("certificates/src/certificates_discover_linux.cpp", "read_file_content_chunk"),
            ("certificates/src/protocols_linux.cpp", "read_file_content_chunk")}
 
 # Frozen plugin-local sites, relative to agents/plugins: definitions of bounded_call* wrappers
@@ -193,8 +196,9 @@ def scan(name, raw, seam):
                          "through a bounded agent-core function (ADR-3008)")
     for m in CONTENT_READ.finditer(code):
         if (name, m[1]) not in ALLOWED:
-            found.append(f"{name}: names {m[1]}, the bounded file content read: it has no consumer yet, "
-                         "so its first one adds its file to ALLOWED here, on purpose (ADR-3008)")
+            found.append(f"{name}: names {m[1]}, the bounded file content read: only the files in ALLOWED "
+                         "here may (today the Linux shell of certificates `discover`); a new "
+                         "consumer adds its file to ALLOWED here, on purpose (ADR-3008)")
     return tuple(found), len(SITE.findall(code))
 
 

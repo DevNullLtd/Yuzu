@@ -254,6 +254,11 @@ endif
 # procfetch is a demo plugin built only when build_examples is on (#4262); a test that loads it
 # skips itself when the library is absent.
 procfetch_test_dep = build_examples ? [procfetch_plugin_lib] : []
+# netprobe is likewise built only with build_examples (meson.build); test_netprobe_destination.cpp
+# skips itself when the library is absent (#8277).
+netprobe_test_dep = build_examples ? [netprobe_plugin_lib] : []
+# When netprobe is built, a lookup miss must FAIL, never skip (a wrong cwd must not turn the guard green).
+netprobe_test_args = build_examples ? ['-DYUZU_NETPROBE_BUILT=1'] : []
 
 agent_test_exe = executable(
   'yuzu_agent_tests',
@@ -371,6 +376,9 @@ agent_test_exe = executable(
     'unit/test_guardian_arm_ack.cpp',
     'unit/test_new_plugins.cpp',
     'unit/test_netprobe_stats.cpp',
+    'unit/test_outbound_address_policy_agent.cpp', # #8277: agent DestinationPolicy + resolve-once/judge-all answer rule (pure)
+    'unit/test_netprobe_destination.cpp',      # #8277: netprobe icmp/tcp destination guard via the real plugin (POSIX-only TU guard)
+    'unit/test_outbound_sinks_dispatch.cpp',   # #8277: network_actions.ping / wol.check / discovery.scan_subnet guard via the real plugins (POSIX-only)
     'unit/test_antivirus_parsers.cpp',
     'unit/test_firewall_parsers.cpp',
     'unit/test_ioc_parsers.cpp',  # #7710: exact hostname-column match of /etc/hosts (pure)
@@ -495,6 +503,15 @@ agent_test_exe = executable(
                                                 # the above -- real staged/copied executable payload, real
                                                 # runner spawn (Windows-only TU guard)
     'unit/test_certificates_x509.cpp',        # Wave 2 WP-B: pure libcrypto PEM/DER field extraction
+    'unit/test_cert_der.cpp',                 # cert discover: the pure DER reader and certificate walk (agents/shared/cert_der.hpp), spans and typed extensions over the corpus
+    'unit/test_cert_object.cpp',              # cert discover: certificate-only PEM framing, object id and occurrence id (agents/shared/cert_object.hpp), pure
+    'unit/test_cert_x509_decode.cpp',         # cert discover: decode_x509 (agents/shared/cert_x509.hpp) over the generated corpus, with the truncate-and-flip sweep
+    'unit/test_cert_rows_filter.cpp',         # cert discover: the row generator, budgets and key table (cert_rows.hpp) and the predicate filter with its convenience table (cert_filter.hpp), pure
+    'unit/test_win_cert_store_read.cpp',      # cert discover: the Windows system-store reads (agent-core), the property rule and the two-pass paging over an injected store walk
+    'unit/test_certificates_discover.cpp',    # cert discover: the pure driver (request, keyed adapter, slices, paging inside a row group, sealed cursor) over fake sources
+    'unit/test_certificates_discover_legs.cpp',  # cert discover: the file source over a temp tree (POSIX), the cert-file, p11-kit and Windows blob parsers; temp files use the yuzu_test_ prefix
+    'unit/test_certificates_discover_local_dispatcher.cpp',  # cert discover: the real plugin via LocalDispatcher, real init (cursor key) and the real per-OS plan on the build host
+    'unit/test_sealed_token.cpp',             # cert discover: the keyed mac, keystream and whole-token seal (agents/shared/sealed_token.hpp), pure
     'unit/test_mutation_gate.cpp',            # MutationGate bounded-wait serialization (#3286)
     'unit/test_reconnect_backoff.cpp',        # HA WS-13 (#291): jittered reconnect delay, pure, random source injected
     'unit/test_server_address_parsers.cpp',   # #3429 round 4: pure host:port / IP-literal helpers for
@@ -867,6 +884,7 @@ agent_test_exe = executable(
   # backslashes either fail to compile or silently mangle the path (see that define's
   # own comment for the full reasoning).
   cpp_args: test_partial_init_args + agent_platform_args + agent_test_native_args +
+            netprobe_test_args +
             # This image is never unloaded, and its tests instantiate the bounded
             # single-flight driver over their own slots.
             ['-DYUZU_BOUNDED_DRIVER_TEST_IMAGE',
@@ -967,6 +985,10 @@ agent_test_exe = executable(
                 agent_actions_plugin_lib,  # #4666 PR-2 W3a: MI-3 loads the real agent_actions plugin by path
                 certificates_plugin_lib,
                 content_dist_plugin_lib,
+                discovery_plugin_lib,  # #8277: test_outbound_sinks_dispatch.cpp loads the real plugin by path
+                netprobe_test_dep,  # #8277: test_netprobe_destination.cpp (skips when not built)
+                network_actions_plugin_lib,  # #8277: test_outbound_sinks_dispatch.cpp
+                wol_plugin_lib,  # #8277: test_outbound_sinks_dispatch.cpp
                 disk_actions_plugin_lib,
                 device_identity_plugin_lib,
                 disk_space_plugin_lib,  # WP10: test_local_path_policy.cpp loads the real disk_space plugin by path
@@ -3923,24 +3945,46 @@ test('server feature option lint',
   timeout: 300,
 )
 
-# Three shards of one selftest (`<index>/<count>` picks every count-th case): it runs the real runner
-# in a fresh set of shells per case, which takes about 19 s on an idle Windows runner and passed the
-# 30 s limit on a loaded one (#8207), the split the CI guard's own warning asks for.
-test('local test runner platform selftest 1 of 3',
+# Six shards of one selftest: it runs the real runner in a fresh set of shells per case, which takes
+# about 28 s in all on CI's idle Windows runner, and passed the 30 s limit as one test on a loaded one
+# (#8207). The cases go to shards by measured cost (SHARD_COST and assign_shards in the test file;
+# costliest first, each into the cheapest shard so far), not every third case by name, which put the
+# costly Common Test cases in one shard (#8371). Six, not three: three balanced shards still timed out
+# on a loaded Windows runner (at least 9 times the idle measurements); six took 7 to 13 s each there.
+# A new case needs a SHARD_COST entry or every shard fails.
+test('local test runner platform selftest 1 of 6',
   _python3_test,
-  args: [files('test_run_tests_platform.py'), '0/3'],
+  args: [files('test_run_tests_platform.py'), '0/6'],
   suite: 'platform',
   timeout: 30,
 )
-test('local test runner platform selftest 2 of 3',
+test('local test runner platform selftest 2 of 6',
   _python3_test,
-  args: [files('test_run_tests_platform.py'), '1/3'],
+  args: [files('test_run_tests_platform.py'), '1/6'],
   suite: 'platform',
   timeout: 30,
 )
-test('local test runner platform selftest 3 of 3',
+test('local test runner platform selftest 3 of 6',
   _python3_test,
-  args: [files('test_run_tests_platform.py'), '2/3'],
+  args: [files('test_run_tests_platform.py'), '2/6'],
+  suite: 'platform',
+  timeout: 30,
+)
+test('local test runner platform selftest 4 of 6',
+  _python3_test,
+  args: [files('test_run_tests_platform.py'), '3/6'],
+  suite: 'platform',
+  timeout: 30,
+)
+test('local test runner platform selftest 5 of 6',
+  _python3_test,
+  args: [files('test_run_tests_platform.py'), '4/6'],
+  suite: 'platform',
+  timeout: 30,
+)
+test('local test runner platform selftest 6 of 6',
+  _python3_test,
+  args: [files('test_run_tests_platform.py'), '5/6'],
   suite: 'platform',
   timeout: 30,
 )
@@ -4928,6 +4972,16 @@ test('agent httplib clients disable response decompression lexical gate (WP14-A)
   args: [files('test_agent_http_no_decompress_lexical.py')],
   suite: 'agent',
   timeout: 30,
+)
+
+# #8277: every outbound connection construct under agents/ is classified (guarded by the shared
+# destination guard, or intentionally fixed/local with a reason), guarded files call the guard, and
+# content_dist's clients never follow redirects. Lexical; carries its own mutation self-test.
+test('agent outbound destination guard wiring lexical gate (#8277)',
+  _python3_test,
+  args: [files('test_outbound_destination_wiring_lexical.py')],
+  suite: 'agent',
+  timeout: 120,
 )
 
 # ADR-3008: plugin code makes no direct call to the Windows APIs agent-core bounds, never includes
@@ -6062,6 +6116,35 @@ test('file_search read tier tripwire',
 test('file_search read tier tripwire selftest',
   _python3_test,
   args: [files('test_file_search_read_tier_tripwire.py'), '--selftest'],
+  suite: 'docs',
+  timeout: 60,
+)
+
+# The certificates discover definition (content/definitions/certificates.yaml): the row_kind-first
+# field_1..field_11 columns pinned to the eleven row shapes agents/shared/cert_rows.hpp writes, every
+# parameter and its bound read from the headers that enforce them (the convenience table included), the
+# approval mode against the catalogue gate, and the roadmap acceptance that nothing under content/ seeds a
+# result set from the certificates plugin (its stored rows are Forensics-tier).
+test('certificates definition',
+  _python3_test,
+  args: [files('test_certificates_definition.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
+# Certificate discovery never opens, decodes or exports a private key (ADR-3010): the discover sources, the
+# two agent-core store reads and the shared extractor name no key API on any OS, the twelve refused Windows
+# property ids appear only in the refusal table and its static_asserts, and macOS asks about keys for
+# attributes only. The self-test plants each forbidden spelling and requires it be named.
+test('certificates no key material lexical gate',
+  _python3_test,
+  args: [files('test_certificates_no_key_material.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+test('certificates no key material lexical gate selftest',
+  _python3_test,
+  args: [files('test_certificates_no_key_material.py'), '--selftest'],
   suite: 'docs',
   timeout: 60,
 )

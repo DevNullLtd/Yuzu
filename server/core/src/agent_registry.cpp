@@ -1316,6 +1316,7 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
         {"certificates.list", "List certificates in system stores"},
         {"certificates.details", "Get details for a certificate by thumbprint"},
         {"certificates.delete", "Delete a certificate by thumbprint from a given store"},
+        {"certificates.discover", "Discover every certificate in the OS stores of a device, with every decoded data point"},
         // event_logs
         {"event_logs.errors", "Recent error events from a specified log"},
         {"event_logs.query", "Search events by keyword"},
