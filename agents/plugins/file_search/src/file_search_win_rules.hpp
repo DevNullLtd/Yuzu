@@ -47,12 +47,12 @@
 #pragma once
 
 #include "file_search_extents.hpp"
-#include "file_search_legs.hpp" // ci: the walker vocabulary (DirEntry::Type, RootState, ListError)
+#include "file_search_legs.hpp" // fsw: the walker vocabulary (DirEntry::Type, RootState, ListError)
 #include "file_search_request.hpp"
 #include "file_search_rows.hpp"
 #include "file_search_volumes.hpp"
 
-#include "component_walk.hpp"
+#include <fs_walk.hpp>
 
 #include <file_search_position.hpp>
 #include <wire_utf8.hpp>
@@ -318,7 +318,7 @@ enum class TagFamily : std::uint8_t { none, cloud, wof, dedup, app_exec };
 
 /// What a listing record's attributes and tag say about an entry.
 struct Listed {
-    ci::DirEntry::Type type{ci::DirEntry::Type::file};
+    fsw::DirEntry::Type type{fsw::DirEntry::Type::file};
     std::optional<fsr::GapCause> gap; // the leg cannot search it: reported with this cause, never opened
     TagFamily family{TagFamily::none};
 };
@@ -341,7 +341,7 @@ struct Listed {
 /// The WOF tag row stays for a volume that shows the tag, but it is NOT how a CompactOS file is found (that
 /// file lists as a plain file with no tag, measured): see external_backing_of.
 [[nodiscard]] constexpr Listed classify_attributes(std::uint32_t attributes, std::uint32_t reparse_tag) noexcept {
-    using Type = ci::DirEntry::Type;
+    using Type = fsw::DirEntry::Type;
     const bool dir = (attributes & cfs::kAttrDirectory) != 0;
     const bool recall = has_recall(attributes);
     Listed out;
@@ -441,7 +441,7 @@ struct ExtentsDecision {
 [[nodiscard]] constexpr std::optional<ExtentsDecision> handle_decision(std::uint32_t attributes,
                                                                        std::uint32_t reparse_tag) noexcept {
     const Listed now = classify(attributes, reparse_tag);
-    if (now.type != ci::DirEntry::Type::file || now.gap)
+    if (now.type != fsw::DirEntry::Type::file || now.gap)
         return std::nullopt;
     return extents_decision(attributes, now.family);
 }
@@ -451,7 +451,7 @@ struct ExtentsDecision {
 /// is a real time (the epoch) and prints `0`. A template only because this header names no OS type: `Opened`
 /// is the shell's confined_fs::OpenFileResult, or anything with a `size` and a `mtime`.
 template <typename Opened>
-[[nodiscard]] constexpr ci::MatchFacts opened_facts(const Opened& o) {
+[[nodiscard]] constexpr fsw::MatchFacts opened_facts(const Opened& o) {
     return {true, o.size, o.mtime};
 }
 
@@ -637,36 +637,36 @@ inline constexpr std::uint32_t kDriveRamdisk = 6;
 /// What a failed open of the root path (or a hop) means. A cloud-family tag is no link (a sync-root folder on
 /// the root path that is not populated: the walk's own root gap then says `dataless`); any other refused
 /// reparse is a link; not found and not-a-directory come from the OS error; the rest is `other`.
-[[nodiscard]] constexpr ci::RootState root_state_of(cfs::Reason reason, std::uint32_t os_error,
+[[nodiscard]] constexpr fsw::RootState root_state_of(cfs::Reason reason, std::uint32_t os_error,
                                                     std::uint32_t reparse_tag) noexcept {
     switch (reason) {
     case cfs::Reason::None:
-        return ci::RootState::ok;
+        return fsw::RootState::ok;
     case cfs::Reason::ReparseRejected:
-        return cfs::is_cloud_reparse_tag(reparse_tag) ? ci::RootState::other : ci::RootState::is_link;
+        return cfs::is_cloud_reparse_tag(reparse_tag) ? fsw::RootState::other : fsw::RootState::is_link;
     case cfs::Reason::OsError:
         if (os_error == kErrorFileNotFound || os_error == kErrorPathNotFound)
-            return ci::RootState::not_found;
+            return fsw::RootState::not_found;
         if (os_error == kErrorDirectory)
-            return ci::RootState::not_a_directory;
-        return ci::RootState::other;
+            return fsw::RootState::not_a_directory;
+        return fsw::RootState::other;
     default:
-        return ci::RootState::other;
+        return fsw::RootState::other;
     }
 }
 
 /// What a failed listing means: a refused cloud directory, and the platform's own answer for a folder whose
 /// provider is not running (measured: listing a not-populated folder with no provider), are `dataless`;
 /// access denied is `permission_denied`; the rest is `unreadable`.
-[[nodiscard]] constexpr ci::ListError list_error_of(cfs::Reason reason, std::uint32_t os_error,
+[[nodiscard]] constexpr fsw::ListError list_error_of(cfs::Reason reason, std::uint32_t os_error,
                                                     std::uint32_t reparse_tag) noexcept {
     if (reason == cfs::Reason::ReparseRejected && cfs::is_cloud_reparse_tag(reparse_tag))
-        return ci::ListError::dataless;
+        return fsw::ListError::dataless;
     if (os_error == kErrorCloudFileProviderNotRunning)
-        return ci::ListError::dataless;
+        return fsw::ListError::dataless;
     if (os_error == kErrorAccessDenied)
-        return ci::ListError::permission_denied;
-    return ci::ListError::unreadable;
+        return fsw::ListError::permission_denied;
+    return fsw::ListError::unreadable;
 }
 
 } // namespace yuzu::file_search::win_rules

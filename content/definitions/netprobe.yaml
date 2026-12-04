@@ -109,7 +109,7 @@ spec:
         platforms: [windows, linux, darwin]
       - name: status
         type: string
-        description: "Outcome of this target's probe. Values: ok, invalid-target, resolve-failed, error, not-permitted (Linux only, ping socket refused)."
+        description: "Outcome of this target's probe. Values: ok, invalid-target, resolve-failed, refused-destination (the address is in a refused class; no probe was sent), error, not-permitted (Linux only, ping socket refused)."
         example: "ok"
         platforms: [windows, linux, darwin]
 
@@ -241,7 +241,7 @@ spec:
       - name: status
         type: string
         description: >-
-          Outcome of this target's probe. "ok" means the probe ran to completion, not that every sample connected — check loss_pct too. Values: ok, invalid-target, resolve-failed.
+          Outcome of this target's probe. "ok" means the probe ran to completion, not that every sample connected — check loss_pct too. Values: ok, invalid-target, resolve-failed, refused-destination.
         example: "ok"
         platforms: [windows, linux, darwin]
 
