@@ -327,6 +327,77 @@ TEST_CASE("protocols servers: a pending nginx binding is bounded before it is ke
     CHECK(m.end.reason == reason::block_ref_cap);
 }
 
+TEST_CASE("protocols servers: nginx and Apache parser state is bounded when captured, and one more ends the source",
+          "[protocols][servers]") {
+    const auto f = ctx("linux.nginx", "nginx", "/etc/nginx/nginx.conf");
+    const auto ends_partial = [](const Run& r) {
+        return r.end.state == CoverageState::partial && r.end.reason == reason::config_over_parse_bound;
+    };
+
+    // A file of bare `{`: the stack stops at kMaxBlockDepth, not at the file's size.
+    NginxState bare;
+    bool more = true;
+    const auto b = run([&](Emitter& out) { more = parse_nginx_conf(std::string(100000, '{'), f, bare, out, nullptr); });
+    CHECK_FALSE(more);
+    CHECK(ends_partial(b));
+    CHECK(bare.blocks.size() == kMaxBlockDepth);
+
+    // Named blocks nest the same way, and exactly the cap is fine.
+    std::string deep;
+    for (std::size_t i = 0; i < kMaxBlockDepth; ++i)
+        deep += "location /a { ";
+    NginxState at;
+    const auto ok = run([&](Emitter& out) { REQUIRE(parse_nginx_conf(deep, f, at, out, nullptr)); });
+    CHECK(ok.end.state == CoverageState::complete);
+    NginxState over;
+    const auto o = run([&](Emitter& out) { CHECK_FALSE(parse_nginx_conf(deep + "location /b { ", f, over, out, nullptr)); });
+    CHECK(ends_partial(o));
+
+    // A statement of 2000 words is not held: it ends the source at the word cap.
+    std::string words = "ssl_protocols";
+    for (int i = 0; i < 2000; ++i)
+        words += " TLSv1.2";
+    NginxState st_words;
+    const auto w = run([&](Emitter& out) { CHECK_FALSE(parse_nginx_conf(words + ";\n", f, st_words, out, nullptr)); });
+    CHECK(ends_partial(w));
+    NginxState st_fit;
+    std::string fit = "ssl_protocols";
+    for (std::size_t i = 1; i < kMaxStatementWords; ++i)
+        fit += " TLSv1.2";
+    const auto wf = run([&](Emitter& out) { REQUIRE(parse_nginx_conf(fit + ";\n", f, st_fit, out, nullptr)); });
+    CHECK(wf.end.state == CoverageState::complete);
+
+    // A name kept (a block name, the first listen argument) over kMaxProtoMetaBytes ends the source.
+    NginxState st_name;
+    const auto n = run([&](Emitter& out) {
+        CHECK_FALSE(parse_nginx_conf(std::string(kMaxProtoMetaBytes + 1, 'n') + " {\n}\n", f, st_name, out, nullptr));
+    });
+    CHECK(ends_partial(n));
+    NginxState st_listen;
+    const auto l = run([&](Emitter& out) {
+        CHECK_FALSE(parse_nginx_conf("server { listen " + std::string(kMaxProtoMetaBytes + 1, '1') + " ssl; }\n", f, st_listen, out, nullptr));
+    });
+    CHECK(ends_partial(l));
+
+    // Apache: a file of open sections stops at the cap; a section name or a VirtualHost endpoint too long ends it.
+    const auto af = ctx("linux.apache", "apache", "/etc/apache2/apache2.conf");
+    std::string sections;
+    for (int i = 0; i < 100; ++i)
+        sections += "<IfModule m>\n";
+    ApacheState as;
+    const auto a = run([&](Emitter& out) { CHECK_FALSE(parse_apache_conf(sections, af, as, out, nullptr)); });
+    CHECK(ends_partial(a));
+    CHECK(as.sections.size() == kMaxBlockDepth);
+    ApacheState as_name;
+    CHECK(ends_partial(run([&](Emitter& out) {
+        CHECK_FALSE(parse_apache_conf("<" + std::string(kMaxProtoMetaBytes + 1, 'x') + ">\n", af, as_name, out, nullptr));
+    })));
+    ApacheState as_end;
+    CHECK(ends_partial(run([&](Emitter& out) {
+        CHECK_FALSE(parse_apache_conf("<VirtualHost " + std::string(kMaxProtoMetaBytes + 1, 'h') + ">\n", af, as_end, out, nullptr));
+    })));
+}
+
 TEST_CASE("protocols servers: the default ssl_protocols row is decided from the whole source, at the outer level",
           "[protocols][servers]") {
     const auto f = ctx("linux.nginx", "nginx", "/etc/nginx/nginx.conf");

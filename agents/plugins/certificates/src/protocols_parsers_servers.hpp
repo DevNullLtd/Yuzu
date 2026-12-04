@@ -253,6 +253,10 @@ inline bool parse_nginx_conf(std::string_view text, const FileCtx& f, NginxState
             return true;
         }
         if (tok.kind == K::word) {
+            if (stmt.size() >= kMaxStatementWords) { // a statement is held until its `;`: one more word ends the source
+                out.end().partial(reason::config_over_parse_bound);
+                return false;
+            }
             stmt.push_back(std::move(tok));
             continue;
         }
@@ -270,8 +274,11 @@ inline bool parse_nginx_conf(std::string_view text, const FileCtx& f, NginxState
             continue;
         }
         if (stmt.empty()) { // a stray `;` or `{`
-            if (tok.kind == K::open)
+            if (tok.kind == K::open) {
+                if (!detail::may_open(st.blocks.size(), {}, out.end()))
+                    return false;
                 st.blocks.emplace_back();
+            }
             continue;
         }
         const auto name = lower_ascii(stmt[0].text);
@@ -281,6 +288,8 @@ inline bool parse_nginx_conf(std::string_view text, const FileCtx& f, NginxState
             args.push_back(stmt[i].text);
         stmt.clear();
         if (tok.kind == K::open) {
+            if (!detail::may_open(st.blocks.size(), name, out.end()))
+                return false;
             if (name == "server")
                 st.server = NginxServer{.ordinal = ++st.servers_opened, .context = detail::nginx_level(st)};
             st.blocks.push_back(name);
@@ -310,8 +319,11 @@ inline bool parse_nginx_conf(std::string_view text, const FileCtx& f, NginxState
             for (std::size_t i = 1; i < args.size(); ++i)
                 if (args[i] == "ssl") {
                     st.server->tls = true;
-                    if (st.server->first_listen.empty() && !args.empty())
+                    if (st.server->first_listen.empty() && !args.empty()) {
+                        if (!detail::name_fits(args[0], out.end()))
+                            return false;
                         st.server->first_listen = args[0];
+                    }
                 }
             continue;
         }
@@ -474,6 +486,8 @@ inline bool parse_apache_conf(std::string_view text, const FileCtx& f, ApacheSta
                 if (!a.empty())
                     sec.endpoint = a[0];
             }
+            if (!detail::may_open(st.sections.size(), sec.name, out.end()) || !detail::name_fits(sec.endpoint, out.end()))
+                return false; // an Apache section (or its endpoint) too deep or too long to keep ends the source
             st.sections.push_back(std::move(sec));
             return true;
         }

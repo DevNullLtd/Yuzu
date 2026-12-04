@@ -97,8 +97,10 @@ inline bool parse_swanctl_conf(std::string_view text, const FileCtx& f, SwanctlS
             const auto name = std::string(trim(line.substr(0, line.size() - 1)));
             if (st.path.empty() && lower_ascii(name) == "secrets")
                 st.skip_depth = 1;
-            else
+            else if (detail::may_open(st.path.size(), name, out.end()))
                 st.path.push_back(name);
+            else
+                return false; // too deep or too long to keep: the source ends partial
             return true;
         }
         if (line[0] == '}') {
@@ -319,6 +321,21 @@ inline void nm_canon(std::string& key, std::string& value) {
 /// source directory and the keyfile's ordinal (never its name, which NetworkManager takes from the connection
 /// id: a Wi-Fi name or a person).
 inline bool parse_nm_keyfile(std::string_view text, const FileCtx& f, Emitter& out) {
+    // parse_ini builds a map of the whole file, so a file with too many section headers (or one too long to keep)
+    // is not handed to it: the source is partial, and this file is not read.
+    std::size_t headers = 0;
+    bool fits = true;
+    for_each_line(text, [&](std::size_t, std::string_view line) {
+        line = trim(line);
+        if (line.starts_with('[') && (++headers > kMaxIniSections || !detail::name_fits(line, out.end()))) {
+            out.end().partial(reason::config_over_parse_bound);
+            fits = false;
+            return false;
+        }
+        return true;
+    });
+    if (!fits)
+        return true;
     const auto doc = yuzu::shared::parse_ini(text, detail::nm_canon);
     const auto find = [&](std::string_view section, std::string_view key) -> const std::string* {
         const auto s = doc.sections.find(std::string(section));

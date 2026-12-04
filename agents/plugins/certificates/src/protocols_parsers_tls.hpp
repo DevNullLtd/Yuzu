@@ -352,6 +352,8 @@ inline bool parse_openssl_cnf(std::string_view text, const FileCtx& f, OpensslSt
             const auto close = line.find(']');
             st.current_section = close == std::string_view::npos ? std::string{} : std::string(trim(line.substr(1, close - 1)));
             const auto& name = st.current_section;
+            if (!detail::name_fits(name, out.end())) // a section name is kept in the passed set
+                return false;
             const bool named = name == st.root_section || name == st.ssl_section || st.scope_of.contains(name);
             if (!name.empty() && !named && !st.passed_sections.contains(name)) {
                 if (st.passed_sections.size() < kMaxOpensslPassedSections)
@@ -389,12 +391,23 @@ inline bool parse_openssl_cnf(std::string_view text, const FileCtx& f, OpensslSt
             out.end().partial(reason::unsupported_layout);
         };
         if (kv->key == "openssl_conf" && cur.empty()) {
+            if (!detail::name_fits(kv->value, out.end()))
+                return false;
             st.root_section = std::string(kv->value);
             names_passed();
         } else if (kv->key == "ssl_conf" && !st.root_section.empty() && cur == st.root_section) {
+            if (!detail::name_fits(kv->value, out.end()))
+                return false;
             st.ssl_section = std::string(kv->value);
             names_passed();
         } else if (!st.ssl_section.empty() && cur == st.ssl_section) {
+            // a section name held for the rest of the source: its count and both strings are bounded
+            if (!detail::name_fits(kv->value, out.end()) || !detail::name_fits(kv->key, out.end()))
+                return false;
+            if (st.scope_of.size() >= kMaxOpensslScopeNames && !st.scope_of.contains(std::string(kv->value))) {
+                out.end().partial(reason::config_over_parse_bound);
+                return false;
+            }
             st.scope_of.emplace(std::string(kv->value), kv->key);
             names_passed();
         } else if (const auto at = st.scope_of.find(cur); at != st.scope_of.end() && allow_listed(kOpensslKeys, kv->key)) {

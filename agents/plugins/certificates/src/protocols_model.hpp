@@ -181,6 +181,23 @@ enum class CoverageState { complete, partial, inaccessible, unsupported, not_att
     return "not_attempted";
 }
 
+// ---------------------------------------------------------------------------
+// Parser state that outlives a line
+// ---------------------------------------------------------------------------
+// A parser keeps state across lines (open blocks, the words of a statement, names the chain refers to). Its
+// count and every string in it are bounded when captured, never after: one more ends the source (the parser
+// stops and the source is partial, config_over_parse_bound). Memory held by a parser is then the row in hand
+// plus these small bounds plus one file buffer per include level.
+
+/// Open blocks (nginx blocks, Apache sections, swanctl path) a parser holds at once.
+inline constexpr std::size_t kMaxBlockDepth = 32;
+/// Words of one nginx statement held before its `;`.
+inline constexpr std::size_t kMaxStatementWords = 1024;
+/// Section names an openssl.cnf chain may name (ssl_conf section entries).
+inline constexpr std::size_t kMaxOpensslScopeNames = 64;
+/// Section headers of a keyfile handed to the INI reader, which builds a map of the whole file.
+inline constexpr std::size_t kMaxIniSections = 64;
+
 /// Coverage reasons: the closed set a source can end with.
 namespace reason {
 inline constexpr std::string_view absent = "absent";
@@ -301,6 +318,25 @@ inline bool bound_row(Binding& b) {
 inline bool bound_row(Row& row) {
     return std::visit([](auto& r) { return bound_row(r); }, row);
 }
+
+namespace detail {
+/// True when `name` is small enough to keep (kMaxProtoMetaBytes); otherwise the source is partial with
+/// config_over_parse_bound and the caller stops the parse.
+[[nodiscard]] inline bool name_fits(std::string_view name, ParseEnd& end) {
+    if (name.size() <= kMaxProtoMetaBytes)
+        return true;
+    end.partial(reason::config_over_parse_bound);
+    return false;
+}
+
+/// True when a block named `name` may be opened on a stack of `depth`: under kMaxBlockDepth and a kept name.
+[[nodiscard]] inline bool may_open(std::size_t depth, std::string_view name, ParseEnd& end) {
+    if (depth < kMaxBlockDepth)
+        return name_fits(name, end);
+    end.partial(reason::config_over_parse_bound);
+    return false;
+}
+} // namespace detail
 
 /// The one way a parser leaves a row: bounds it, notes value_over_bound, offers it to the sink.
 /// emit() returns false once the sink refused a row; the parser must then stop.

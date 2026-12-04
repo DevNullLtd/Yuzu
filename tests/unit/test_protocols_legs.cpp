@@ -926,6 +926,21 @@ TEST_CASE("protocols legs: a NetworkManager keyfile or an OpenVPN profile named 
     CHECK(collect(find(plan_linux(), "linux.sshd"), s).rows[0].find("|/etc/ssh/sshd_config:1|") != std::string::npos);
 }
 
+TEST_CASE("protocols legs: a parser that ends its source at a state bound stops the whole source, coverage partial",
+          "[protocols][legs]") {
+    Fake f;
+    std::string words = "ssl_protocols";
+    for (int i = 0; i < 2000; ++i)
+        words += " TLSv1.2";
+    f.files["/etc/nginx/nginx.conf"] = "http { include big.conf; ssl_protocols TLSv1.3; }\n";
+    f.files["/etc/nginx/big.conf"] = words + ";\n";
+    const auto g = collect(find(plan_linux(), "linux.nginx"), f);
+    CHECK(g.end.state == CoverageState::partial);
+    CHECK(g.end.reason == reason::config_over_parse_bound);
+    CHECK_FALSE(g.end.interrupted);
+    CHECK(g.rows.empty()); // the line after the include was never read, and no default row was claimed
+}
+
 TEST_CASE("protocols legs: glob_match treats a `[` with no closing `]` as a literal character", "[protocols][legs]") {
     CHECK(glob_match("a[b", "a[b"));
     CHECK_FALSE(glob_match("a[b", "ab"));

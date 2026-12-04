@@ -621,6 +621,70 @@ TEST_CASE("protocols ipsec: an include a parser has no function for is a coverag
           }).end.state == CoverageState::complete);
 }
 
+TEST_CASE("protocols ipsec: swanctl, openssl.cnf and keyfile state is bounded when captured, and one more ends the source",
+          "[protocols][ipsec]") {
+    const auto ends_partial = [](const Run& r) {
+        return r.end.state == CoverageState::partial && r.end.reason == reason::config_over_parse_bound;
+    };
+    // swanctl: a path deeper than the cap ends the source at the cap; a block name too long does too.
+    std::string deep;
+    for (int i = 0; i < 100; ++i)
+        deep += "b" + std::to_string(i) + " {\n";
+    SwanctlState sw;
+    sw.root = "/etc/swanctl";
+    const auto s = run([&](Emitter& out) {
+        CHECK_FALSE(parse_swanctl_conf(deep, ctx("linux.strongswan", "strongswan", Family::ipsec, "/etc/swanctl/swanctl.conf"), sw, out, nullptr));
+    });
+    CHECK(ends_partial(s));
+    CHECK(sw.path.size() == kMaxBlockDepth);
+    SwanctlState sw_name;
+    CHECK(ends_partial(run([&](Emitter& out) {
+        CHECK_FALSE(parse_swanctl_conf(std::string(kMaxProtoMetaBytes + 1, 'c') + " {\n", ctx("a", "b", Family::ipsec, "p"), sw_name, out, nullptr));
+    })));
+
+    // openssl.cnf: more than 64 names in the ssl_conf section, and a section name too long, end the source.
+    std::string chain = "openssl_conf = r\n[r]\nssl_conf = s\n[s]\n";
+    for (std::size_t i = 0; i <= kMaxOpensslScopeNames; ++i)
+        chain += "n" + std::to_string(i) + " = sect" + std::to_string(i) + "\n";
+    OpensslState os;
+    const auto o = run([&](Emitter& out) {
+        CHECK_FALSE(parse_openssl_cnf(chain, ctx("linux.openssl", "openssl", Family::tls, "/etc/ssl/openssl.cnf"), os, out, nullptr));
+    });
+    CHECK(ends_partial(o));
+    CHECK(os.scope_of.size() == kMaxOpensslScopeNames);
+    std::string exact = "openssl_conf = r\n[r]\nssl_conf = s\n[s]\n";
+    for (std::size_t i = 0; i < kMaxOpensslScopeNames; ++i)
+        exact += "n" + std::to_string(i) + " = sect" + std::to_string(i) + "\n";
+    OpensslState os_ok;
+    CHECK(run([&](Emitter& out) {
+              REQUIRE(parse_openssl_cnf(exact, ctx("linux.openssl", "openssl", Family::tls, "/etc/ssl/openssl.cnf"), os_ok, out, nullptr));
+          }).end.state == CoverageState::complete);
+    OpensslState os_name;
+    CHECK(ends_partial(run([&](Emitter& out) {
+        CHECK_FALSE(parse_openssl_cnf("[" + std::string(kMaxProtoMetaBytes + 1, 's') + "]\n", ctx("a", "b", Family::tls, "p"), os_name, out, nullptr));
+    })));
+
+    // A keyfile with more than 64 section headers is not handed to the INI reader.
+    std::string headers = "[802-1x]\neap=tls\nca-cert=/etc/ca.pem\n";
+    for (std::size_t i = 1; i < kMaxIniSections; ++i)
+        headers += "[extra" + std::to_string(i) + "]\nx=1\n";
+    const auto nm_ok = run([&](Emitter& out) {
+        REQUIRE(parse_nm_keyfile(headers, ctx("linux.networkmanager", "networkmanager", Family::tls, "/etc/NM/#1"), out));
+    });
+    CHECK(nm_ok.end.state == CoverageState::complete);
+    CHECK(nm_ok.rows.size() == 2);
+    headers += "[one_too_many]\n";
+    const auto nm = run([&](Emitter& out) {
+        REQUIRE(parse_nm_keyfile(headers, ctx("linux.networkmanager", "networkmanager", Family::tls, "/etc/NM/#1"), out));
+    });
+    CHECK(ends_partial(nm));
+    CHECK(nm.rows.empty()); // this file was not read
+    const auto nm_long = run([&](Emitter& out) {
+        REQUIRE(parse_nm_keyfile("[" + std::string(kMaxProtoMetaBytes + 1, 'k') + "]\n", ctx("a", "b", Family::tls, "p"), out));
+    });
+    CHECK(ends_partial(nm_long));
+}
+
 TEST_CASE("protocols ipsec: a sink that returns false stops these parsers", "[protocols][ipsec]") {
     std::size_t seen = 0;
     ParseEnd end;
