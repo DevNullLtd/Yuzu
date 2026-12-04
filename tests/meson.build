@@ -254,6 +254,9 @@ endif
 # procfetch is a demo plugin built only when build_examples is on (#4262); a test that loads it
 # skips itself when the library is absent.
 procfetch_test_dep = build_examples ? [procfetch_plugin_lib] : []
+# Same for the example plugin (ADR-3011): test_command_secrets.cpp loads it and skips itself when
+# the library is absent, so -Dbuild_examples=false still configures.
+example_test_dep = build_examples ? [example_plugin_lib] : []
 
 agent_test_exe = executable(
   'yuzu_agent_tests',
@@ -992,7 +995,7 @@ agent_test_exe = executable(
                 power_health_plugin_lib,
                 autoruns_plugin_lib,  # Wave 7 PR7.1
                 app_usage_plugin_lib,  # Wave 7b PR7b.3
-                example_plugin_lib,  # ADR-3011: test_command_secrets.cpp loads the real reference plugin
+                example_test_dep,  # ADR-3011: test_command_secrets.cpp loads the real reference plugin by path
                 echo_plugin_lib,  # #1567/#1846 real-plugin test
                 execution_artifacts_plugin_lib,  # Wave 7b PR7b.1
                 privacy_permissions_plugin_lib,  # Wave 8 PR8.5
