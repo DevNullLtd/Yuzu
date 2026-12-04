@@ -21,8 +21,8 @@
 /// `derive_forensics_plugin_set` refuses a plugin whose rows disagree. The results of every
 /// certificates action are withheld from a reader without a global `Forensics:Read`, exactly
 /// like the stored rows of a plugin on the `Forensics` securable (the same set, the same SQL
-/// exclusion, the same `response.forensics.read` audit row). Results stored before the flag was
-/// set are read under it too. Dispatch stays on the row's own securable and gate, so none of this
+/// exclusion, the same `response.forensics.read` audit row). The tier of a stored row is decided
+/// when it is read, by the plugin that wrote it. Dispatch stays on the row's own securable and gate, so none of this
 /// changes who can launch an action. There is no second read tier and no second permission
 /// check; `tests/test_file_search_read_tier_tripwire.py` pins the flag to this fragment.
 namespace yuzu::server::capdecls {
