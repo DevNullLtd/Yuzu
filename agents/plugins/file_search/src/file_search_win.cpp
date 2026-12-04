@@ -9,6 +9,11 @@
  * WALK AND EXTENTS ONLY. No NTFS metadata enumeration. A Windows walk never crosses a volume: a mount point
  * is a reparse entry and is skipped, so the plan holds ONE unit, the volume of the root.
  *
+ * ONE OF TWO WINDOWS LEGS. The WinFs of this file is file_search's own leg of the walker seam: it binds
+ * agent-core confined_fs, which a shared leaf in agents/shared may not include, and it carries the cloud rules
+ * below. The component inventory plugin walks through the shared no-reparse leg (agents/shared/fs_walk_win.hpp),
+ * which reads file content and is not used here. Converging the two is #9311.
+ *
  * THE PLUGIN OPENS NOTHING BY PATH. The volume root is opened by its GUID path with confined_fs::open_root
  * (so a drive letter re-pointed between slices cannot move it) and every directory below it, every hop of the
  * root path included, with confined_fs::open_dir_at: parent-handle-relative, no reparse followed, long paths
@@ -278,8 +283,8 @@ namespace {
 
 /// Why a hop or a directory could not be had, already read in the walk's two vocabularies.
 struct OpenFailure {
-    ci::RootState root{ci::RootState::other};
-    ci::ListError list{ci::ListError::unreadable};
+    fsw::RootState root{fsw::RootState::other};
+    fsw::ListError list{fsw::ListError::unreadable};
 };
 
 [[nodiscard]] OpenFailure failure_of(cfs::Reason reason, int os_error, std::uint32_t tag) {
@@ -289,7 +294,7 @@ struct OpenFailure {
 
 /// A directory the handle says is a placeholder (recall or offline bit): closed unread and a dataless gap.
 [[nodiscard]] OpenFailure dataless_failure() {
-    return {ci::RootState::other, ci::ListError::dataless};
+    return {fsw::RootState::other, fsw::ListError::dataless};
 }
 
 [[nodiscard]] std::uint64_t read_u64(const BYTE* p) {
@@ -307,13 +312,13 @@ public:
         : walk_root_(std::move(walk_root)), root_field_(std::move(root_field)),
           stable_(wr::fs_has_stable_ids(fstype)) {}
 
-    [[nodiscard]] ci::RootState root_state() {
+    [[nodiscard]] fsw::RootState root_state() {
         ensure_open();
-        return failure_ ? failure_->root : ci::RootState::ok;
+        return failure_ ? failure_->root : fsw::RootState::ok;
     }
 
-    [[nodiscard]] ci::ListResult list(const std::string& dir, std::size_t cap) {
-        ci::ListResult out;
+    [[nodiscard]] fsw::ListResult list(const std::string& dir, std::size_t cap) {
+        fsw::ListResult out;
         ensure_open();
         if (failure_) {
             out.error = true;
@@ -360,7 +365,7 @@ public:
             // A name that cannot round-trip UTF-8 is a gap (classify): its lossy form may equal a real
             // sibling's, and the walker never merges the two.
             const wr::Listed l = wr::classify(de.meta.attributes, de.meta.reparse_tag, de.name_invalid);
-            ci::DirEntry e;
+            fsw::DirEntry e;
             e.name = std::move(de.name); // moved, not copied: at the caps the names are tens of MB
             e.type = l.type;
             e.gap = l.gap;
@@ -371,7 +376,7 @@ public:
         return out;
     }
 
-    [[nodiscard]] FileFacts facts(const std::string& dir, const ci::DirEntry& entry) {
+    [[nodiscard]] FileFacts facts(const std::string& dir, const fsw::DirEntry& entry) {
         FileFacts f;
         f.extents.state = ExtentsState::failed;
         ensure_open();
@@ -458,7 +463,7 @@ public:
     /// reader gets the unit's volume root exactly as this leg holds it, the label components of the directory
     /// and the entry's name, and re-opens the file itself through confined_fs: this plugin builds no native
     /// path and hands no label to the OS. The identity is passed only where ids are stable (NTFS).
-    [[nodiscard]] VersionFacts version(const std::string& dir, const ci::DirEntry& entry, fsr::FileIdentity id) const {
+    [[nodiscard]] VersionFacts version(const std::string& dir, const fsw::DirEntry& entry, fsr::FileIdentity id) const {
         const auto attributes = static_cast<std::uint32_t>(entry.leg_hint >> 32);
         const auto tag = static_cast<std::uint32_t>(entry.leg_hint & 0xFFFFFFFFu);
         VersionFacts out;
@@ -622,10 +627,10 @@ UnitLeg os_make_leg(const Unit& unit) {
     const auto fs = std::make_shared<WinFs>(unit.walk_root, unit.root_field, unit.fstype);
     UnitLeg leg;
     leg.ops.list = [fs](const std::string& dir, std::size_t cap) { return fs->list(dir, cap); };
-    leg.ops.open_file = [](const std::string&) -> std::optional<ci::FileView> { return std::nullopt; }; // never read
+    leg.ops.open_file = [](const std::string&) -> std::optional<fsw::FileView> { return std::nullopt; }; // never read
     leg.ops.now = [] { return std::chrono::steady_clock::now(); };
-    leg.facts = [fs](const std::string& dir, const ci::DirEntry& entry) { return fs->facts(dir, entry); };
-    leg.version = [fs](const std::string& dir, const ci::DirEntry& entry, fsr::FileIdentity id) {
+    leg.facts = [fs](const std::string& dir, const fsw::DirEntry& entry) { return fs->facts(dir, entry); };
+    leg.version = [fs](const std::string& dir, const fsw::DirEntry& entry, fsr::FileIdentity id) {
         return fs->version(dir, entry, id);
     };
     leg.root_state = [fs](const std::string&) { return fs->root_state(); };
@@ -667,6 +672,12 @@ std::vector<std::string> os_user_roots(const Unit& unit) {
             roots.push_back(*label);
     }
     return roots;
+}
+
+// ---- the package probe ----
+
+PackageProbeFactory os_make_package_probe() {
+    return {}; // package_files is Linux only
 }
 
 /// A PE declares a product name: a Windows search can answer a product filter.

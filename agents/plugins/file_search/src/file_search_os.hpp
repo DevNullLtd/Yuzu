@@ -22,6 +22,8 @@
  *   os_user_roots          profile directories of the unit's volume that the built-in `/home`-style rule does
  *                          not reach, as labels in the unit's own namespace. Called on the slice's worker; a
  *                          failure returns none.
+ *   os_make_package_probe  the probe factory of the package_files action: Linux only, empty elsewhere. The
+ *                          factory is called on the slice's worker.
  */
 #pragma once
 
@@ -45,6 +47,32 @@
 
 namespace yuzu::file_search {
 
+// ---- the probe of one package path (the package_files action, file_search_package.hpp) ----
+
+/// What a path turned out to be, reached from "/" hop by hop with no link followed. `link`: a component is
+/// a link, nothing past it was opened. `unreadable` covers every failure but a refusal, and anything that
+/// is neither a regular file, a directory nor a link.
+enum class ProbeKind { file, directory, link, missing, denied, unreadable };
+
+struct ProbeResult {
+    ProbeKind kind{ProbeKind::unreadable};
+    bool first_hop_link{false}; // the link is the FIRST component and the path goes on beneath it
+    FileFacts file;             // `file` only: size, time and extents, from the opened descriptor
+    fsr::FileIdentity id{};     // `file` only
+};
+
+/// One slice's probe. It is made, used and destroyed on the slice's worker and owns every descriptor.
+struct PackageProbe {
+    /// The path of these components below "/"; every one is a valid component and there is at least one.
+    std::function<ProbeResult(const std::vector<std::string>& components)> look;
+    /// The target text of the link `name` at "/", never followed; nullopt when it cannot be had in full.
+    /// Only the merged-usr alias names are read.
+    std::function<std::optional<std::string>(const std::string& name)> link_text;
+};
+
+/// Empty: this OS has no package_files leg.
+using PackageProbeFactory = std::function<PackageProbe()>;
+
 /// What a leg answers for the bounded header read it made through agent core: `completed` only when the call
 /// returned an answer (not on a timeout, a refused worker, or a read in flight or abandoned). Shared by both
 /// OS shells, each of which makes exactly one such call.
@@ -62,6 +90,7 @@ void os_in_worker_environment(const std::function<void()>& body);
 [[nodiscard]] fsr::NameSemantics os_name_semantics();
 [[nodiscard]] std::expected<std::string, RequestError> os_normalise_root(std::string_view raw);
 [[nodiscard]] std::vector<std::string> os_user_roots(const Unit& unit);
+[[nodiscard]] PackageProbeFactory os_make_package_probe();
 [[nodiscard]] bool os_product_filter_supported() noexcept;
 
 } // namespace yuzu::file_search

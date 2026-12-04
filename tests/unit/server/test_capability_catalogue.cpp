@@ -50,6 +50,7 @@
 #include "capability_decls/plugin_action_catalogue_virtualization.hpp"
 #include "capability_decls/plugin_action_catalogue_remote_access_audit.hpp"
 #include "capability_decls/plugin_action_catalogue_process_introspect.hpp"
+#include "capability_decls/plugin_action_catalogue_certificates.hpp"
 #include "capability_decls/plugin_action_catalogue_file_search.hpp"
 #include "approval_continuation.hpp"
 #include "command_capability.hpp"
@@ -183,6 +184,7 @@ struct LabeledSpan {
         {"file_search", capdecls::plugin_action_catalogue_file_search(), false},
         {"middleware", capdecls::plugin_action_catalogue_middleware(), false},
         {"virtualization", capdecls::plugin_action_catalogue_virtualization(), false},
+        {"certificates", capdecls::plugin_action_catalogue_certificates(), false},
         {"core", capdecls::core_dispatch_capabilities(), true},
     };
 }
@@ -191,7 +193,7 @@ struct LabeledSpan {
     // CommandCapabilityRegistry's constructor only accepts a brace-enclosed
     // std::initializer_list (see command_capability.hpp), so this can't be
     // built from the vector programmatically — it mirrors all_labeled_sources()
-    // literally, thirty-four sources exactly as a live composition site would use.
+    // literally, thirty-five sources exactly as a live composition site would use.
     return CommandCapabilityRegistry{
         capdecls::plugin_action_catalogue_content_dist(),
         capdecls::plugin_action_catalogue_a(),
@@ -226,6 +228,7 @@ struct LabeledSpan {
         capdecls::plugin_action_catalogue_file_search(),
         capdecls::plugin_action_catalogue_middleware(),
         capdecls::plugin_action_catalogue_virtualization(),
+        capdecls::plugin_action_catalogue_certificates(),
         capdecls::core_dispatch_capabilities(),
     };
 }
@@ -735,20 +738,23 @@ TEST_CASE("capability catalogue: process_introspect.inspect pins its exact class
     check_row(*classified);
 }
 
-/// Exact-row pin for `file_search.search`: dispatched under the existing `FileRetrieval` securable
-/// with AdminOrApproval (NOT the single-target Forensics securable, so a search stays launchable at
-/// a group or the fleet), High risk, and its stored rows in the Forensics read tier through the
-/// catalogue flag. The generic invariants accept ANY seeded securable and ANY stored-row tier, so
-/// without this pin a silent re-typing, or a dropped flag that would make the stored file names
-/// readable at Response:Read, ships green. Checked on the fragment AND as the composed registry
-/// classifies it. One row covers the action at the top tier; contents or a hash would be a new action.
-TEST_CASE("capability catalogue: file_search.search pins its exact classification",
+/// Exact-row pin for `file_search.search` and `.package_files`: dispatched under the existing
+/// `FileRetrieval` securable with AdminOrApproval (NOT the single-target Forensics securable, so a
+/// search stays launchable at a group or the fleet), High risk, and their stored rows in the Forensics
+/// read tier through the catalogue flag. The generic invariants accept ANY seeded securable and ANY
+/// stored-row tier, so without this pin a silent re-typing, or a dropped flag that would make the stored
+/// file names readable at Response:Read, ships green. The two rows differ in the continuation parameter
+/// only: `package_files` declares none, so each of its calls is approved on its own. Checked on the
+/// fragment AND as the composed registry classifies it. One row covers each action at the top tier;
+/// contents or a hash would be a new action.
+TEST_CASE("capability catalogue: file_search.search and .package_files pin their exact classification",
           "[server][dispatch][capability]") {
     const auto rows = capdecls::plugin_action_catalogue_file_search();
-    REQUIRE(rows.size() == 1);
-    const auto check_row = [](const CommandCapability& r) {
+    REQUIRE(rows.size() == 2);
+    const auto check_row = [](const CommandCapability& r, std::string_view action,
+                              std::string_view continuation) {
         CHECK(r.plugin == "file_search");
-        CHECK(r.action == "search");
+        CHECK(r.action == action);
         CHECK(r.dispatch_class == DispatchClass::ReadOnly);
         CHECK(r.mutability == Mutability::None);
         CHECK(r.securable == "FileRetrieval");
@@ -758,15 +764,60 @@ TEST_CASE("capability catalogue: file_search.search pins its exact classificatio
         CHECK(r.execute_gate == ExecuteGate::AdminOrApproval);
         CHECK(r.stored_rows == StoredRowTier::ForensicsRead);
         // The resume parameter that lets ONE approval cover every slice of a search.
-        CHECK(r.continuation_param == "cursor");
-        CHECK(approval_continuation::covered_param(r) == "cursor");
+        CHECK(r.continuation_param == continuation);
+        CHECK(approval_continuation::covered_param(r) == continuation);
         CHECK_FALSE(r.system_reserved);
     };
-    check_row(rows.front());
     auto registry = build_registry(all_labeled_sources());
-    const auto classified = registry.classify("file_search", "search");
-    REQUIRE(classified.has_value());
-    check_row(*classified);
+    const std::array<std::pair<std::string_view, std::string_view>, 2> expected{
+        {{"search", "cursor"}, {"package_files", ""}}};
+    for (std::size_t i = 0; i < expected.size(); ++i) {
+        const auto [action, continuation] = expected[i];
+        INFO("action=" << action);
+        check_row(rows[i], action, continuation);
+        const auto classified = registry.classify("file_search", action);
+        REQUIRE(classified.has_value());
+        check_row(*classified, action, continuation);
+    }
+}
+
+/// Exact-row pin for the certificates rows: every one is on the existing `Security` securable at
+/// its own gate and every one carries the Forensics read flag, because the tier is per plugin. `discover`
+/// is an ordinary `Security:Read` row like `list` and declares no continuation parameter (its sealed
+/// cursor is the agent's, never retained by the server).
+/// The generic invariants accept ANY stored-row tier, so without this pin a dropped flag on one
+/// row would only surface as a boot refusal.
+TEST_CASE("capability catalogue: the certificates rows pin their exact classification and tier",
+          "[server][dispatch][capability][forensics]") {
+    const auto rows = capdecls::plugin_action_catalogue_certificates();
+    REQUIRE(rows.size() == 4);
+    const auto check_row = [](const CommandCapability& r, std::string_view action, DispatchClass dc,
+                              Mutability m, authz::Operation op, authz::RiskTier risk,
+                              ExecuteGate gate) {
+        INFO("action=" << action);
+        CHECK(r.plugin == "certificates");
+        CHECK(r.action == action);
+        CHECK(r.dispatch_class == dc);
+        CHECK(r.mutability == m);
+        CHECK(r.securable == "Security");
+        CHECK(r.operation == op);
+        CHECK(r.risk_tier == risk);
+        CHECK(r.execute_gate == gate);
+        CHECK(r.stored_rows == StoredRowTier::ForensicsRead);
+        CHECK(r.continuation_param.empty());
+        CHECK_FALSE(r.system_reserved);
+    };
+    auto registry = build_registry(all_labeled_sources());
+    for (const auto& r : rows) {
+        const auto classified = registry.classify(r.plugin, r.action);
+        REQUIRE(classified.has_value());
+        if (r.action == "list" || r.action == "details" || r.action == "discover")
+            check_row(*classified, r.action, DispatchClass::ReadOnly, Mutability::None,
+                      authz::Operation::Read, authz::RiskTier::Low, ExecuteGate::None);
+        else
+            check_row(*classified, r.action, DispatchClass::Destructive, Mutability::Irreversible,
+                      authz::Operation::Delete, authz::RiskTier::High, ExecuteGate::AdminOrApproval);
+    }
 }
 
 /// The continuation declaration is an authority: a row that declares one lets a single approval
@@ -1125,9 +1176,11 @@ TEST_CASE("capability catalogue: every Forensics-securable plugin is in the resp
     // change for anyone who holds Response:Read but not Forensics:Read.
     // Plus the unresolved-provenance sentinel (#4990): a response whose command id has no server
     // dispatch record is stored under it and is Forensics-tier everywhere.
-    // `file_search` is Forensics-tier through the stored-row flag on its row (its dispatch securable
-    // is FileRetrieval, so it is not one of the `forensics_rows` counted above).
-    CHECK(set->names() == std::vector<std::string>{"app_usage", "browser_inventory",
+    // `file_search` and `certificates` are Forensics-tier through the stored-row flag on their rows
+    // (their dispatch securables are FileRetrieval and Security, so they are not among the
+    // `forensics_rows` counted above). Every certificates result, already stored ones included, is
+    // read under the tier from this build on: docs/user-manual/upgrading.md records it.
+    CHECK(set->names() == std::vector<std::string>{"app_usage", "browser_inventory", "certificates",
                                                    "execution_artifacts", "file_search",
                                                    "privacy_permissions", "process_introspect",
                                                    "remote_access_audit", "~unverified"});
@@ -1149,7 +1202,7 @@ TEST_CASE("capability catalogue: every Forensics-securable plugin is in the resp
             CHECK(std::ranges::binary_search(set->names(), lower));
         }
     }
-    CHECK(flagged_rows == 1);
+    CHECK(flagged_rows == 6); // file_search.search and .package_files, and the four certificates rows
 }
 
 // #4990: the unresolved-provenance sentinel "~unverified" is safe as a stored plugin label only

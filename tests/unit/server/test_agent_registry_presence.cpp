@@ -1086,8 +1086,8 @@ TEST_CASE("ids_missing_plugin does not withhold an agent that became local durin
     CHECK(outcome("not_confirmed") == 1.0); // the agent that became local during the read
 }
 
-// A held `stream_mu` means a send to that session is in flight: it must read as HAVING a path and
-// the dispatch gate must not block behind it.
+// A held `stream_mu` means the session's connection fields are being read or published: it must
+// read as HAVING a path and the dispatch gate must not block behind it.
 TEST_CASE("no-delivery-path predicates never block behind a held stream_mu",
           "[server][dispatch][ha]") {
     EventBus bus;
