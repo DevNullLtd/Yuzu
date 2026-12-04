@@ -1,0 +1,99 @@
+#pragma once
+
+/// @file outbound_http_client.hpp
+/// The ONE place an outbound httplib client of the server is given its response policy (#8209).
+/// Every `httplib::Client` / `SSLClient` / `ClientImpl` the server constructs is passed to
+/// `harden_outbound_client` right after construction, before any request. EXTEND this, never set
+/// the three knobs below at a call site (`tests/test_server_http_no_decompress_lexical.py` bans
+/// `set_decompress(`, `set_default_headers(` and a client `set_payload_max_length(` everywhere else
+/// in server/core/src, and requires the call for every construction).
+///
+/// POLICY.
+///  - The client never decodes a response (`set_decompress(false)`). This build compiles
+///    `CPPHTTPLIB_BROTLI_SUPPORT`; a peer chooses the encoding whatever the request said, so the
+///    decoder would otherwise run on bytes from an operator-named peer.
+///  - Every request carries `Accept-Encoding: identity`. httplib adds `Accept-Encoding: br` itself
+///    when the header is absent, and `set_decompress(false)` does not stop that.
+///  - The response body is bounded by a CLOSED set of caps (`OutboundBodyCap`). The cap is a
+///    strong enum so a zero (httplib reads 0 as unbounded) or a bare literal cannot be passed.
+///    An over-cap response makes the request fail: the Result is falsy (`Error::Read`) and the
+///    status line is not available to the caller.
+///  - A consumer that READS the body calls `response_is_identity_encoded` before any use of the
+///    body, on every status (a non-200 branch included), and refuses a response that is not. A
+///    status-only consumer never reads the body and needs no check.
+///
+/// Pure: no I/O, no store or wire types.
+
+#include <httplib.h>
+
+#include <cstddef>
+#include <concepts>
+#include <string>
+#include <string_view>
+
+namespace yuzu::server {
+
+/// Response body caps, a CLOSED set. A new value is a reviewed addition here, never a literal at a
+/// call site.
+enum class OutboundBodyCap : std::size_t {
+    /// Sites that read only the status (webhook / offload delivery, analytics ack, health-check).
+    StatusOnly = 1024 * 1024,
+    /// A token endpoint, OIDC discovery or JWKS: small JSON documents.
+    Token = 256 * 1024,
+    /// One Microsoft Graph page (`$top=999`).
+    Graph = 16 * 1024 * 1024,
+    /// One NVD 2.0 page (2000 CVEs). Equal to httplib's own default, kept as an explicit name.
+    NvdPage = 100 * 1024 * 1024,
+};
+
+template <typename C>
+concept OutboundHttpClient = std::same_as<C, httplib::Client> ||
+                             std::same_as<C, httplib::ClientImpl> ||
+                             std::same_as<C, httplib::SSLClient>;
+
+/// `httplib::Client` wraps a `ClientImpl` rather than deriving from it, so one function cannot take
+/// a `ClientImpl&`; the three types are the closed set the server constructs.
+template <OutboundHttpClient C>
+void harden_outbound_client(C& client, OutboundBodyCap cap) {
+    client.set_decompress(false);
+    client.set_default_headers({{"Accept-Encoding", "identity"}});
+    client.set_payload_max_length(static_cast<std::size_t>(cap));
+}
+
+namespace detail {
+[[nodiscard]] inline bool is_identity_token(std::string_view t) {
+    while (!t.empty() && (t.front() == ' ' || t.front() == '\t'))
+        t.remove_prefix(1);
+    while (!t.empty() && (t.back() == ' ' || t.back() == '\t'))
+        t.remove_suffix(1);
+    if (t.size() != 8)
+        return t.empty(); // an empty list element names no encoding
+    constexpr std::string_view kIdentity = "identity";
+    for (std::size_t i = 0; i < kIdentity.size(); ++i) {
+        const char c = t[i] >= 'A' && t[i] <= 'Z' ? static_cast<char>(t[i] - 'A' + 'a') : t[i];
+        if (c != kIdentity[i])
+            return false;
+    }
+    return true;
+}
+} // namespace detail
+
+/// True when the response carries no `Content-Encoding`, or every token of every
+/// `Content-Encoding` line is `identity` (case-insensitive). Reads ALL header lines.
+[[nodiscard]] inline bool response_is_identity_encoded(const httplib::Response& res) {
+    const auto range = res.headers.equal_range("Content-Encoding");
+    for (auto it = range.first; it != range.second; ++it) {
+        std::string_view v = it->second;
+        while (true) {
+            const auto comma = v.find(',');
+            if (!detail::is_identity_token(v.substr(0, comma)))
+                return false;
+            if (comma == std::string_view::npos)
+                break;
+            v.remove_prefix(comma + 1);
+        }
+    }
+    return true;
+}
+
+} // namespace yuzu::server

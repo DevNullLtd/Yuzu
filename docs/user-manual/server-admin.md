@@ -260,6 +260,19 @@ directory sync, the group-mapping save and `POST /api/settings/mcp`) write an `a
 first and refuse with `503` if it cannot be stored, and refuse a cross-site browser request with
 `403`.
 
+### Responses from the servers Yuzu calls
+
+Every outbound HTTP request the server makes (sign-in provider discovery, key set and token calls,
+the NVD feed, directory sync, webhook and offload-target deliveries, analytics sinks and the
+`--healthcheck` probe) asks for `Accept-Encoding: identity`, never decompresses the answer, and reads
+at most a fixed number of response bytes: 256 KiB from a token or sign-in provider endpoint, 16 MiB
+for one directory-sync page, 100 MiB for one NVD page and 1 MiB where only the status code is used.
+A peer that answers with a compressed `Content-Encoding` is refused wherever the server reads the
+body (sign-in provider, NVD, directory sync); the log names the integration and never the peer's
+header value, and the NVD fetch fails as a parse failure. A webhook or offload receiver whose answer
+exceeds 1 MiB is recorded as `connection_failed`, because the status line of an over-cap answer is
+not available.
+
 ---
 
 ## Configuration Files

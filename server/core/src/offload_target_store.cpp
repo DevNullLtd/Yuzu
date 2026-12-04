@@ -3,6 +3,7 @@
 #include "delivery_pool_metrics.hpp"
 
 #include "outbound_destination_guard.hpp"
+#include "outbound_http_client.hpp"
 #include "outbound_url_policy.hpp"
 
 #include "mcp_jsonrpc.hpp" // mcp::json_exceeds_depth / kMcpMaxJsonDepth: shared #2437 depth guard
@@ -926,6 +927,7 @@ void OffloadTargetStore::deliver_single(const OffloadDeliveryTarget& tgt,
         httplib::Result result;
         for (const auto& ip : targets) {
             httplib::Client cli(scheme + "://" + host_port);
+            harden_outbound_client(cli, OutboundBodyCap::StatusOnly);
             if (!ip.empty())
                 cli.set_hostname_addr_map({{vetted.host, ip}});
             cli.set_connection_timeout(5);
@@ -946,8 +948,9 @@ void OffloadTargetStore::deliver_single(const OffloadDeliveryTarget& tgt,
             status_code = result->status;
         } else {
             error = "connection_failed";
-            spdlog::warn("OffloadTargetStore: delivery to {} (target {}) failed: connection error",
-                         url_log_host(tgt.url), tgt.id);
+            spdlog::warn("OffloadTargetStore: delivery to {} (target {}) failed: no usable response (connect failure, or a response over the {} byte cap)",
+                         url_log_host(tgt.url), tgt.id,
+                         static_cast<std::size_t>(OutboundBodyCap::StatusOnly));
         }
     } catch (const std::exception& ex) {
         error = ex.what();
