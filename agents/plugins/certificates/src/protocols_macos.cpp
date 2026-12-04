@@ -1,0 +1,31 @@
+/**
+ * protocols_macos.cpp -- the macOS boundaries of the protocol report. Every decision, including the
+ * /etc, /var and /tmp to /private alias (macos_private_alias), is in protocols_legs.hpp; the file and
+ * directory binding is shared (protocols_linux.cpp).
+ *
+ * The argv runner is deliberately NOT bound in this stage: mac.profiles reports `profiles_not_readable`
+ * until its spike proves `/usr/bin/profiles show -output stdout-xml` and the argv is bound together with
+ * its sink-manifest row (docs/agent-spawn-sink-manifest.md).
+ */
+#include "protocols_legs.hpp"
+
+#if defined(__APPLE__)
+
+#include <fs_walk_posix.hpp>
+#include <macos_network_mounts.hpp>
+
+namespace yuzu::certificates_protocols {
+
+Boundaries make_os_boundaries(std::chrono::steady_clock::time_point deadline) {
+    const auto mounts = yuzu::shared::read_macos_network_mounts().value_or(std::vector<std::string>{});
+    const auto ops = std::make_shared<const yuzu::shared::fs_walk::FsOps>(yuzu::shared::fs_walk::make_fs_ops(mounts));
+    Boundaries b;
+    b.read_file = [mounts, deadline](const std::string& path) { return read_config_file(path, mounts, deadline); };
+    b.list_dir = [ops, mounts](const std::string& dir, std::size_t max) { return list_config_dir(*ops, dir, max, mounts); };
+    b.out_of_time = [deadline] { return std::chrono::steady_clock::now() >= deadline; };
+    return b;
+}
+
+} // namespace yuzu::certificates_protocols
+
+#endif // defined(__APPLE__)

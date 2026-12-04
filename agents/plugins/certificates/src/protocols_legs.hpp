@@ -30,6 +30,8 @@
 #include "protocols_parsers_ssh.hpp"
 #include "protocols_parsers_tls.hpp"
 
+#include <fs_walk.hpp>
+
 #include <yuzu/agent/bounded_status.hpp>
 #include <yuzu/agent/win_registry_read.hpp>
 
@@ -37,6 +39,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <functional>
 #include <memory>
@@ -83,7 +86,8 @@ using ReadFileFn = std::function<FileRead(const std::string& path)>;
 enum class ListStatus { ok, absent, unreadable, refused_mount };
 struct ListResult {
     ListStatus status = ListStatus::unreadable;
-    std::vector<std::string> names; ///< entry names, one level
+    std::vector<std::string> names; ///< regular files, one level (no link, no directory)
+    std::vector<std::string> dirs;  ///< subdirectories, one level (no link)
     bool truncated = false;         ///< more than max_entries existed
 };
 using ListDirFn = std::function<ListResult(const std::string& dir, std::size_t max_entries)>;
@@ -318,7 +322,8 @@ public:
 
     /// The names under `dir` that match `leaf`, sorted by bytes; nullopt when the call was not made or
     /// failed (the reason is noted). A truncated listing is a coverage reason.
-    [[nodiscard]] std::optional<std::vector<std::string>> list(const std::string& dir, std::string_view leaf) {
+    [[nodiscard]] std::optional<std::vector<std::string>> list(const std::string& dir, std::string_view leaf,
+                                                               bool want_dirs = false) {
         if (!alive())
             return std::nullopt;
         if (has_dotdot_component(dir)) {
@@ -341,7 +346,7 @@ public:
         if (r.truncated)
             end_.partial(reason::include_entries);
         std::vector<std::string> names;
-        for (const auto& n : r.names)
+        for (const auto& n : want_dirs ? r.dirs : r.names)
             if (glob_match(leaf, n))
                 names.push_back(n);
         std::sort(names.begin(), names.end());
@@ -363,7 +368,7 @@ public:
             for (const auto& base : paths) {
                 if (!detail::has_wild(part)) {
                     next.push_back(first ? part : base + sep + part);
-                } else if (const auto names = list(base.empty() ? std::string(1, sep) : base, part)) {
+                } else if (const auto names = list(base.empty() ? std::string(1, sep) : base, part, j != std::string::npos)) {
                     for (const auto& n : *names)
                         next.push_back(base + sep + n);
                 }
@@ -419,7 +424,7 @@ public:
     /// One registry call: nullopt when it was not made or did not answer (noted). A missing key
     /// (ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND) is an empty answer; a child cap is a reason.
     [[nodiscard]] std::optional<yuzu::agent::win::RegRead> reg(const yuzu::agent::win::RegRequest& req) {
-        if (reg_dead_ || !alive())
+        if (reg_dead_ || !b_.read_reg || !alive())
             return std::nullopt;
         auto r = b_.read_reg(req);
         if (r.status != yuzu::agent::BoundedStatus::Completed) {
@@ -440,7 +445,7 @@ public:
 
     /// A command run on the bounded runner; nullopt when it was not made. The caller judges the result.
     [[nodiscard]] std::optional<RunResult> run(const std::vector<std::string>& argv) {
-        if (!alive())
+        if (!alive() || !b_.run)
             return std::nullopt;
         return b_.run(argv);
     }
@@ -797,8 +802,11 @@ inline SourceSpec mac_profiles() {
     spec.collect = [spec](const Boundaries& b, const RowSink& sink) {
         Src s(b, sink, spec, true, false);
         const auto r = s.run({"/usr/bin/profiles", "show", "-output", "stdout-xml"});
-        if (!r)
+        if (!r) { // interrupted, or the shell has no argv runner (it is bound with the spike's sink row)
+            if (!s.end().interrupted)
+                s.end().note(CoverageState::inaccessible, reason::profiles_not_readable);
             return s.finish(false);
+        }
         if (!r->ran || !r->complete || r->out.empty()) {
             s.end().note(CoverageState::inaccessible, reason::profiles_not_readable);
             return s.finish(false);
@@ -972,6 +980,28 @@ inline SourceSpec mac_managed_prefs() {
     }();
     return plan;
 }
+
+// ---------------------------------------------------------------------------
+// The OS shells (protocols_linux.cpp, protocols_macos.cpp, protocols_win.cpp)
+// ---------------------------------------------------------------------------
+
+/// One regular file read whole through the bounded agent-core content reader: no link followed, no
+/// refused mount, no cloud placeholder, at most kMaxConfigBytes (a larger file is over_bound), the same
+/// deadline on every chunk. Defined once, in protocols_linux.cpp, for every OS.
+[[nodiscard]] FileRead read_config_file(const std::string& path, const std::vector<std::string>& refused_mounts,
+                                        std::chrono::steady_clock::time_point deadline);
+
+/// One directory level through the shared no-link walker leg: files and directories only (a link, a
+/// mount or any other entry is dropped), names as the filesystem reports them. The leg gives no
+/// not-found cause, so a failed open that is not a refusal reads as `absent` (README); a path at or
+/// under a refused mount is refused before any call. Defined once, in protocols_linux.cpp.
+[[nodiscard]] ListResult list_config_dir(const yuzu::shared::fs_walk::FsOps& ops, const std::string& dir,
+                                         std::size_t max_entries, const std::vector<std::string>& refused_mounts);
+
+/// The real boundaries of the OS this plugin is built for; `deadline` is the slice's work budget on
+/// the steady clock: out_of_time() and every file read's budget use it. Exactly one of the three
+/// shells defines it.
+[[nodiscard]] Boundaries make_os_boundaries(std::chrono::steady_clock::time_point deadline);
 
 /// Reads one source (and only that one), streaming its rows to the sink, and says how it ended.
 [[nodiscard]] inline SourceEnd collect_source(const SourceSpec& spec, const Boundaries& b, const RowSink& sink) {

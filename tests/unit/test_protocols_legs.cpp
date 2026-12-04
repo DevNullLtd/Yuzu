@@ -22,7 +22,8 @@ namespace win = yuzu::agent::win;
 struct Fake {
     std::map<std::string, std::string> files;
     std::map<std::string, ReadStatus> file_status;
-    std::map<std::string, std::vector<std::string>> dirs;
+    std::map<std::string, std::vector<std::string>> dirs;    ///< files under a directory
+    std::map<std::string, std::vector<std::string>> subdirs; ///< directories under a directory
     std::map<std::string, ListStatus> dir_status;
     std::vector<std::string> truncated_dirs;
     std::map<std::string, win::RegRead> regs;
@@ -60,11 +61,19 @@ struct Fake {
             }
             const auto it = dirs.find(dir);
             if (it == dirs.end()) {
-                r.status = ListStatus::absent;
+                const auto d = subdirs.find(dir);
+                if (d == subdirs.end()) {
+                    r.status = ListStatus::absent;
+                    return r;
+                }
+                r.status = ListStatus::ok;
+                r.dirs = d->second;
                 return r;
             }
             r.status = ListStatus::ok;
             r.names = it->second;
+            if (const auto d = subdirs.find(dir); d != subdirs.end())
+                r.dirs = d->second;
             r.truncated = std::find(truncated_dirs.begin(), truncated_dirs.end(), dir) != truncated_dirs.end();
             return r;
         };
@@ -524,4 +533,36 @@ TEST_CASE("protocols legs: glob_match follows fnmatch for one component", "[prot
     CHECK(glob_match("*", "anything"));
     CHECK(glob_match("a*b*c", "aXbYc"));
     CHECK_FALSE(glob_match("a*b*c", "aXbY"));
+}
+
+TEST_CASE("protocols legs: a wildcard directory component lists directories, then files, in byte order",
+          "[protocols][legs]") {
+    Fake f;
+    const std::string base = "C:\\ProgramData\\Microsoft\\Wlansvc\\Profiles\\Interfaces";
+    f.subdirs[base] = {"{b-guid}", "{a-guid}"};
+    f.dirs[base + "\\{a-guid}"] = {"p2.xml", "p1.xml", "note.txt"};
+    f.dirs[base + "\\{b-guid}"] = {"p3.xml"};
+    const std::string xml = "<WLANProfile><EapMethod><Type>13</Type></EapMethod></WLANProfile>";
+    for (const auto& p : {"{a-guid}\\p1.xml", "{a-guid}\\p2.xml", "{b-guid}\\p3.xml"})
+        f.files[base + "\\" + p] = xml;
+    const auto g = collect(find(plan_windows(), "win.wlan"), f);
+    CHECK(g.end.state == CoverageState::complete);
+    CHECK(g.rows.size() == 3);
+    std::vector<std::string> reads;
+    for (const auto& c : f.calls)
+        if (c.starts_with("read "))
+            reads.push_back(c);
+    REQUIRE(reads.size() == 3);
+    CHECK(reads[0] == "read " + base + "\\{a-guid}\\p1.xml");
+    CHECK(reads[2] == "read " + base + "\\{b-guid}\\p3.xml");
+}
+
+TEST_CASE("protocols legs: a shell with no argv runner reports the profiles source as not readable", "[protocols][legs]") {
+    Fake f;
+    auto b = f.boundaries();
+    b.run = nullptr;
+    const RowSink sink = [](const Row&) { return true; };
+    const auto end = collect_source(find(plan_macos(), "mac.profiles"), b, sink);
+    CHECK(end.state == CoverageState::inaccessible);
+    CHECK(end.reason == reason::profiles_not_readable);
 }

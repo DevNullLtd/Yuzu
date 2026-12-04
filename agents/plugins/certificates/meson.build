@@ -10,9 +10,16 @@ else
   cert_deps += dependency('openssl', required: true, include_type: 'system')
 endif
 
+# protocols: the OS shells of the protocol report, each #if-gated inside for its own target (empty
+# elsewhere) so every one is listed unconditionally; protocols_linux.cpp also holds the file and directory
+# binding every OS shares. libxml2 (the one global declaration) parses IIS, WLAN profile and plist XML.
+cert_deps += libxml2_dep
+protocols_sources = files('src/protocols_linux.cpp', 'src/protocols_macos.cpp', 'src/protocols_win.cpp')
+
 certificates_plugin_lib = shared_library(
   'certificates',
   files('src/certificates_plugin.cpp'),
+  protocols_sources,
   name_prefix: '',
   include_directories: include_directories('../../shared'),  # macos_console_user.hpp
   dependencies: cert_deps,
