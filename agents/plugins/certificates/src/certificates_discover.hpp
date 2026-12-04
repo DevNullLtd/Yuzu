@@ -29,9 +29,10 @@
 // row. The next slice re-reads and re-decodes the object at that position; when its occ_id equals the pending
 // one it skips that many rows (they are not built) and continues; when another object is there (the source
 // changed) it starts at row 0. The occ and prop rows come first in the fixed order, so the index names the same
-// row whether or not the identity rows follow. PROGRESS: kMaxRowBytes + kTailReserve <= kSliceBytes, so a fresh
-// slice always writes at least one row, so the pending row strictly rises until the object is done and no
-// cursor can repeat for ever. There is NO bound on the number of SANs, extensions, name attributes or
+// row whether or not the identity rows follow. PROGRESS: kMaxRowBytes + kTailReserve <= kSliceBytes is the floor
+// (the operative margin, about 6.8 MiB, also covers the source's coverage row and the byte a row is charged for its
+// newline), so a fresh slice always writes at least one row, so the pending row strictly rises until the object is
+// done and no cursor can repeat for ever. There is NO bound on the number of SANs, extensions, name attributes or
 // properties; the decoded model of ONE object is held in memory (bounded by kMaxObjectBytes of input), row
 // text never is.
 //

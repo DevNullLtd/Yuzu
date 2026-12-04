@@ -42,8 +42,10 @@
  * frames; no row, one line, comes near the 2 MiB output line clamp (command_frames.hpp). The largest row
  * is a 64 KiB property in hex or with every byte escaped (kMaxRowBytes, 192 KiB); kTailReserve covers the
  * cursor row and the trailer only (each source reserves kCoverageRowBytes for its coverage row when it is
- * entered). `static_assert(kMaxRowBytes + kTailReserve <= kSliceBytes)` is why a fresh slice always writes
- * at least one row, so the pending row of a cursor strictly rises.
+ * entered). `static_assert(kMaxRowBytes + kTailReserve <= kSliceBytes)` is the floor behind a fresh slice
+ * always writing at least one row, so the pending row of a cursor strictly rises; the operative margin
+ * (kSliceBytes less kMaxRowBytes and kTailReserve, about 6.8 MiB) also covers the one coverage row a source
+ * reserves and the extra byte a row is charged for its newline.
  */
 #pragma once
 
