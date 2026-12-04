@@ -121,6 +121,18 @@ public:
         StatusBodyPrefixOutcome outcome;
         for (const auto& ip : targets) {
             httplib::Client cli(target_.origin);
+            // The client must be pointed at exactly the host and port that were judged: an origin
+            // httplib cannot parse falls back to a different host on port 80.
+            if (!client_matches_target(cli.host(), cli.port(), vetted.host, target_.port)) {
+                if (options_.metrics)
+                    options_.metrics->counter("yuzu_server_analytics_sink_refused_total",
+                                              {{"cause", "destination_mismatch"}})
+                        .increment();
+                if (throttle_.admit(kRefusedKey))
+                    spdlog::warn("ClickHouseSink: delivery to {} declined - destination_mismatch",
+                                 target_.origin);
+                return false;
+            }
             harden_outbound_client(cli, OutboundBodyCap::StatusOnly);
             // A redirect would carry the POST (and the credential headers) to an address nobody
             // vetted: never followed.

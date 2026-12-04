@@ -1402,8 +1402,9 @@ int main(int argc, char* argv[]) {
             std::cerr << "Invalid --clickhouse-url: " << target.error() << "\n";
             return EXIT_FAILURE;
         }
-        if (!yuzu::server::is_valid_clickhouse_identifier(cfg.clickhouse_database, false)) {
-            std::cerr << "Invalid --clickhouse-database: use letters, digits and underscore only\n";
+        if (!yuzu::server::is_valid_clickhouse_identifier(cfg.clickhouse_database, false, true)) {
+            std::cerr << "Invalid --clickhouse-database: use letters, digits, underscore and hyphen "
+                         "only\n";
             return EXIT_FAILURE;
         }
         if (!yuzu::server::is_valid_clickhouse_identifier(cfg.clickhouse_table, true)) {

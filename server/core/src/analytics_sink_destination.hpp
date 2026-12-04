@@ -104,7 +104,7 @@ parse_clickhouse_url(std::string_view url) {
         }
         for (char c : host_text)
             if (!(detail::is_ascii_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') ||
-                  c == ':' || c == '.'))
+                  c == ':'))
                 return Err("the IPv6 literal is malformed");
         if (!oidc::egress::classify_literal(host_text))
             return Err("the IPv6 literal is malformed");
@@ -173,16 +173,37 @@ parse_clickhouse_url(std::string_view url) {
 }
 
 /// `--clickhouse-database` / `--clickhouse-table` are concatenated into the request target, so
-/// they are refused unless they are plain identifiers: `[A-Za-z0-9_]`, 1..128 bytes (a table may
-/// also be a `db.table` name, so `.` is accepted there).
-[[nodiscard]] inline bool is_valid_clickhouse_identifier(std::string_view s, bool allow_dot) noexcept {
+/// they are refused unless they are plain identifiers: `[A-Za-z0-9_]`, 1..128 bytes. A table may
+/// also be a `db.table` name (`allow_dot`: exactly one interior dot, never leading, trailing or
+/// doubled). The database is sent as a query value, where `-` is URL-unreserved and adds no
+/// injection surface (`allow_hyphen`); the table is concatenated unquoted into the INSERT
+/// statement, so it never takes a hyphen.
+[[nodiscard]] inline bool is_valid_clickhouse_identifier(std::string_view s, bool allow_dot,
+                                                         bool allow_hyphen = false) noexcept {
     if (s.empty() || s.size() > 128)
         return false;
-    for (char c : s)
+    std::size_t dots = 0;
+    for (std::size_t i = 0; i < s.size(); ++i) {
+        const char c = s[i];
+        if (c == '.' && allow_dot) {
+            if (i == 0 || i + 1 == s.size() || ++dots > 1)
+                return false;
+            continue;
+        }
         if (!(detail::is_ascii_alpha(c) || detail::is_ascii_digit(c) || c == '_' ||
-              (allow_dot && c == '.')))
+              (allow_hyphen && c == '-')))
             return false;
+    }
     return true;
+}
+
+/// True when the connection object's host and port are exactly the judged target's. A client that
+/// could not parse the origin falls back to its whole text as a host on port 80; such a client
+/// must never send.
+[[nodiscard]] inline bool client_matches_target(std::string_view client_host, int client_port,
+                                                std::string_view target_host,
+                                                int target_port) noexcept {
+    return client_host == target_host && client_port == target_port;
 }
 
 /// A response-body prefix for a log line: printable ASCII kept, every other byte written as

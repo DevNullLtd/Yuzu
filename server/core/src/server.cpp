@@ -7740,10 +7740,11 @@ public:
             metrics_.describe("yuzu_server_analytics_sink_refused_total",
                               "ClickHouse analytics sink deliveries declined by the destination "
                               "guard, by cause (destination_refused, destination_unresolved, "
-                              "destination_resolver_busy); the batch stays in the outbox",
+                              "destination_resolver_busy, destination_mismatch); the batch stays in the outbox",
                               "counter");
             for (const char* cause :
-                 {"destination_refused", "destination_unresolved", "destination_resolver_busy"})
+                 {"destination_refused", "destination_unresolved", "destination_resolver_busy",
+                  "destination_mismatch"})
                 metrics_.counter("yuzu_server_analytics_sink_refused_total", {{"cause", cause}});
             metrics_.describe("yuzu_server_analytics_drain_last_pass_unixtime",
                               "Wall-clock reading stamped at the start of every drain pass "
@@ -7779,7 +7780,7 @@ public:
                     auto target = parse_clickhouse_url(cfg_.clickhouse_url);
                     if (!target) {
                         spdlog::error("ClickHouse analytics sink not started: {}", target.error());
-                    } else if (!is_valid_clickhouse_identifier(cfg_.clickhouse_database, false) ||
+                    } else if (!is_valid_clickhouse_identifier(cfg_.clickhouse_database, false, true) ||
                                !is_valid_clickhouse_identifier(cfg_.clickhouse_table, true)) {
                         spdlog::error("ClickHouse analytics sink not started: the database or "
                                       "table name is not a plain identifier");

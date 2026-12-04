@@ -172,7 +172,7 @@ TEST_CASE("parse_clickhouse_url: refused shapes", "[analytics_sink][parse]") {
                            "http://user:pa55@h:8123", "http://user@h", "http://h?user=a&password=b",
                            "http://h/?user=a", "http://h#frag", "http://h/path", "http://h/a/b",
                            "http://h\r\nX: y", "http://h\x01", "http://h:8123 ", "http://h h",
-                           "http://a%2fb", "http://h:80:90", "http://::1", "http://[::1",
+                           "http://a%2fb", "http://h:80:90", "http://::1", "http://[::1", "http://[::ffff:10.0.0.1]", "http://[64:ff9b::10.0.0.1]",
                            "http://[]:80", "http://[::g]:80", "http://[::1]x", "http://[fe80::1%25eth0]",
                            "http://exa$mple"}) {
         INFO(in);
@@ -213,6 +213,14 @@ TEST_CASE("is_valid_clickhouse_identifier", "[analytics_sink][parse]") {
     CHECK_FALSE(is_valid_clickhouse_identifier("", false));
     CHECK_FALSE(is_valid_clickhouse_identifier("a.b", false));
     CHECK(is_valid_clickhouse_identifier("db.tbl", true));
+    CHECK_FALSE(is_valid_clickhouse_identifier(".a", true));
+    CHECK_FALSE(is_valid_clickhouse_identifier("a.", true));
+    CHECK_FALSE(is_valid_clickhouse_identifier("a..b", true));
+    CHECK_FALSE(is_valid_clickhouse_identifier("a.b.c", true));
+    CHECK_FALSE(is_valid_clickhouse_identifier(".", true));
+    CHECK(is_valid_clickhouse_identifier("my-db", false, true));
+    CHECK_FALSE(is_valid_clickhouse_identifier("my-db", false));
+    CHECK_FALSE(is_valid_clickhouse_identifier("my-tbl", true));
     CHECK_FALSE(is_valid_clickhouse_identifier("a b", true));
     CHECK_FALSE(is_valid_clickhouse_identifier("a&query=x", true));
     CHECK_FALSE(is_valid_clickhouse_identifier("a;drop", true));
@@ -450,4 +458,21 @@ TEST_CASE("is_plain_http_to_public: only http, only a Public vetted address", "[
     CHECK_FALSE(is_plain_http_to_public(http, priv));
     CHECK(is_plain_http_to_public(http, lit_pub));
     CHECK_FALSE(is_plain_http_to_public(http, lit_loop));
+}
+
+TEST_CASE("client_matches_target: the connection object must name exactly the judged host and port",
+          "[analytics_sink][parse]") {
+    CHECK(client_matches_target("10.0.0.1", 8123, "10.0.0.1", 8123));
+    CHECK_FALSE(client_matches_target("10.0.0.1", 80, "10.0.0.1", 8123));
+    CHECK_FALSE(client_matches_target("10.0.0.2", 8123, "10.0.0.1", 8123));
+    // What httplib does with an origin it cannot parse: the whole text becomes the host, port 80.
+    CHECK_FALSE(client_matches_target("http://[::ffff:10.0.0.1]:8123", 80, "::ffff:10.0.0.1", 8123));
+}
+
+TEST_CASE("httplib falls back to another host for an origin it cannot parse; the predicate catches it",
+          "[analytics_sink][parse]") {
+    httplib::Client bad("http://[::ffff:10.0.0.1]:8123");
+    CHECK_FALSE(client_matches_target(bad.host(), bad.port(), "::ffff:10.0.0.1", 8123));
+    httplib::Client good("http://[::ffff:a00:1]:8123");
+    CHECK(client_matches_target(good.host(), good.port(), "::ffff:a00:1", 8123));
 }
