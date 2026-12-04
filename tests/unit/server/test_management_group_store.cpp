@@ -2190,8 +2190,12 @@ TEST_CASE("ManagementGroupStore: two concurrent re-parents that would form a cyc
     OpenTxn holder(pool, row_lock_sql(lower));
     std::expected<void, std::string> a_under_b, b_under_a;
     yuzu::test::Workers workers([&] { holder.rollback(); });
-    workers.add([&] { a_under_b = store.update_group(with_parent(store, a, b)); });
-    workers.add([&] { b_under_a = store.update_group(with_parent(store, b, a)); });
+    // Read both rows on this thread: with_parent asserts, and Catch2 assertions are not
+    // thread-safe here.
+    const auto a_moved = with_parent(store, a, b);
+    const auto b_moved = with_parent(store, b, a);
+    workers.add([&] { a_under_b = store.update_group(a_moved); });
+    workers.add([&] { b_under_a = store.update_group(b_moved); });
     REQUIRE(wait_for_transaction_waiters(pool, 2));
     holder.commit();
     workers.join_all();
@@ -2228,7 +2232,9 @@ TEST_CASE("ManagementGroupStore: a re-parent racing the delete of its old parent
     std::expected<void, std::string> moved;
     std::expected<ManagementGroupStore::DeletedGroupGrants, std::string> deleted;
     yuzu::test::Workers workers([&] { holder.rollback(); });
-    workers.add([&] { moved = store.update_group(with_parent(store, x, y)); });
+    // Read on this thread: a Catch2 assertion is not safe on a worker.
+    const auto x_moved = with_parent(store, x, y);
+    workers.add([&] { moved = store.update_group(x_moved); });
     workers.add([&] { deleted = store.delete_group_recording_grants(parent, 100); });
     REQUIRE(wait_for_transaction_waiters(pool, 2));
     holder.commit();
@@ -2440,7 +2446,9 @@ TEST_CASE("ManagementGroupStore: a re-parent holding its locks does not stall a 
     std::atomic<bool> added{false};
     std::expected<void, std::string> add_result;
     yuzu::test::Workers workers([&] { holder.rollback(); });
-    workers.add([&] { moved = store.update_group(with_parent(store, g, p)); });
+    // Read on this thread: a Catch2 assertion is not safe on a worker.
+    const auto g_moved = with_parent(store, g, p);
+    workers.add([&] { moved = store.update_group(g_moved); });
     REQUIRE(yuzu::test::wait_for_lock_waiter(pool)); // the re-parent is parked, holding the rest
     // add_member takes FOR KEY SHARE on the group row (the foreign key): it must not wait for
     // the re-parent, which holds FOR NO KEY UPDATE on that row.
