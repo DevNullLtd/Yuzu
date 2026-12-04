@@ -3464,7 +3464,8 @@ TEST_CASE("Establishment: the live watch gate rejects a key superseded while que
 
 #include <systemd/sd-bus.h> // the private-bus harness: a fake systemd1 owner and its parent-side probe (#8985)
 
-#include <spdlog/sinks/base_sink.h> // SvcLogCapture (#8985)
+#include <spdlog/sinks/base_sink.h>     // SvcLogCapture (#8985)
+#include <spdlog/sinks/callback_sink.h> // the guard child's transient-error tap (#8985)
 #include <spdlog/spdlog.h>
 
 #include <cstdlib>     // getenv
@@ -6261,6 +6262,15 @@ TEST_CASE(YUZU_GUARD_8985_CHILD_CASE_NAME, "[.][8985-guard-child]") {
     const bool await_drift = await_env != nullptr && std::string_view{await_env} == "1";
 
     std::atomic<int> drifts{0};
+    // Counts the guard's transient-error lines, so the quiet window below starts only once the
+    // first reconcile has actually logged (not after a fixed delay from start()).
+    auto transient_seen = std::make_shared<std::atomic<int>>(0);
+    spdlog::default_logger()->sinks().push_back(std::make_shared<spdlog::sinks::callback_sink_mt>(
+        [transient_seen](const spdlog::details::log_msg& m) {
+            const std::string_view payload(m.payload.data(), m.payload.size());
+            if (payload.find("transient error") != std::string_view::npos)
+                transient_seen->fetch_add(1, std::memory_order_relaxed);
+        }));
     yuzu::agent::ServiceGuard::Config cfg;
     cfg.rule_id = "guard-8985";
     cfg.rule_name = "guard 8985";
@@ -6277,8 +6287,11 @@ TEST_CASE(YUZU_GUARD_8985_CHILD_CASE_NAME, "[.][8985-guard-child]") {
     if (await_drift) {
         (void)eventually_8985([&] { return drifts.load(std::memory_order_relaxed) >= 1; }, 20000ms);
     } else {
-        // The first reconcile runs on the watch thread at start; it logs (or emits) within
-        // milliseconds, and the next one is a 30 s retry away, so this window sees exactly one.
+        // The first reconcile runs on the watch thread at start and the next is a 30 s retry
+        // away: wait for its transient-error line, then hold a quiet window so a second
+        // attempt (a tight loop) would show up as a second line.
+        (void)eventually_8985([&] { return transient_seen->load(std::memory_order_relaxed) >= 1; },
+                              20000ms);
         std::this_thread::sleep_for(2500ms * yuzu::test::kSpinScale);
     }
     guard.stop();

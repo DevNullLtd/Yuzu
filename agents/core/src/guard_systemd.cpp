@@ -315,6 +315,18 @@ void SystemdServiceGuard::run() try {
     int bus_fd = sd_bus_get_fd(bus);
     bool bus_ok = true; // false after a transport failure, until reopen_bus() succeeds
 
+    // #8985: on a bus with no systemd1 owner every retry (30 s) meets ServiceUnknown again. Warn
+    // once per outage, debug for the repeats; reset when systemd1 answers. Worker thread only.
+    bool owner_gone_warned = false;
+    auto transient_level = [&](const sd_bus_error& e) {
+        if (e.name == nullptr ||
+            std::string_view{e.name} != "org.freedesktop.DBus.Error.ServiceUnknown")
+            return spdlog::level::warn;
+        const auto lvl = owner_gone_warned ? spdlog::level::debug : spdlog::level::warn;
+        owner_gone_warned = true;
+        return lvl;
+    };
+
     std::string unit_path;     // resolved object path of the watched unit
     // `dirty` MUST out-live `match_slot` (the match callback holds &dirty as its
     // userdata). It is declared first so it destructs LAST — reordering these two
@@ -385,6 +397,8 @@ void SystemdServiceGuard::run() try {
         ResolveResult res = ResolveResult::BusError;
         int r = sd_bus_call_method(bus, kDest, kMgrPath, kMgrIface, "LoadUnit", &err, &reply, "s",
                                    unit.c_str());
+        if (r >= 0 || systemd_unit_error_is_absence(err.name ? err.name : ""))
+            owner_gone_warned = false; // systemd1 answered
         if (r >= 0 && reply) {
             const char* p = nullptr;
             if (sd_bus_message_read(reply, "o", &p) >= 0 && p && *p) {
@@ -403,11 +417,11 @@ void SystemdServiceGuard::run() try {
             // transport failure, or ServiceUnknown (the systemd1 destination has no
             // owner): none proves the unit is gone, so reopen rather than fabricate a
             // false Absent drift (fjarvis #2 / UP-4, #8985).
-            spdlog::warn("Guardian SystemdServiceGuard[{}]: LoadUnit '{}' transient error "
-                         "(name='{}', {}) — reopening, no false Absent",
-                         yuzu::log_id_token(cfg_.rule_id), yuzu::log_key_token(unit),
-                         err.name ? err.name : "(none)",
-                         err.message ? err.message : err_str(r < 0 ? -r : 0));
+            spdlog::log(transient_level(err), "Guardian SystemdServiceGuard[{}]: LoadUnit '{}' "
+                        "transient error (name='{}', {}) — reopening, no false Absent",
+                        yuzu::log_id_token(cfg_.rule_id), yuzu::log_key_token(unit),
+                        err.name ? err.name : "(none)",
+                        err.message ? err.message : err_str(r < 0 ? -r : 0));
             res = ResolveResult::BusError;
         }
         if (reply)
@@ -433,6 +447,8 @@ void SystemdServiceGuard::run() try {
         std::optional<SystemdState> st;
         int r = sd_bus_get_property_string(bus, kDest, unit_path.c_str(), kUnitIface, "ActiveState",
                                            &err, &s);
+        if (r >= 0 || systemd_unit_error_is_absence(err.name ? err.name : ""))
+            owner_gone_warned = false; // systemd1 answered
         if (r >= 0 && s) {
             st = parse_active_state(s);
         } else if (systemd_unit_error_is_absence(err.name ? err.name : "")) {
@@ -441,10 +457,10 @@ void SystemdServiceGuard::run() try {
             // Named-but-transient (AccessDenied/NoReply/TimedOut/…), a bare transport
             // failure, or ServiceUnknown (systemd1 has no owner): reopen, never a false
             // "stopped" (fjarvis #2 / UP-4, #8985).
-            spdlog::warn("Guardian SystemdServiceGuard[{}]: ActiveState read transient error "
-                         "(name='{}', {}) — reopening, no false drift",
-                         yuzu::log_id_token(cfg_.rule_id), err.name ? err.name : "(none)",
-                         err_str(r < 0 ? -r : 0));
+            spdlog::log(transient_level(err), "Guardian SystemdServiceGuard[{}]: ActiveState read "
+                        "transient error (name='{}', {}) — reopening, no false drift",
+                        yuzu::log_id_token(cfg_.rule_id), err.name ? err.name : "(none)",
+                        err_str(r < 0 ? -r : 0));
             // leave nullopt → caller flips bus_ok and reopens
         }
         if (s)
