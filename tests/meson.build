@@ -4171,6 +4171,18 @@ test('network_config routes definition',
   timeout: 30,
 )
 
+# ADR-3011 (#9310): static lexical gate over the secret-delivery wiring that no unit test can
+# reach: the one caller of PluginConfigStore::open_secret_for_dispatch, the plugin-config codec's
+# audit hook and its clear in stop(), the refusal before every gateway queue push, the identity flag
+# passed to the one set_stream call, no log line that formats a value, the stale sentences, and the
+# gateway's vendored proto not declaring the secrets field. Carries its own mutation self-test.
+test('secret delivery wiring lexical gate (ADR-3011)',
+  _python3_test,
+  args: [files('test_secret_delivery_wiring_lexical.py')],
+  suite: 'docs',
+  timeout: 60,
+)
+
 # #1398 data-gate: every capability-catalogue row's authored ExecuteGate
 # matches the strictest approval.mode any shipped InstructionDefinition
 # declares for that plugin.action pair, and a content-declared pair with no
