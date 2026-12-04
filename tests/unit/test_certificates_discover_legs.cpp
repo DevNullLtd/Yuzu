@@ -725,3 +725,353 @@ TEST_CASE("discover windows blob: a truncated or empty blob is refused without r
     // trailing bytes too short for an element header are a truncation
     CHECK(win::parse_blob(span_of(blob + "ab")).truncated);
 }
+
+// ---- the Windows shell's decisions, as pure functions over plain data (they run on every OS) ----
+
+namespace {
+
+namespace wcs_ns = yuzu::agent::win;
+
+wcs_ns::CertStoreItem store_item_of(const std::string& der, bool with_key, std::string provider = {}) {
+    wcs_ns::CertStoreItem it;
+    it.id = object_id_of(der);
+    it.der.assign(der.begin(), der.end());
+    it.der_len = der.size();
+    if (with_key) {
+        it.key_prov_info_present = true;
+        it.key_provider = provider;
+        it.key_container = "le-container";
+        it.key_type = 24;
+        it.key_spec = 2;
+    }
+    return it;
+}
+
+const sc::Prop* prop_of(const sc::Occurrence& occ, std::string_view key) {
+    const auto it = std::ranges::find_if(occ.props, [&](const sc::Prop& p) { return p.key == key; });
+    return it == occ.props.end() ? nullptr : &*it;
+}
+
+std::size_t count_props(const sc::Occurrence& occ, std::string_view key) {
+    return static_cast<std::size_t>(std::ranges::count(occ.props, key, &sc::Prop::key));
+}
+
+} // namespace
+
+TEST_CASE("discover windows mapping: a store context with a key provider answers present, with the provider",
+          "[certificates_discover_legs][windows_blob]") {
+    const std::string der = raw_of(corpus::kEd25519Hex);
+    auto with_key = store_item_of(der, true, "Microsoft Software Key Storage Provider");
+    wcs_ns::CertStoreProp friendly;
+    friendly.id = 11;
+    friendly.real_len = 8;
+    friendly.bytes = {'M', 0, 'y', 0, 'C', 0, 'N', 0};
+    with_key.props.push_back(friendly);
+    wcs_ns::CertStoreProp over;
+    over.id = 4000;
+    over.real_len = 70000;
+    over.over_bound = true;
+    with_key.props.push_back(over);
+    sc::Occurrence occ;
+    win::live_props(with_key, occ);
+    CHECK(count_props(occ, "key.association") == 1); // ONE key answer
+    CHECK(prop_of(occ, "key.association")->value == "present");
+    CHECK(prop_of(occ, "key.provider")->value == "Microsoft Software Key Storage Provider");
+    CHECK(prop_of(occ, "key.exportable")->value == "unknown");
+    CHECK(prop_of(occ, "key.note")->value == "key_may_since_have_been_deleted");
+    CHECK(prop_of(occ, "win.key_prov.provider")->value == "Microsoft Software Key Storage Provider");
+    CHECK(prop_of(occ, "win.key_prov.container")->value == "le-container");
+    CHECK(prop_of(occ, "win.key_prov.type")->value == "24");
+    CHECK(prop_of(occ, "win.key_prov.key_spec")->value == "2");
+    CHECK(prop_of(occ, "win.friendly_name")->value == "MyCN");
+    REQUIRE(prop_of(occ, "win.prop.4000") != nullptr);
+    CHECK(prop_of(occ, "win.prop.4000")->over_bound); // the driver turns this into a partial source
+    // no key provider information: none, and no provider rows
+    sc::Occurrence plain;
+    win::live_props(store_item_of(der, false), plain);
+    CHECK(count_props(plain, "key.association") == 1);
+    CHECK(prop_of(plain, "key.association")->value == "none");
+    CHECK(prop_of(plain, "key.provider") == nullptr);
+    CHECK(prop_of(plain, "win.key_prov.provider") == nullptr);
+}
+
+TEST_CASE("discover windows mapping: a store's identity columns by location", "[certificates_discover_legs][windows_blob]") {
+    using L = wcs_ns::CertStoreLocation;
+    const auto machine = win::store_identity(L::LocalMachine, "machine", "Root");
+    CHECK(machine.source_id == "win:LocalMachine\\Root");
+    CHECK(machine.store_id == "LocalMachine\\Root");
+    CHECK(machine.user.empty());
+    CHECK(machine.container.empty());
+    const auto users = win::store_identity(L::Users, "user", "S-1-5-21-1-2-3-1001\\My");
+    CHECK(users.store_id == "Users\\S-1-5-21-1-2-3-1001\\My");
+    CHECK(users.user == "S-1-5-21-1-2-3-1001");
+    CHECK(users.container.empty());
+    const auto service = win::store_identity(L::Services, "service", "Spooler\\My");
+    CHECK(service.container == "Spooler");
+    CHECK(service.user.empty());
+    CHECK(win::store_identity(L::CurrentUser, "user", "My").user.empty()); // the current user is no SID name
+    // the keyed item carries them, the dup index and the live properties
+    auto k = win::store_item(store_item_of(raw_of(corpus::kEd25519Hex), false), users);
+    CHECK(k.occ.user == "S-1-5-21-1-2-3-1001");
+    CHECK(k.occ.source_kind == "user");
+    CHECK(k.occ.store_id == users.store_id);
+    CHECK(k.occ.store_or_path == users.store_id);
+    CHECK(prop_of(k.occ, "key.association") != nullptr);
+}
+
+TEST_CASE("discover windows mapping: a store the system says is not there is complete and absent, not a failure",
+          "[certificates_discover_legs][windows_blob]") {
+    CHECK(win::open_status(2).state == "complete");
+    CHECK(win::open_status(2).reason == "absent");
+    CHECK(win::open_status(5).state == "inaccessible");
+    CHECK(win::open_status(5).reason == "permission_denied");
+    CHECK(win::open_status(1168).reason == "open_failed");
+    CHECK(win::open_status(0).reason == "open_failed");
+    // through the driver: a source whose open answers 2 ends complete, with the reason shown, never partial
+    cd::Source s;
+    s.id = "win:CurrentUser\\SmartCardRoot";
+    s.kind = "user";
+    s.read = [](const std::string&, std::size_t, std::size_t) {
+        cd::Chunk c;
+        c.ok = false;
+        c.failure = win::open_status(2);
+        return c;
+    };
+    std::vector<cd::Source> plan = {s};
+    const cd::Request req = cd::parse_request([](std::string_view) { return std::string{}; });
+    cd::SliceEnv env;
+    env.request = &req;
+    env.make_plan = [&] { return plan; };
+    env.key = [] {
+        yuzu::shared::sealed_token::Key k{};
+        k.fill(0x44);
+        return k;
+    }();
+    env.decode = [](std::span<const unsigned char> b, std::optional<std::int64_t> as_of) {
+        return yuzu::certificates_x509::decode_x509(b, as_of);
+    };
+    std::vector<std::string> rows;
+    (void)cd::run_slice(env, [&](std::string_view r) { rows.emplace_back(r); });
+    REQUIRE_FALSE(rows.empty());
+    CHECK(rows.back().ends_with("|coverage=complete"));
+    CHECK(rows.front() == "coverage|win:CurrentUser\\SmartCardRoot|user|complete|absent|objects=0");
+}
+
+TEST_CASE("discover windows mapping: a blob file gives one key answer, the cut properties and a truncation as gaps",
+          "[certificates_discover_legs][windows_blob]") {
+    const std::string der = raw_of(corpus::kEd25519Hex);
+    const auto parse = [](const std::string& blob) { return win::parse_blob_file(span_of(blob)); };
+    {
+        std::string blob;
+        element(blob, win::kCertElementId, der);
+        element(blob, wcs_ns::prop_id::kKeyProvInfo, std::string(40, 'K'));
+        const auto p = parse(blob);
+        REQUIRE(p.objects.size() == 1);
+        CHECK(p.gaps.empty());
+        CHECK(count_props({.props = p.objects[0].props}, "key.association") == 1);
+        CHECK(prop_of({.props = p.objects[0].props}, "key.association")->value == "present");
+    }
+    {
+        std::string blob;
+        element(blob, win::kCertElementId, der);
+        const auto p = parse(blob);
+        REQUIRE(p.objects.size() == 1);
+        CHECK(prop_of({.props = p.objects[0].props}, "key.association")->value == "none");
+    }
+    { // more properties than the reader keeps: the rest are not read, and the source says so
+        std::string blob;
+        element(blob, win::kCertElementId, der);
+        for (std::uint32_t id = 5000; id < 5000 + win::kMaxBlobProps + 6; ++id)
+            element(blob, id, std::string("\x01\x02", 2));
+        const auto p = parse(blob);
+        REQUIRE(p.objects.size() == 1);
+        REQUIRE(p.gaps.size() == 1);
+        CHECK(p.gaps[0].state == "partial");
+        CHECK(p.gaps[0].reason == "walk_budget");
+    }
+    { // a truncated element: the certificate before it is kept, the file is a gap
+        std::string blob;
+        element(blob, win::kCertElementId, der);
+        blob += std::string("\x0b\x00\x00\x00\x01\x00\x00\x00\xff\x00\x00\x00", 12) + "short";
+        const auto p = parse(blob);
+        CHECK(p.objects.size() == 1);
+        REQUIRE(p.gaps.size() == 1);
+        CHECK(p.gaps[0].reason == "unreadable_file");
+    }
+    { // no certificate element: nothing, and nothing to report when nothing was cut
+        std::string blob;
+        element(blob, 11, utf16le("only a name"));
+        const auto p = parse(blob);
+        CHECK(p.objects.empty());
+        CHECK(p.gaps.empty());
+    }
+}
+
+namespace {
+
+win::ProfileFacts facts_of(std::vector<win::ProfileFacts::Record> records) {
+    win::ProfileFacts f;
+    f.list_ok = true;
+    f.records = std::move(records);
+    return f;
+}
+
+constexpr const char* kSid1 = "S-1-5-21-111-222-333-1001";
+constexpr const char* kSid2 = "S-1-5-21-111-222-333-1002";
+
+const win::ProfileStep* step_of(const std::vector<win::ProfileStep>& steps, const std::string& id) {
+    const auto it = std::ranges::find(steps, id, &win::ProfileStep::id);
+    return it == steps.end() ? nullptr : &*it;
+}
+
+} // namespace
+
+TEST_CASE("discover windows profile plan: an unloaded profile is read from disk and reported, a loaded one is skipped",
+          "[certificates_discover_legs][windows_blob]") {
+    auto f = facts_of({{kSid1, "C:\\Users\\one", false}, {kSid2, "C:\\Users\\two", false}});
+    f.hku_names = {kSid2, std::string(kSid2) + "_Classes", ".DEFAULT"};
+    f.users_store_sids = {kSid2}; // the live Users location carries kSid2's stores
+    const auto steps = win::plan_profiles(f);
+    // kSid1: not loaded: its My store from disk, and one row for the hive-backed stores no hive is mounted for
+    const auto* my = step_of(steps, std::string("win:profile:") + kSid1 + ":My");
+    REQUIRE(my != nullptr);
+    CHECK(my->native_root == "C:\\Users\\one");
+    CHECK(my->sid == kSid1);
+    const auto* hive = step_of(steps, std::string("win:profile:") + kSid1 + ":hive_stores");
+    REQUIRE(hive != nullptr);
+    CHECK(hive->native_root.empty());
+    CHECK(hive->status.state == "not_attempted");
+    CHECK(hive->status.reason == "profile_hive_not_loaded");
+    // kSid2: loaded, and the Users names carry it: nothing here
+    CHECK(step_of(steps, std::string("win:profile:") + kSid2 + ":My") == nullptr);
+    CHECK(step_of(steps, std::string("win:profile:") + kSid2 + ":hive_stores") == nullptr);
+}
+
+TEST_CASE("discover windows profile plan: a hive loaded after the store names were read is read from disk, never dropped",
+          "[certificates_discover_legs][windows_blob]") {
+    auto f = facts_of({{kSid1, "C:\\Users\\one", false}});
+    f.hku_names = {kSid1}; // HKEY_USERS says loaded (a logon between the two reads) ...
+    f.users_store_sids = {};   // ... but the Users listing this plan read does not carry it
+    const auto steps = win::plan_profiles(f);
+    const auto* my = step_of(steps, std::string("win:profile:") + kSid1 + ":My");
+    REQUIRE(my != nullptr);
+    CHECK(my->native_root == "C:\\Users\\one");
+    const auto* row = step_of(steps, std::string("win:profile:") + kSid1 + ":hive_stores");
+    REQUIRE(row != nullptr);
+    CHECK(row->status.state == "partial");
+    CHECK(row->status.reason == "store_changed_during_read");
+    // a hive with only its Classes half loaded is no user hive either
+    f.hku_names = {std::string(kSid1) + "_Classes"};
+    CHECK(step_of(win::plan_profiles(f), std::string("win:profile:") + kSid1 + ":hive_stores")->status.reason ==
+          "store_changed_during_read");
+}
+
+TEST_CASE("discover windows profile plan: a cut, failed or empty profile list is a row, never a silent skip",
+          "[certificates_discover_legs][windows_blob]") {
+    {
+        win::ProfileFacts f; // ProfileList did not open
+        const auto steps = win::plan_profiles(f);
+        REQUIRE(steps.size() == 1);
+        CHECK(steps[0].id == "win:profiles");
+        CHECK(steps[0].status.state == "inaccessible");
+        CHECK(steps[0].status.reason == "read_failed");
+    }
+    {
+        auto f = facts_of({});
+        f.truncated = true;
+        const auto steps = win::plan_profiles(f);
+        REQUIRE(steps.size() == 1);
+        CHECK(steps[0].status.state == "partial");
+        CHECK(steps[0].status.reason == "walk_budget");
+    }
+    {
+        auto f = facts_of({{kSid1, "", true}, {kSid2, "", false}});
+        f.failed_sids = {"S-1-5-21-111-222-333-1003"};
+        const auto steps = win::plan_profiles(f);
+        // a SID key that could not be opened
+        const auto* key = step_of(steps, "win:profile:S-1-5-21-111-222-333-1003");
+        REQUIRE(key != nullptr);
+        CHECK(key->status.reason == "read_failed");
+        // a ProfileImagePath that exists and could not be read
+        const auto* unreadable = step_of(steps, std::string("win:profile:") + kSid1 + ":My");
+        REQUIRE(unreadable != nullptr);
+        CHECK(unreadable->native_root.empty());
+        CHECK(unreadable->status.state == "inaccessible");
+        CHECK(unreadable->status.reason == "read_failed");
+        // an empty path: no directory to read, said as such
+        const auto* empty = step_of(steps, std::string("win:profile:") + kSid2 + ":My");
+        REQUIRE(empty != nullptr);
+        CHECK(empty->native_root.empty());
+        CHECK(empty->status.state == "complete");
+        CHECK(empty->status.reason == "absent");
+    }
+    { // a service account's profile is the Services locations' business
+        auto f = facts_of({{"S-1-5-18", "C:\\Windows\\system32\\config\\systemprofile", false}});
+        CHECK(win::plan_profiles(f).empty());
+    }
+}
+
+TEST_CASE("discover windows profile plan: a profile path that is not a plain absolute one is never walked",
+          "[certificates_discover_legs][windows_blob]") {
+    CHECK(win::plain_absolute_native_path("C:\\Users\\x"));
+    CHECK(win::plain_absolute_native_path("d:/Users/x"));
+    CHECK_FALSE(win::plain_absolute_native_path("C:\\Users\\..\\Windows"));
+    CHECK_FALSE(win::plain_absolute_native_path("C:\\Users\\x\\.."));
+    CHECK_FALSE(win::plain_absolute_native_path("C:/Users/../../Windows"));
+    CHECK_FALSE(win::plain_absolute_native_path("..\\x"));
+    CHECK_FALSE(win::plain_absolute_native_path("Users\\x"));      // relative
+    CHECK_FALSE(win::plain_absolute_native_path("\\\\server\\share\\x")); // not a local drive
+    CHECK_FALSE(win::plain_absolute_native_path(""));
+    CHECK(win::plain_absolute_native_path("C:\\Users\\a..b")); // a name that merely contains two dots
+    auto f = facts_of({{kSid1, "C:\\Users\\..\\..\\Windows", false}});
+    const auto steps = win::plan_profiles(f);
+    REQUIRE(steps.size() == 1);
+    CHECK(steps[0].native_root.empty()); // one row, no walk
+    CHECK(steps[0].status.state == "not_attempted");
+    CHECK(steps[0].status.reason == "unreadable_directory");
+}
+
+TEST_CASE("discover file leg: the profile owner and one key answer reach every occurrence of a blob file",
+          "[certificates_discover_legs]") {
+    yuzu::test::TempDir tmp("yuzu_test_certdiscover_");
+    fs::create_directories(tmp.path / "certs");
+    const fs::path root = fs::canonical(tmp.path / "certs");
+    const std::string der = raw_of(corpus::kEd25519Hex);
+    std::string blob;
+    element(blob, win::kCertElementId, der);
+    element(blob, wcs_ns::prop_id::kKeyProvInfo, std::string(40, 'K'));
+    write_file(root / "blob", blob);
+    const std::string p = root.string();
+    cd::FileRoot fr{"test:" + p, "user", p, "Profile\\S-1-5-21-9\\My",
+                    [](const std::string&, std::string& bytes) {
+                        return win::parse_blob_file({reinterpret_cast<const unsigned char*>(bytes.data()), bytes.size()});
+                    },
+                    "S-1-5-21-9"};
+    const auto walked = walk_all(cd::file_reader(std::move(fr), real_leg()));
+    REQUIRE(walked.items.size() == 1);
+    const auto& occ = walked.items[0].occ;
+    CHECK(occ.user == "S-1-5-21-9"); // `where=occ.user eq <SID>` finds an offline profile's certificate
+    CHECK(count_props(occ, "key.association") == 1);
+    CHECK(prop_of(occ, "key.association")->value == "present"); // the blob's answer, not `unknown`
+    // a filter on the key and on the user selects it
+    const auto q = cd::parse_request([](std::string_view name) {
+        return name == "where" ? std::string("occ.user eq S-1-5-21-9;key.association eq present") : std::string{};
+    });
+    REQUIRE(q.error.empty());
+    sc::ObjectRecord rec;
+    rec.decode = sc::DecodeStatus::ok;
+    CHECK(sc::matches_all(q.predicates, rec, {}, occ));
+    const auto other = cd::parse_request([](std::string_view name) {
+        return name == "where" ? std::string("occ.user eq S-1-5-21-8") : std::string{};
+    });
+    CHECK_FALSE(sc::matches_all(other.predicates, rec, {}, occ));
+    // a file that says nothing about a key is `unknown`, once
+    write_file(root / "blob", pem("CERTIFICATE", der));
+    cd::FileRoot plain{"test:" + p, "trust", p, p,
+                       [](const std::string& name, std::string& bytes) { return cd::parse_cert_file(name, bytes); }};
+    const auto pem_walk = walk_all(cd::file_reader(std::move(plain), real_leg()));
+    REQUIRE(pem_walk.items.size() == 1);
+    CHECK(count_props(pem_walk.items[0].occ, "key.association") == 1);
+    CHECK(prop_of(pem_walk.items[0].occ, "key.association")->value == "unknown");
+    CHECK(pem_walk.items[0].occ.user.empty());
+}
