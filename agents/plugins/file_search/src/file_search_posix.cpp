@@ -22,12 +22,19 @@
  * size, time and extents and not read. With a `version` filter, one bounded agent-core call
  * (yuzu::agent::read_binary_version, made once, in os_make_leg) re-opens it and reads its executable header;
  * this plugin spells no read of its own and hashes nothing, and no file content is ever returned.
+ *
+ * THE PACKAGE PROBE (package_files, Linux only; file_search_package.hpp). The paths come from a package
+ * database, already validated and mapped to a searched mount by the pure slice. Each is reached from "/" by
+ * no-follow directory opens; the leaf is looked at without following it (one fstatat call site) and only a
+ * regular file is opened, with the same flags as a search match. The ONE link text this plugin reads is the
+ * merged-usr alias's, one readlinkat call site on the root descriptor for six fixed names.
  */
 #include "file_search_execute.hpp"
+#include "file_search_package.hpp" // is_alias_name
 
 #if !defined(_WIN32)
 
-#include "component_legs.hpp"
+#include <fs_walk_posix.hpp>
 
 #include <linux_thread_caps.hpp>
 #include <macos_dataless_off.hpp>
@@ -35,6 +42,7 @@
 #include <posix_secure_read.hpp>
 
 #include <algorithm>
+#include <cerrno>
 #include <cstddef>
 #include <expected>
 #include <functional>
@@ -45,7 +53,9 @@
 #include <utility>
 #include <vector>
 
+#include <fcntl.h>
 #include <sys/random.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #if defined(__APPLE__)
@@ -78,7 +88,7 @@ const std::string_view kExceptionProvenance = "linux:file_search:exception";
 namespace {
 
 /// The mounts one search reads: those at or under the root and those that contain it.
-[[nodiscard]] ci::MountKeep keep_for(const std::string& root) {
+[[nodiscard]] fsw::MountKeep keep_for(const std::string& root) {
     return [&root](const yuzu::shared::MountEntry& e) { return under(e.mount_point, root) || under(root, e.mount_point); };
 }
 
@@ -103,7 +113,7 @@ std::optional<yuzu::shared::MountTable> os_read_mounts(const std::string& root) 
     const sh::FileOpen table = sh::open_file_no_follow_at(mine.dir.fd(), "mountinfo");
     if (!table.opened())
         return std::nullopt;
-    return ci::read_mount_entries_stream([fd = table.file.fd()](char* buf, std::size_t len) { return ::read(fd, buf, len); },
+    return fsw::read_mount_entries_stream([fd = table.file.fd()](char* buf, std::size_t len) { return ::read(fd, buf, len); },
                                          keep_for(root));
 }
 
@@ -112,7 +122,7 @@ std::optional<yuzu::shared::MountTable> os_read_mounts(const std::string& root) 
 /// getmntinfo_r_np(MNT_NOWAIT): the kernel's cache, answered without a call into any server. The same keep
 /// rule as the Linux read; the plan itself lets a later entry for a mount point cover an earlier one. A
 /// table of zero entries is a failed read (the root mount is always listed), as is one with more kept
-/// mounts than ci::kMaxKeptMounts.
+/// mounts than fsw::kMaxKeptMounts.
 std::optional<yuzu::shared::MountTable> os_read_mounts(const std::string& root) {
     struct statfs* raw = nullptr;
     const int n = ::getmntinfo_r_np(&raw, MNT_NOWAIT);
@@ -120,9 +130,9 @@ std::optional<yuzu::shared::MountTable> os_read_mounts(const std::string& root) 
     if (n <= 0 || raw == nullptr)
         return std::nullopt;
     yuzu::shared::MountTable table = yuzu::shared::macos_mount_entries(raw, n);
-    const ci::MountKeep keep = keep_for(root);
+    const fsw::MountKeep keep = keep_for(root);
     std::erase_if(table.entries, [&keep](const yuzu::shared::MountEntry& e) { return !keep(e); });
-    if (table.entries.size() > ci::kMaxKeptMounts)
+    if (table.entries.size() > fsw::kMaxKeptMounts)
         return std::nullopt;
     return table;
 }
@@ -133,7 +143,7 @@ std::optional<yuzu::shared::MountTable> os_read_mounts(const std::string& root) 
 
 /// The hook the leg wraps around every lookup that may need the capability. Linux: raise it for the lookup
 /// and drop it after. macOS: none. Declared in file_search_execute.hpp: the shell test runs this one.
-ci::AroundLookup around_lookup_hook() {
+fsw::AroundLookup around_lookup_hook() {
 #if defined(__linux__)
     return [](const std::function<void()>& lookup) {
         const yuzu::shared::thread_caps::ScopedCapRaise raise;
@@ -148,24 +158,24 @@ UnitLeg os_make_leg(const Unit& unit) {
     // The cell the extent hook fills while the leaf is open; the facts wrapper below reads it back. One walk
     // runs one leg at a time on one worker, so no lock is needed.
     const auto cell = std::make_shared<FileExtents>();
-    ci::SearchHooks hooks;
+    fsw::SearchHooks hooks;
     hooks.around_lookup = around_lookup_hook();
     hooks.read_extents = [cell](int fd, const struct stat& st) { *cell = read_file_extents(fd, st); };
-    ci::SearchLeg leg = ci::make_search_leg(unit.prune, {}, std::move(hooks));
+    fsw::SearchLeg leg = fsw::make_search_leg(unit.prune, {}, std::move(hooks));
 
     UnitLeg out;
     out.ops = std::move(leg.ops);
     out.root_state = std::move(leg.root_state);
     // The header read of a name match, when the search carries a filter: the absolute path and the identity the
     // listing gave the file, handed to the one bounded agent-core read, which re-opens the file itself.
-    out.version = [](const std::string& dir, const ci::DirEntry& entry, fsr::FileIdentity id) {
+    out.version = [](const std::string& dir, const fsw::DirEntry& entry, fsr::FileIdentity id) {
         yuzu::agent::BinaryVersionRequest request;
-        request.path = ci::walk_detail::join(dir, entry.name);
+        request.path = fsw::walk_detail::join(dir, entry.name);
         request.expected_dev = id.dev;
         request.expected_id = id.file_id;
         return version_facts_of(yuzu::agent::read_binary_version(request, yuzu::agent::kBinaryVersionDeadline));
     };
-    out.facts = [facts = std::move(leg.facts), cell](const std::string& dir, const ci::DirEntry& entry) {
+    out.facts = [facts = std::move(leg.facts), cell](const std::string& dir, const fsw::DirEntry& entry) {
         *cell = FileExtents{};
         cell->state = ExtentsState::failed; // stays so when the leg never reached the extent reader
         FileFacts f;
@@ -174,6 +184,131 @@ UnitLeg os_make_leg(const Unit& unit) {
         return f;
     };
     return out;
+}
+
+// ---- the package probe ----
+
+namespace {
+
+/// The package_files probe of one slice. Directory hops are no-follow opens kept as a stack, so paths under
+/// one directory open it once; the leaf is looked at without following it, and only a regular file is
+/// opened, for its size, time and extents, and never read. No link is followed anywhere. Every lookup runs
+/// inside around_lookup_hook(); the extent request does not (the search leg's rule). Only the Linux factory
+/// below makes one; the class is plain POSIX and compiles on macOS too.
+class LinuxPackageProbe {
+public:
+    ProbeResult look(const std::vector<std::string>& components) {
+        ProbeResult out;
+        yuzu::shared::FileOpen leaf;
+        around_([&] { out = lookup(components, leaf); });
+        if (!leaf.opened())
+            return out;
+        out.file.facts = {.opened = true, .size = leaf.size, .mtime = static_cast<std::int64_t>(leaf.mtime.tv_sec)};
+        out.file.extents.state = ExtentsState::failed; // stays so with no fstat
+        struct stat st {};
+        if (::fstat(leaf.file.fd(), &st) == 0) {
+            out.id = {static_cast<std::uint64_t>(st.st_dev), static_cast<std::uint64_t>(st.st_ino)};
+            out.file.extents = read_file_extents(leaf.file.fd(), st);
+        }
+        return out;
+    }
+
+    /// The merged-usr alias rule's one read: the target TEXT of the link /<name>, for the six fixed names
+    /// only. The link is never followed. nullopt unless the whole text fits the buffer.
+    std::optional<std::string> link_text(const std::string& name) {
+        std::optional<std::string> out;
+        around_([&] {
+            if (!is_alias_name(name) || !open_root())
+                return;
+            char text[64];
+            const ssize_t n = ::readlinkat(root_.dir.fd(), name.c_str(), text, sizeof text);
+            if (n > 0 && static_cast<std::size_t>(n) < sizeof text)
+                out.emplace(text, static_cast<std::size_t>(n));
+        });
+        return out;
+    }
+
+private:
+    [[nodiscard]] bool open_root() {
+        if (!root_.opened())
+            root_ = yuzu::shared::open_dir_no_follow("/");
+        return root_.opened();
+    }
+
+    [[nodiscard]] static ProbeResult failed(int err) {
+        if (err == ENOENT || err == ENOTDIR)
+            return {.kind = ProbeKind::missing};
+        if (err == EACCES || err == EPERM)
+            return {.kind = ProbeKind::denied};
+        return {.kind = ProbeKind::unreadable};
+    }
+
+    /// The ONE look at a name that does not open or follow it. 0, or the errno.
+    [[nodiscard]] static int look_at(int parent, const std::string& name, struct stat& st) {
+        return ::fstatat(parent, name.c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0 ? 0 : errno;
+    }
+
+    ProbeResult lookup(const std::vector<std::string>& components, yuzu::shared::FileOpen& leaf) {
+        namespace sh = yuzu::shared;
+        if (components.empty() || !open_root())
+            return {.kind = ProbeKind::unreadable};
+        const std::size_t hops = components.size() - 1;
+        std::size_t held = 0;
+        while (held < hops && held < stack_.size() && stack_[held].first == components[held])
+            ++held;
+        stack_.erase(stack_.begin() + static_cast<std::ptrdiff_t>(held), stack_.end());
+        int parent = stack_.empty() ? root_.dir.fd() : stack_.back().second.fd();
+        struct stat st {};
+        for (std::size_t i = held; i < hops; ++i) {
+            sh::DirOpen next = sh::open_dir_no_follow_at(parent, components[i].c_str());
+            if (!next.opened()) {
+                // A link under O_DIRECTORY | O_NOFOLLOW answers ENOTDIR, as a plain file does.
+                if ((next.err == ENOTDIR || next.err == ELOOP) && look_at(parent, components[i], st) == 0 &&
+                    S_ISLNK(st.st_mode))
+                    return {.kind = ProbeKind::link, .first_hop_link = i == 0};
+                return failed(next.err);
+            }
+            stack_.emplace_back(components[i], std::move(next.dir));
+            parent = stack_.back().second.fd();
+        }
+        if (const int err = look_at(parent, components.back(), st); err != 0)
+            return failed(err);
+        if (S_ISDIR(st.st_mode))
+            return {.kind = ProbeKind::directory};
+        if (S_ISLNK(st.st_mode))
+            return {.kind = ProbeKind::link};
+        // A FIFO, socket or device found by the typing is never opened. One swapped in after it reaches the shared
+        // opener below: a FIFO or device is opened non-blocking and refused on its descriptor, a socket's open fails.
+        if (!S_ISREG(st.st_mode))
+            return {.kind = ProbeKind::unreadable};
+        // The shared no-follow, non-blocking open refuses whatever was swapped in since the look.
+        leaf = sh::open_file_no_follow_at(parent, components.back().c_str());
+        if (leaf.opened())
+            return {.kind = ProbeKind::file};
+        if (leaf.error == sh::ReadError::symlink_refused)
+            return {.kind = ProbeKind::link};
+        return failed(leaf.err);
+    }
+
+    fsw::AroundLookup around_ = around_lookup_hook();
+    yuzu::shared::DirOpen root_;
+    std::vector<std::pair<std::string, yuzu::shared::ScopedDir>> stack_; // the open hops below "/"
+};
+
+} // namespace
+
+PackageProbeFactory os_make_package_probe() {
+#if defined(__linux__)
+    return [] {
+        const auto probe = std::make_shared<LinuxPackageProbe>();
+        PackageProbe out;
+        out.look = [probe](const std::vector<std::string>& components) { return probe->look(components); };
+        out.link_text = [probe](const std::string& name) { return probe->link_text(name); };
+        return out;
+    };
+#else
+    return {}; // package_files is Linux only
+#endif
 }
 
 // ---- the cursor key ----

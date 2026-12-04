@@ -428,6 +428,11 @@ excluded by construction per Decision 1):
 - Row count (184 across 45+55+34+42+5+3 in the six fragments) and the
   20-invalid-definition count (18 `manual` + 2 `none`) both independently
   reproduced by architect's own audit — exact match.
+  That is the count at authoring time. `EXPECTED_TOTAL_ROWS` in
+  `tests/test_capability_gate_consistency.py` holds the current total (261), and
+  `plugin_action_catalogue_file_search.hpp` holds 2 of those rows
+  (`file_search.search` and `file_search.package_files`, both
+  `AdminOrApproval`).
 
 ## Content remap (rung 1, 20 definitions currently outside the valid
 `{auto, role-gated, always}` vocabulary)

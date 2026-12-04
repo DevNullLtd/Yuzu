@@ -23,6 +23,10 @@ Required statements (each is one requirement id below):
     workflow routes, REST v1 and MCP, and is built with every dependency it needs
     (auth routes, metrics; it deliberately holds NO RBAC or management-group store, so a definitive
     global denial performs no group lookup: there is no scoped Forensics read tier);
+  * the file search job tick, which has no request, asks the stored-principal resolver with the
+    RBAC store and the metrics registry, and reads stored rows only through read_slice_chunks with
+    the plugin set and the resolver's own answer; the legacy-admin read is one fail-closed lambda
+    shared with the administrator check;
   * the withheld-read counter family is pre-seeded (seed_forensics_tier_metrics);
   * the drawer's Response:Read probe is the QUIET draw-time fleet-read probe, and the drawer's
     audit row is persisted through a real audit sink;
@@ -222,6 +226,29 @@ REQUIRED: list[tuple[str, str, str]] = [
     ("materializer",
      r"(?P<k>result_set_members\(\*response_store_," + _FP + r",p\))",
      "the result-set materializer must read through result_set_members with the plugin set"),
+    ("file-search-job-admin-read",
+     r"(?P<k>const auto creator_is_admin=\[this\]\(const std::string&username\)->"
+     r"yuzu::server::ArmingResult\{"
+     r"if\(!auth_db_\)return std::unexpected\(std::string\(\"auth store not wired\"\)\);"
+     r"if\(username\.empty\(\)\)return false;"
+     r"auto creator=auth_db_->get_user\(username\);"
+     r"if\(creator\)return creator->role==auth::Role::admin;"
+     r"return yuzu::server::legacy_admin_lookup_failure\(creator\.error\(\)\);\};)",
+     "the file search job tick must read the creator's CURRENT legacy admin role fresh, in one "
+     "fail-closed lambda shared by the visibility and the administrator checks"),
+    ("file-search-job-visibility",
+     r"FileSearchJobRunner::Deps\{.{0,900}?(?P<k>\.forensics_for=\[this,creator_is_admin\]"
+     r"\(const std::string&username\)\{"
+     r"return yuzu::server::resolve_forensics_visible_stored\(rbac_store_\.get\(\),&metrics_,username,"
+     r"\[&creator_is_admin,&username\]\{return creator_is_admin\(username\);\}\);\})",
+     "the file search job tick must ask the stored-principal resolver for the job's creator, with "
+     "the RBAC store, the metrics registry and the creator's CURRENT legacy admin role"),
+    ("file-search-job-read",
+     r"FileSearchJobRunner::Deps\{.{0,2000}?\.read_chunks=\[this\].{0,300}?"
+     r"(?P<k>return yuzu::server::read_slice_chunks\(\*response_store_," + _FP +
+     r",execution_id,agent_id,visible\);)",
+     "the file search job's stored-answer read must be read_slice_chunks with the plugin set and "
+     "the resolver's answer (never a stub or a literal visibility)"),
 ]
 
 # Lifetime orderings. Each row's key statement must appear BEFORE its anchor in the file; the
@@ -303,6 +330,8 @@ FORBIDDEN: list[tuple[str, str, str]] = [
 # some other way (for example a new Deps member of another type), nor a SQL arm that names the agent
 # column through a different variable; the unit tests assert the behavior (a group-scoped grant and
 # an unsupported subset both read no Forensics row) and review covers the rest.
+# The stored-principal resolver lives in its own header because it must hold the RBAC store; the
+# session resolver's two files stay store-free. Its header is pinned to one global proof.
 FORBIDDEN_TIER_TOKENS: dict[str, list[tuple[str, str, str]]] = {
     "forensics_visibility.cpp": [
         ("resolver-no-scoped-lookup", r"visible_agents_for_permission",
@@ -316,6 +345,14 @@ FORBIDDEN_TIER_TOKENS: dict[str, list[tuple[str, str, str]]] = {
         ("resolver-deps-no-stores", r"mgmt_store|ManagementGroupStore|rbac_store|RbacStore|"
          r"ScopeReadFailed|scope_read_failed",
          "ForensicsVisibilityDeps must not hold a store, and the reason set has no scope_read_failed"),
+    ],
+    "forensics_visibility_stored.hpp": [
+        ("stored-resolver-no-scoped-lookup",
+         r"visible_agents_for_permission|check_scoped_permission|holds_permission_via_any_group",
+         "the stored-principal resolver makes one global proof and never a scoped lookup "
+         "(no scoped Forensics read tier)"),
+        ("stored-resolver-no-mgmt-store-token", r"mgmt_store|ManagementGroupStore|management_group_store",
+         "the stored-principal resolver must not reference a management-group store"),
     ],
     "response_tier_filter.hpp": [
         ("filter-no-exempt-agents", r"exempt_agents",

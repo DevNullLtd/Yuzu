@@ -149,9 +149,9 @@ out-of-band dispatch already takes, and a response labelled `~unverified`
 (it is withheld from callers without `Forensics:Read`; see the Forensics
 section below).
 
-### Non-tracked correlation-id prefixes (`polchk-`, `bundle-`, `preflight-`, `deployment-`)
+### Non-tracked correlation-id prefixes (`polchk-`, `bundle-`, `preflight-`, `deployment-`, `fsjob-`)
 
-`notify_exec_tracker` skips four server-minted correlation-id prefixes that ride
+`notify_exec_tracker` skips five server-minted correlation-id prefixes that ride
 the `execution_id` column on `responses` (so their rows are retrievable via
 `ResponseStore::query_by_execution`) but are **NOT operator executions** —
 creating a tracker row for them would publish a phantom `agent-transition` SSE
@@ -178,6 +178,10 @@ event and leave an orphan `agent_exec_status` row that the executions drawer /
   `preflight-` checks, the execute phase MUTATES — but that safety lives in the
   store's claim-before-dispatch CAS, not here; this ladder only keeps the phantom
   tracker rows out.)
+- **`fsjob-`** — minted by `FileSearchJobRunner` as `fsjob-<job_id>-<agent_id>-<slice>`; the
+  one-device slices of a fleet file search job. The runner reads each slice's rows back via
+  `query_by_execution`; there is no `ExecutionTracker` row, and `FileSearchJobStore` is the job's
+  completion authority, deliberately outside this ladder.
 
 All ids are **server-minted, never caller-supplied** into `notify_exec_tracker`,
 and their namespaces are disjoint from real tracker ids (32-hex, no prefix), so a
@@ -289,7 +293,7 @@ notice, and
 `yuzu_server_forensics_tier_withheld_total{reason}` counts it (see `docs/observability-conventions.md`).
 The plugin set comes from the capability catalogue
 (`forensics_plugin_set.hpp`: every plugin with a row on the `Forensics` securable, plus every plugin whose row carries the
-stored-row flag, today `file_search`), never a hand-kept list, and boot refuses an empty set; it also carries the
+stored-row flag, today `file_search` and `certificates`), never a hand-kept list, and boot refuses an empty set; it also carries the
 `~unverified` provenance sentinel (below). Only a global `Forensics:Read` admits a row: there is no scoped
 (management-group) read tier on the stored-response reads, and a hand-authored scoped grant reads nothing from
 them (the per-device application-usage read is a separate data set with its own scoped gate). Only `plugin` is
@@ -300,12 +304,16 @@ out through `unrestricted_internal_consumer()` are frozen by
 dispatched itself from a fixed non-Forensics plugin (the pre-flight check collation, the quarantine
 containment poll, the `echo.fleet_snapshot` topology poll and the deployment collect), none of which returns raw rows
 to an operator. The server-side consumers that used to read the store unfiltered now apply the tier
-through a real filter: the policy evaluator refuses a Forensics check at dispatch (every action of these plugins has an
-execute gate; the policy shows `blocked`) and excludes the Forensics plugins from its read outright, the result-set materializer does the same (and the result-set producers refuse
+through a real filter: the policy evaluator refuses a Forensics check at dispatch (every action of seven of these
+plugins has an execute gate and the policy shows `blocked`; a `certificates` check is dispatched and shows `unknown`) and excludes the Forensics plugins from its read outright, the result-set materializer does the same (and the result-set producers refuse
 such a command as a source), and bundle collation applies the caller's own decision
 (approval to dispatch a step does not imply reading its output; a step the caller may not read stays
 `pending` with an empty output; a collation that serves a Forensics-tier step's output writes the
 `response.forensics.read` row with `surface=bundle`, REST fail-closed and MCP `audit_persisted:false`).
+The file search job tick, which has no request, resolves the job creator's authority with
+`resolve_forensics_visible_stored`, reads each `file_search` slice's rows through
+`ResponseTierFilter::exclude` with that answer, and copies the match rows to
+`file_search_job_store.job_match`, which has no reader.
 `tests/test_forensics_tier_wiring_lexical.py` pins that `server.cpp`
 wires the plugin set and the resolver into each of these.
 
