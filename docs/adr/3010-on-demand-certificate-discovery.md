@@ -120,7 +120,10 @@ operating system.
 
 - An object over 4 MiB (`kMaxObjectBytes`) is the most the agent holds in memory to hash and
   decode. It is reported with decode `skipped`, note `over_object_bound`, no `bytes` rows, and
-  makes its source's coverage `partial`. An object up to that size is delivered with its exact bytes.
+  makes its source's coverage `partial`. An object up to that size is delivered with its exact bytes,
+  as the content reader read them: discover adds no control against a torn read beyond the reader's own
+  stamp check (#9364), so a file over one 1 MiB chunk can be spliced by a rewrite the stamp cannot see,
+  and the `id` and the `bytes` rows then describe the spliced read.
 - One walk keeps at most 65,536 records (`kMaxWalkRecords`: fields, name attributes, alternative
   names and extension records counted together), because a record costs several times the bytes it
   came from. Past it the walk stops with note `walk_stopped:record_cap`, decode is `failed`, and the
