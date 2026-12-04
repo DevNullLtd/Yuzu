@@ -446,7 +446,9 @@ RowMatch ParsedMatcher::evaluate(int status, std::string_view output, int plugin
     if (status != kStatusSuccess)
         return RowMatch::False;
     if (quantified_)
-        return quantified_->evaluate(output, plugin_result_status == 0 || plugin_result_status == 1, source);
+        return quantified_->evaluate(output, plugin_result_status == kPluginResultOk ||
+                                               (source == AnswerSource::CompleteInput && plugin_result_status == 0),
+                                     source);
     if (is_quantified_matcher(*matcher_))
         return RowMatch::MalformedValue;
     return legacy_matches(status, output) ? RowMatch::True : RowMatch::False;

@@ -47656,24 +47656,26 @@ TEST_CASE("MCP Echo quantified sets select definite members after the fill",
     REQUIRE(pending.size() == 1);
     REQUIRE(pending.front().id == id);
     REQUIRE(nlohmann::json::parse(pending.front().matcher).at("kind") == kind);
-    auto answer = [&](const char* agent, const char* output) {
+    auto answer = [&](const char* agent, const char* output, int plugin_status = yuzu::server::rs_matcher::kPluginResultOk) {
         yuzu::server::StoredResponse row;
         row.agent_id = agent;
         row.execution_id = pending.front().source_execution_id;
         row.instruction_id = "echo-quantified";
+        row.plugin_result_status = plugin_status;
         row.plugin = yuzu::server::test::kOrdinaryPlugin;
         row.status = yuzu::server::rs_matcher::kStatusSuccess;
         row.output = output;
         row.timestamp = 100;
         REQUIRE(responses.store(row) == yuzu::server::StoreOutcome::Stored);
     };
+    answer("device-legacy", "__schema__|name\n__total__|0", 0);
     answer("device-empty", "__schema__|name\n__total__|0");
     answer("device-missing", "__schema__|other\nbeta\n__total__|1");
     answer("device-alpha", "__schema__|name\nalpha\n__total__|1");
     const auto members = yuzu::server::result_set_members(
         responses, &yuzu::server::test::forensics_plugin_set(), pending.front());
     REQUIRE(members.has_value());
-    CHECK(members->agents_failed == 1);
+    CHECK(members->agents_failed == 2);
     REQUIRE(rs_bundle->materialize(id, *members, members->agents_failed).has_value());
 
     request["params"] = {{"name", "get_result_set_members"}, {"arguments", {{"id", id}}}};

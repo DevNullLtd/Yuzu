@@ -17,6 +17,8 @@ This describes the build in a fresh deployment (see "Deployment contract (hard c
 
 An explicit Echo REST or MCP matcher requires a recognized `kind`. Omit the matcher to select responders using `include_empty`. Both producers require a quantified kind for `where` and accept only `kind` and `n` on `any_response` or `echo_rows_ge`. Invalid requests return HTTP 400 or MCP −32602 before dispatch. Unframed instruction outputs can prove presence. An undecidable answer contributes to `agents_failed` and is excluded from the result set.
 
+**Mixed agents and older servers.** Echo SQL now sets OK/FULL when SQLite reaches the end of a query and CONSTRAINED/PARTIAL when a row exists beyond the 10,000-row cap. Older agents leave status undeclared, even after cutting an answer at the cap. A witnessed match can establish presence. Absence, an exact count, and an empty full answer require explicit proof of coverage. A device with an undecidable answer is excluded and increments `agents_failed`. Deploy all server writers together before accepting quantified sets. An older writer can materialize an unknown matcher kind as an empty set. The hard cutover forbids rollback against a database containing these sets.
+
 ResponseStore migration 5 builds the execution/agent/frame index. PostgreSQL holds writes to the responses table during the index build.
 
 ## ⚠️ Breaking: the packaged Linux agent reads other accounts' processes, and what it starts cannot use `ptrace`, `process_vm_writev` or `pidfd_getfd` (#8072)

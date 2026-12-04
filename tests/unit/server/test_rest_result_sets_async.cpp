@@ -437,6 +437,11 @@ TEST_CASE("from-echo-query: 202 pending, dispatch to __all__ when no parent",
     REQUIRE(row->matcher.find("echo_rows_ge") != std::string::npos);
 }
 
+namespace {
+void put_exec_row(ResponseStore& store, const std::string& execution_id, const std::string& agent,
+                  int status, const std::string& output, int64_t ts, int plugin_status);
+}
+
 TEST_CASE("from-echo-query: a row quantifier selects only definite matches",
           "[pg][result_set][async][echo][quantified]") {
     YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
@@ -449,11 +454,24 @@ TEST_CASE("from-echo-query: a row quantifier selects only definite matches",
     REQUIRE(h.calls.size() == 1);
     const auto row = get_ok(*h.store, created["data"]["id"].get<std::string>());
     REQUIRE(row.has_value());
-    const yuzu::server::rs_matcher::ParsedMatcher matcher(row->matcher);
-    CHECK(matcher.response_matches(yuzu::server::rs_matcher::kStatusSuccess,
-                                   "__schema__|name\n__total__|0"));
-    CHECK_FALSE(matcher.response_matches(yuzu::server::rs_matcher::kStatusSuccess,
-                                         R"([{"different":"column"}])"));
+    const auto pending = h.store->list_pending();
+    REQUIRE(pending.size() == 1);
+    ResponseStore responses(pool);
+    REQUIRE(responses.is_open());
+    const auto& exec = pending.front().source_execution_id;
+    put_exec_row(responses, exec, "empty", 1, "__schema__|name\n__total__|0", 100, 1);
+    put_exec_row(responses, exec, "legacy", 1, "__schema__|name\n__total__|0", 100, 0);
+    put_exec_row(responses, exec, "missing", 1, "__schema__|other\nbeta\n__total__|1", 100, 1);
+    const auto members = result_set_members(
+        responses, &yuzu::server::test::forensics_plugin_set(), pending.front());
+    REQUIRE(members);
+    CHECK(members->agents_failed == 2);
+    REQUIRE(h.store->materialize(row->id, *members, members->agents_failed).has_value());
+    const auto read = h.sink.dispatch("GET", "/api/v1/result-sets/" + row->id + "/members", "");
+    REQUIRE(read);
+    REQUIRE(read->status == 200);
+    CHECK(nlohmann::json::parse(read->body).at("data").at("device_ids") ==
+          std::vector<std::string>{"empty"});
     h.post("/api/v1/result-sets/from-echo-query",
         R"({"sql":"SELECT 1","matcher":{"kind":"none","where":{"and":[]}}})", status);
     CHECK(status == 400);
@@ -5004,9 +5022,9 @@ TEST_CASE("materialise: the members read pages past the store's default row limi
         CHECK(members->agents_failed == 0);
     }
     SECTION("a quantifier spans all frames for a device across page boundaries") {
-        put_exec_row(responses, exec, "alpha", 1, "__schema__|name\nbeta", 100);
-        put_exec_row(responses, exec, "beta", 1, "__schema__|name\nbeta\n__total__|1", 100);
-        put_exec_row(responses, exec, "alpha", 1, "alpha\n__total__|2", 100);
+        put_exec_row(responses, exec, "alpha", 1, "__schema__|name\nbeta", 100, 1);
+        put_exec_row(responses, exec, "beta", 1, "__schema__|name\nbeta\n__total__|1", 100, 1);
+        put_exec_row(responses, exec, "alpha", 1, "alpha\n__total__|2", 100, 1);
         PendingSet pending;
         pending.source_execution_id = exec;
         pending.source_kind = "echo_query";

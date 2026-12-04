@@ -1470,7 +1470,8 @@ TEST_CASE("Quantified result-set membership requires server-known source complet
     CHECK(none.evaluate(kOk,"[]",0,AnswerSource::UnframedInstruction) == RowMatch::CoverageUnproven);
     CHECK(none.evaluate(kOk,"__schema__|n\n__total__|0",0,AnswerSource::UnframedInstruction) ==
           RowMatch::CoverageUnproven);
-    CHECK(none.evaluate(kOk,"__schema__|n\n__total__|0",0,AnswerSource::EchoSql) == RowMatch::True);
+    CHECK(none.evaluate(kOk,"__schema__|n\n__total__|0",0,AnswerSource::EchoSql) == RowMatch::CoverageUnproven);
+    CHECK(none.evaluate(kOk,"__schema__|n\n__total__|0",kPluginResultOk,AnswerSource::EchoSql) == RowMatch::True);
     const auto any = ParsedMatcher(R"({"kind":"any","where":{"column":"n","op":"exists"}})");
     CHECK(any.evaluate(kOk,"__schema__|n\nx",0,AnswerSource::EchoSql) == RowMatch::CoverageUnproven);
     const auto count = ParsedMatcher(R"({"kind":"count_where","op":"ge","n":2,"where":{"column":"n","op":"exists"}})");
@@ -1485,10 +1486,12 @@ TEST_CASE("Quantified predicates distinguish the exact Echo row limit from const
     for (std::size_t i = 0; i < kQuantifiedRowLimit; ++i) output += "alpha\n";
     output += "__total__|10000";
     const ParsedMatcher count(R"({"kind":"count_where","op":"eq","n":10000,"where":{"column":"name","op":"contains","value":"pha"}})");
-    CHECK(count.evaluate(kOk, output, 0, AnswerSource::EchoSql) == RowMatch::True);
+    CHECK(count.evaluate(kOk, output, 0, AnswerSource::EchoSql) == RowMatch::CoverageUnproven);
+    CHECK(count.evaluate(kOk, output, kPluginResultOk, AnswerSource::EchoSql) == RowMatch::True);
     CHECK(count.evaluate(kOk, output, kPluginResultConstrained, AnswerSource::EchoSql) == RowMatch::CoverageUnproven);
     const ParsedMatcher every(R"({"kind":"all","where":{"column":"name","op":"in","value_set":["alpha","beta"]}})");
-    CHECK(every.evaluate(kOk, output, 0, AnswerSource::EchoSql) == RowMatch::True);
+    CHECK(every.evaluate(kOk, output, 0, AnswerSource::EchoSql) == RowMatch::CoverageUnproven);
+    CHECK(every.evaluate(kOk, output, kPluginResultOk, AnswerSource::EchoSql) == RowMatch::True);
     const nlohmann::json leaf{{"column","name"},{"op","exists"}};
     auto operands = nlohmann::json::array();
     for (unsigned i = 0; i < 64; ++i) operands.push_back(leaf);

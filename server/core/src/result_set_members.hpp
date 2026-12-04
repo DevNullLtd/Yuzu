@@ -84,7 +84,8 @@ inline std::optional<ResultSetMembers> quantified_result_set_members(
     page.frames_after.emplace("", 0);
     std::string agent, output;
     int status = rs_matcher::kStatusSuccess;
-    int plugin_status = 0;
+    // Terminal status is backfilled on each frame. Every frame must attest completion.
+    int plugin_status = rs_matcher::kPluginResultOk;
     bool exceeded = false;
     // Source provenance comes from the server-authored pending row. Existing instruction
     // definitions do not attest the completeness of arbitrary JSON or plain pipe outputs.
@@ -117,12 +118,12 @@ inline std::optional<ResultSetMembers> quantified_result_set_members(
                 agent = frame.agent_id;
                 output.clear();
                 status = rs_matcher::kStatusSuccess;
-                plugin_status = 0;
+                plugin_status = rs_matcher::kPluginResultOk;
                 exceeded = false;
             }
             if (frame.status != rs_matcher::kStatusSuccess)
                 status = frame.status;
-            if (frame.plugin_result_status > 1)
+            if (frame.plugin_result_status != rs_matcher::kPluginResultOk)
                 plugin_status = frame.plugin_result_status;
             if (frame.output.empty() || exceeded)
                 continue;
