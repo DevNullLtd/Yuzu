@@ -999,6 +999,13 @@ struct SourceRun {
                         break;
                     }
                     try { // one object that cannot be decoded or written must not fail every slice that reads it
+                        if (std::ranges::any_of(item.occ.props, [](const sc::Prop& p) { return p.over_bound; })) {
+                            // a property over its bound is a prop row with no value: the source is partial
+                            // whichever shell produced it (before any predicate, so a filter never hides it)
+                            if (run.status.state == "complete")
+                                run.status = {"partial", "prop_over_bound"};
+                            ++gaps;
+                        }
                         sc::ObjectRecord rec;
                         if (item.over_object_bound) {
                             rec.id = item.id;

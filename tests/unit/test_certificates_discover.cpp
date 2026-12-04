@@ -955,6 +955,63 @@ TEST_CASE("discover slices: an object that cannot be decoded is one gap, and the
     CHECK(answers.back().trailer().starts_with("discover|ok|-|seq="));
 }
 
+TEST_CASE("discover slices: a property over its bound makes the source partial, whichever shell produced it",
+          "[certificates_discover]") {
+    cd::Source src;
+    src.id = "fake:props";
+    src.kind = "machine";
+    src.read = [](const std::string&, std::size_t, std::size_t) {
+        cd::Chunk c;
+        for (const char* name : {"plain", "over"}) {
+            cd::Item item;
+            item.bytes = bytes_of(name);
+            item.der_len = item.bytes.size();
+            item.id = sc::object_id(item.bytes);
+            item.occ.source_kind = "machine";
+            item.occ.source_id = "fake:props";
+            item.occ.store_id = "Fake\\Props";
+            item.occ.store_or_path = "Fake\\Props";
+            item.occ.discriminator = name;
+            item.occ.props.push_back({"win.friendly_name", sc::FieldType::text, "x", 1, false});
+            if (std::string(name) == "over")
+                item.occ.props.push_back({"win.prop.77", sc::FieldType::bytes, {}, 70000, true});
+            c.items.push_back(std::move(item));
+        }
+        return c;
+    };
+    std::vector<cd::Source> plan = {src};
+    const auto req = request_of();
+    auto env = env_for(req, &plan);
+    const Answer a = run(env, req);
+    CHECK(a.count("cert") == 2);
+    CHECK(a.trailer().ends_with("|coverage=partial"));
+    bool reported = false;
+    for (const auto& r : a.rows)
+        if (r.starts_with("coverage|")) {
+            const auto c = col(r);
+            reported = c[3] == "partial" && c[4] == "prop_over_bound" && c[5] == "objects=2";
+        }
+    CHECK(reported);
+    // the same source without the over-bound property stays complete
+    cd::Source clean = src;
+    clean.read = [](const std::string&, std::size_t, std::size_t) {
+        cd::Chunk c;
+        cd::Item item;
+        item.bytes = bytes_of("plain");
+        item.der_len = item.bytes.size();
+        item.id = sc::object_id(item.bytes);
+        item.occ.source_kind = "machine";
+        item.occ.source_id = "fake:props";
+        item.occ.store_id = "Fake\\Props";
+        item.occ.store_or_path = "Fake\\Props";
+        c.items.push_back(std::move(item));
+        return c;
+    };
+    std::vector<cd::Source> clean_plan = {clean};
+    const Answer b = run(env_for(req, &clean_plan), req);
+    CHECK(b.trailer().ends_with("|coverage=complete"));
+}
+
 TEST_CASE("discover slices: a deadline ends the slice between two objects with a cursor, and a slice with no time reads nothing new",
           "[certificates_discover]") {
     FakeStore a;
