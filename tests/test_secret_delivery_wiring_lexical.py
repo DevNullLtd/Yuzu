@@ -32,6 +32,10 @@ the properties the threat model depends on:
  10. The two wipe-on-destruction bodies are intact: `~ClassifiedCommand` calls `wipe_secrets(cmd_)` and
      `~CommandSecrets` calls `zero()`. Nothing else tests a destructor body, so either could be emptied
      with every test green.
+ 11. The agent wipes the bag the moment the plugin call returns: in agent.cpp `secret_scope.reset();
+     if (secrets != nullptr) secrets->wipe(); ctx_impl.flush_output();` appears once, after
+     `target->execute(`. No unit test reaches `execute_command_task`, so deleting the wipe call would
+     leave every test green.
 
 Robustness: `//` comments are stripped and whitespace collapsed before matching, so wrapping and
 comment text cannot satisfy or break a check. Patterns anchor on distinctive tokens, never line
@@ -241,6 +245,13 @@ def problems(files):
         out.append("10: ~ClassifiedCommand must be `{ wipe_secrets(cmd_); }`")
     if not re.search(r"~CommandSecrets\(\) \{ zero\(\); \}", normalise(files["command_secrets.hpp"])):
         out.append("10: ~CommandSecrets must be `{ zero(); }`")
+
+    # 11. the post-call wipe, once, after the plugin call (`agent` is normalised in check 5)
+    wipe = "secret_scope.reset(); if (secrets != nullptr) secrets->wipe(); ctx_impl.flush_output();"
+    execute = agent.find("target->execute(")
+    if agent.count(wipe) != 1 or execute < 0 or agent.find(wipe) < execute:
+        out.append("11: agent.cpp must call `secret_scope.reset(); if (secrets != nullptr) secrets->wipe(); "
+                   "ctx_impl.flush_output();` exactly once, after target->execute(")
     return out
 
 
@@ -367,6 +378,10 @@ class SelfTest(unittest.TestCase):
         self.assertTrue(any(p.startswith("10:") for p in problems(files)))
         files = self.mutate("command_secrets.hpp", "~CommandSecrets() { zero(); }", "~CommandSecrets() {}")
         self.assertTrue(any(p.startswith("10:") for p in problems(files)))
+
+    def test_removed_post_call_wipe(self):
+        files = self.mutate("agent.cpp", "secrets->wipe();", "")
+        self.assertTrue(any(p.startswith("11:") for p in problems(files)))
 
     def test_gateway_proto_mirrors_the_field(self):
         files = load()
