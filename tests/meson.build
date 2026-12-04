@@ -257,6 +257,8 @@ procfetch_test_dep = build_examples ? [procfetch_plugin_lib] : []
 # netprobe is likewise built only with build_examples (meson.build); test_netprobe_destination.cpp
 # skips itself when the library is absent (#8277).
 netprobe_test_dep = build_examples ? [netprobe_plugin_lib] : []
+# When netprobe is built, a lookup miss must FAIL, never skip (a wrong cwd must not turn the guard green).
+netprobe_test_args = build_examples ? ['-DYUZU_NETPROBE_BUILT=1'] : []
 
 agent_test_exe = executable(
   'yuzu_agent_tests',
@@ -867,6 +869,7 @@ agent_test_exe = executable(
   # backslashes either fail to compile or silently mangle the path (see that define's
   # own comment for the full reasoning).
   cpp_args: test_partial_init_args + agent_platform_args + agent_test_native_args +
+            netprobe_test_args +
             # This image is never unloaded, and its tests instantiate the bounded
             # single-flight driver over their own slots.
             ['-DYUZU_BOUNDED_DRIVER_TEST_IMAGE',

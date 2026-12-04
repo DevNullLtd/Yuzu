@@ -19,9 +19,17 @@ using yuzu::test::outbound::LoadedSink;
 using yuzu::test::outbound::plugin_present;
 
 // netprobe is a build_examples-only library: a build without it skips these cases (#8277).
+// When the build did build it (YUZU_NETPROBE_BUILT), a lookup miss FAILS instead, so a wrong
+// working directory cannot turn the guard coverage into a green skip.
+#ifdef YUZU_NETPROBE_BUILT
+#define REQUIRE_NETPROBE_OR_SKIP() REQUIRE(plugin_present("netprobe"))
+#else
 #define REQUIRE_NETPROBE_OR_SKIP()                                                              \
-    if (!plugin_present("netprobe"))                                                            \
-        SKIP("netprobe plugin not built (build_examples=false)")
+    do {                                                                                        \
+        if (!plugin_present("netprobe"))                                                        \
+            SKIP("netprobe plugin not built (build_examples=false)");                           \
+    } while (false)
+#endif
 
 namespace {
 std::vector<YuzuParam> probe(const char* targets, const char* extra_key = nullptr,
