@@ -734,7 +734,7 @@ TEST_CASE("protocols legs: a Windows include may not name a data stream, and a n
     CHECK(std::any_of(g.rows.begin(), g.rows.end(), [](const auto& r) { return r.find("|ciphers|a") != std::string::npos; }));
 }
 
-TEST_CASE("protocols legs: include matches are read in byte order and rows are in the same order on every run",
+TEST_CASE("protocols legs: include matches of an uncut listing are read in byte order and rows are in the same order on every run",
           "[protocols][legs]") {
     Fake f;
     f.files["/etc/ssh/sshd_config"] = "Include sshd_config.d/*.conf\n";

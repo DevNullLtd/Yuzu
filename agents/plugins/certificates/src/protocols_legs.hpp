@@ -21,8 +21,11 @@
 // alias table macos_private_alias() because the reader follows no link. A private-key directive is
 // never followed (the parsers drop it).
 //
-// ORDER. Rows reach the sink in file order; include matches in byte order of the entry name; registry
-// children in byte order of the key name (the leg sorts them: the OS enumerates in no promised order).
+// ORDER. Rows reach the sink in file order; include matches in byte order of the entry name FOR A LISTING
+// THAT WAS NOT CUT: a listing cut at kMaxListEntries holds whichever entries the OS returned first, so its
+// set, and the rows from it, can differ from run to run (it is disclosed as include_entries). Registry
+// children are in byte order of the key name (the leg sorts them: the OS enumerates in no promised order),
+// and the same cut applies at the 256-child cap (registry_child_cap).
 
 #include "protocols_model.hpp"
 #include "protocols_parsers_ipsec.hpp"
