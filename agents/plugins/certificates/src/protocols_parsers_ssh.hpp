@@ -92,7 +92,8 @@ inline bool parse_ssh_config(std::string_view text, const FileCtx& f, SshState& 
         if (allow_listed(kSshReferenceKeys, key)) {
             if (key == "trustedusercakeys" && lower_ascii(args[0]) == "none")
                 return true;
-            auto b = make_binding(f, role, no, st.scope, "-", RefKind::path, args[0]);
+            auto b = make_binding(f, role, no, st.scope, "-", RefKind::path, args[0],
+                                  key == "trustedusercakeys" ? Use::trust_anchor : Use::presented);
             b.resolve = Resolve::unsupported_ref;
             return out.emit(std::move(b));
         }

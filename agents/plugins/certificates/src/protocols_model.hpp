@@ -6,7 +6,10 @@
 //
 // A proto row is evidence scoped to its SOURCE, never a device-wide claim: a key a source does not
 // set is one row with origin `default` and value `os_default` or `implementation_default`, never a
-// guessed protocol list. Proto and binding rows of one server block share source_id and scope.
+// guessed protocol list. Proto and binding rows of one server block share source_id and scope. A binding
+// row is a certificate a service NAMES, and its `use` says which way: presented (the service shows it to
+// its peers) or trust_anchor (the service trusts it to verify the certificates others show); a trust
+// anchor is never the certificate a server presents.
 //
 // Parsers hand rows to a RowSink one at a time and keep no row list; a sink that answers false stops
 // the parser at once (`Emitter::emit` returns false and records `interrupted`). EVERY ROW FITS A
@@ -46,6 +49,7 @@ enum class Role { client, server, both, unknown };
 enum class Origin { explicit_, default_, unknown };
 enum class RefKind { sha1, path, none };
 enum class Resolve { unsupported_ref, not_attempted };
+enum class Use { presented, trust_anchor };
 
 [[nodiscard]] constexpr std::string_view token(Family f) {
     switch (f) {
@@ -103,6 +107,16 @@ enum class Resolve { unsupported_ref, not_attempted };
     return "not_attempted";
 }
 
+[[nodiscard]] constexpr std::string_view token(Use u) {
+    switch (u) {
+    case Use::presented:
+        return "presented";
+    case Use::trust_anchor:
+        return "trust_anchor";
+    }
+    return "presented";
+}
+
 /// The `value` of a key a source does not set (origin default).
 inline constexpr std::string_view kOsDefault = "os_default";
 inline constexpr std::string_view kImplementationDefault = "implementation_default";
@@ -120,7 +134,7 @@ struct Setting {
     std::string value;
 };
 
-/// `binding|family|implementation|role|source_id|locator|scope|endpoint|ref_kind|ref|cert_id|resolve`
+/// `binding|family|implementation|role|source_id|locator|scope|endpoint|ref_kind|ref|cert_id|resolve|use`
 /// cert_id and resolve are filled by the action's resolver (a later stage); a parser leaves `-` and
 /// not_attempted.
 struct Binding {
@@ -135,6 +149,7 @@ struct Binding {
     std::string ref;
     std::string cert_id = "-";
     Resolve resolve = Resolve::not_attempted;
+    Use use = Use::presented; ///< presented, or trust_anchor for a CA a service trusts to verify its peers
 };
 
 using Row = std::variant<Setting, Binding>;
@@ -338,6 +353,8 @@ inline std::string field(std::string_view v) {
     r += token(b.ref_kind);
     r += '|' + detail::field(b.ref) + '|' + detail::field(b.cert_id) + '|';
     r += token(b.resolve);
+    r += '|';
+    r += token(b.use);
     return r;
 }
 
@@ -383,7 +400,8 @@ using IncludeFn = std::function<bool(std::string_view pattern, const IncludePars
 }
 
 [[nodiscard]] inline Binding make_binding(const FileCtx& f, Role role, std::size_t line, std::string scope,
-                                          std::string endpoint, RefKind kind, std::string ref) {
+                                          std::string endpoint, RefKind kind, std::string ref,
+                                          Use use = Use::presented) {
     Binding b;
     b.family = f.family;
     b.implementation = std::string(f.implementation);
@@ -394,6 +412,7 @@ using IncludeFn = std::function<bool(std::string_view pattern, const IncludePars
     b.endpoint = std::move(endpoint);
     b.ref_kind = kind;
     b.ref = std::move(ref);
+    b.use = use;
     return b;
 }
 

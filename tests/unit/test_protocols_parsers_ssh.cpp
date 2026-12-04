@@ -147,6 +147,10 @@ TEST_CASE("protocols ssh: trustedusercakeys, hostcertificate and hostkey are ref
     }
     for (const auto& row : r.rows)
         CHECK(format_row(row).find("authorized_keys") == std::string::npos); // not allow-listed
+    // The CA that verifies users is a trust anchor; the host key and host certificate are what sshd presents.
+    CHECK(bindings[0]->use == Use::presented);
+    CHECK(bindings[2]->use == Use::presented);
+    CHECK(bindings[3]->use == Use::trust_anchor);
 }
 
 TEST_CASE("protocols ssh: an unterminated quote is a coverage reason and the line is skipped", "[protocols][ssh]") {

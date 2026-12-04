@@ -42,7 +42,8 @@ TEST_CASE("protocols model: a proto row has ten columns in the contracted order"
           "TLSv1.2");
 }
 
-TEST_CASE("protocols model: a binding row has twelve columns and starts unresolved", "[protocols][model]") {
+TEST_CASE("protocols model: a binding row has thirteen columns, starts unresolved and says presented or trust_anchor",
+          "[protocols][model]") {
     Binding b;
     b.family = Family::tls;
     b.implementation = "nginx";
@@ -54,7 +55,10 @@ TEST_CASE("protocols model: a binding row has twelve columns and starts unresolv
     b.ref_kind = RefKind::path;
     b.ref = "/etc/ssl/example.pem";
     CHECK(format_row(b) == "binding|tls|nginx|server|linux.nginx|/etc/nginx/nginx.conf:40|server:example.com|"
-                           "0.0.0.0:443|path|/etc/ssl/example.pem|-|not_attempted");
+                           "0.0.0.0:443|path|/etc/ssl/example.pem|-|not_attempted|presented");
+    b.use = Use::trust_anchor;
+    CHECK(format_row(b).ends_with("|not_attempted|trust_anchor"));
+    CHECK(token(Use::presented) == "presented");
 }
 
 TEST_CASE("protocols model: values go through the row escaper and empty fields are dashed", "[protocols][model]") {

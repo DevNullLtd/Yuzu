@@ -160,6 +160,36 @@ TEST_CASE("protocols servers: nginx scopes each server block and binds the TLSv1
     }
 }
 
+TEST_CASE("protocols servers: a binding says whether the certificate is presented or a trust anchor", "[protocols][servers]") {
+    const auto f = ctx("linux.nginx", "nginx", "/etc/nginx/nginx.conf");
+    NginxState st;
+    const auto n = run([&](Emitter& out) {
+        REQUIRE(parse_nginx_conf("http { server { listen 443 ssl; ssl_certificate a.pem; ssl_client_certificate b.pem; "
+                                 "ssl_trusted_certificate c.pem; } }\n",
+                                 f, st, out, nullptr));
+    });
+    REQUIRE(n.rows.size() >= 3);
+    CHECK(B(n.rows[0]).use == Use::presented);     // ssl_certificate
+    CHECK(B(n.rows[1]).use == Use::trust_anchor);  // ssl_client_certificate
+    CHECK(B(n.rows[2]).use == Use::trust_anchor);  // ssl_trusted_certificate
+
+    ApacheState as;
+    const auto a = run([&](Emitter& out) {
+        REQUIRE(parse_apache_conf("SSLCertificateFile /etc/x.pem\nSSLCACertificateFile /etc/ca.pem\n",
+                                  ctx("linux.apache", "apache", "/etc/apache2/apache2.conf"), as, out, nullptr));
+    });
+    REQUIRE(a.rows.size() == 2);
+    CHECK(B(a.rows[0]).use == Use::presented);
+    CHECK(B(a.rows[1]).use == Use::trust_anchor);
+
+    // Registry-held bindings are the certificate a service presents.
+    const auto hs = run([&](Emitter& out) {
+        const std::vector<HttpSysRecord> recs = {{"0.0.0.0:443", kSha1Hex, "My", ""}};
+        REQUIRE(parse_httpsys(ctx("win.httpsys", "schannel:httpsys", "SYSTEM\\x"), recs, out));
+    });
+    CHECK(B(hs.rows[0]).use == Use::presented);
+}
+
 TEST_CASE("protocols servers: nginx says so when a TLS server never sets ssl_protocols", "[protocols][servers]") {
     NginxState st;
     const auto f = ctx("linux.nginx", "nginx", "/etc/nginx/nginx.conf");

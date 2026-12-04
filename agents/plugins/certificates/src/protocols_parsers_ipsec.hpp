@@ -119,7 +119,8 @@ inline bool parse_swanctl_conf(std::string_view text, const FileCtx& f, SwanctlS
         if ((kv->key == "certs" && local) || (kv->key == "cacerts" && remote)) {
             const std::string dir = st.root + (kv->key == "certs" ? "/x509" : "/x509ca");
             for (const auto& file : detail::split_commas(kv->value))
-                if (!out.emit(detail::path_binding(f, Role::both, no, scope, "-", dir, file)))
+                if (!out.emit(detail::path_binding(f, Role::both, no, scope, "-", dir, file,
+                                                   kv->key == "certs" ? Use::presented : Use::trust_anchor)))
                     return false;
         }
         return true;
@@ -251,7 +252,8 @@ inline bool parse_openvpn_conf(std::string_view text, const FileCtx& f, Emitter&
             return out.emit(make_setting(f, role, Origin::explicit_, no, "config", key, detail::join_args(*words, 1)));
         }
         if (key == "ca" || key == "cert")
-            return out.emit(detail::path_binding(f, role, no, "config", "-", dir, (*words)[1]));
+            return out.emit(detail::path_binding(f, role, no, "config", "-", dir, (*words)[1],
+                                                 key == "cert" ? Use::presented : Use::trust_anchor));
         return true;
     });
     if (!ok)
@@ -300,7 +302,8 @@ inline bool parse_nm_keyfile(std::string_view text, const FileCtx& f, Emitter& o
         if (v == nullptr)
             return true;
         const std::string_view ref = v->starts_with("file://") ? std::string_view(*v).substr(7) : std::string_view(*v);
-        return out.emit(detail::path_binding(f, Role::client, 0, "802-1x", "-", {}, ref));
+        return out.emit(detail::path_binding(f, Role::client, 0, "802-1x", "-", {}, ref,
+                                             key == "client-cert" ? Use::presented : Use::trust_anchor));
     };
     return setting("802-1x", "eap") && cert("ca-cert") && cert("client-cert") && setting("wifi-security", "key-mgmt") &&
            setting("vpn", "service-type");
@@ -338,7 +341,8 @@ inline bool parse_wpa_supplicant(std::string_view text, const FileCtx& f, Emitte
         if (allow_listed(kWpaKeys, kv->key))
             return out.emit(make_setting(f, Role::client, Origin::explicit_, no, scope, kv->key, std::string(kv->value)));
         if (kv->key == "ca_cert" || kv->key == "client_cert")
-            return out.emit(detail::path_binding(f, Role::client, no, scope, "-", {}, kv->value));
+            return out.emit(detail::path_binding(f, Role::client, no, scope, "-", {}, kv->value,
+                                                 kv->key == "client_cert" ? Use::presented : Use::trust_anchor));
         return true;
     });
 }
@@ -370,7 +374,7 @@ inline bool eap_walk(xmlNodePtr n, const FileCtx& f, Emitter& out, int depth) {
             }
         } else if (xml_is(c, "TrustedRootCA")) {
             const auto sha1 = normalize_thumbprint(xml_text(c));
-            if (sha1 && !out.emit(sha1_binding(f, Role::client, "store=Root;eap", "-", *sha1)))
+            if (sha1 && !out.emit(sha1_binding(f, Role::client, "store=Root;eap", "-", *sha1, Use::trust_anchor)))
                 return false;
         } else if (!eap_walk(c, f, out, depth + 1)) {
             return false;

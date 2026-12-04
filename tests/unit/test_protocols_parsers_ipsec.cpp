@@ -262,6 +262,50 @@ TEST_CASE("protocols ipsec: the NetworkManager canonicaliser wipes and drops eve
     CHECK(keep_value == "/etc/ca.pem");
 }
 
+TEST_CASE("protocols ipsec: every CA directive is a trust anchor and every certificate a presented binding",
+          "[protocols][ipsec]") {
+    const auto uses = [](const Run& r) {
+        std::vector<std::string> out;
+        for (const auto& row : r.rows)
+            if (const auto* b = std::get_if<Binding>(&row))
+                out.emplace_back(std::string(token(b->use)));
+        return out;
+    };
+    const std::vector<std::string> expect{"presented", "trust_anchor"};
+
+    SwanctlState st;
+    st.root = "/etc/swanctl";
+    const auto sw = run([&](Emitter& out) {
+        REQUIRE(parse_swanctl_conf("connections {\n c {\n local {\n certs = a.pem\n }\n remote {\n cacerts = b.pem\n }\n }\n}\n",
+                                   ctx("linux.strongswan", "strongswan", Family::ipsec, "/etc/swanctl/swanctl.conf"), st, out, nullptr));
+    });
+    CHECK(uses(sw) == expect);
+
+    const auto vpn = run([&](Emitter& out) {
+        REQUIRE(parse_openvpn_conf("client\ncert c.pem\nca ca.pem\ntls-version-min 1.2\n",
+                                   ctx("linux.openvpn", "openvpn", Family::tls, "/etc/openvpn/a.conf"), out));
+    });
+    CHECK(uses(vpn) == expect);
+
+    const auto nm = run([&](Emitter& out) {
+        REQUIRE(parse_nm_keyfile("[802-1x]\nclient-cert=/etc/c.pem\nca-cert=/etc/ca.pem\n",
+                                 ctx("linux.networkmanager", "networkmanager", Family::tls, "/etc/NM/a.nmconnection"), out));
+    });
+    CHECK(uses(nm) == std::vector<std::string>{"trust_anchor", "presented"}); // ca-cert is read first
+
+    const auto wpa = run([&](Emitter& out) {
+        REQUIRE(parse_wpa_supplicant("network={\n client_cert=\"/etc/c.pem\"\n ca_cert=\"/etc/ca.pem\"\n}\n",
+                                     ctx("linux.wpa_supplicant", "wpa_supplicant", Family::tls, "/etc/wpa_supplicant/a.conf"), out));
+    });
+    CHECK(uses(wpa) == expect);
+
+    const auto wlan = run([&](Emitter& out) {
+        REQUIRE(parse_eap_profile_xml("<WLANProfile><TrustedRootCA>0102030405060708090a0b0c0d0e0f1011121314</TrustedRootCA></WLANProfile>",
+                                      ctx("win.wlan", "wlansvc", Family::tls, "p.xml"), out));
+    });
+    CHECK(uses(wlan) == std::vector<std::string>{"trust_anchor"});
+}
+
 TEST_CASE("protocols ipsec: wpa_supplicant network blocks keep their own scope", "[protocols][ipsec]") {
     const std::string text =
         "ctrl_interface=/run/wpa_supplicant\n"

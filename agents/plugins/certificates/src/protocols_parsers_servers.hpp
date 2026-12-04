@@ -122,10 +122,11 @@ namespace detail {
 }
 
 [[nodiscard]] inline Binding path_binding(const FileCtx& f, Role role, std::size_t line, std::string scope,
-                                          std::string endpoint, std::string_view root, std::string_view ref) {
+                                          std::string endpoint, std::string_view root, std::string_view ref,
+                                          Use use = Use::presented) {
     const bool unreadable = is_unreadable_ref(ref);
     auto b = make_binding(f, role, line, std::move(scope), std::move(endpoint), RefKind::path,
-                          unreadable ? std::string(ref) : join_ref(root, ref));
+                          unreadable ? std::string(ref) : join_ref(root, ref), use);
     if (unreadable)
         b.resolve = Resolve::unsupported_ref;
     return b;
@@ -144,6 +145,7 @@ struct NginxServer {
     struct Ref {
         std::size_t line = 0;
         std::string ref;
+        Use use = Use::presented;
     };
     std::size_t line = 0;
     std::string first_listen; ///< the first `listen ... ssl` argument: the bindings' endpoint
@@ -255,7 +257,7 @@ inline bool nginx_close_server(NginxState& st, const FileCtx& f, Emitter& out) {
     const std::string scope = "server:" + std::to_string(srv.line);
     for (const auto& r : srv.refs)
         if (!out.emit(path_binding(f, Role::server, r.line, scope, srv.first_listen.empty() ? "-" : srv.first_listen,
-                                   st.conf_prefix, r.ref)))
+                                   st.conf_prefix, r.ref, r.use)))
             return false;
     if (srv.tls && !srv.set_protocols && !st.outer_protocols_set)
         return out.emit(make_default(f, Role::server, scope, "ssl_protocols", kImplementationDefault));
@@ -346,13 +348,14 @@ inline bool parse_nginx_conf(std::string_view text, const FileCtx& f, NginxState
         if (name == "ssl_certificate" || name == "ssl_client_certificate" || name == "ssl_trusted_certificate") {
             if (args.empty())
                 continue;
+            const auto use = name == "ssl_certificate" ? Use::presented : Use::trust_anchor;
             if (st.server) {
                 if (st.server->refs.size() >= kMaxPendingRefs)
                     out.end().partial(reason::block_ref_cap);
                 else
-                    st.server->refs.push_back({line, args[0]});
+                    st.server->refs.push_back({line, args[0], use});
             } else if (!out.emit(detail::path_binding(f, Role::server, line, detail::nginx_scope(st), "-",
-                                                      st.conf_prefix, args[0]))) {
+                                                      st.conf_prefix, args[0], use))) {
                 return false;
             }
             continue;
@@ -507,7 +510,7 @@ inline bool parse_apache_conf(std::string_view text, const FileCtx& f, ApacheSta
             vh->ssl_engine = lower_ascii(args[0]) == "on";
         } else if ((name == "sslcertificatefile" || name == "sslcacertificatefile") && !args.empty()) {
             return out.emit(detail::path_binding(f, Role::server, no, scope, vh ? vh->endpoint : "-", st.server_root,
-                                                 args[0]));
+                                                 args[0], name == "sslcertificatefile" ? Use::presented : Use::trust_anchor));
         } else if (allow_listed(kApacheKeys, name)) {
             if (name == "sslprotocol") {
                 if (vh)
@@ -557,10 +560,10 @@ struct HttpSysRecord {
 }
 
 namespace detail {
-inline Binding sha1_binding(const FileCtx& f, Role role, std::string scope, std::string endpoint, const std::string& sha1) {
-    auto b = make_binding(f, role, 0, std::move(scope), std::move(endpoint), sha1.empty() ? RefKind::none : RefKind::sha1,
-                          sha1.empty() ? "-" : sha1);
-    return b;
+inline Binding sha1_binding(const FileCtx& f, Role role, std::string scope, std::string endpoint, const std::string& sha1,
+                            Use use = Use::presented) {
+    return make_binding(f, role, 0, std::move(scope), std::move(endpoint), sha1.empty() ? RefKind::none : RefKind::sha1,
+                        sha1.empty() ? "-" : sha1, use);
 }
 } // namespace detail
 
