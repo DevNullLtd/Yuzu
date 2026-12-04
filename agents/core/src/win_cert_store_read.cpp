@@ -75,7 +75,12 @@ BOOL WINAPI collect_store_name(const void* system_store, DWORD /*flags*/, PCERT_
         sink->out->truncated = true;
         return FALSE; // stop the enumeration
     }
-    sink->out->names.push_back(yuzu::win::from_wide(static_cast<const wchar_t*>(system_store)));
+    try { // an exception must not unwind through crypt32's frames
+        sink->out->names.push_back(yuzu::win::from_wide(static_cast<const wchar_t*>(system_store)));
+    } catch (...) {
+        sink->out->truncated = true; // the list stopped short: reported as cut, never as complete
+        return FALSE;
+    }
     return TRUE;
 }
 
