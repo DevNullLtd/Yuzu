@@ -123,6 +123,7 @@ SliceResult run_live_slice(const Request& req) {
     Boundaries b{.state = search_state(), .slot = g_slot};
     b.read_mounts = &os_read_mounts;
     b.make_leg = &os_make_leg;
+    b.make_ntfs_ops = &os_ntfs_ops; // bound by the driver on the worker, as the leg is
     b.read_user_roots = &os_user_roots; // read by the driver on the worker, never here
     b.make_load_reader = &make_live_load_reader; // likewise made on the worker
     b.run_bounded = &run_on_worker;
