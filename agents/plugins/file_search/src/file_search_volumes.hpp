@@ -15,7 +15,8 @@
  * the allow-list refuses. The volume GUID path is part of the unit's hash, so a drive letter re-pointed
  * between slices ends the search (mount_table_changed). Its `source` is kNtfsEnumSource when the volume is to
  * be searched through its NTFS file records; that choice is part of the hash too, so a choice that changes
- * between slices ends the slice the same way and the previous cursor stands.
+ * between slices answers source_changed (retryable) before anything is searched, and the previous cursor
+ * stands.
  *
  * WHAT THE PLAN READS. The mounts at or under the root, plus the mounts that contain the root; a later
  * entry for a mount point covers an earlier one (the plan does that itself, so it never depends on the

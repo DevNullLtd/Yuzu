@@ -63,7 +63,8 @@ metadata:
     recalled, with a filter too (it is then a version_unreadable gap); the walk names such a file in its match row. A whole-volume search by an
     elevated agent of an NTFS volume on a device with no seek penalty on a reported bus other
     than USB, FireWire, SD or MMC reads the volume's NTFS file records instead of walking it:
-    it lists names whatever the folders' access lists say, reports a link as itself, and
+    it lists names whatever the folders' access lists say only while SeBackupPrivilege is enabled on the
+    agent's token (a name whose by-id open is refused is counted in gaps_dropped and not listed), reports a link as itself, and
     counts a matched placeholder or offline file without naming it. Two exceptions to the cloud rule, both tracked in #8755: the operator-named
     root's own path, whose components are opened (never listed) before any listing decision,
     and, on the file records, the parent folder of a matched local file, opened by id for its
@@ -110,7 +111,12 @@ spec:
           few literal characters, too many * or a forbidden byte is refused with its own token,
           so it cannot be made to match everything. Names compare by the rule of the agent's
           OS: byte for byte on Linux; on macOS normalised to NFC and case-folded whatever the
-          volume's own rule; on Windows upper-cased by the system's Unicode case mapping.
+          volume's own rule; on Windows upper-cased by the system's Unicode case mapping. On the
+          NTFS file records the pattern is matched against the one name a file record carries: when it
+          matches, every name of the file is listed, but a file is not found through another of its
+          hard-link names when the record's own name does not match (about 0.8 % of files on one
+          measured system volume), so a complete answer with no row is not proof that no file has a
+          matching name.
         validation:
           maxLength: 128
       kinds:
