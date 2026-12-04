@@ -36,8 +36,7 @@
  * watchdog is joined on return and on a throw, and a call that returns never trips it. The default
  * action's real exit code 3 and its stderr text are pinned on POSIX by [5766s1watchdog] in
  * test_guardian_outbox_drain_worker.cpp, which forks a child that expires the real helper. NOT
- * covered by a retained test: the Windows leg of that default action (the case is POSIX-only; the
- * evidence there is the native Windows leg).
+ * covered by a retained test or run: the Windows leg of that default action (the case is POSIX-only).
  */
 
 #include "hard_exit.hpp"
