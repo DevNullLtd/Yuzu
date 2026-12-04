@@ -56,6 +56,7 @@
 #include <functional>
 #include <future>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -3330,6 +3331,73 @@ TEST_CASE("file_search driver: an ntfs_enum unit runs the source and never the w
     refused.rig.mode = Rig::Mode::reject;
     CHECK(checked_slice(make_request(kCtl, "/C:"), refused.rig.b).reason == "rejected");
     CHECK(refused.reads_bound == 0);
+}
+
+TEST_CASE("file_search driver: the NTFS source composes with a version and a product filter",
+          "[file_search][file_search_driver][ntfs]") {
+    const std::string one = "/C:/a/yuzu-fs-control-1.bin", two = "/C:/a/yuzu-fs-control-2.bin",
+                      three = "/C:/a/yuzu-fs-control-3.bin", four = "/C:/b/yuzu-fs-control-4.bin",
+                      five = "/C:/b/yuzu-fs-control-5.bin";
+    const auto headers = [&](const std::string& p) {
+        if (p == one)
+            return declares({5}, "Windows");
+        if (p == two)
+            return declares({4}, "Windows"); // a version the filter rejects
+        if (p == three)
+            return answers(bv::Outcome::unreadable); // a header that gives no verdict
+        if (p == four)
+            return declares({6}, "Other"); // a product the filter rejects
+        return declares({7}, "Windows");
+    };
+    const auto rig_of = [&] {
+        auto n = std::make_unique<NtfsRig>();
+        n->record(0, 100, 20, "/a/yuzu-fs-control-1.bin");
+        n->record(0, 100, 21, "/a/yuzu-fs-control-2.bin");
+        n->record(0, 100, 22, "/a/yuzu-fs-control-3.bin");
+        n->record(0, 100, 23, "/b/yuzu-fs-control-4.bin");
+        n->record(0, 100, 24, "/b/yuzu-fs-control-5.bin");
+        n->record(0, 100, 25, "/a/other.txt"); // not a name match: its header is never asked
+        n->rig.version_override = headers;
+        return n;
+    };
+
+    // a version and a product predicate together: only the file that satisfies both is reported, with its rows
+    const auto both = rig_of();
+    const Run run = search_filtered(both->rig, kCtl, ">=5", "windows", "/C:");
+    REQUIRE(run.last().status == Status::ok);
+    CHECK(found(run) == Strs{one, five});
+    CHECK(count_rows(run, "version|") == 2);
+    CHECK(count_rows(run, "extents|") == 2);
+    const auto& rows = run.slices[0].rows;
+    for (std::size_t i = 0; i < rows.size(); ++i)
+        if (starts(rows[i], "match|")) { // each match keeps its extents and version rows, in that order
+            REQUIRE(i + 2 < rows.size());
+            const std::string id = split(rows[i])[3];
+            CHECK(starts(rows[i + 1], "extents|" + id + "|"));
+            CHECK(starts(rows[i + 2], "version|" + id + "|"));
+        }
+    // the unreadable header is the only gap; a rejected name adds neither a row nor a gap, and the verdict is partial
+    CHECK(count_rows(run, "gap|" + three + "|version_unreadable") == 1);
+    CHECK(count_rows(run, "gap|") == 1);
+    CHECK_FALSE(complete(run));
+    CHECK(both->rig.version_calls == Strs{one, two, three, four, five}); // each name match once, never other.txt
+    CHECK(both->rig.fs.listed.empty()); // nothing was walked
+
+    // a version predicate alone reports every file whose version satisfies it, whatever the product
+    const auto alone = rig_of();
+    CHECK(found(search_filtered(alone->rig, kCtl, ">=5", "", "/C:")) == Strs{one, four, five});
+
+    // the per-folder cap counts REPORTED matches: the 501st is a gap and its header is never read
+    NtfsRig capped;
+    for (int i = 0; i < 600; ++i)
+        capped.record(0, 100, 20 + static_cast<std::uint64_t>(i), "/a/yuzu-fs-control-" + std::to_string(1000 + i) + ".bin");
+    capped.rig.version_override = [](const std::string&) { return declares({1}); };
+    capped.rig.b.limits.max_rows = 100'000;
+    const Run all = search_filtered(capped.rig, kCtl, "=1", "", "/C:");
+    CHECK(found(all).size() == kMaxMatchesPerDirectory);
+    CHECK(capped.rig.version_calls.size() == kMaxMatchesPerDirectory);
+    CHECK(count_rows(all, "gap|/C:/a|match_cap") == 1);
+    CHECK_FALSE(complete(all));
 }
 
 TEST_CASE("file_search driver: the volume row names the NTFS source, and a walked unit's row is unchanged",
