@@ -3464,7 +3464,7 @@ TEST_CASE("instruction execute: a build-time secret denial answers its own reaso
     auto body = nlohmann::json::parse(res->body);
     CHECK(body["error"]["reason"] == "secret_not_configured");
     CHECK(body["error"]["retry_after_ms"].is_null());
-    CHECK(body["error"]["message"].get<std::string>().find("no secret is configured") !=
+    CHECK(body["error"]["message"].get<std::string>().find("no deliverable secret is configured") !=
           std::string::npos);
     CHECK(res->body.find("no agents reached") == std::string::npos);
 
