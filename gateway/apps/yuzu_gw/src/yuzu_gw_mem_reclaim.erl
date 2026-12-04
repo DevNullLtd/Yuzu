@@ -278,8 +278,10 @@ arm_on_turnover(N, Turnover, Now, #{turnover_arms := A} = St0) ->
 storm(Turnover, Peak, #{drop_fraction := F, min_drop := Min}) ->
     Turnover > 0 andalso Turnover >= Min andalso Turnover >= F * Peak.
 
-%% {Registrations since the last tick, State}. A turnover_fun that raises
-%% or returns a non-integer counts 0 (and does not stop the tick).
+%% {Registrations since the last tick whose count could be read, State}
+%% (a tick whose count_fun fails returns before this, so the next window
+%% spans it). A turnover_fun that raises or returns a non-integer counts 0
+%% (and does not stop the tick).
 turnover(#{opts := #{turnover_fun := F}, last_wall := Since} = St) ->
     Wall = erlang:system_time(millisecond),
     T = try F(Since) of
