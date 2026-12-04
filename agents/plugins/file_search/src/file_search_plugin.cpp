@@ -118,7 +118,7 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "enumeration opens the parent folder of a matched local file by id, for its attributes only (tracked in "
          "#8755); file ids are reported on NTFS only; a folder the agent's token is refused is a gap in the "
          "walk, while the NTFS enumeration lists names whatever a folder's access list says only while "
-         "SeBackupPrivilege is enabled on that token (a name whose by-id open is refused is counted in "
+         "the backup privilege is enabled on that token (a name whose by-id open is refused is counted in "
          "gaps_dropped and not listed); with a filter, a "
          "link or other reparse-point file and a placeholder or offline file are never opened for data and are a "
          "version_unreadable gap, and the product filter matches the PE ProductName; the search enables "
