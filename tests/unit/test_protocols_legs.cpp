@@ -651,6 +651,42 @@ TEST_CASE("protocols legs: an include that names a secret store is refused befor
     }
 }
 
+TEST_CASE("protocols legs: a Windows include may not name a data stream, and a name past the drive prefix is read as a file",
+          "[protocols][legs]") {
+    CHECK(names_stream("C:/ProgramData/ssh/x.conf:s"));
+    CHECK(names_stream("C:\\ProgramData\\ssh\\x.conf:s:$DATA"));
+    CHECK(names_stream("C:/dir:s/x.conf"));
+    CHECK(names_stream("/x:y"));
+    CHECK_FALSE(names_stream("C:/ProgramData/ssh/x.conf"));
+    CHECK_FALSE(names_stream("C:"));
+    CHECK_FALSE(names_stream("/etc/ssh/x.conf"));
+
+    Fake f;
+    f.files["C:\\ProgramData\\ssh\\sshd_config"] =
+        "Include C:/ProgramData/ssh/x.conf:s\nInclude C:/ProgramData/ssh/d:s/*.conf\n";
+    auto g = collect(find(plan_windows(), "win.sshd"), f);
+    CHECK(f.calls == std::vector<std::string>{"read C:\\ProgramData\\ssh\\sshd_config"}); // no read, no listing
+    CHECK(g.end.state == CoverageState::partial);
+    CHECK(g.end.reason == reason::include_path_refused);
+
+    // the same include without the stream is read at its path
+    Fake ok;
+    ok.files["C:\\ProgramData\\ssh\\sshd_config"] = "Include C:/ProgramData/ssh/x.conf\n";
+    ok.files["C:/ProgramData/ssh/x.conf"] = "Ciphers a\n";
+    g = collect(find(plan_windows(), "win.sshd"), ok);
+    CHECK(g.end.state == CoverageState::complete);
+    CHECK(ok.calls.back() == "read C:/ProgramData/ssh/x.conf");
+    CHECK(std::any_of(g.rows.begin(), g.rows.end(), [](const auto& r) { return r.find("|ciphers|a") != std::string::npos; }));
+
+    // POSIX names may hold a colon: only a Windows source refuses it
+    Fake p;
+    p.files["/etc/ssh/sshd_config"] = "Include /etc/ssh/a:b.conf\n";
+    p.files["/etc/ssh/a:b.conf"] = "Ciphers a\n";
+    g = collect(find(plan_linux(), "linux.sshd"), p);
+    CHECK(g.end.state == CoverageState::complete);
+    CHECK(std::any_of(g.rows.begin(), g.rows.end(), [](const auto& r) { return r.find("|ciphers|a") != std::string::npos; }));
+}
+
 TEST_CASE("protocols legs: include matches are read in byte order and rows are in the same order on every run",
           "[protocols][legs]") {
     Fake f;

@@ -41,6 +41,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -196,6 +197,12 @@ struct SourceSpec {
         i = j + 1;
     }
     return false;
+}
+
+/// True when a Windows path names an alternate data stream: a `:` anywhere past the drive prefix (`X:`).
+[[nodiscard]] inline bool names_stream(std::string_view path) {
+    const bool drive = path.size() >= 2 && path[1] == ':' && std::isalpha(static_cast<unsigned char>(path[0])) != 0;
+    return path.find(':', drive ? 2 : 0) != std::string_view::npos;
 }
 
 /// fnmatch for one path component: `*`, `?` and `[set]` (with `!` or `^` negation and ranges). A name
@@ -450,10 +457,10 @@ public:
     }
 
     /// A path a config names is host data. It is refused, with no boundary call, when it has a `..`
-    /// component or names a secret store (names_secret); the source then ends partial with
-    /// include_path_refused.
+    /// component, names a secret store (names_secret) or, on Windows, a data stream (names_stream); the
+    /// source then ends partial with include_path_refused.
     [[nodiscard]] bool refuses(std::string_view path) {
-        if (!has_dotdot_component(path) && !names_secret(path, macos_ || windows_))
+        if (!has_dotdot_component(path) && !names_secret(path, macos_ || windows_) && !(windows_ && names_stream(path)))
             return false;
         end_.note(CoverageState::partial, reason::include_path_refused);
         return true;
